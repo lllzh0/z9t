@@ -185,6 +185,14 @@ export interface InteractionOption {
 
 /** A denial reason is diagnostic context for the model, not new instructions. */
 export const MAX_APPROVAL_REASON_CHARS = 2_000;
+/** Display-only tool names can include long `mcp-call:<server>/<tool>` forms. */
+export const MAX_APPROVAL_TOOL_CHARS = 2_000;
+export const MAX_APPROVAL_REVIEW_CHARS = 4_000;
+export const MAX_APPROVAL_PARAMETERS_CHARS = 2_000_000;
+/** ask_user must enforce these before opening a card the validator would reject. */
+export const MAX_INTERACTION_TITLE_CHARS = 4_000;
+export const MAX_INTERACTION_OPTIONS = 50;
+export const MAX_INTERACTION_OPTION_CHARS = 4_000;
 
 /**
  * Why a human is looking at this request. `manual` is true when no reviewer ran

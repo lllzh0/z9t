@@ -1,6 +1,11 @@
 import { expect, test } from "bun:test";
 import { GUI_PROTOCOL_VERSION, type GuiCommand } from "@z9t/workflow-ui-protocol";
-import { parseWorkerMessage, parseWorkerReply, WorkerProtocolError } from "../src/gui/worker-protocol";
+import {
+	parseWorkerMessage,
+	parseWorkerReply,
+	recoverInvalidInteractions,
+	WorkerProtocolError,
+} from "../src/gui/worker-protocol";
 
 const token = "worker-token-1";
 const workspaceScope = { kind: "workspace" as const, projectId: "project-1" };
@@ -157,4 +162,40 @@ test("interaction events carry a validated pending request", () => {
 			),
 		"bad_message",
 	);
+});
+
+test("invalid interaction replies expose request ids so the prompt can be cancelled", () => {
+	const scope = { kind: "runtime" as const, projectId: "p", presetId: "default", sessionId: "s", generation: 1 };
+	const event = {
+		v: 1,
+		serverEpoch: "epoch",
+		seq: 7,
+		target: scope,
+		type: "interaction",
+		payload: { requestId: "interaction-9", kind: "approval" },
+	};
+	expect(recoverInvalidInteractions({ v: 1, token, type: "event", event })).toEqual([
+		{
+			requestId: "interaction-9",
+			event: { serverEpoch: "epoch", seq: 7, target: scope },
+		},
+	]);
+	expect(
+		recoverInvalidInteractions({
+			v: 1,
+			token,
+			type: "snapshot",
+			id: 1,
+			snapshot: {
+				pending: [
+					{ requestId: "valid", scope, kind: "approval", title: "仍有效", createdAt: 1 },
+					{ requestId: "a" },
+					{ requestId: "b" },
+					{ bad: true },
+					{ requestId: "a" },
+				],
+			},
+		}),
+	).toEqual([{ requestId: "a" }, { requestId: "b" }]);
+	expect(recoverInvalidInteractions({ v: 1, token, type: "fatal", message: "x" })).toEqual([]);
 });

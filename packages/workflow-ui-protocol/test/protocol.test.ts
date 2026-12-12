@@ -540,3 +540,87 @@ test("malformed pending interactions are rejected before they reach a card", () 
 		"bad_field",
 	);
 });
+
+test("sensitive approval parameters are accepted only after display redaction", () => {
+	const redacted = {
+		arguments: {
+			env: "[REDACTED]",
+			token: "[REDACTED]",
+			auth: "[REDACTED]",
+			credentials: "[REDACTED]",
+			apiKey: "[REDACTED]",
+			password: "[REDACTED]",
+			secret: "[REDACTED]",
+			authorization: "[REDACTED]",
+			nested: [{ credentials: "[REDACTED]" }, { keep: "value" }],
+		},
+	};
+	const input = pendingInteraction({
+		approvalSummary: { ...approvalSummary, parameters: redacted },
+	});
+	expect(parsePendingInteraction(input)).toMatchObject({ approvalSummary: { parameters: redacted } });
+
+	expectProtocolError(
+		() =>
+			parsePendingInteraction(
+				pendingInteraction({
+					approvalSummary: { ...approvalSummary, parameters: { arguments: { token: "secret" } } },
+				}),
+			),
+		"forbidden_payload",
+	);
+	expectProtocolError(
+		() =>
+			parsePendingInteraction(
+				pendingInteraction({
+					approvalSummary: { ...approvalSummary, parameters: { arguments: { nested: [{ env: "HOME" }] } } },
+				}),
+			),
+		"forbidden_payload",
+	);
+});
+
+test("prototype-pollution keys stay rejected in approval parameters", () => {
+	for (const parameters of [
+		JSON.parse('{"arguments":{"__proto__":{"polluted":true}}}'),
+		{ arguments: { constructor: "x" } },
+		{ arguments: { prototype: "x" } },
+	]) {
+		expectProtocolError(
+			() =>
+				parsePendingInteraction(
+					pendingInteraction({ approvalSummary: { ...approvalSummary, parameters } }),
+				),
+			"forbidden_payload",
+		);
+	}
+});
+
+test("long questions, option labels and MCP display names fit the shared bounds", () => {
+	const longQuestion = "问".repeat(501);
+	const options = Array.from({ length: 50 }, (_, index) => ({
+		value: `value-${index}`,
+		label: "选".repeat(501),
+	}));
+	const pending = pendingInteraction({ title: longQuestion, options });
+	expect(parsePendingInteraction(pending)).toMatchObject({ title: longQuestion });
+	const longTool = `mcp-call:${"s".repeat(300)}/tool`;
+	expect(parseApprovalSummary({ ...approvalSummary, tool: longTool })).toMatchObject({ tool: longTool });
+	expectProtocolError(
+		() =>
+			parsePendingInteraction(
+				pendingInteraction({
+					options: Array.from({ length: 51 }, (_, index) => ({ value: `${index}`, label: "选" })),
+				}),
+			),
+		"bad_field",
+	);
+});
+
+test("a fractional timeout is rejected at the wire; producers must round", () => {
+	expectProtocolError(
+		() => parseApprovalSummary({ ...approvalSummary, timeoutMs: 1000.1 }),
+		"bad_field",
+	);
+	expect(parseApprovalSummary({ ...approvalSummary, timeoutMs: 1000 })).toMatchObject({ timeoutMs: 1000 });
+});

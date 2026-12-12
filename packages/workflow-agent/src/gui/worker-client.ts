@@ -1,15 +1,22 @@
 import type { Subprocess } from "bun";
 import * as os from "node:os";
 import * as path from "node:path";
-import type {
-	CommandResult,
-	GuiCommand,
-	GuiEvent,
-	GuiInteractionAnswer,
-	GuiSnapshot,
-	RuntimeScope,
+import {
+	GUI_PROTOCOL_VERSION,
+	type CommandResult,
+	type GuiCommand,
+	type GuiEvent,
+	type GuiInteractionAnswer,
+	type GuiSnapshot,
+	type RuntimeScope,
 } from "@z9t/workflow-ui-protocol";
-import { GUI_WORKER_TOKEN_ENV, parseWorkerReply, type WorkerReply, type WorkerScopeInfo } from "./worker-protocol";
+import {
+	GUI_WORKER_TOKEN_ENV,
+	parseWorkerReply,
+	recoverInvalidInteractions,
+	type WorkerReply,
+	type WorkerScopeInfo,
+} from "./worker-protocol";
 import { productPathEnv } from "../config/paths";
 import { MODEL_LOGIN_REQUIRED_EXIT, ModelLoginRequiredError } from "../models/login-required";
 
@@ -171,6 +178,7 @@ export class GuiWorkerClient {
 			reply = parseWorkerReply(value, this.#token);
 		} catch (error) {
 			this.#stderrTail += `\n[protocol] ${error instanceof Error ? error.message : String(error)}`;
+			this.#recoverInvalidInteractions(value);
 			return;
 		}
 		switch (reply.type) {
@@ -197,6 +205,38 @@ export class GuiWorkerClient {
 				pending.resolve(reply);
 				break;
 			}
+		}
+	}
+
+	/**
+	 * A rejected pending card must not strand the model. Cancel the worker-side
+	 * prompt (best effort) and publish a visible error so the browser/user knows
+	 * the request was dropped instead of waiting for a card that will not appear.
+	 */
+	#recoverInvalidInteractions(value: unknown): void {
+		for (const failure of recoverInvalidInteractions(value)) {
+			try {
+				this.#child.send({
+					v: 1,
+					token: this.#token,
+					type: "interaction.cancel",
+					requestId: failure.requestId,
+				});
+			} catch {
+				// The worker may already be gone; the error notice still explains it.
+			}
+			if (!failure.event) continue;
+			this.#emit({
+				v: GUI_PROTOCOL_VERSION,
+				serverEpoch: failure.event.serverEpoch,
+				seq: failure.event.seq,
+				target: failure.event.target,
+				type: "notice",
+				payload: {
+					level: "error",
+					message: "审批请求包含无效或过长的信息，已取消；模型会收到拒绝结果。请重试或缩小请求内容。",
+				},
+			} as GuiEvent);
 		}
 	}
 

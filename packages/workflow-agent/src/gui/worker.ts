@@ -69,7 +69,13 @@ import { presetId as validatePresetId } from "../presets/presets";
 import { ProductActions } from "../control/actions";
 import { assertSurfaceAccepting, classifyProductInput } from "../control/input";
 import { applyApprovalMode, approvalModeNotice } from "../control/permissions";
-import { approvalAnswerToPolicy, approvalSummary, type ApprovalContext } from "./approval-summary";
+import {
+	approvalAnswerToPolicy,
+	approvalFallbackDetail,
+	approvalSummary,
+	redactApprovalParameters,
+	type ApprovalContext,
+} from "./approval-summary";
 import type { Request } from "../policy/policy";
 import { openHost, type Host } from "../runtime/host";
 import type { ModelBinding } from "../models/controller";
@@ -1162,18 +1168,14 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 				? "允许运行命令？"
 				: request.kind === "write"
 					? "允许修改文件？"
-					: `允许 ${request.tool}？`;
+					: `允许 ${summary.tool}？`;
 		const answer = await interactions.request(
 			{
 				kind: "approval",
 				sideChannelId: chatWorkOrigin.getStore(),
 				title,
-				...(summary ? { approvalSummary: summary } : {}),
-				...(filePreview
-					? { filePreview, detail: filePreview.target }
-					: {
-							detail: `${request.kind} · ${request.target}${request.parameters ? `\n${truncateJson(request.parameters)}` : ""}`,
-						}),
+				...(summary ? { approvalSummary: summary } : { detail: approvalFallbackDetail(request) }),
+				...(filePreview ? { filePreview } : {}),
 			},
 			signal,
 		);
@@ -1188,7 +1190,7 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 				kind: "tool-access",
 				sideChannelId: chatWorkOrigin.getStore(),
 				title: `临时使用工具 ${request.tool}？`,
-				detail: request.reason || truncateJson(request.arguments),
+				detail: request.reason || truncateJson(redactApprovalParameters(request.arguments)),
 			},
 			signal,
 		);

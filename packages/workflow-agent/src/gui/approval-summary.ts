@@ -1,4 +1,10 @@
-import type { ApprovalSummary, GuiInteractionAnswer } from "@z9t/workflow-ui-protocol";
+import {
+	MAX_APPROVAL_PARAMETERS_CHARS,
+	MAX_APPROVAL_REVIEW_CHARS,
+	MAX_APPROVAL_TOOL_CHARS,
+	type ApprovalSummary,
+	type GuiInteractionAnswer,
+} from "@z9t/workflow-ui-protocol";
 import type { Approval, Request } from "../policy/policy";
 import { redact } from "../storage";
 
@@ -9,19 +15,70 @@ export interface ApprovalContext {
 	policy: { settings: { allowNetwork: boolean } };
 }
 
+const SENSITIVE_PARAMETER_KEYS = /^(?:apiKey|auth|authorization|credentials|env|token|password|secret)$/i;
+const PROTOTYPE_PARAMETER_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const MAX_PARAMETER_DEPTH = 18;
+
+function truncateText(value: string, maxLength: number): string {
+	return value.length > maxLength ? `${value.slice(0, Math.max(0, maxLength - 1))}…` : value;
+}
+
+/**
+ * Display-only redaction for approval parameters. The generic storage redactor
+ * keeps values that merely look secret; here every sensitive *key* is replaced
+ * because the browser card must never receive an env/auth/token value, even
+ * when the model supplied it as a normal tool argument. Prototype keys are
+ * dropped; the validator rejects them if they ever reach the wire.
+ */
+export function redactApprovalParameters(value: unknown, depth = 0): unknown {
+	if (depth > MAX_PARAMETER_DEPTH) return "[TRUNCATED]";
+	if (Array.isArray(value)) return value.map(entry => redactApprovalParameters(entry, depth + 1));
+	if (value && typeof value === "object") {
+		const output: Record<string, unknown> = {};
+		for (const [key, entry] of Object.entries(value)) {
+			if (PROTOTYPE_PARAMETER_KEYS.has(key)) continue;
+			output[key] = SENSITIVE_PARAMETER_KEYS.test(key)
+				? "[REDACTED]"
+				: redactApprovalParameters(entry, depth + 1);
+		}
+		return output;
+	}
+	return typeof value === "string" ? String(redact(value)) : value;
+}
+
+function boundedParameters(parameters: Request["parameters"]): Record<string, unknown> | undefined {
+	if (!parameters) return undefined;
+	const redacted = redactApprovalParameters(parameters) as Record<string, unknown>;
+	let serialized: string;
+	try {
+		serialized = JSON.stringify(redacted);
+	} catch {
+		return { note: "参数无法序列化，已省略" };
+	}
+	return serialized.length > MAX_APPROVAL_PARAMETERS_CHARS
+		? { note: "参数过大，已省略", truncated: true }
+		: redacted;
+}
+
+function displayToolName(tool: string): string {
+	return truncateText(String(redact(tool)), MAX_APPROVAL_TOOL_CHARS);
+}
+
 /**
  * Explains an approval before the browser sees it: exact target, isolation and
  * network state, the reason a reviewer escalated, or that manual mode asked
- * without any reviewer. Parameters stay complete (collapsed in the card).
+ * without any reviewer. Parameters stay complete (collapsed in the card), with
+ * sensitive values redacted.
  */
 export function approvalSummary(request: Request, context: ApprovalContext): ApprovalSummary {
-	const parameters = request.parameters
-		? (redact(request.parameters) as Record<string, unknown>)
-		: undefined;
+	const parameters = boundedParameters(request.parameters);
+	const rawTimeout = request.parameters?.timeoutMs;
 	const timeoutMs =
-		typeof request.parameters?.timeoutMs === "number" ? request.parameters.timeoutMs : undefined;
+		typeof rawTimeout === "number" && Number.isFinite(rawTimeout)
+			? Math.max(0, Math.round(rawTimeout))
+			: undefined;
 	return {
-		tool: String(redact(request.tool)),
+		tool: displayToolName(request.tool),
 		kind: request.kind,
 		target: String(redact(request.target)),
 		cwd: context.cwd,
@@ -32,7 +89,7 @@ export function approvalSummary(request: Request, context: ApprovalContext): App
 		review: request.review
 			? {
 					risk: request.review.risk,
-					reason: String(redact(request.review.reason)),
+					reason: truncateText(String(redact(request.review.reason)), MAX_APPROVAL_REVIEW_CHARS),
 					manual: false,
 				}
 			: {
@@ -41,6 +98,22 @@ export function approvalSummary(request: Request, context: ApprovalContext): App
 					manual: true,
 				},
 	};
+}
+
+function truncateJson(value: unknown): string {
+	let text: string;
+	try {
+		text = JSON.stringify(value) ?? "";
+	} catch {
+		return "[参数无法序列化]";
+	}
+	return text.length > 2_000 ? `${text.slice(0, 2_000)}…` : text;
+}
+
+/** Legacy detail for a producer without a summary; never carries raw credentials. */
+export function approvalFallbackDetail(request: Request): string {
+	const payload = request.parameters ? redactApprovalParameters(request.parameters) : undefined;
+	return `${request.kind} · ${String(redact(request.target))}${payload === undefined ? "" : `\n${truncateJson(payload)}`}`;
 }
 
 /** Normalizes the browser answer into the policy's one-shot approval shape. */

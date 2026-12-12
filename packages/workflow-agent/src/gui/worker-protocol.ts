@@ -8,6 +8,7 @@ import {
 	type GuiEvent,
 	type GuiInteractionAnswer,
 	type GuiSnapshot,
+	type GuiTarget,
 	type PendingInteraction,
 	type RuntimeScope,
 } from "@z9t/workflow-ui-protocol";
@@ -175,6 +176,84 @@ function parseInteraction(value: unknown): PendingInteraction {
 	} catch (error) {
 		fail("bad_message", error instanceof Error ? error.message : "交互请求校验失败");
 	}
+}
+
+export interface InvalidInteractionRecovery {
+	requestId: string;
+	/** Present for a malformed interaction event; absent for a snapshot. */
+	event?: { serverEpoch: string; seq: number; target: GuiTarget };
+}
+
+/**
+ * Extracts request ids from a reply that failed protocol validation so the
+ * parent can cancel the worker-side prompt and show a visible error. Without
+ * this, a validator/producer mismatch would drop the event and leave the model
+ * waiting on an approval forever.
+ */
+export function recoverInvalidInteractions(value: unknown): InvalidInteractionRecovery[] {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return [];
+	const record = value as Record<string, unknown>;
+	if (record.type === "event") {
+		const event = record.event;
+		if (typeof event !== "object" || event === null || Array.isArray(event)) return [];
+		const typed = event as Record<string, unknown>;
+		if (typed.type !== "interaction") return [];
+		const requestId = interactionRequestId(typed.payload);
+		if (!requestId) return [];
+		const envelope = interactionEnvelope(typed);
+		return [{ requestId, ...(envelope ? { event: envelope } : {}) }];
+	}
+	if (record.type === "snapshot") {
+		const snapshot = record.snapshot;
+		if (typeof snapshot !== "object" || snapshot === null || Array.isArray(snapshot)) return [];
+		const pending = (snapshot as Record<string, unknown>).pending;
+		if (!Array.isArray(pending)) return [];
+		const ids = new Set<string>();
+		for (const item of pending) {
+			const requestId = interactionRequestId(item);
+			if (!requestId) continue;
+			try {
+				parsePendingInteraction(item);
+			} catch {
+				// Only the entries that actually failed validation are cancelled;
+				// a valid sibling prompt must keep waiting for its answer.
+				ids.add(requestId);
+			}
+		}
+		return [...ids].map(requestId => ({ requestId }));
+	}
+	return [];
+}
+
+function interactionRequestId(value: unknown): string | undefined {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return;
+	const requestId = (value as Record<string, unknown>).requestId;
+	return typeof requestId === "string" && requestId.length > 0 ? requestId : undefined;
+}
+
+function interactionEnvelope(event: Record<string, unknown>): InvalidInteractionRecovery["event"] {
+	const target = event.target;
+	if (
+		typeof event.serverEpoch !== "string" ||
+		typeof event.seq !== "number" ||
+		!Number.isSafeInteger(event.seq) ||
+		event.seq < 0 ||
+		typeof target !== "object" ||
+		target === null
+	)
+		return;
+	const kind = (target as Record<string, unknown>).kind;
+	const typedTarget = target as Record<string, unknown>;
+	if (
+		typeof typedTarget.projectId !== "string" ||
+		(kind === "runtime" &&
+			(typeof typedTarget.presetId !== "string" ||
+				typeof typedTarget.sessionId !== "string" ||
+				typeof typedTarget.generation !== "number"))
+	)
+		return;
+	if (kind !== "workspace" && kind !== "runtime") return;
+	return { serverEpoch: event.serverEpoch, seq: event.seq, target: typedTarget as unknown as GuiTarget };
 }
 
 /** Version of the GUI protocol mirrored here so worker/server cannot drift silently. */

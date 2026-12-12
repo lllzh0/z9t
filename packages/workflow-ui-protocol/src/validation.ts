@@ -1,7 +1,13 @@
 import {
 	GUI_FORBIDDEN_PAYLOAD_KEYS,
 	GUI_PROTOCOL_VERSION,
+	MAX_APPROVAL_PARAMETERS_CHARS,
 	MAX_APPROVAL_REASON_CHARS,
+	MAX_APPROVAL_REVIEW_CHARS,
+	MAX_APPROVAL_TOOL_CHARS,
+	MAX_INTERACTION_OPTION_CHARS,
+	MAX_INTERACTION_OPTIONS,
+	MAX_INTERACTION_TITLE_CHARS,
 	MAX_SESSION_TITLE_CHARS,
 	MAX_TASK_NEXT_STEP_CHARS,
 	type ApprovalMode,
@@ -24,13 +30,8 @@ const MAX_MESSAGE_CHARS = 100_000;
 const MAX_PROMPT_CHARS = 20_000;
 const MAX_TICKET_CHARS = 512;
 const MAX_WORKSPACE_PATH_CHARS = 4096;
-const MAX_APPROVAL_TOOL_CHARS = 200;
 const MAX_APPROVAL_TARGET_CHARS = 100_000;
-const MAX_APPROVAL_REVIEW_CHARS = 4_000;
-const MAX_APPROVAL_PARAMETERS_CHARS = 2_000_000;
-const MAX_INTERACTION_TITLE_CHARS = 500;
 const MAX_INTERACTION_DETAIL_CHARS = 20_000;
-const MAX_INTERACTION_OPTIONS = 50;
 const MAX_FILE_PREVIEW_DIFF_CHARS = 2_000_000;
 
 export type GuiProtocolErrorCode =
@@ -150,6 +151,9 @@ const INTERACTION_KINDS = ["approval", "tool-access", "resource-access", "questi
 const APPROVAL_SUMMARY_KINDS = ["read", "write", "execute", "network", "external", "unknown"] as const;
 const APPROVAL_RISK_LEVELS = ["low", "medium", "high", "unknown"] as const;
 const FILE_PREVIEW_OPERATIONS = ["create", "overwrite", "replace"] as const;
+const APPROVAL_SENSITIVE_PARAMETER_KEYS =
+	/^(?:apiKey|auth|authorization|credentials|env|token|password|secret)$/i;
+const APPROVAL_PROTOTYPE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 function requireAnswer(value: Record<string, unknown>, path: string): void {
 	const raw = value.answer;
@@ -198,6 +202,29 @@ function requireAnswer(value: Record<string, unknown>, path: string): void {
 }
 
 /**
+ * Approval parameters are display data: sensitive keys must already carry the
+ * redaction marker, while prototype-pollution keys are never displayable.
+ */
+function validateApprovalParameters(value: unknown, path: string, depth = 0): void {
+	if (depth > 20) fail("bad_field", path, "parameters 嵌套过深");
+	if (Array.isArray(value)) {
+		for (const [index, entry] of value.entries()) validateApprovalParameters(entry, `${path}.${index}`, depth + 1);
+		return;
+	}
+	if (!isObject(value)) return;
+	for (const [key, entry] of Object.entries(value)) {
+		if (APPROVAL_PROTOTYPE_KEYS.has(key))
+			fail("forbidden_payload", `${path}.${key}`, "参数不允许原型污染字段");
+		if (APPROVAL_SENSITIVE_PARAMETER_KEYS.test(key)) {
+			if (entry !== "[REDACTED]")
+				fail("forbidden_payload", `${path}.${key}`, "敏感参数必须先遮盖为 [REDACTED]");
+			continue;
+		}
+		validateApprovalParameters(entry, `${path}.${key}`, depth + 1);
+	}
+}
+
+/**
  * Validates the structured approval context before a workbench renders it.
  * `manual` summaries are allowed to carry an unknown risk; they still need a
  * reason because that reason is what the card explains.
@@ -224,6 +251,7 @@ export function parseApprovalSummary(input: unknown, path = "approvalSummary"): 
 		if (typeof serialized !== "string") fail("bad_field", `${path}.parameters`, "parameters 必须是可序列化的对象");
 		if (serialized.length > MAX_APPROVAL_PARAMETERS_CHARS)
 			fail("bad_field", `${path}.parameters`, "parameters 超出长度上限");
+		validateApprovalParameters(input.parameters, `${path}.parameters`);
 	}
 	requireBoolean(input, "sandboxed", path);
 	requireBoolean(input, "networkAllowed", path);
@@ -311,18 +339,23 @@ export function parsePendingInteraction(input: unknown): PendingInteraction {
 	if (input.approvalSummary !== undefined) parseApprovalSummary(input.approvalSummary, `${path}.approvalSummary`);
 	if (input.options !== undefined) {
 		if (!Array.isArray(input.options) || input.options.length > MAX_INTERACTION_OPTIONS)
-			fail("bad_field", `${path}.options`, "options 必须是最多 50 项的数组");
+			fail("bad_field", `${path}.options`, `options 必须是最多 ${MAX_INTERACTION_OPTIONS} 项的数组`);
 		for (const [index, option] of input.options.entries()) {
 			const optionPath = `${path}.options.${index}`;
 			if (!isObject(option)) fail("bad_field", optionPath, "选项必须是对象");
 			requireOnlyKeys(option, ["value", "label", "description"], optionPath);
-			requireString(option, "value", optionPath, MAX_TITLE_CHARS);
-			requireString(option, "label", optionPath, MAX_TITLE_CHARS);
-			optionalString(option, "description", optionPath, MAX_TITLE_CHARS);
+			requireString(option, "value", optionPath, MAX_INTERACTION_OPTION_CHARS);
+			requireString(option, "label", optionPath, MAX_INTERACTION_OPTION_CHARS);
+			optionalString(option, "description", optionPath, MAX_INTERACTION_OPTION_CHARS);
 		}
 	}
 	requireNonNegativeInteger(input, "createdAt", path);
-	requireNoForbiddenKeys(input, path);
+	// approvalSummary.parameters is display data whose sensitive keys were
+	// redacted by the producer; the generic credential-key guard would reject
+	// legitimate model argument names such as env/auth/token.
+	const withoutSummary = { ...input };
+	delete withoutSummary.approvalSummary;
+	requireNoForbiddenKeys(withoutSummary, path);
 	return { ...input } as unknown as PendingInteraction;
 }
 

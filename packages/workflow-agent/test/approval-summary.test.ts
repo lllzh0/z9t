@@ -2,7 +2,13 @@ import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { approvalAnswerToPolicy, approvalSummary } from "../src/gui/approval-summary";
+import { MAX_APPROVAL_TOOL_CHARS, parsePendingInteraction } from "@z9t/workflow-ui-protocol";
+import {
+	approvalAnswerToPolicy,
+	approvalFallbackDetail,
+	approvalSummary,
+	redactApprovalParameters,
+} from "../src/gui/approval-summary";
 import { Policy, type Request } from "../src/policy/policy";
 
 const context = {
@@ -61,6 +67,108 @@ test("summary reflects no-sandbox and allowed network without inventing a timeou
 	expect(summary.networkAllowed).toBe(true);
 	expect(summary.timeoutMs).toBeUndefined();
 	expect(summary.parameters).toEqual({ gitWrite: true });
+});
+
+test("display parameters redact sensitive keys and nested arrays", () => {
+	const summary = approvalSummary(
+		command({
+			parameters: {
+				timeoutMs: 120_000,
+				arguments: {
+					env: { HOME: "/home/test" },
+					token: "plain-token",
+					auth: "plain-auth",
+					credentials: "plain-credentials",
+					apiKey: "plain-key",
+					password: "plain-password",
+					secret: "plain-secret",
+					authorization: "plain-authorization",
+					nested: [{ credentials: "nested-secret" }, { keep: "value" }],
+				},
+			},
+		}),
+		context,
+	);
+	expect(summary.parameters).toEqual({
+		timeoutMs: 120_000,
+		arguments: {
+			env: "[REDACTED]",
+			token: "[REDACTED]",
+			auth: "[REDACTED]",
+			credentials: "[REDACTED]",
+			apiKey: "[REDACTED]",
+			password: "[REDACTED]",
+			secret: "[REDACTED]",
+			authorization: "[REDACTED]",
+			nested: [{ credentials: "[REDACTED]" }, { keep: "value" }],
+		},
+	});
+});
+
+test("display redaction drops prototype keys and masks secret-looking values", () => {
+	const redacted = redactApprovalParameters({
+		arguments: {
+			constructor: "x",
+			prototype: "y",
+			plain: "Bearer token-value",
+			list: ["sk-abc123"],
+		},
+	}) as { arguments: Record<string, unknown> };
+	expect(Object.hasOwn(redacted.arguments, "constructor")).toBe(false);
+	expect(Object.hasOwn(redacted.arguments, "prototype")).toBe(false);
+	expect(redacted.arguments.plain).toBe("[REDACTED]");
+	expect(redacted.arguments.list).toEqual(["[REDACTED]"]);
+});
+
+test("the legacy detail is redacted when no summary can be sent", () => {
+	const detail = approvalFallbackDetail(
+		command({ parameters: { arguments: { token: "secret", nested: [{ env: "HOME" }] } } }),
+	);
+	expect(detail).toContain("token");
+	expect(detail).toContain("[REDACTED]");
+	expect(detail).not.toContain("secret");
+	expect(detail).not.toContain("HOME");
+});
+
+test("long MCP display names are truncated while the exact target is preserved", () => {
+	const tool = `mcp-call:${"s".repeat(MAX_APPROVAL_TOOL_CHARS + 100)}/tool`;
+	const summary = approvalSummary(command({ tool }), context);
+	expect(summary.tool.length).toBeLessThanOrEqual(MAX_APPROVAL_TOOL_CHARS);
+	expect(summary.tool.endsWith("…")).toBe(true);
+	expect(summary.target).toBe("bun add left-pad");
+});
+
+test("fractional timeouts are rounded for display", () => {
+	const summary = approvalSummary(command({ parameters: { timeoutMs: 1000.6 } }), context);
+	expect(summary.timeoutMs).toBe(1001);
+});
+
+test("a produced summary with model argument names passes the pending-card validator", () => {
+	const summary = approvalSummary(
+		command({
+			tool: `mcp-call:${"s".repeat(300)}/tool`,
+			parameters: {
+				arguments: {
+					env: { HOME: "/home/test" },
+					token: "plain-token",
+					nested: [{ credentials: "plain-credentials" }],
+				},
+			},
+		}),
+		context,
+	);
+	const pending = {
+		requestId: "interaction-produced",
+		scope: { kind: "runtime", projectId: "p", presetId: "default", sessionId: "s", generation: 1 },
+		kind: "approval",
+		title: "允许调用工具？",
+		approvalSummary: summary,
+		createdAt: 1,
+	} as const;
+	expect(() => parsePendingInteraction(pending)).not.toThrow();
+	expect(summary.parameters).toMatchObject({
+		arguments: { env: "[REDACTED]", token: "[REDACTED]", nested: [{ credentials: "[REDACTED]" }] },
+	});
 });
 
 test("a denial reason survives normalization while a plain deny stays a string", () => {
