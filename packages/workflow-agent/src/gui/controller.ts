@@ -86,7 +86,17 @@ export interface RuntimePort {
 	submit(text: string, steeringRunId?: string): Promise<{ admitted: boolean; error?: string }>;
 	queuedMessages?(): NonNullable<RuntimeSnapshot["queuedMessages"]>;
 	removeQueuedMessage?(id: string): boolean;
-	stop(): Promise<void>;
+	pausedMessages?(): NonNullable<RuntimeSnapshot["pausedMessages"]>;
+	/** True while the last stop could not confirm the main turn stopped. */
+	stopUnconfirmed?(): boolean;
+	/** Resume a paused message as a new submission; repeated calls for the same id never send twice. */
+	resumePausedMessage?(
+		id: string,
+	): Promise<{ status: "resumed" | "missing" | "refused"; error?: string }>;
+	/** Remove a paused message without sending it; repeated calls are no-ops. */
+	discardPausedMessage?(id: string): { status: "discarded" | "missing" };
+	/** Stop the turn that `scope` was validated for; a session switch makes it stale. */
+	stop(scope?: RuntimeScope): Promise<void>;
 	pauseGoal(): Promise<void>;
 	dropGoal(): Promise<void>;
 	setPlan(plan: boolean): void;
@@ -177,6 +187,11 @@ export class GuiController {
 							permissions: runtime.permissions(),
 							jobs: workspace.jobs(),
 							...(runtime.queuedMessages ? { queuedMessages: runtime.queuedMessages() } : {}),
+							...(() => {
+								const paused = runtime.pausedMessages?.() ?? [];
+								return paused.length ? { pausedMessages: paused } : {};
+							})(),
+							...(runtime.stopUnconfirmed?.() ? { stopUnconfirmed: true } : {}),
 							...(runtime.goal() ? { goal: runtime.goal() } : {}),
 						},
 					}
@@ -194,7 +209,7 @@ export class GuiController {
 		} catch (error) {
 			if (error instanceof CommandFailure) return { ...base, ok: false, code: error.code, message: error.message };
 			const external = (error as { code?: unknown } | null)?.code;
-			if (typeof external === "string" && ["conflict", "corrupt", "invalid", "restart_required"].includes(external))
+			if (typeof external === "string" && ["conflict", "corrupt", "invalid", "restart_required", "stale_scope"].includes(external))
 				return {
 					...base,
 					ok: false,
@@ -307,12 +322,24 @@ export class GuiController {
 				return { admitted: true };
 			}
 			case "chat.stop":
-				await runtime.stop();
+				await runtime.stop(command.target);
 				return undefined;
 			case "chat.queue.remove":
 				if (!runtime.removeQueuedMessage) fail("unsupported", "当前运行不支持撤回排队消息");
 				if (!runtime.removeQueuedMessage(command.queueId)) fail("refused", "这条消息已开始发送或已撤回。");
 				return undefined;
+			case "chat.paused.resume": {
+				if (!runtime.resumePausedMessage) fail("unsupported", "当前运行不支持继续已暂停消息");
+				const receipt = await runtime.resumePausedMessage(command.pauseId);
+				if (receipt.status === "refused") fail("refused", receipt.error ?? "这条消息暂时不能继续；仍保持暂停。");
+				// "missing" is the idempotent path: the id was already resumed or
+				// discarded (possibly by a retried command), so nothing is sent again.
+				return { status: receipt.status };
+			}
+			case "chat.paused.discard": {
+				if (!runtime.discardPausedMessage) fail("unsupported", "当前运行不支持丢弃已暂停消息");
+				return { status: runtime.discardPausedMessage(command.pauseId).status };
+			}
 			case "goal.read": {
 				const goal = runtime.goal();
 				return goal ? { goal } : {};

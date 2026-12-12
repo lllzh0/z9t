@@ -52,7 +52,7 @@ beforeAll(async () => {
 	script = await build.outputs[0]!.text();
 });
 
-async function workbench(storage = new Map<string, string>()) {
+async function workbench(storage = new Map<string, string>(), initial: GuiSnapshot = snapshot) {
 	const { window, document } = parseHTML(html);
 	const commands: GuiCommand[] = [];
 	const answers: unknown[] = [];
@@ -129,7 +129,7 @@ async function workbench(storage = new Map<string, string>()) {
 	}
 
 	await connected.promise;
-	emit("snapshot", snapshot);
+	emit("snapshot", initial);
 	return {
 		commands,
 		answers,
@@ -158,7 +158,7 @@ async function workbench(storage = new Map<string, string>()) {
 			connected = Promise.withResolvers<void>();
 			timer();
 			await connected.promise;
-			emit("snapshot", { ...snapshot, cursor: seq + 1 });
+			emit("snapshot", { ...initial, cursor: seq + 1 });
 		},
 		dispatch: (element: HTMLElement, event: string) =>
 			element.dispatchEvent(new window.Event(event, { bubbles: true, cancelable: true })),
@@ -267,6 +267,127 @@ test("Escape closes overlays and leaves composition and approvals alone before s
 	expect(stops()).toHaveLength(0);
 	escape("#draft");
 	expect(stops()).toHaveLength(1);
+});
+
+const pausedMessages = [
+	{ id: "pause-1", text: "排队 B", queue: "followUp" as const, pausedAt: 10 },
+	{ id: "pause-2", text: "引导 S", queue: "steer" as const, pausedAt: 11 },
+];
+const pausedSnapshot: GuiSnapshot = {
+	...snapshot,
+	runtime: { ...snapshot.runtime!, status: "idle", pausedMessages },
+};
+
+test("stopped messages render a paused section with explicit continue, draft and discard actions", async () => {
+	const gui = await workbench(new Map(), pausedSnapshot);
+	gui.control(true);
+	const section = gui.select(".paused-queue");
+	expect(section.textContent).toContain("已暂停 · 待你决定 · 2");
+	expect(section.textContent).toContain("排队等待上一轮结束");
+	expect(section.textContent).toContain("引导未送达");
+	// Background jobs stay in their own list, never in the paused list.
+	expect(section.textContent).not.toContain(job.command);
+	expect(gui.select("[data-resume-all-paused]")).toBeTruthy();
+	expect(gui.select("[data-discard-all-paused]")).toBeTruthy();
+
+	gui.select('[data-resume-paused="pause-1"]').click();
+	const resume = gui.commands.at(-1)!;
+	expect(resume).toMatchObject({ type: "chat.paused.resume", target: scope, pauseId: "pause-1" });
+	gui.reply({ commandId: resume.commandId, ok: true, data: { status: "resumed" } });
+	await Bun.sleep(0);
+	gui.emit("runtime", { ...pausedSnapshot.runtime!, pausedMessages: [pausedMessages[1]!] });
+	expect(gui.document.querySelector('[data-resume-paused="pause-1"]')).toBeNull();
+
+	gui.select('[data-draft-paused="pause-2"]').click();
+	const discard = gui.commands.at(-1)!;
+	expect(discard).toMatchObject({ type: "chat.paused.discard", target: scope, pauseId: "pause-2" });
+	gui.reply({ commandId: discard.commandId, ok: true, data: { status: "discarded" } });
+	await Bun.sleep(0);
+	// To-draft puts the exact text back in the composer without submitting anything.
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toContain("引导 S");
+	expect(gui.commands.some(command => command.type === "chat.submit")).toBe(false);
+	gui.emit("runtime", { ...pausedSnapshot.runtime!, pausedMessages: [] });
+	expect(gui.document.querySelector(".paused-queue")).toBeNull();
+});
+
+test("a reconnect snapshot keeps paused messages and never auto-resumes them", async () => {
+	const gui = await workbench(new Map(), pausedSnapshot);
+	gui.control(true);
+	expect(gui.select(".paused-queue").textContent).toContain("排队 B");
+	gui.disconnect();
+	await gui.reconnect();
+	expect(gui.select(".paused-queue").textContent).toContain("排队 B");
+	expect(gui.commands.filter(command => command.type.startsWith("chat.paused."))).toHaveLength(0);
+});
+
+test("paused messages block session, preset and workspace switches with paused-specific copy", async () => {
+	const gui = await workbench(new Map(), pausedSnapshot);
+	gui.control(true);
+	gui.select("#new-session").click();
+	expect(gui.commands.some(command => command.type === "sessions.new")).toBe(false);
+	const notices = gui.select(".notices").textContent;
+	expect(notices).toContain("还有 2 条已暂停消息");
+	expect(notices).toContain("「继续」");
+	expect(notices).toContain("「丢弃」");
+
+	// The preset hint names paused messages instead of claiming a busy session.
+	gui.select("[data-panel=runtime]").click();
+	expect(gui.select(".project-panel").textContent).toContain("还有已暂停消息：先「继续」或「丢弃」，再切换");
+
+	// A workspace switch gets the same paused-specific copy and never reaches the server.
+	gui.select("#choose-workspace").click();
+	const browse = gui.commands.findLast(command => command.type === "workspaces.browse")!;
+	gui.reply({
+		commandId: browse.commandId,
+		ok: true,
+		data: { directory: { path: "/fixture", directories: [], truncated: false } },
+	});
+	await Bun.sleep(0);
+	const path = gui.select<HTMLInputElement>("#workspace-path");
+	path.value = "/other-workspace";
+	gui.dispatch(path, "input");
+	gui.dispatch(gui.select("#workspace-form"), "submit");
+	await Bun.sleep(0);
+	expect(gui.commands.some(command => command.type === "workspaces.select")).toBe(false);
+	expect(gui.select(".notices").textContent).toContain("还有 2 条已暂停消息");
+});
+
+test("double-clicking to-draft adopts the paused text at most once", async () => {
+	const gui = await workbench(new Map(), pausedSnapshot);
+	gui.control(true);
+	const button = gui.select<HTMLButtonElement>('[data-draft-paused="pause-2"]');
+	button.click();
+	button.click();
+	let discards = gui.commands.filter(command => command.type === "chat.paused.discard");
+	expect(discards).toHaveLength(1);
+	gui.reply({ commandId: discards[0]!.commandId, ok: true, data: { status: "discarded" } });
+	await Bun.sleep(0);
+	const adopted = () => gui.select<HTMLTextAreaElement>("#draft").value.split("引导 S").length - 1;
+	expect(adopted()).toBe(1);
+
+	// A stale second click may still reach the server, but a "missing" reply must
+	// not append the same text again.
+	gui.select<HTMLButtonElement>('[data-draft-paused="pause-2"]').click();
+	discards = gui.commands.filter(command => command.type === "chat.paused.discard");
+	expect(discards).toHaveLength(2);
+	gui.reply({ commandId: discards[1]!.commandId, ok: true, data: { status: "missing" } });
+	await Bun.sleep(0);
+	expect(adopted()).toBe(1);
+	expect(gui.select(".notices").textContent).toContain("已经处理过");
+});
+
+test("the unconfirmed-stop banner follows the last stop outcome, not the running state", async () => {
+	const gui = await workbench(new Map(), pausedSnapshot);
+	gui.control(true);
+	expect(gui.select(".paused-queue").textContent).not.toContain("停止未确认");
+	// Resuming one paused message makes the runtime run again, but does not make
+	// an already-confirmed stop unconfirmed.
+	gui.emit("runtime", { ...pausedSnapshot.runtime!, status: "running" });
+	expect(gui.select(".paused-queue").textContent).not.toContain("停止未确认");
+	gui.emit("runtime", { ...pausedSnapshot.runtime!, status: "running", stopUnconfirmed: true });
+	expect(gui.select(".paused-queue").textContent).toContain("停止未确认");
+	gui.emit("runtime", { ...pausedSnapshot.runtime!, status: "running", stopUnconfirmed: false });
+	expect(gui.select(".paused-queue").textContent).not.toContain("停止未确认");
 });
 
 test("file approval shows readable changes, labels incomplete previews, and keeps expanded details open", async () => {
@@ -482,6 +603,28 @@ test("an idle session list selection reads history before activation", async () 
 	gui.select("#preview-activate").click();
 	await Bun.sleep(0);
 	expect(gui.commands.at(-1)).toMatchObject({ type: "sessions.activate", session: other });
+});
+
+test("a failed session activation surfaces the server message", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	gui.emit("runtime", { ...snapshot.runtime!, status: "idle" });
+	const other = { ...session, sessionId: "other" };
+	gui.emit("sessions", { sessions: [{ key: other, title: "另一个会话", updatedAt: 1, active: false }] });
+	gui.select('[data-session="other"]').click();
+	const read = gui.commands.at(-1)!;
+	gui.reply({
+		commandId: read.commandId,
+		ok: true,
+		data: { page: { session: other, entries: [], cursor: null, v: 1 } },
+	});
+	gui.select("#preview-activate").click();
+	await Bun.sleep(0);
+	const activate = gui.commands.at(-1)!;
+	expect(activate).toMatchObject({ type: "sessions.activate", session: other });
+	gui.reply({ commandId: activate.commandId, ok: false, message: "目标会话已变化，仍在原会话" });
+	await Bun.sleep(0);
+	expect(gui.select(".notices").textContent).toContain("目标会话已变化，仍在原会话");
 });
 
 test("a failed side question can be retried and a successful reply preserves the main draft", async () => {

@@ -4,6 +4,7 @@ import type {
 	JobSummary,
 	ResourceSummary,
 	RuntimeScope,
+	RuntimeSnapshot,
 	SessionKey,
 	SessionSummary,
 } from "@z9t/workflow-ui-protocol";
@@ -34,6 +35,8 @@ interface Calls {
 	newSessions: number;
 	stopped: number;
 	submitted: string[];
+	resumedPaused: string[];
+	discardedPaused: string[];
 	plan: boolean[];
 	permissions: string[];
 	permissionConfirmations: boolean[];
@@ -49,6 +52,8 @@ function fixture(overrides: { allows?: boolean; goal?: boolean; withRuntime?: bo
 		newSessions: 0,
 		stopped: 0,
 		submitted: [],
+		resumedPaused: [],
+		discardedPaused: [],
 		plan: [],
 		permissions: [],
 		permissionConfirmations: [],
@@ -128,6 +133,10 @@ function fixture(overrides: { allows?: boolean; goal?: boolean; withRuntime?: bo
 		},
 		traceCompare: async (left, right) => ({ left, right, diff: "", truncated: false }),
 	};
+	const paused: NonNullable<RuntimeSnapshot["pausedMessages"]> = [
+		{ id: "pause-1", text: "排队 B", queue: "followUp", pausedAt: 1 },
+		{ id: "pause-2", text: "引导 S", queue: "steer", pausedAt: 2 },
+	];
 	const runtime: RuntimePort = {
 		scope: () => scope,
 		status: () => "idle",
@@ -139,6 +148,22 @@ function fixture(overrides: { allows?: boolean; goal?: boolean; withRuntime?: bo
 			if (text === "refused") return { admitted: false, error: "会话忙" };
 			calls.submitted.push(text);
 			return { admitted: true };
+		},
+		pausedMessages: () => paused.map(item => ({ ...item })),
+		resumePausedMessage: async id => {
+			calls.resumedPaused.push(id);
+			if (id === "refused") return { status: "refused", error: "消息仍不能发送" };
+			const index = paused.findIndex(item => item.id === id);
+			if (index < 0) return { status: "missing" };
+			paused.splice(index, 1);
+			return { status: "resumed" };
+		},
+		discardPausedMessage: id => {
+			calls.discardedPaused.push(id);
+			const index = paused.findIndex(item => item.id === id);
+			if (index < 0) return { status: "missing" };
+			paused.splice(index, 1);
+			return { status: "discarded" };
 		},
 		stop: async () => {
 			calls.stopped++;
@@ -249,6 +274,41 @@ test("chat.submit reports explicit admission and keeps the refusal reason", asyn
 	expect(refused.ok).toBe(false);
 	expect(refused.code).toBe("refused");
 	expect(refused.message).toBe("会话忙");
+});
+
+test("paused messages are projected, resumed and discarded idempotently", async () => {
+	const { controller, calls } = fixture();
+	expect((await controller.snapshot()).runtime?.pausedMessages).toMatchObject([
+		{ id: "pause-1", text: "排队 B", queue: "followUp" },
+		{ id: "pause-2", text: "引导 S", queue: "steer" },
+	]);
+
+	const resumed = await controller.execute(
+		command({ type: "chat.paused.resume", target: scope, pauseId: "pause-1" }),
+	);
+	expect(resumed).toEqual({ commandId: "command-1", ok: true, data: { status: "resumed" } });
+	const repeated = await controller.execute(
+		command({ type: "chat.paused.resume", target: scope, pauseId: "pause-1" }),
+	);
+	// A repeated/stale resume reports "missing" instead of sending a second turn.
+	expect(repeated).toMatchObject({ ok: true, data: { status: "missing" } });
+	expect(calls.resumedPaused).toEqual(["pause-1", "pause-1"]);
+
+	const refused = await controller.execute(
+		command({ type: "chat.paused.resume", target: scope, pauseId: "refused" }),
+	);
+	expect(refused).toMatchObject({ ok: false, code: "refused" });
+
+	const discarded = await controller.execute(
+		command({ type: "chat.paused.discard", target: scope, pauseId: "pause-2" }),
+	);
+	expect(discarded).toMatchObject({ ok: true, data: { status: "discarded" } });
+	const discardedAgain = await controller.execute(
+		command({ type: "chat.paused.discard", target: scope, pauseId: "pause-2" }),
+	);
+	expect(discardedAgain).toMatchObject({ ok: true, data: { status: "missing" } });
+	expect(calls.discardedPaused).toEqual(["pause-2", "pause-2"]);
+	expect((await controller.snapshot()).runtime?.pausedMessages).toBeUndefined();
 });
 
 test("stop, jobs and resource commands reach the product ports", async () => {

@@ -346,6 +346,31 @@ test("a preset select while a swap is already in flight is rejected instead of q
 	await supervisor.close();
 });
 
+test("a preset switch is refused while paused messages await a decision", async () => {
+	const { supervisor, clients } = supervise();
+	try {
+		await supervisor.waitReady();
+		const client = clients()[0]!;
+		client.reportedSnapshot = {
+			...snapshot,
+			runtime: {
+				scope: client.scope.runtime,
+				session: { presetId: client.scope.runtime.presetId, sessionId: client.scope.runtime.sessionId },
+				status: "idle",
+				plan: false,
+				permissions: "manual",
+				jobs: [],
+				pausedMessages: [{ id: "pause-1", text: "排队 B", queue: "followUp", pausedAt: 1 }],
+			},
+		};
+		await expect(supervisor.execute(selectCommand("paused-preset", "alpha"))).rejects.toThrow(/已暂停/);
+		// Refused before a replacement worker was spawned.
+		expect(clients()).toHaveLength(1);
+	} finally {
+		await supervisor.close();
+	}
+});
+
 test("a replacement that never becomes ready is a permanent death, not a retry loop", async () => {
 	FakeClient.instances = [];
 	FakeClient.count = 0;

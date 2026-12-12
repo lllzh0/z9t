@@ -8,6 +8,7 @@ import type {
 } from "@z9t/workflow-ui-protocol";
 import {
 	applyEvent,
+	discardPausedCommand,
 	draftFor,
 	initialState,
 	mainDraftKey,
@@ -15,6 +16,7 @@ import {
 	orderedProjectTasks,
 	projectApplyCommand,
 	projectProgress,
+	resumePausedCommand,
 	setPermissionsCommand,
 	setPlanCommand,
 	submitCommand,
@@ -73,8 +75,8 @@ function entry(id: string, text: string): TranscriptEntry {
 	return { id, role: "assistant", text, at: 1 };
 }
 
-function open(): WorkbenchState {
-	return applyEvent(initialState(), event({ type: "snapshot", payload: snapshot, seq: 4 }));
+function open(initial: GuiSnapshot = snapshot): WorkbenchState {
+	return applyEvent(initialState(), event({ type: "snapshot", payload: initial, seq: 4 }));
 }
 
 test("workbench commands stay local while a path is still a valid chat prompt", () => {
@@ -212,6 +214,31 @@ test("runtime and session commands carry the live runtime scope", () => {
 		target: { kind: "workspace", projectId: "project-1" },
 	});
 	expect(submitCommand(initialState(), "x", context)).toBeUndefined();
+});
+
+test("paused message commands only address ids present in the runtime snapshot", () => {
+	const paused = open({
+		...snapshot,
+		runtime: {
+			...snapshot.runtime!,
+			pausedMessages: [
+				{ id: "pause-1", text: "排队 B", queue: "followUp", pausedAt: 1 },
+				{ id: "pause-2", text: "引导 S", queue: "steer", pausedAt: 2 },
+			],
+		},
+	});
+	expect(resumePausedCommand(paused, "pause-1", context)).toMatchObject({
+		type: "chat.paused.resume",
+		target: scope,
+		pauseId: "pause-1",
+	});
+	expect(discardPausedCommand(paused, "pause-2", context)).toMatchObject({
+		type: "chat.paused.discard",
+		target: scope,
+		pauseId: "pause-2",
+	});
+	expect(resumePausedCommand(paused, "missing", context)).toBeUndefined();
+	expect(discardPausedCommand(open(), "pause-1", context)).toBeUndefined();
 });
 
 test("jobs events update the runtime job list", () => {
