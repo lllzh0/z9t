@@ -4,8 +4,9 @@ import { runtimePending, sameSession, type WorkbenchState } from "./state";
 export function tasksForSession(tasks: readonly ProjectTaskWire[], session: SessionKey | undefined): ProjectTaskWire[] {
 	return tasks.filter(
 		task =>
-			task.sessions.some(link => sameSession(link, session)) ||
-			task.fragments?.some(fragment => sameSession(fragment.session, session)),
+			task.archivedAt === undefined &&
+			(task.sessions.some(link => sameSession(link, session)) ||
+				task.fragments?.some(fragment => sameSession(fragment.session, session))),
 	);
 }
 

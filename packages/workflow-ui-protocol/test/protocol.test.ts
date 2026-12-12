@@ -402,6 +402,19 @@ test("starting a task validates its target and exact preset-qualified session", 
 	expect(() => parseProjectApplyCommand({ ...command, stage: "done" })).toThrow(GuiProtocolError);
 });
 
+test("task cancellation, archive, restore and reopen are validated project commands", () => {
+	const cancel = { type: "cancel", taskId: "t", reason: "重复创建" } as const;
+	expect(parseProjectApplyCommand(cancel)).toEqual(cancel);
+	expect(() => parseProjectApplyCommand({ ...cancel, reason: "  " })).toThrow(GuiProtocolError);
+	expect(() => parseProjectApplyCommand({ ...cancel, taskId: "" })).toThrow(GuiProtocolError);
+	expect(() => parseProjectApplyCommand({ ...cancel, at: 1 })).toThrow(GuiProtocolError);
+	for (const type of ["archive", "restore", "reopen"] as const) {
+		expect(parseProjectApplyCommand({ type, taskId: "t" })).toEqual({ type, taskId: "t" });
+		expect(() => parseProjectApplyCommand({ type, taskId: "" })).toThrow(GuiProtocolError);
+		expect(() => parseProjectApplyCommand({ type, taskId: "t", reason: "x" })).toThrow(GuiProtocolError);
+	}
+});
+
 test("the same authorization names are shared by both surfaces", () => {
 	expect(approvalModeLabel("manual")).toBe("手动授权");
 	expect(approvalModeLabel("auto")).toBe("自动授权");

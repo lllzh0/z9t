@@ -25,6 +25,20 @@ export interface ProjectWaiting {
 	reason: string;
 }
 
+/** A sign-off record: criteria are snapshotted so later edits cannot inherit it. */
+export interface ProjectAcceptance {
+	version: number;
+	at: number;
+	criteria: string[];
+	evidence: string;
+}
+
+/** A cancellation concludes the work without counting as delivery. */
+export interface ProjectCancellation {
+	reason: string;
+	at: number;
+}
+
 export interface ProjectTask {
 	number?: number;
 	/** Stable across stage/links/updates; never derived from array position. */
@@ -39,6 +53,9 @@ export interface ProjectTask {
 	sessions: SessionLink[];
 	fragments?: ProjectFragmentWire[];
 	waiting?: ProjectWaiting;
+	acceptances?: ProjectAcceptance[];
+	cancelled?: ProjectCancellation;
+	archivedAt?: number;
 	createdAt: number;
 	updatedAt: number;
 	revision: number;
@@ -73,7 +90,11 @@ export type ProjectCommand =
 	| { type: "unlinkSession"; taskId: string; session: SessionKey }
 	| { type: "attachFragment"; taskId: string; fragment: ProjectFragmentWire }
 	| { type: "detachFragment"; taskId: string; fragment: ProjectFragmentRef }
-	| { type: "accept"; taskId: string; evidence: { kind: "user"; summary: string } };
+	| { type: "accept"; taskId: string; evidence: { kind: "user"; summary: string } }
+	| { type: "cancel"; taskId: string; reason: string }
+	| { type: "archive"; taskId: string }
+	| { type: "restore"; taskId: string }
+	| { type: "reopen"; taskId: string };
 
 export interface DraftKey extends SessionKey {
 	/** Main chat or a side conversation; drafts are never shared between channels. */

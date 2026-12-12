@@ -37,16 +37,28 @@ export function emptyProject(projectId: string, workspace: string): ProjectSnaps
 }
 
 export function projectSummary(snapshot: ProjectSnapshot): ProjectSummary {
-	const done = snapshot.tasks.filter(task => task.stage === "done").length;
-	const waiting = snapshot.tasks.filter(task => task.waiting);
+	// Archived and cancelled work stays readable but is not part of the daily
+	// progress, focus or waiting counts.
+	const active = snapshot.tasks.filter(task => task.archivedAt === undefined && !task.cancelled);
+	const done = active.filter(task => task.stage === "done").length;
+	const waiting = active.filter(task => task.waiting);
 	const kinds = [...new Set(waiting.map(task => task.waiting!.kind))];
 	return {
-		total: snapshot.tasks.length,
+		total: active.length,
 		done,
-		focused: snapshot.tasks.filter(task => task.focus).length,
+		focused: active.filter(task => task.focus).length,
 		waiting: waiting.length,
 		waitingKinds: kinds,
 	};
+}
+
+function sameAcceptance(left: readonly string[], right: readonly string[]): boolean {
+	return left.length === right.length && left.every((item, index) => item === right[index]);
+}
+
+function requireEditable(task: ProjectTask): void {
+	if (task.archivedAt !== undefined) throw new ProjectStorageError("invalid", "任务已归档，请先恢复再修改");
+	if (task.cancelled) throw new ProjectStorageError("invalid", "任务已取消，请先重新打开再修改");
 }
 
 function sameSession(left: { presetId: string; sessionId: string }, right: { presetId: string; sessionId: string }) {
@@ -136,6 +148,7 @@ export function applyProjectCommand(
 		}
 		case "update": {
 			const task = findTask(next, command.taskId);
+			requireEditable(task);
 			if (command.title !== undefined) task.title = requireText(command.title, "任务标题");
 			if (command.description !== undefined) task.description = command.description.trim() || undefined;
 			if (command.nextStep !== undefined) {
@@ -143,13 +156,22 @@ export function applyProjectCommand(
 				if (nextStep === undefined) delete task.nextStep;
 				else task.nextStep = nextStep;
 			}
-			if (command.acceptance !== undefined)
-				task.acceptance = command.acceptance.map(item => item.trim()).filter(Boolean);
+			if (command.acceptance !== undefined) {
+				const acceptance = command.acceptance.map(item => item.trim()).filter(Boolean);
+				// A completed task was signed off against the old criteria. Cosmetic
+				// fields may change, but new criteria require an explicit reopen so
+				// the old sign-off is never silently inherited.
+				if (task.stage === "done" && !sameAcceptance(task.acceptance, acceptance))
+					throw new ProjectStorageError("invalid", "已完成任务需先重新打开，才能修改验收条件");
+				task.acceptance = acceptance;
+			}
 			touch(task, now);
 			break;
 		}
 		case "stage": {
 			const task = findTask(next, command.taskId);
+			if (task.stage === "done") throw new ProjectStorageError("invalid", "已完成任务需先重新打开");
+			requireEditable(task);
 			task.stage = command.stage;
 			touch(task, now);
 			break;
@@ -158,7 +180,15 @@ export function applyProjectCommand(
 			const task = findTask(next, command.taskId);
 			if (command.focus) {
 				if (task.stage === "done") throw new ProjectStorageError("invalid", "已完成的任务无需关注");
-				const focused = next.tasks.filter(candidate => candidate.focus && candidate.id !== task.id).length;
+				if (task.cancelled) throw new ProjectStorageError("invalid", "已取消的任务无需关注");
+				if (task.archivedAt !== undefined) throw new ProjectStorageError("invalid", "已归档的任务无需关注");
+				const focused = next.tasks.filter(
+					candidate =>
+						candidate.focus &&
+						!candidate.cancelled &&
+						candidate.archivedAt === undefined &&
+						candidate.id !== task.id,
+				).length;
 				if (focused >= MAX_FOCUSED_TASKS) throw new ProjectStorageError("invalid", "最多只能关注三项任务");
 			}
 			task.focus = command.focus;
@@ -167,6 +197,7 @@ export function applyProjectCommand(
 		}
 		case "waiting": {
 			const task = findTask(next, command.taskId);
+			requireEditable(task);
 			if (command.waiting)
 				task.waiting = {
 					kind: command.waiting.kind,
@@ -178,6 +209,7 @@ export function applyProjectCommand(
 		}
 		case "startSession": {
 			const task = findTask(next, command.taskId);
+			requireEditable(task);
 			if (task.waiting || task.sessions.length || (task.stage !== "queued" && task.stage !== "active"))
 				throw new ProjectStorageError("invalid", "任务已关联会话、正在等待或不处于可开始阶段");
 			requireText(command.session.presetId, "预设 ID");
@@ -187,7 +219,8 @@ export function applyProjectCommand(
 				sessionId: command.session.sessionId,
 				linkedAt: now,
 			});
-			task.stage = "active";
+			// The user still has to review and send the prepared draft. Only an
+			// accepted first message moves the task to active.
 			touch(task, now);
 			break;
 		}
@@ -234,6 +267,16 @@ export function applyProjectCommand(
 			const summary = requireText(command.evidence.summary, "验收依据");
 			if (command.evidence.kind !== "user") throw new ProjectStorageError("invalid", "只有用户验收才能完成任务");
 			if (task.stage === "done") throw new ProjectStorageError("invalid", "任务已经完成");
+			requireEditable(task);
+			// Snapshot this version's criteria before marking it done: a later edit
+			// and re-acceptance must keep both sign-offs separate.
+			const acceptances = (task.acceptances ??= []);
+			acceptances.push({
+				version: acceptances.length + 1,
+				at: now,
+				criteria: [...task.acceptance],
+				evidence: summary,
+			});
 			task.stage = "done";
 			task.focus = false;
 			task.evidence.push({ kind: "user", summary, at: now });
@@ -241,10 +284,84 @@ export function applyProjectCommand(
 			touch(task, now);
 			break;
 		}
+		case "cancel": {
+			const task = findTask(next, command.taskId);
+			requireEditable(task);
+			const reason = requireText(command.reason, "取消原因");
+			if (task.stage === "done") throw new ProjectStorageError("invalid", "已完成任务请先重新打开再取消");
+			if (task.cancelled) throw new ProjectStorageError("invalid", "任务已经取消");
+			task.cancelled = { reason, at: now };
+			task.focus = false;
+			task.waiting = undefined;
+			touch(task, now);
+			break;
+		}
+		case "archive": {
+			const task = findTask(next, command.taskId);
+			if (task.archivedAt !== undefined) throw new ProjectStorageError("invalid", "任务已经归档");
+			// Archiving is a list-visibility choice, never a stop: stage, evidence,
+			// sessions and fragments all stay exactly as they were.
+			task.archivedAt = now;
+			task.focus = false;
+			touch(task, now);
+			break;
+		}
+		case "restore": {
+			const task = findTask(next, command.taskId);
+			if (task.archivedAt === undefined) throw new ProjectStorageError("invalid", "任务不在归档中");
+			delete task.archivedAt;
+			touch(task, now);
+			break;
+		}
+		case "reopen": {
+			const task = findTask(next, command.taskId);
+			if (task.archivedAt !== undefined)
+				throw new ProjectStorageError("invalid", "任务已归档，请先恢复再重新打开");
+			if (task.stage === "done") {
+				// Keep every earlier acceptance record; the task returns to review
+				// so changing criteria requires a fresh sign-off.
+				task.stage = "review";
+			} else if (task.cancelled) {
+				delete task.cancelled;
+				task.stage = task.stage === "active" ? "queued" : task.stage;
+			} else {
+				throw new ProjectStorageError("invalid", "任务未完成或取消，无需重新打开");
+			}
+			task.waiting = undefined;
+			task.focus = false;
+			touch(task, now);
+			break;
+		}
 	}
 	next.revision = snapshot.revision + 1;
 	next.updatedAt = now;
 	return next;
+}
+
+function isAcceptance(value: unknown): boolean {
+	if (!value || typeof value !== "object") return false;
+	const record = value as { version?: unknown; at?: unknown; criteria?: unknown; evidence?: unknown };
+	return (
+		Number.isSafeInteger(record.version) &&
+		(record.version as number) >= 1 &&
+		typeof record.at === "number" &&
+		Number.isFinite(record.at) &&
+		Array.isArray(record.criteria) &&
+		record.criteria.every(item => typeof item === "string") &&
+		typeof record.evidence === "string" &&
+		record.evidence.length > 0
+	);
+}
+
+function isCancellation(value: unknown): boolean {
+	if (!value || typeof value !== "object") return false;
+	const record = value as { reason?: unknown; at?: unknown };
+	return (
+		typeof record.reason === "string" &&
+		record.reason.trim().length > 0 &&
+		typeof record.at === "number" &&
+		Number.isFinite(record.at)
+	);
 }
 
 function parseTask(value: unknown, index: number): ProjectTask {
@@ -271,7 +388,16 @@ function parseTask(value: unknown, index: number): ProjectTask {
 	)
 		throw new ProjectStorageError("invalid", `项目文件第 ${index + 1} 个任务片段无效`);
 	if (task.nextStep !== undefined) parseNextStep(task.nextStep);
-	return { ...(task as ProjectTask), focus: task.stage !== "done" && task.focus };
+	if (task.acceptances !== undefined && (!Array.isArray(task.acceptances) || !task.acceptances.every(isAcceptance)))
+		throw new ProjectStorageError("invalid", `项目文件第 ${index + 1} 个任务验收记录无效`);
+	if (task.cancelled !== undefined && !isCancellation(task.cancelled))
+		throw new ProjectStorageError("invalid", `项目文件第 ${index + 1} 个任务取消记录无效`);
+	if (task.archivedAt !== undefined && (typeof task.archivedAt !== "number" || !Number.isFinite(task.archivedAt)))
+		throw new ProjectStorageError("invalid", `项目文件第 ${index + 1} 个任务归档时间无效`);
+	return {
+		...(task as ProjectTask),
+		focus: task.stage !== "done" && !task.cancelled && task.archivedAt === undefined && task.focus,
+	};
 }
 
 function parseSnapshot(value: unknown): ProjectSnapshot {

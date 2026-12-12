@@ -61,6 +61,7 @@ import {
 	draftFor,
 	initialState,
 	isRunning,
+	mainDraftKey,
 	newSessionCommand,
 	organizeSessionCommand,
 	orderedProjectTasks,
@@ -130,6 +131,7 @@ type TaskForm =
 			acceptance: string;
 	  }
 	| { type: "accept"; taskId: string; summary: string }
+	| { type: "cancel"; taskId: string; reason: string }
 	| { type: "waiting"; taskId: string; kind: NonNullable<ProjectTaskWire["waiting"]>["kind"]; reason: string };
 
 type SideChatItem = { role: "user" | "assistant"; text: string } | { role: "work"; work: SideChatWorkWire };
@@ -191,7 +193,9 @@ let sessionOrganizationPending = false;
 let slashHelpOpen = false;
 let slashHidden = false;
 let slashIndex = 0;
-let submitPending: { commandId: string; text: string; key: DraftKeyWire | undefined } | undefined;
+let submitPending:
+	| { commandId: string; text: string; key: DraftKeyWire | undefined; projectId: string | undefined }
+	| undefined;
 let modelChangePending = false;
 let workspaceDirectoryView: WorkspaceBrowseWire | undefined;
 let workspacePathInput = "";
@@ -275,6 +279,31 @@ const unclearTaskStarts = new Set<string>();
 let selectedTask: string | undefined;
 const projectScroll = new Map<string, number>();
 const expandedTaskGroups = new Set<string>();
+let showArchivedTasks = false;
+/** Prepared task drafts wait for their session to become active; text is never sent. */
+interface PreparedTaskDraft {
+	projectId: string;
+	taskId: string;
+	key: DraftKeyWire;
+	text: string;
+	/** An explicit restore may replace the visible draft; the other version stays offered. */
+	force?: boolean;
+}
+const pendingTaskDrafts = new Map<string, PreparedTaskDraft>();
+const taskDraftOffers = new Map<string, PreparedTaskDraft>();
+const taskDraftBackups = new Map<string, PreparedTaskDraft>();
+let taskDraftChoice:
+	| {
+			projectId: string;
+			taskId: string;
+			key: DraftKeyWire;
+			prepared: string;
+			existing: string;
+			/** The server text this existing draft started from. */
+			existingBase: string;
+			existingRevision: number;
+	  }
+	| undefined;
 const taskForms = new ProjectScopedForm<TaskForm>();
 let projectSaving = false;
 let projectFeedback: { text: string; error?: boolean } | undefined;
@@ -495,6 +524,11 @@ function receive(raw: unknown): void {
 			memoryFeedback = undefined;
 			memoryDraft = "";
 			memoryEditingId = undefined;
+			pendingTaskDrafts.clear();
+			taskDraftOffers.clear();
+			taskDraftBackups.clear();
+			taskDraftChoice = undefined;
+			showArchivedTasks = false;
 		}
 		if (memoryContextChanged) {
 			personalMemory = undefined;
@@ -504,7 +538,22 @@ function receive(raw: unknown): void {
 			if (next.runtime?.scope.presetId !== state.runtime?.scope.presetId && personalDrafts.soul)
 				delete personalDrafts.soul;
 		}
+		// A cancel/archive written by another window invalidates any brief that
+		// was queued or offered here; the task no longer needs it.
+		const externallyClosed: string[] = [];
+		if ((event.type === "project" || event.type === "snapshot") && state.project && next.project) {
+			const previous = new Map(state.project.tasks.map(task => [task.id, task]));
+			for (const task of next.project.tasks) {
+				const before = previous.get(task.id);
+				if (
+					(task.cancelled !== undefined && before?.cancelled === undefined) ||
+					(task.archivedAt !== undefined && before?.archivedAt === undefined)
+				)
+					externallyClosed.push(task.id);
+			}
+		}
 		state = next;
+		for (const taskId of externallyClosed) forgetTaskDraft(taskId);
 		if (traceScopeChanged) {
 			resetTraceScope();
 			// The panel may stay open across a session switch; its old list/detail
@@ -861,8 +910,9 @@ function handleResult(result: CommandResult): void {
 	// generic notice after the scope was reset.
 	if (result.commandId.startsWith("traces-")) return;
 	if (submitPending && result.commandId === submitPending.commandId) {
-		const { text, key } = submitPending;
+		const { text, key, projectId } = submitPending;
 		submitPending = undefined;
+		if (result.ok && key) void markTaskStarted(projectId, key);
 		if (!sameSession(key, draftKey)) {
 			render();
 			return;
@@ -1023,6 +1073,7 @@ function syncDraftFromServer(): void {
 				break;
 		}
 		skillHidden = true;
+		if (!draftConflict && !draftDirty) maybeApplyTaskDraft();
 		return;
 	}
 	if (!draftDirty) {
@@ -1032,6 +1083,7 @@ function syncDraftFromServer(): void {
 		draftBaseRevision = state.ui?.revision ?? draftBaseRevision;
 		if (draftConflict && sameDraftKey(draftConflict.key, key))
 			draftConflict = { ...draftConflict, serverText: draft, serverRevision: draftBaseRevision };
+		if (!draftConflict) maybeApplyTaskDraft();
 	}
 }
 
@@ -1166,6 +1218,206 @@ function cacheDraft(
 	} catch {
 		// The current page still retains the draft if browser storage is blocked or full.
 	}
+}
+
+function taskDraftKeyId(key: DraftKeyWire): string {
+	return JSON.stringify([key.presetId, key.sessionId, key.channelId]);
+}
+
+/** A two-version task brief choice belongs to the draft target on screen. */
+function taskDraftChoicePending(): boolean {
+	const choice = taskDraftChoice;
+	return !!choice && choice.projectId === state.projectId && !!draftKey && sameDraftKey(choice.key, draftKey);
+}
+
+/** The editable brief shown when a task is opened before its first message. */
+function taskDraftText(task: ProjectTaskWire): string {
+	const lines = [`任务：${taskLabel(task)}`];
+	if (task.description) lines.push(`目标：${task.description}`);
+	if (task.nextStep) lines.push(`下一步：${task.nextStep}`);
+	if (task.acceptance.length) {
+		lines.push("验收条件：");
+		for (const item of task.acceptance) lines.push(`- ${item}`);
+	}
+	const evidence = task.evidence.slice(-5);
+	if (evidence.length) {
+		lines.push("已有依据：");
+		for (const item of evidence) lines.push(`- [${item.kind}] ${item.summary}`);
+	}
+	const fragments = task.fragments?.slice(-5) ?? [];
+	if (fragments.length) {
+		lines.push("任务片段：");
+		for (const fragment of fragments)
+			lines.push(`- ${fragment.role === "user" ? "用户" : "助手"}：${fragment.snippet}`);
+	}
+	return lines.join("\n");
+}
+
+function taskDraftExisting(key: DraftKeyWire): { text: string; baseText: string; baseRevision: number } | undefined {
+	const stored = draftFor(state, key) ?? "";
+	if (stored.trim())
+		return { text: stored, baseText: stored, baseRevision: state.ui?.revision ?? 0 };
+	const local = localDraft(key);
+	return local?.text.trim() ? local : undefined;
+}
+
+/**
+ * Prepares the task brief as an ordinary unsaved draft. It never sends and
+ * never replaces a non-empty draft: that case surfaces a two-version choice.
+ */
+function prepareTaskDraft(task: ProjectTaskWire, session: SessionKey): void {
+	if (!state.projectId) return;
+	const key = mainDraftKey(session);
+	const offer: PreparedTaskDraft = {
+		projectId: state.projectId,
+		taskId: task.id,
+		key,
+		text: taskDraftText(task),
+	};
+	taskDraftOffers.set(task.id, offer);
+	const existing = taskDraftExisting(key);
+	if (existing && existing.text.trim() && existing.text.trim() !== offer.text.trim()) {
+		taskDraftChoice = {
+			projectId: offer.projectId,
+			taskId: task.id,
+			key,
+			prepared: offer.text,
+			existing: existing.text,
+			existingBase: existing.baseText,
+			existingRevision: existing.baseRevision,
+		};
+		return;
+	}
+	pendingTaskDrafts.set(taskDraftKeyId(key), offer);
+	maybeApplyTaskDraft();
+}
+
+function maybeApplyTaskDraft(): void {
+	const key = draftKey;
+	if (!key || !state.projectId || draftConflict || draftConflictRead) return;
+	const id = taskDraftKeyId(key);
+	const offer = pendingTaskDrafts.get(id);
+	if (!offer || offer.projectId !== state.projectId) return;
+	if (offer.force) {
+		// Explicit "restore original draft": replace the visible brief, which
+		// remains in taskDraftOffers so the two versions can still be swapped.
+		draft = offer.text;
+		draftDirty = true;
+		draftStatus = "idle";
+		pendingTaskDrafts.delete(id);
+		scheduleDraftSave();
+		render();
+		return;
+	}
+	if (draft.trim() && draft.trim() !== offer.text.trim()) {
+		pendingTaskDrafts.delete(id);
+		taskDraftChoice = {
+			projectId: offer.projectId,
+			taskId: offer.taskId,
+			key,
+			prepared: offer.text,
+			existing: draft,
+			existingBase: draftBase,
+			existingRevision: draftBaseRevision,
+		};
+		render();
+		return;
+	}
+	if (draft.trim() === offer.text.trim()) {
+		pendingTaskDrafts.delete(id);
+		taskDraftOffers.delete(offer.taskId);
+		return;
+	}
+	draft = offer.text;
+	draftDirty = true;
+	draftStatus = "idle";
+	pendingTaskDrafts.delete(id);
+	taskDraftOffers.delete(offer.taskId);
+	scheduleDraftSave();
+	render();
+}
+
+function renderTaskDraftChoice(): string {
+	const choice = taskDraftChoice;
+	if (!choice || !taskDraftChoicePending()) return "";
+	return `<section class="draft-conflict task-draft-choice" role="alert" aria-label="任务说明与现有草稿">
+		<strong>会话里已有草稿</strong>
+		<p>任务说明不会自动覆盖现有草稿。请选择一项；未采用的另一版仍保留在本页的任务卡中。</p>
+		<div class="draft-compare">
+			<div><strong>任务说明（待发送）</strong><pre>${esc(choice.prepared)}</pre></div>
+			<div><strong>现有草稿</strong><pre>${esc(choice.existing)}</pre></div>
+		</div>
+		<div class="composer-actions">
+			<button type="button" data-task-draft-choice="existing" ${canSend() ? "" : "disabled"}>保留现有草稿</button>
+			<button type="button" data-task-draft-choice="prepared" ${canSend() ? "" : "disabled"}>改用任务说明（原稿仅本页可恢复）</button>
+		</div>
+	</section>`;
+}
+
+function applyTaskDraftChoice(choice: "existing" | "prepared"): void {
+	const current = taskDraftChoice;
+	if (!current || current.projectId !== state.projectId || !draftKey || !sameDraftKey(current.key, draftKey)) return;
+	if (choice === "existing") {
+		// Keep the existing text untouched; the task brief remains available from
+		// the card so neither version is lost.
+		taskDraftChoice = undefined;
+		projectFeedback = { text: "已保留现有草稿；任务说明仍可从任务卡载入" };
+		render();
+		return;
+	}
+	if (current.existing.trim())
+		taskDraftBackups.set(current.taskId, {
+			projectId: current.projectId,
+			taskId: current.taskId,
+			key: current.key,
+			text: current.existing,
+		});
+	draft = current.prepared;
+	draftBase = current.existingBase;
+	draftBaseRevision = current.existingRevision;
+	draftDirty = true;
+	draftStatus = "idle";
+	pendingTaskDrafts.delete(taskDraftKeyId(current.key));
+	taskDraftChoice = undefined;
+	scheduleDraftSave();
+	projectFeedback = { text: "已载入任务说明；发送前可继续编辑" };
+	render();
+}
+
+function queueTaskDraft(text: string, key: DraftKeyWire, taskId: string, force = false): void {
+	if (!state.projectId) return;
+	pendingTaskDrafts.set(taskDraftKeyId(key), { projectId: state.projectId, taskId, key, text, force });
+}
+
+/** Cancel/archive must not let an obsolete task brief prefill a later session. */
+function forgetTaskDraft(taskId: string): void {
+	for (const [id, offer] of pendingTaskDrafts)
+		if (offer.taskId === taskId) pendingTaskDrafts.delete(id);
+	taskDraftOffers.delete(taskId);
+	if (taskDraftChoice?.taskId === taskId) taskDraftChoice = undefined;
+}
+
+function loadTaskDraftOffer(taskId: string): void {
+	const offer = taskDraftOffers.get(taskId);
+	if (!offer || offer.projectId !== state.projectId || !canSend()) return;
+	if (draftKey && sameDraftKey(draftKey, offer.key)) {
+		queueTaskDraft(offer.text, offer.key, taskId);
+		maybeApplyTaskDraft();
+		return;
+	}
+	queueTaskDraft(offer.text, offer.key, taskId);
+	void switchSession(offer.key);
+}
+
+function restoreTaskDraftBackup(taskId: string): void {
+	const backup = taskDraftBackups.get(taskId);
+	if (!backup || backup.projectId !== state.projectId || !canSend()) return;
+	taskDraftBackups.delete(taskId);
+	// Restoring is an explicit choice: the prepared brief stays in
+	// taskDraftOffers, so this may replace the visible draft directly.
+	queueTaskDraft(backup.text, backup.key, taskId, true);
+	if (draftKey && sameDraftKey(draftKey, backup.key)) maybeApplyTaskDraft();
+	else void switchSession(backup.key);
 }
 
 function renderDraftConflict(): string {
@@ -1582,6 +1834,10 @@ function hydrateTranscript(): void {
 }
 
 function submit(delivery?: "steer"): void {
+	if (taskDraftChoicePending()) {
+		pushNotice("warning", "请先选择保留现有草稿还是改用任务说明，再发送。");
+		return;
+	}
 	if (draftConflict || draftConflictRead || draftNeedsServer) {
 		pushNotice(
 			"warning",
@@ -1607,7 +1863,7 @@ function submit(delivery?: "steer"): void {
 		return;
 	}
 	if (send(command)) {
-		submitPending = { commandId: command.commandId, text, key: draftKey };
+		submitPending = { commandId: command.commandId, text, key: draftKey, projectId: state.projectId };
 		render();
 	}
 }
@@ -2502,15 +2758,16 @@ function shell(): string {
 				${renderWorkbenchCommands()}
 				${renderSkills()}
 				${renderDraftConflict()}
+				${renderTaskDraftChoice()}
 				${control === false ? `<p class="readonly-explanation" role="note">当前页只读：输入框不可编辑，审批和回答也需先<button type="button" data-take-control>接管控制</button>。历史、搜索和文件预览仍可查看。</p>` : ""}
-				<textarea id="draft" rows="2" aria-label="输入任务" aria-autocomplete="list" ${switchingSession || !state.session || draftConflict || control === false ? "readonly" : ""}
+				<textarea id="draft" rows="2" aria-label="输入任务" aria-autocomplete="list" ${switchingSession || !state.session || draftConflict || taskDraftChoice || control === false ? "readonly" : ""}
 					aria-controls="${visibleWorkbenchCommands().length ? "slash-list" : "skill-list"}"
 					placeholder="${control === false ? "只读窗口；接管控制后可输入" : "输入任务，/ 命令，$ 技能，Shift+Enter 换行"}"></textarea>
 				${running && canSend() ? `<p class="run-input-hint" id="run-input-hint" role="note">${esc(runInputHint({ stop: "Esc", steer: "Ctrl/⌘+Enter", queue: "Enter" }))}</p>` : ""}
 				<div class="composer-toolbar">
 					${renderModelControls()}
 					<div class="composer-actions">
-						<button type="button" id="open-commands" aria-expanded="${visibleWorkbenchCommands().length > 0}" ${canSend() && !draftConflict ? "" : "disabled"}>命令</button>
+						<button type="button" id="open-commands" aria-expanded="${visibleWorkbenchCommands().length > 0}" ${canSend() && !draftConflict && !taskDraftChoicePending() ? "" : "disabled"}>命令</button>
 						<button type="button" id="open-history" ${state.session && canRead() && !previewCommand ? "" : "disabled"}>历史消息</button>
 						<button type="button" id="find-in-session" aria-keyshortcuts="Control+F Meta+F" ${state.session && canRead() ? "" : "disabled"}>查找本会话</button>
 						${runtime?.jobs.length ? `<button type="button" id="open-job-logs" data-panel="jobs" aria-expanded="${activePanel === "jobs"}">命令日志</button>` : ""}
@@ -2520,8 +2777,8 @@ function shell(): string {
 					<div class="composer-send">
 						<span class="draft-status">${draftConflict ? "请先处理草稿冲突" : control !== true && draftDirty ? "草稿仅保存在本标签页（未接管）" : draftStatus === "saved" ? "草稿已保存" : draftStatus === "saving" ? "保存中…" : draftStatus === "failed" ? "草稿尚未保存" : ""}</span>
 						${running ? `<button type="button" id="stop" aria-keyshortcuts="Escape" ${canSend() ? "" : "disabled"}>停止</button>` : ""}
-						${running && runtime?.steeringRunId && !runtime.chatWorkRunning ? `<button type="button" id="steer-current-task" aria-keyshortcuts="Control+Enter Meta+Enter" title="在当前任务的下一次可接收时机应用这条消息" ${canSend() && !submitPending && !switchingSession && !modelChangePending && !draftConflict ? "" : "disabled"}>引导当前任务</button>` : ""}
-						<button type="submit" class="primary" ${runtime && canSend() && !submitPending && !switchingSession && !modelChangePending && !runtime.chatWorkRunning && !draftConflict ? "" : "disabled"}>${submitPending ? "发送中…" : runtime?.chatWorkRunning ? "正在处理聊天派单" : running ? "排队发送" : "发送"}</button>
+						${running && runtime?.steeringRunId && !runtime.chatWorkRunning ? `<button type="button" id="steer-current-task" aria-keyshortcuts="Control+Enter Meta+Enter" title="在当前任务的下一次可接收时机应用这条消息" ${canSend() && !submitPending && !switchingSession && !modelChangePending && !draftConflict && !taskDraftChoicePending() ? "" : "disabled"}>引导当前任务</button>` : ""}
+						<button type="submit" class="primary" ${runtime && canSend() && !submitPending && !switchingSession && !modelChangePending && !runtime.chatWorkRunning && !draftConflict && !taskDraftChoicePending() ? "" : "disabled"}>${submitPending ? "发送中…" : runtime?.chatWorkRunning ? "正在处理聊天派单" : running ? "排队发送" : "发送"}</button>
 					</div>
 				</div>
 			</form>
@@ -2694,7 +2951,7 @@ function renderSessionTasks(session: SessionKey | undefined): string {
 	if (!session || !state.project) return "";
 	const tasks = tasksForSession(state.project.tasks, session);
 	return `<div class="session-tasks" aria-label="会话关联任务">
-		${tasks.map(task => `<button data-task-view="${esc(task.id)}" title="${esc(task.waiting?.reason ?? stageLabel(task.stage))}">${esc(taskLabel(task))}</button>`).join("")}
+		${tasks.map(task => `<button data-task-view="${esc(task.id)}" title="${esc(taskStatusTooltip(task))}">${esc(taskLabel(task))}</button>`).join("")}
 		${control && !tasks.length ? '<button data-task-view="">关联项目任务</button>' : ""}
 	</div>`;
 }
@@ -2785,7 +3042,7 @@ function renderSearch(): string {
 }
 
 function currentSkills() {
-	if (slashHelpOpen || parseWorkbenchSlash(draft)) return [];
+	if (taskDraftChoicePending() || slashHelpOpen || parseWorkbenchSlash(draft)) return [];
 	return skillHidden ? [] : skillOptions(state.resources, draft, skillCursor);
 }
 
@@ -2810,7 +3067,7 @@ function renderSkills(): string {
 }
 
 function visibleWorkbenchCommands(): readonly WorkbenchCommand[] {
-	if (!canSend() || slashHidden || switchingSession) return [];
+	if (!canSend() || slashHidden || switchingSession || taskDraftChoicePending()) return [];
 	return slashHelpOpen ? WORKBENCH_COMMANDS : slashSuggestions(draft);
 }
 
@@ -2833,6 +3090,10 @@ function renderWorkbenchCommands(): string {
 }
 
 function runWorkbenchCommand(name: string, args = "", consume = false): void {
+	if (taskDraftChoicePending()) {
+		pushNotice("warning", "请先选择保留现有草稿还是改用任务说明，再运行命令。");
+		return;
+	}
 	if (!canSend() || switchingSession) return;
 	if (draftConflict) {
 		pushNotice("warning", "请先处理草稿冲突，再运行命令。");
@@ -2984,7 +3245,8 @@ function runWorkbenchCommand(name: string, args = "", consume = false): void {
 			if (submitPending) return;
 			const command = submitCommand(state, `/team ${args || "list"}`, context());
 			if (command && send(command)) {
-				if (consume) submitPending = { commandId: command.commandId, text: draft, key: draftKey };
+				if (consume)
+					submitPending = { commandId: command.commandId, text: draft, key: draftKey, projectId: state.projectId };
 				slashHelpOpen = false;
 				slashHidden = true;
 				render();
@@ -3152,6 +3414,9 @@ function renderPersonalMemory(): string {
 function renderProjectPanel(): string {
 	const progress = projectProgress(state.project);
 	const tasks = orderedProjectTasks(state.project);
+	const archived = (state.project?.tasks ?? [])
+		.filter(task => task.archivedAt !== undefined)
+		.sort((left, right) => (right.archivedAt ?? 0) - (left.archivedAt ?? 0));
 	const selected = tasks.find(task => task.id === selectedTask);
 	const busy = projectSaving ? '<p role="status" class="task-meta">正在保存任务…</p>' : "";
 	const feedback = projectFeedback
@@ -3161,6 +3426,7 @@ function renderProjectPanel(): string {
 		<div class="project-actions">
 			<button id="create-task" ${projectWriteDisabled()}>＋ 新任务</button>
 			${selectedTask ? '<button id="all-tasks">全部任务</button>' : ""}
+			${archived.length ? `<button id="toggle-archived-tasks" aria-expanded="${showArchivedTasks}">${showArchivedTasks ? "隐藏归档" : "显示归档"} (${archived.length})</button>` : ""}
 			<button id="reload-project" ${!canRead() || projectReader || projectSaving ? "disabled" : ""}>重新读取</button>
 		</div>
 		${renderFragmentFeedback()}
@@ -3171,6 +3437,15 @@ function renderProjectPanel(): string {
 				: tasks.length
 					? renderTaskGroups(tasks)
 					: '<p class="empty">还没有项目任务。</p>'
+		}
+		${
+			showArchivedTasks && archived.length
+				? `<section data-task-group="archived" class="task-group task-archive">
+					<h3>已归档 ${archived.length}</h3>
+					<p class="hint">归档只是从日常列表隐藏，不会停止仍在运行的会话；恢复不会自动派单，原阶段、依据和关联都会保留。</p>
+					${taskList(archived)}
+				</section>`
+				: ""
 		}`;
 }
 
@@ -3179,10 +3454,24 @@ function taskList(tasks: ProjectTaskWire[]): string {
 }
 
 function renderTaskGroups(tasks: ProjectTaskWire[]): string {
-	const groups: Record<string, ProjectTaskWire[]> = { waiting: [], focused: [], active: [], queued: [], done: [] };
+	const groups: Record<string, ProjectTaskWire[]> = {
+		waiting: [],
+		focused: [],
+		active: [],
+		queued: [],
+		done: [],
+		cancelled: [],
+	};
 	for (const task of tasks) {
-		const group =
-			task.stage === "done" ? "done" : taskNeedsAttention(task) ? "waiting" : task.focused ? "focused" : task.stage;
+		const group = task.cancelled
+			? "cancelled"
+			: task.stage === "done"
+				? "done"
+				: taskNeedsAttention(task)
+					? "waiting"
+					: task.focused
+						? "focused"
+						: task.stage;
 		groups[group]!.push(task);
 	}
 	const labels: [string, string][] = [
@@ -3191,12 +3480,13 @@ function renderTaskGroups(tasks: ProjectTaskWire[]): string {
 		["active", "进行中"],
 		["queued", "排队"],
 		["done", "已完成"],
+		["cancelled", "已取消"],
 	];
 	return labels
 		.map(([id, label]) => {
 			const group = groups[id]!;
 			if (group.length === 0) return "";
-			const collapsible = id === "queued" || id === "done";
+			const collapsible = id === "queued" || id === "done" || id === "cancelled";
 			const open = !collapsible || expandedTaskGroups.has(id);
 			return `<section data-task-group="${id}" class="task-group">
 			<h3>${
@@ -3224,17 +3514,21 @@ function projectWriteDisabled(): string {
 function renderTaskForm(): string {
 	const form = taskForms.current;
 	if (!form || taskForms.projectId !== state.projectId) return "";
+	const task = state.project?.tasks.find(item => item.id === form.taskId);
 	let fields: string;
 	let title: string;
 	switch (form.type) {
 		case "create":
-		case "update":
+		case "update": {
+			const acceptanceLocked = form.type === "update" && task?.stage === "done";
 			title = form.type === "create" ? "新任务" : "编辑任务";
 			fields = `<label>标题<input id="task-form-title" name="title" value="${esc(form.title)}" required></label>
 				<label>下一步<textarea id="task-form-next-step" name="nextStep" rows="2" maxlength="${MAX_TASK_NEXT_STEP_CHARS}">${esc(form.nextStep)}</textarea></label>
 				<label>描述<textarea id="task-form-description" name="description" rows="2">${esc(form.description)}</textarea></label>
-				<label>验收条件（每行一条）<textarea id="task-form-acceptance" name="acceptance" rows="2">${esc(form.acceptance)}</textarea></label>`;
+				<label>验收条件（每行一条）<textarea id="task-form-acceptance" name="acceptance" rows="2" ${acceptanceLocked ? "readonly" : ""}>${esc(form.acceptance)}</textarea></label>
+				${acceptanceLocked ? '<p class="hint">任务已完成：修改验收条件需先「重新打开」；标题、描述等普通修改可直接保存。</p>' : ""}`;
 			break;
+		}
 		case "waiting":
 			title = "设置等待原因";
 			fields = `<label>等待类型<select id="task-form-kind" name="kind">${Object.entries(waitingLabels)
@@ -3246,14 +3540,18 @@ function renderTaskForm(): string {
 			title = "验收任务";
 			fields = `<label>验收依据（必填）<textarea id="task-form-summary" name="summary" required rows="2">${esc(form.summary)}</textarea></label>`;
 			break;
+		case "cancel":
+			title = "取消任务";
+			fields = `<p class="hint">取消是工作结论，不计入完成；依据、关联会话和片段都会保留，之后可以重新打开。</p>
+				<label>取消原因（必填）<textarea id="task-form-reason" name="reason" required rows="2">${esc(form.reason)}</textarea></label>`;
+			break;
 	}
-	const task = state.project?.tasks.find(item => item.id === form.taskId);
 	return `<form id="task-form" class="task-form">
 		<strong>${title}${task ? ` · ${esc(taskLabel(task))}` : ""}</strong>
 		${form.type === "accept" && task?.acceptance.length ? renderAcceptance(task) : ""}
 		<fieldset ${projectSaving ? "disabled" : ""}>${fields}</fieldset>
 		<div class="task-actions">
-			<button type="submit" class="primary" ${projectWriteDisabled()}>${form.type === "accept" ? "确认验收" : "保存"}</button>
+			<button type="submit" class="primary" ${projectWriteDisabled()}>${form.type === "accept" ? "确认验收" : form.type === "cancel" ? "确认取消" : "保存"}</button>
 			<button type="button" id="cancel-task-form" ${projectSaving ? "disabled" : ""}>取消</button>
 		</div>
 	</form>`;
@@ -3573,8 +3871,26 @@ function presetLabel(presetId: string): string {
 }
 
 function renderAcceptance(task: ProjectTaskWire): string {
-	return `<div class="task-criteria"><strong>验收条件</strong>
+	const label = task.acceptances?.length ? "当前验收条件" : "验收条件";
+	return `<div class="task-criteria"><strong>${label}</strong>
 		<ul>${task.acceptance.map(item => `<li>${esc(item)}</li>`).join("")}</ul>
+	</div>`;
+}
+
+function renderAcceptanceHistory(task: ProjectTaskWire): string {
+	if (!task.acceptances?.length) return "";
+	const items = [...task.acceptances].reverse();
+	return `<div class="task-acceptances">
+		<strong>验收记录</strong>
+		<ol>${items
+			.map(
+				item => `<li data-acceptance-version="${item.version}">
+			<span>第 ${item.version} 次 · ${esc(new Date(item.at).toLocaleString())} · 结论：已验收</span>
+			<span>验收时条件：${item.criteria.length ? item.criteria.map(esc).join("；") : "（无）"}</span>
+			<span>依据：${esc(item.evidence)}</span>
+		</li>`,
+			)
+			.join("")}</ol>
 	</div>`;
 }
 
@@ -3602,7 +3918,7 @@ function taskStartKey(task: ProjectTaskWire): string {
 }
 
 function renderTaskPrimary(task: ProjectTaskWire): string {
-	if (task.stage === "done") return "";
+	if (task.stage === "done" || task.cancelled || task.archivedAt !== undefined) return "";
 	const key = taskStartKey(task);
 	const linked = task.sessions.at(-1);
 	const retry = unlinkedTaskSessions.has(key);
@@ -3611,48 +3927,97 @@ function renderTaskPrimary(task: ProjectTaskWire): string {
 	const blocked = linked && linked.presetId === state.session?.presetId ? isRunning(state) : presetSwitchBlocked();
 	const disabled =
 		!canSend() || switchingSession || taskStartPending || blocked || (!linked && projectWriteDisabled());
-	const label = linked ? "继续任务" : retry ? "重试关联会话" : unclear ? "请检查新会话是否已创建" : "开始任务";
+	const label = linked
+		? task.stage === "queued"
+			? "打开待发送任务"
+			: "继续任务"
+		: retry
+			? "重试关联会话"
+			: unclear
+				? "请检查新会话是否已创建"
+				: "开始任务";
 	return `<div class="task-primary"><button class="primary" data-task-primary="${esc(task.id)}" ${disabled || (unclear && !linked) ? "disabled" : ""}>${label}</button></div>`;
+}
+
+function taskStatusLabel(task: ProjectTaskWire): string {
+	if (task.archivedAt !== undefined) return "已归档";
+	if (task.cancelled) return "已取消";
+	if (task.stage === "done") return "已完成";
+	if (task.stage === "review") return "待验收";
+	if (task.stage === "active") return "执行中";
+	return task.sessions.length ? "待发送" : "排队";
+}
+
+/** Chip tooltips need the same distinctions as the card badge, including why. */
+function taskStatusTooltip(task: ProjectTaskWire): string {
+	const status = taskStatusLabel(task);
+	if (task.archivedAt !== undefined) return `${status}；归档只隐藏列表，未删除依据或关联`;
+	if (task.cancelled) return `${status}：${task.cancelled.reason}`;
+	// A waiting reason explains why the task is stuck and takes precedence over
+	// the generic 待发送/待验收 state.
+	if (task.waiting) return `${status} · ${waitingLabels[task.waiting.kind]}：${task.waiting.reason}`;
+	if (status === "待发送") return `${status}：已关联会话，等待发送第一条消息`;
+	return status;
 }
 
 function renderProjectTask(task: ProjectTaskWire): string {
 	const evidence = task.evidence.at(-1);
 	const disabled = projectWriteDisabled();
 	const done = task.stage === "done";
-	return `<li class="project-task stage-${esc(projectStageClass(task.stage))}" data-project-task="${esc(task.id)}">
+	const cancelled = task.cancelled;
+	const archived = task.archivedAt !== undefined;
+	const closed = done || !!cancelled;
+	const offer = taskDraftOffers.get(task.id);
+	const backup = taskDraftBackups.get(task.id);
+	return `<li class="project-task stage-${esc(projectStageClass(task.stage))}${cancelled ? " is-cancelled" : ""}${archived ? " is-archived" : ""}" data-project-task="${esc(task.id)}">
 		<div class="task-head">
 			<strong>${esc(taskLabel(task))}</strong>
-			<span class="badge">${stageLabel(task.stage)}</span>
-			${task.focused && !done ? `<span class="badge focus">关注</span>` : ""}
+			<span class="badge">${esc(taskStatusLabel(task))}</span>
+			${task.focused && !closed && !archived ? `<span class="badge focus">关注</span>` : ""}
 		</div>
-		${task.waiting && !done ? `<div class="task-waiting">${esc(waitingLabels[task.waiting.kind])} · ${esc(task.waiting.reason)}</div>` : ""}
-		${!done && task.nextStep ? `<p class="task-next-step"><strong>下一步</strong> ${esc(task.nextStep)}</p>` : ""}
+		${task.waiting && !closed && !archived ? `<div class="task-waiting">${esc(waitingLabels[task.waiting.kind])} · ${esc(task.waiting.reason)}</div>` : ""}
+		${cancelled ? `<div class="task-cancelled">已取消：${esc(cancelled.reason)} · ${esc(new Date(cancelled.at).toLocaleString())}</div>` : ""}
+		${!closed && !archived && task.nextStep ? `<p class="task-next-step"><strong>下一步</strong> ${esc(task.nextStep)}</p>` : ""}
+		${!closed && !archived && task.sessions.length && task.stage === "queued" ? `<p class="task-meta">已关联会话，任务说明待发送；发送第一条消息后才会显示为执行中。</p>` : ""}
 		${renderTaskPrimary(task)}
 		${task.description ? `<p class="task-description">${esc(task.description)}</p>` : ""}
 		${task.acceptance.length ? renderAcceptance(task) : ""}
+		${renderAcceptanceHistory(task)}
 		${renderTaskSessions(task)}
 		${renderTaskFragments(task)}
-		${evidence ? `<div class="task-meta">依据（${evidence.kind}）：${esc(evidence.summary)}</div>` : ""}
+		${evidence ? `<div class="task-meta">最近依据（${evidence.kind}）：${esc(evidence.summary)}</div>` : ""}
 		<div class="task-actions">
 			${
-				control &&
-				(previewSession ?? state.session) &&
-				!task.sessions.some(link => sameSession(link, previewSession ?? state.session))
-					? `<button data-task="${esc(task.id)}" data-action="link" ${disabled}>关联正在查看的会话</button>`
-					: ""
-			}
-			<button data-task="${esc(task.id)}" data-action="edit" ${disabled}>编辑</button>
-			${
-				done
-					? ""
-					: `
-				<button data-task="${esc(task.id)}" data-action="focus" ${disabled}>${task.focused ? "取消关注" : "关注"}</button>
-				<button data-task="${esc(task.id)}" data-action="waiting" ${disabled}>${task.waiting ? "修改等待原因" : "设置等待"}</button>
-				${task.waiting ? `<button data-task="${esc(task.id)}" data-action="clear-waiting" ${disabled}>结束等待</button>` : ""}
-				${task.stage !== "active" ? `<button data-task="${esc(task.id)}" data-action="active" ${disabled}>${task.stage === "review" ? "退回修改" : "仅标为进行中"}</button>` : ""}
-				${task.stage === "active" ? `<button data-task="${esc(task.id)}" data-action="queued" ${disabled}>放回排队</button>` : ""}
-				${task.stage !== "review" ? `<button data-task="${esc(task.id)}" data-action="review" ${disabled}>送审</button>` : ""}
-				<button data-task="${esc(task.id)}" data-action="accept" ${disabled}>验收</button>`
+				archived
+					? `<button data-task="${esc(task.id)}" data-action="restore" ${disabled}>恢复</button>`
+					: `${
+							control &&
+							(previewSession ?? state.session) &&
+							!task.sessions.some(link => sameSession(link, previewSession ?? state.session))
+								? `<button data-task="${esc(task.id)}" data-action="link" ${disabled}>关联正在查看的会话</button>`
+								: ""
+						}
+						${cancelled ? "" : `<button data-task="${esc(task.id)}" data-action="edit" ${disabled}>编辑</button>`}
+						${
+							closed
+								? `<button data-task="${esc(task.id)}" data-action="reopen" ${disabled}>重新打开</button>`
+								: `
+							<button data-task="${esc(task.id)}" data-action="focus" ${disabled}>${task.focused ? "取消关注" : "关注"}</button>
+							<button data-task="${esc(task.id)}" data-action="waiting" ${disabled}>${task.waiting ? "修改等待原因" : "设置等待"}</button>
+							${task.waiting ? `<button data-task="${esc(task.id)}" data-action="clear-waiting" ${disabled}>结束等待</button>` : ""}
+							${task.stage !== "active" ? `<button data-task="${esc(task.id)}" data-action="active" ${disabled}>${task.stage === "review" ? "退回修改" : "仅标为进行中"}</button>` : ""}
+							${task.stage === "active" ? `<button data-task="${esc(task.id)}" data-action="queued" ${disabled}>放回排队</button>` : ""}
+							${task.stage !== "review" ? `<button data-task="${esc(task.id)}" data-action="review" ${disabled}>送审</button>` : ""}
+							<button data-task="${esc(task.id)}" data-action="accept" ${disabled}>验收</button>
+							<button data-task="${esc(task.id)}" data-action="cancel" ${disabled}>取消任务</button>`
+						}
+						${
+							offer
+								? `<button data-task="${esc(task.id)}" data-action="load-task-draft" ${disabled}>载入任务说明</button>`
+								: ""
+						}
+						${backup ? `<button data-task="${esc(task.id)}" data-action="restore-task-draft" ${disabled} title="恢复改用任务说明前的草稿；只在本页有效，刷新后不可用">恢复原草稿（本页，刷新后不可用）</button>` : ""}
+						<button data-task="${esc(task.id)}" data-action="archive" ${disabled} title="归档只从日常列表隐藏任务，不会停止仍在运行的任务" aria-label="归档 ${esc(taskLabel(task))}（仅隐藏在列表中的显示，不会停止正在运行的任务）">归档</button>`
 			}
 		</div>
 	</li>`;
@@ -3670,7 +4035,7 @@ function stageLabel(stage: ProjectTaskWire["stage"]): string {
 		case "active":
 			return "进行中";
 		case "review":
-			return "待评审";
+			return "待验收";
 		default:
 			return "已完成";
 	}
@@ -3697,6 +4062,42 @@ async function saveProject(command: ProjectApplyCommandWire): Promise<CommandRes
 	}
 }
 
+/**
+ * A task is active only once its first message is accepted. The worker already
+ * linked the session; this second write records that work actually started.
+ */
+async function markTaskStarted(projectId: string | undefined, key: DraftKeyWire): Promise<void> {
+	if (!projectId || state.projectId !== projectId) return;
+	const tasks =
+		state.project?.tasks.filter(
+			task =>
+				task.stage === "queued" &&
+				!task.cancelled &&
+				task.archivedAt === undefined &&
+				task.sessions.some(link => sameSession(link, key)),
+		) ?? [];
+	for (const task of tasks) {
+		if (state.projectId !== projectId) return;
+		const result = await saveProject({ type: "stage", taskId: task.id, stage: "active" });
+		if (state.projectId !== projectId) return;
+		if (!result?.ok) {
+			const text =
+				result?.code === "conflict"
+					? "消息已发送，但项目记录已被其他窗口修改，任务仍为待发送。请核对后手动标为进行中。"
+					: `消息已发送，但任务未能转为执行中${result?.message ? `：${result.message}` : "。"}请核对后手动处理。`;
+			// The task stays 待发送: never imply work started when the stage
+			// write was not accepted.
+			projectFeedback = { error: true, text };
+			pushNotice("warning", text);
+			if (result?.code === "conflict") reloadProject();
+			render();
+			return;
+		}
+	}
+	if (tasks.length) projectFeedback = { text: "第一条消息已发送，任务转为执行中" };
+	render();
+}
+
 async function applyProject(command: ProjectApplyCommandWire, form?: TaskForm): Promise<void> {
 	if (projectWriteDisabled()) return;
 	// Capture the target project before the await. A save that finishes after a
@@ -3711,7 +4112,8 @@ async function applyProject(command: ProjectApplyCommandWire, form?: TaskForm): 
 		return;
 	}
 	if (result?.ok) {
-		projectFeedback = { text: command.type === "accept" ? "已验收，依据已保存" : "任务已更新" };
+		projectFeedback = { text: projectApplyFeedback(command) };
+		if (command.type === "cancel" || command.type === "archive") forgetTaskDraft(command.taskId);
 		if (command.type === "create") {
 			selectedTask = undefined;
 			expandedTaskGroups.add("queued");
@@ -3726,6 +4128,25 @@ async function applyProject(command: ProjectApplyCommandWire, form?: TaskForm): 
 		};
 	}
 	render();
+}
+
+function projectApplyFeedback(command: ProjectApplyCommandWire): string {
+	switch (command.type) {
+		case "accept":
+			return "已验收，验收条件与依据已按版本保存";
+		case "cancel":
+			return "已取消并保留原因；不计入完成，可重新打开";
+		case "archive":
+			return "已归档，仅从日常列表隐藏；不会停止仍在运行的任务";
+		case "restore":
+			return "已恢复归档任务；不会自动派单";
+		case "reopen":
+			return "已重新打开；之前的验收记录仍保留";
+		case "startSession":
+			return "已关联会话并准备任务说明；发送第一条消息后才算开始";
+		default:
+			return "任务已更新";
+	}
 }
 
 function showTaskForm(form: TaskForm): void {
@@ -3758,6 +4179,9 @@ function submitTaskForm(form: TaskForm): void {
 				{ type: "waiting", taskId: form.taskId, waiting: { kind: form.kind, reason: form.reason.trim() } },
 				form,
 			);
+	} else if (form.type === "cancel") {
+		if (form.reason.trim())
+			void applyProject({ type: "cancel", taskId: form.taskId, reason: form.reason.trim() }, form);
 	} else if (form.title.trim()) {
 		const fields = {
 			title: form.title.trim(),
@@ -4820,9 +5244,21 @@ function enterTaskChat(): void {
 }
 
 async function openTaskSession(task: ProjectTaskWire): Promise<void> {
-	if (!canSend() || switchingSession || taskStartPending || composing || task.stage === "done") return;
+	if (
+		!canSend() ||
+		switchingSession ||
+		taskStartPending ||
+		composing ||
+		task.stage === "done" ||
+		task.cancelled ||
+		task.archivedAt !== undefined
+	)
+		return;
 	const linked = task.sessions.at(-1);
 	if (linked) {
+		// A linked task that never sent its first message still needs the
+		// editable brief; an already-started task simply resumes its session.
+		if (task.stage === "queued") prepareTaskDraft(task, linked);
 		if (sameSession(linked, state.session) || (await switchSession(linked))) enterTaskChat();
 		return;
 	}
@@ -4851,8 +5287,10 @@ async function openTaskSession(task: ProjectTaskWire): Promise<void> {
 	};
 	try {
 		if (retry) {
-			if ((await link(retry)) && (sameSession(retry, state.session) || (await switchSession(retry))))
-				enterTaskChat();
+			if (await link(retry)) {
+				prepareTaskDraft(task, retry);
+				if (sameSession(retry, state.session) || (await switchSession(retry))) enterTaskChat();
+			}
 			return;
 		}
 		let linkedNew = false;
@@ -4876,6 +5314,7 @@ async function openTaskSession(task: ProjectTaskWire): Promise<void> {
 				return;
 			}
 			linkedNew = await link(session);
+			if (linkedNew) prepareTaskDraft(task, session);
 		});
 		if (linkedNew) enterTaskChat();
 	} finally {
@@ -4892,6 +5331,10 @@ function openHit(hit: SessionSearchHit): void {
 }
 
 function selectSkill(index: number): void {
+	if (taskDraftChoicePending()) {
+		pushNotice("warning", "请先选择保留现有草稿还是改用任务说明，再选择技能。");
+		return;
+	}
 	if (draftConflict) {
 		pushNotice("warning", "请先处理草稿冲突，再选择技能。");
 		return;
@@ -5353,6 +5796,10 @@ function bind(): void {
 			render();
 		});
 	}
+	appRoot.querySelector("#toggle-archived-tasks")?.addEventListener("click", () => {
+		showArchivedTasks = !showArchivedTasks;
+		render();
+	});
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-toggle-task-group]")) {
 		button.addEventListener("click", () => {
 			const group = button.dataset.toggleTaskGroup!;
@@ -5372,7 +5819,7 @@ function bind(): void {
 		if (!form) return;
 		const { name, value } = event.target as HTMLInputElement | HTMLTextAreaElement;
 		if (form.type === "accept" && name === "summary") form.summary = value;
-		if (form.type === "waiting" && name === "reason") form.reason = value;
+		if ((form.type === "waiting" || form.type === "cancel") && name === "reason") form.reason = value;
 		if (form.type === "create" || form.type === "update") {
 			if (name === "title" || name === "description" || name === "nextStep" || name === "acceptance")
 				form[name] = value;
@@ -5432,6 +5879,12 @@ function bind(): void {
 					reason: task.waiting?.reason ?? "",
 				});
 			else if (action === "clear-waiting") void applyProject({ type: "waiting", taskId });
+			else if (action === "cancel") showTaskForm({ type: "cancel", taskId, reason: "" });
+			else if (action === "archive") void applyProject({ type: "archive", taskId });
+			else if (action === "restore") void applyProject({ type: "restore", taskId });
+			else if (action === "reopen") void applyProject({ type: "reopen", taskId });
+			else if (action === "load-task-draft") void loadTaskDraftOffer(taskId);
+			else if (action === "restore-task-draft") void restoreTaskDraftBackup(taskId);
 		});
 	}
 	appRoot.querySelector("#new-session")?.addEventListener("click", () => {
@@ -5524,6 +5977,12 @@ function bind(): void {
 				void resolveDraftConflict(choice);
 		});
 	}
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-task-draft-choice]")) {
+		button.addEventListener("click", () => {
+			const choice = button.dataset.taskDraftChoice;
+			if (choice === "existing" || choice === "prepared") applyTaskDraftChoice(choice);
+		});
+	}
 	const rememberSelection = () => {
 		if (textarea && typeof textarea.selectionStart === "number")
 			mainSelection = [textarea.selectionStart, textarea.selectionEnd];
@@ -5569,6 +6028,10 @@ function bind(): void {
 					return;
 				case "Enter":
 					event.preventDefault();
+					if (taskDraftChoicePending()) {
+						pushNotice("warning", "请先选择保留现有草稿还是改用任务说明，再执行命令。");
+						return;
+					}
 					runWorkbenchCommand(
 						commands[Math.min(slashIndex, commands.length - 1)]!.name,
 						"",

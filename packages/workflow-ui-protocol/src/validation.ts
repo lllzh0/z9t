@@ -787,6 +787,17 @@ export function parseProjectApplyCommand(input: unknown): ProjectApplyCommandWir
 			if (input.evidence.kind !== "user") fail("bad_field", "command.evidence.kind", "只有用户验收可以完成任务");
 			requireString(input.evidence, "summary", "command.evidence", MAX_TEXT_CHARS);
 			return { ...input } as ProjectApplyCommandWire;
+		case "cancel":
+			requireOnlyKeys(input, ["type", "taskId", "reason"], "command");
+			requireString(input, "taskId", "command", MAX_ID_CHARS);
+			requireString(input, "reason", "command", MAX_TEXT_CHARS);
+			return { ...input } as ProjectApplyCommandWire;
+		case "archive":
+		case "restore":
+		case "reopen":
+			requireOnlyKeys(input, ["type", "taskId"], "command");
+			requireString(input, "taskId", "command", MAX_ID_CHARS);
+			return { ...input } as ProjectApplyCommandWire;
 		default:
 			fail("bad_field", "command.type", `未知项目命令：${type}`);
 	}

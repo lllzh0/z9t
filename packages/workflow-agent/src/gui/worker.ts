@@ -202,6 +202,18 @@ function projectWire(
 				at,
 			})),
 			...(task.waiting ? { waiting: { kind: task.waiting.kind, reason: task.waiting.reason } } : {}),
+			...(task.acceptances?.length
+				? {
+						acceptances: task.acceptances.map(({ version, at, criteria, evidence }) => ({
+							version,
+							at,
+							criteria,
+							evidence,
+						})),
+					}
+				: {}),
+			...(task.cancelled ? { cancelled: { reason: task.cancelled.reason, at: task.cancelled.at } } : {}),
+			...(task.archivedAt === undefined ? {} : { archivedAt: task.archivedAt }),
 			updatedAt: task.updatedAt,
 			revision: task.revision,
 		})),

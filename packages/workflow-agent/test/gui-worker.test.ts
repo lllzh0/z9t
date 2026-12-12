@@ -404,9 +404,66 @@ test(
 				command: { type: "create", title: "GUI 集成任务" },
 			} as GuiCommand);
 			expect(applied.ok, applied.message).toBe(true);
-			const after = (applied.data as { project: { revision: number; tasks: { title: string }[] } }).project;
+			const after = (applied.data as { project: { revision: number; tasks: { id: string; title: string }[] } }).project;
 			expect(after.revision).toBe(1);
 			expect(after.tasks[0]?.title).toBe("GUI 集成任务");
+			const taskId = after.tasks[0]!.id;
+
+			// Acceptance versions, cancellation and archive flags survive the wire.
+			const review = await client.execute({
+				...command,
+				commandId: "worker-project-review",
+				type: "project.apply",
+				expectedRevision: 1,
+				command: { type: "stage", taskId, stage: "review" },
+			} as GuiCommand);
+			expect(review.ok, review.message).toBe(true);
+			const accepted = await client.execute({
+				...command,
+				commandId: "worker-project-accept",
+				type: "project.apply",
+				expectedRevision: 2,
+				command: { type: "accept", taskId, evidence: { kind: "user", summary: "macOS 通过" } },
+			} as GuiCommand);
+			expect(accepted.ok, accepted.message).toBe(true);
+			const archived = await client.execute({
+				...command,
+				commandId: "worker-project-archive",
+				type: "project.apply",
+				expectedRevision: 3,
+				command: { type: "archive", taskId },
+			} as GuiCommand);
+			expect(archived.ok, archived.message).toBe(true);
+			const second = await client.execute({
+				...command,
+				commandId: "worker-project-second",
+				type: "project.apply",
+				expectedRevision: 4,
+				command: { type: "create", title: "误建任务" },
+			} as GuiCommand);
+			const secondId = (second.data as { project: { tasks: { id: string }[] } }).project.tasks[1]!.id;
+			const cancelled = await client.execute({
+				...command,
+				commandId: "worker-project-cancel",
+				type: "project.apply",
+				expectedRevision: 5,
+				command: { type: "cancel", taskId: secondId, reason: "重复创建" },
+			} as GuiCommand);
+			expect(cancelled.ok, cancelled.message).toBe(true);
+			const reread = (await client.execute({
+				...command,
+				commandId: "worker-project-reread",
+				type: "project.read",
+			} as GuiCommand)).data as { project: ProjectSnapshotWire };
+			const acceptedTask = reread.project.tasks.find(task => task.id === taskId)!;
+			expect(acceptedTask.acceptances).toEqual([
+				{ version: 1, at: expect.any(Number), criteria: [], evidence: "macOS 通过" },
+			]);
+			expect(acceptedTask.archivedAt).toEqual(expect.any(Number));
+			expect(reread.project.tasks.find(task => task.id === secondId)?.cancelled).toEqual({
+				reason: "重复创建",
+				at: expect.any(Number),
+			});
 
 			const modeChanged = await client.execute({
 				...command,
