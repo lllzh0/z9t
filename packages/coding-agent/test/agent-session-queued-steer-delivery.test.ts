@@ -24,7 +24,7 @@ import type { PromptTemplate } from "@oh-my-pi/pi-coding-agent/config/prompt-tem
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { tryRunRpcSkillCommand } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { cfgMagicKeyword, cfgMagicKeywordsEnabled } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, type CustomMessage, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -142,6 +142,39 @@ describe("AgentSession queued steer delivery", () => {
 		};
 		return promise;
 	}
+
+	it("drops targeted steering if the target expires during queue preparation", async () => {
+		const { session, mock } = await createSession([{ content: ["host answer"] }]);
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		session.agent.addBeforeModelCallHook(async () => {
+			started.resolve();
+			await release.promise;
+		});
+		const run = session.prompt("original task");
+		try {
+			await withTimeout(started.promise, 2_000, "original run did not start");
+			let current = true;
+			let checks = 0;
+			await expect(
+				session.prompt("late guidance", {
+					streamingBehavior: "steer",
+					isSteerTargetCurrent: () => {
+						if (++checks === 2)
+							queueMicrotask(() => {
+								current = false;
+							});
+						return current;
+					},
+				}),
+			).rejects.toBeInstanceOf(PromptDroppedError);
+			expect(session.agent.peekSteeringQueue()).toEqual([]);
+		} finally {
+			release.resolve();
+			await run;
+		}
+		expect(mock.calls).toHaveLength(1);
+	});
 
 	it("delivers a collab steer that lands at the run's yield boundary", async () => {
 		const { session, sessionManager, mock } = await createSession([

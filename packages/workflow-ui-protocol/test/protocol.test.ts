@@ -53,6 +53,16 @@ test("accepts workspace and runtime commands after validation", () => {
 	expect(submit.target.kind).toBe("runtime");
 });
 
+test("guidance identifies the active run while ordinary sends need no run id", () => {
+	const submit = command({ type: "chat.submit", target: runtime, text: "先检查配置" });
+	expect(parseGuiCommand({ ...submit, delivery: "steer", steeringRunId: "run-1" })).toMatchObject({
+		delivery: "steer",
+		steeringRunId: "run-1",
+	});
+	expectProtocolError(() => parseGuiCommand({ ...submit, delivery: "steer" }), "bad_field");
+	expectProtocolError(() => parseGuiCommand({ ...submit, delivery: "unknown", steeringRunId: "run-1" }), "bad_field");
+});
+
 test("covers every payload-free command type", () => {
 	const workspaceTypes = [
 		"sessions.list",

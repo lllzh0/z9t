@@ -350,6 +350,10 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 		case "chat.submit":
 			requireTarget(input, "runtime");
 			requireString(input, "text", "", MAX_MESSAGE_CHARS);
+			if (input.delivery !== undefined) {
+				requireEnum(input, "delivery", "", ["steer"]);
+				requireString(input, "steeringRunId", "", MAX_ID_CHARS);
+			}
 			break;
 		case "chat.queue.remove":
 			requireTarget(input, "runtime");

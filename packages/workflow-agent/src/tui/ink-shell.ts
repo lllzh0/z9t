@@ -3,6 +3,7 @@ import type { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactiv
 import { cfgComposerShape, cfgStatusLinePreset } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { matchesKey, Text, type Component } from "@oh-my-pi/pi-tui";
+import { appKey, editorKey } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
 import { isNativeRendering } from "@oh-my-pi/pi-tui/native/state";
 import type { RunState } from "../runtime/state";
 import { collectProductDiff } from "../review/diff";
@@ -47,7 +48,12 @@ export class InkShell {
 		cfgComposerShape.override(this.mode.settings, "rule");
 		cfgStatusLinePreset.override(this.mode.settings, "compact");
 		this.mode.syncComposerShape();
-		this.mode.editor.placeholder = () => "输入任务 · / 命令 · $ 技能";
+		this.mode.editor.placeholder = () => {
+			if (!this.mode.session.isStreaming) return "输入任务 · / 命令 · $ 技能";
+			const steer = editorKey("tui.input.submit");
+			const followUp = appKey(this.mode.keybindings, "app.message.followUp");
+			return [steer && `${steer} 引导当前任务`, followUp && `${followUp} 排队`].filter(Boolean).join(" · ");
+		};
 		this.mode.editor.setPromptGutter("› ");
 		this.mode.composer.setPreferences({ quiet: true });
 		this.mode.composer.setHeaderExtras(

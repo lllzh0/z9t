@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import {
 	GUI_PROTOCOL_VERSION,
@@ -13,6 +14,7 @@ import {
 } from "@z9t/workflow-ui-protocol";
 import { guiWorkerEnvironment, GuiWorkerClient } from "../src/gui/worker-client";
 import { GuiWorkerSupervisor } from "../src/gui/worker-supervisor";
+import { sessionStateDirectory } from "../src/runtime/session-state";
 import { fixture, HOST_TEST_TIMEOUT } from "./helpers";
 
 test("a replacement worker cannot inherit the launcher session from a different preset", () => {
@@ -334,7 +336,7 @@ test(
 			};
 			const result = await client.execute(command);
 			expect(result.ok).toBe(true);
-			expect((result.data as { sessions: unknown[] }).sessions.length).toBeGreaterThanOrEqual(1);
+			expect(result.data?.sessions).toEqual([]);
 
 			const stale = await client.execute({
 				...command,
@@ -471,6 +473,97 @@ test(
 		}
 	},
 	HOST_TEST_TIMEOUT * 3,
+);
+
+test(
+	"worker delivers running-task guidance ahead of an earlier queued follow-up",
+	async () => {
+		const f = await fixture();
+		const keyBefore = process.env.PRODUCT_TEST_KEY;
+		process.env.PRODUCT_TEST_KEY = "local-fixture-key";
+		await fs.mkdir(f.home, { recursive: true });
+		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+		const original = "STEER_TEST_START";
+		const followUp = "STEER_TEST_FOLLOW_UP";
+		const guidance = "/tmp/reference.md is the new reference";
+		const latest = (request: (typeof f.requests)[number]) => {
+			const content = request.messages.findLast(message => message.role === "user")?.content;
+			const text =
+				typeof content === "string"
+					? content
+					: Array.isArray(content)
+						? content.map(part => part.text ?? "").join("\n")
+						: undefined;
+			return text?.split("\n").at(-1);
+		};
+		f.respond(request =>
+			[original, followUp].includes(latest(request) ?? "")
+				? { timedStream: [{ delayMs: 0, delta: { role: "assistant", content: "正在处理" } }], finishDelayMs: 2_500 }
+				: { text: "已收到" },
+		);
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		try {
+			const { runtime: target } = await client.waitReady();
+			const submit = (text: string, steeringRunId?: string) => {
+				const command: Extract<GuiCommand, { type: "chat.submit" }> = {
+					v: GUI_PROTOCOL_VERSION,
+					commandId: Bun.randomUUIDv7(),
+					controllerId: "steer-test",
+					type: "chat.submit",
+					target,
+					text,
+				};
+				return client.execute(steeringRunId ? { ...command, delivery: "steer", steeringRunId } : command);
+			};
+			expect((await submit(original)).ok).toBe(true);
+			for (let n = 0; n < 200 && !f.requests.length; n++) await Bun.sleep(20);
+			expect(f.requests).toHaveLength(1);
+			const { steeringRunId } = (await client.snapshot()).runtime!;
+			expect(steeringRunId).toBeTruthy();
+			expect((await submit(followUp)).ok).toBe(true);
+			expect((await submit("WITHDRAW_GUIDANCE", steeringRunId)).ok).toBe(true);
+			expect((await submit(guidance, steeringRunId)).ok).toBe(true);
+			const queued = (await client.snapshot()).runtime?.queuedMessages;
+			const withdrawn = queued?.find(message => message.text === "WITHDRAW_GUIDANCE");
+			expect(withdrawn).toBeDefined();
+			expect(
+				(
+					await client.execute({
+						v: GUI_PROTOCOL_VERSION,
+						commandId: Bun.randomUUIDv7(),
+						controllerId: "steer-test",
+						type: "chat.queue.remove",
+						target,
+						queueId: withdrawn!.id,
+					})
+				).ok,
+			).toBe(true);
+			expect((await client.snapshot()).runtime?.queuedMessages).toMatchObject([
+				{ text: guidance, delivery: "steer" },
+				{ text: followUp },
+			]);
+			for (let n = 0; n < 350 && f.requests.length < 3; n++) await Bun.sleep(20);
+			expect(f.requests.map(latest)).toEqual([original, guidance, followUp]);
+			const nextRun = (await client.snapshot()).runtime?.steeringRunId;
+			expect(nextRun).toBeTruthy();
+			expect(nextRun).not.toBe(steeringRunId);
+			expect(await submit("STALE_GUIDANCE", steeringRunId)).toMatchObject({ ok: false, code: "refused" });
+			using database = new Database(
+				path.join(sessionStateDirectory(f.home, target.sessionId), "collaboration.sqlite"),
+				{ readonly: true },
+			);
+			const objectives = database
+				.query<{ value: string }, []>("SELECT value FROM team_meta WHERE key LIKE 'budget:%'")
+				.all();
+			expect(objectives.map(({ value }) => JSON.parse(value).objective)).toEqual([original, followUp]);
+		} finally {
+			await client.close();
+			if (keyBefore === undefined) delete process.env.PRODUCT_TEST_KEY;
+			else process.env.PRODUCT_TEST_KEY = keyBefore;
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
 );
 
 test(

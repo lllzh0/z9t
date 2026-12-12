@@ -74,6 +74,7 @@ export interface WorkspacePort {
 export interface RuntimePort {
 	scope(): RuntimeScope;
 	status(): RuntimeStatus;
+	steeringRunId?(): string | undefined;
 	chatWorkRunning?(): boolean;
 	outcome?(): SessionOutcome | undefined;
 	model(): ModelSelection | undefined;
@@ -82,7 +83,7 @@ export interface RuntimePort {
 	codeMode?(): CodeMode | undefined;
 	permissions(): ApprovalMode;
 	goal(): GoalSnapshot | undefined;
-	submit(text: string): Promise<{ admitted: boolean; error?: string }>;
+	submit(text: string, steeringRunId?: string): Promise<{ admitted: boolean; error?: string }>;
 	queuedMessages?(): NonNullable<RuntimeSnapshot["queuedMessages"]>;
 	removeQueuedMessage?(id: string): boolean;
 	stop(): Promise<void>;
@@ -166,6 +167,7 @@ export class GuiController {
 							scope: runtime.scope(),
 							session: { presetId: runtime.scope().presetId, sessionId: runtime.scope().sessionId },
 							status: runtime.status(),
+							steeringRunId: runtime.steeringRunId?.(),
 							chatWorkRunning: runtime.chatWorkRunning?.(),
 							outcome: runtime.outcome?.(),
 							...(runtime.model() ? { model: runtime.model() } : {}),
@@ -297,7 +299,10 @@ export class GuiController {
 	async #dispatchRuntime(command: GuiCommand, runtime: RuntimePort): Promise<Record<string, unknown> | undefined> {
 		switch (command.type) {
 			case "chat.submit": {
-				const receipt = await runtime.submit(command.text);
+				const receipt = await runtime.submit(
+					command.text,
+					command.delivery === "steer" ? command.steeringRunId : undefined,
+				);
 				if (!receipt.admitted) fail("refused", receipt.error ?? "消息未被接纳；草稿已保留");
 				return { admitted: true };
 			}

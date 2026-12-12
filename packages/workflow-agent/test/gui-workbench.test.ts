@@ -866,7 +866,7 @@ test("a runtime generation switch during streaming drops the previous session's 
 	expect(gui.document.body.textContent).not.toContain("旧会话正文");
 });
 
-function choose(gui: ReturnType<typeof workbench>, value: string): void {
+function choose(gui: Awaited<ReturnType<typeof workbench>>, value: string): void {
 	// linkedom exposes select.value only through the selected option attribute.
 	const select = gui.select<HTMLSelectElement>("#preset-select");
 	for (const option of select.querySelectorAll("option")) {
@@ -875,6 +875,35 @@ function choose(gui: ReturnType<typeof workbench>, value: string): void {
 	}
 	gui.dispatch(select, "change");
 }
+
+test("the running workbench can steer without changing regular queued sends", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	gui.emit("runtime", { ...snapshot.runtime!, steeringRunId: "test-run" });
+	const draft = gui.select<HTMLTextAreaElement>("#draft");
+	draft.value = "先只检查配置文件";
+	gui.dispatch(draft, "input");
+	gui.select("#steer-current-task").click();
+	const steered = gui.commands.findLast(command => command.type === "chat.submit")!;
+	expect(steered).toMatchObject({ text: "先只检查配置文件", delivery: "steer", steeringRunId: "test-run" });
+	gui.reply({ commandId: steered.commandId, ok: true, data: { admitted: true } });
+	const next = gui.select<HTMLTextAreaElement>("#draft");
+	next.value = "完成后总结";
+	gui.dispatch(next, "input");
+	gui.dispatch(gui.select("#composer"), "submit");
+	expect(gui.commands.findLast(command => command.type === "chat.submit")).toMatchObject({ text: "完成后总结" });
+	const queued = gui.commands.findLast(command => command.type === "chat.submit")!;
+	expect(queued).not.toHaveProperty("delivery");
+	gui.reply({ commandId: queued.commandId, ok: true, data: { admitted: true } });
+	const keyboard = gui.select<HTMLTextAreaElement>("#draft");
+	keyboard.value = "$25 是费用上限";
+	gui.dispatch(keyboard, "input");
+	gui.keydown(keyboard, { key: "Enter", ctrlKey: true });
+	const timedOut = gui.commands.findLast(command => command.type === "chat.submit")!;
+	expect(timedOut).toMatchObject({ delivery: "steer", steeringRunId: "test-run", text: "$25 是费用上限" });
+	gui.reply({ commandId: timedOut.commandId, ok: false, message: "这一轮任务已结束或停止，草稿已保留。" });
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("$25 是费用上限");
+});
 
 test("the runtime panel offers preset switching and a failed select reverts the choice", async () => {
 	const gui = await workbench();

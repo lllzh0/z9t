@@ -1352,6 +1352,16 @@ export class Agent {
 		this.#emitQueueChanged();
 	}
 
+	/** Remove a steer and its companions if the provider has not taken them yet. */
+	removeQueuedSteering(messages: readonly AgentMessage[]): void {
+		const removed = new Set(messages);
+		if (this.#queuedMessageClaims.steering?.messages.some(message => removed.has(message)))
+			this.#cancelQueuedMessagePreparation("steering", true);
+		this.#steeringQueue = this.#steeringQueue.filter(message => !removed.has(message));
+		this.#notifySteeringWaiters();
+		this.#emitQueueChanged();
+	}
+
 	/**
 	 * Install `followUp` as the pending follow-up queue (same claim handling as
 	 * {@link replaceQueue}) and append `promoted` to the steering queue, then notify
@@ -1490,6 +1500,12 @@ export class Agent {
 
 	get isAborting(): boolean {
 		return this.#abortController?.signal.aborted === true && this.#state.isStreaming;
+	}
+
+	/** Identity of the current agent run, while it still accepts input. */
+	get activeRunSignal(): AbortSignal | undefined {
+		const signal = this.#abortController?.signal;
+		return this.#state.isStreaming && !signal?.aborted ? signal : undefined;
 	}
 
 	/**

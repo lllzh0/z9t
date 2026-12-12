@@ -7387,6 +7387,8 @@ export class AgentSession implements SettingsScope {
 		submittedAt: number,
 		outcome: PromptDispatchOutcome,
 	): Promise<boolean> {
+		if (options?.isSteerTargetCurrent && (options.streamingBehavior !== "steer" || !options.isSteerTargetCurrent()))
+			throw new PromptDroppedError();
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		// Slash/custom-command handling below rewrites `text`; keep the original
 		// so a dropped prompt is handed back exactly as the user typed it.
@@ -7440,6 +7442,7 @@ export class AgentSession implements SettingsScope {
 		const promptAttribution = options?.attribution ?? (options?.synthetic ? "agent" : "user");
 
 		// If streaming, queue via steer()/followUp()/aside based on option
+		if (options?.isSteerTargetCurrent && !options.isSteerTargetCurrent()) throw new PromptDroppedError();
 		if (this.isStreaming) {
 			const streamingBehavior = options?.streamingBehavior;
 			if (!streamingBehavior) {
@@ -7461,12 +7464,13 @@ export class AgentSession implements SettingsScope {
 				onPromptAdmitted: options?.onPromptAdmitted,
 				onPromptQueued: options?.onPromptQueued,
 				promptGeneration: queueGeneration,
+				isSteerTargetCurrent: options?.isSteerTargetCurrent,
 			});
 			outcome.sessionClaimed = queued;
 			if (!queued && this.#promptGeneration !== queueGeneration && !options?.synthetic) {
 				this.#promptDropped?.({ text: typedText, images: options?.images });
 			}
-			if (!queued && options?.throwOnDrop) throw new PromptDroppedError();
+			if (!queued && (options?.throwOnDrop || options?.isSteerTargetCurrent)) throw new PromptDroppedError();
 			return true;
 		}
 
@@ -8496,6 +8500,7 @@ export class AgentSession implements SettingsScope {
 			 * message is not queued, matching prompt()'s idle drop.
 			 */
 			promptGeneration?: number;
+			isSteerTargetCurrent?: () => boolean;
 		},
 	): Promise<boolean> {
 		const attribution = options?.attribution ?? "user";
@@ -8535,6 +8540,7 @@ export class AgentSession implements SettingsScope {
 		if (options?.promptGeneration !== undefined && this.#promptGeneration !== options.promptGeneration) {
 			return false;
 		}
+		if (options?.isSteerTargetCurrent && !options.isSteerTargetCurrent()) return false;
 		if (mode === "aside") {
 			if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
 			const records: AgentMessage[] = [...prependMessages, ...attachmentSourceNotices];

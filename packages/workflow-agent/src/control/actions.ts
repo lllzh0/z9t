@@ -1,4 +1,4 @@
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { type AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { RunState } from "../runtime/state";
@@ -10,6 +10,7 @@ export type SubmissionSource = "user" | "gui" | "extension";
 export interface ProductSubmission {
 	text: string;
 	source: SubmissionSource;
+	isSteerTargetCurrent?: () => boolean;
 	onQueued?: (messages: readonly AgentMessage[]) => void;
 }
 
@@ -47,14 +48,23 @@ export class ProductActions {
 	}
 
 	async submit(input: ProductSubmission): Promise<SubmissionReceipt> {
-		return this.submitPrompt(input.text, onPromptDispatched =>
-			this.#session.prompt(input.text, {
+		return this.submitPrompt(input.text, onPromptDispatched => {
+			const prompt = this.#session.prompt(input.text, {
 				userInitiated: input.source !== "extension",
 				throwOnDrop: true,
-				...(input.onQueued ? { streamingBehavior: "followUp", onPromptQueued: input.onQueued } : {}),
+				streamingBehavior: input.isSteerTargetCurrent ? "steer" : input.onQueued ? "followUp" : undefined,
+				isSteerTargetCurrent: input.isSteerTargetCurrent,
+				runCommands: input.isSteerTargetCurrent ? false : undefined,
+				onPromptQueued: input.onQueued,
 				onPromptDispatched,
-			}),
-		);
+			});
+			if (!input.isSteerTargetCurrent) return prompt;
+			return prompt.catch(error => {
+				if (error instanceof PromptDroppedError)
+					throw new Error("这一轮任务已结束或停止，草稿已保留。", { cause: error });
+				throw error;
+			});
+		});
 	}
 
 	/** Acknowledge when the session starts the turn. Keep any earlier failure in the receipt. */

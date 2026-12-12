@@ -196,7 +196,6 @@ export function productExtension(
 					await openAgentMenu(ctx);
 					return { handled: true };
 				case "prompt":
-					if (decision.userTask) state.policy.setUserTask(decision.userTask);
 					return;
 				case "command":
 					return handleProductCommand(decision.text, state, ctx, api, getSession);

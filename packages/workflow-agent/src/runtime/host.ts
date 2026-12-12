@@ -390,7 +390,7 @@ export async function openHost(options: HostOptions): Promise<Host> {
 						.filter(message => message.role === "user" || message.role === "custom")
 						.findLast(message =>
 							message.role === "user"
-								? !message.synthetic && message.attribution !== "agent"
+								? !message.steering && !message.synthetic && message.attribution !== "agent"
 								: message.attribution === "user",
 						);
 					const fingerprint = human
@@ -524,7 +524,8 @@ export async function openHost(options: HostOptions): Promise<Host> {
 									.map(item => item.text)
 									.join("\n");
 					if (text.trim() && !event.message.synthetic) {
-						state.policy.setUserTask(text);
+						if (event.message.steering) state.policy.steerUserTask(text);
+						else state.policy.setUserTask(text);
 					}
 				}
 				if (event.type === "tool_execution_end" && event.isError)

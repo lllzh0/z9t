@@ -111,6 +111,9 @@ export class Policy {
 		this.userTask = text;
 		this.clearGrants();
 	}
+	steerUserTask(text: string): void {
+		this.setUserTask(this.userTask.trim() ? `${this.userTask}\n\n用户运行中引导：${text}` : text);
+	}
 	clearGrants(): void {
 		this.#grants.clear();
 		this.#revision++;

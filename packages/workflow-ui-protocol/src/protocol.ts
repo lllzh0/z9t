@@ -233,6 +233,7 @@ export interface WorkspaceSnapshot {
 export interface QueuedMessage {
 	id: string;
 	text: string;
+	delivery?: "steer";
 }
 
 export type CodeMode = "off" | "on" | "auto";
@@ -246,6 +247,7 @@ export interface RuntimeSnapshot {
 	scope: RuntimeScope;
 	session: SessionKey;
 	status: RuntimeStatus;
+	steeringRunId?: string;
 	chatWorkRunning?: boolean;
 	activity?: RuntimeActivity;
 	model?: ModelSelection;
@@ -475,7 +477,10 @@ export type GuiCommand = GuiCommandMeta &
 		| { type: "settings.save"; target: WorkspaceScope; revision: string; values: WorkbenchSettingsValues }
 		| { type: "files.list"; target: WorkspaceScope; path?: string }
 		| { type: "files.preview" | "files.open"; target: WorkspaceScope; path: string }
-		| { type: "chat.submit"; target: RuntimeScope; text: string }
+		| ({ type: "chat.submit"; target: RuntimeScope; text: string } & (
+				| { delivery?: undefined }
+				| { delivery: "steer"; steeringRunId: string }
+		  ))
 		| { type: "chat.queue.remove"; target: RuntimeScope; queueId: string }
 		| { type: "chat.stop"; target: RuntimeScope }
 		| { type: "goal.read"; target: RuntimeScope }

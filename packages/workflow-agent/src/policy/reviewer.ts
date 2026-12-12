@@ -34,9 +34,10 @@ export function createReviewer(
 		parseRetries: 0,
 		async complete(prompt, options) {
 			const response = await backend.complete(prompt, options);
-			if (!Object.hasOwn(questions.review.criteria, response.text.trim()))
-				throw new Error("自动审核必须返回完整且唯一的已知标签");
-			return response;
+			const text = response.text.trim();
+			const label = /^`([a-z]+)`$/.exec(text)?.[1] ?? /^```(?:text)?\r?\n([a-z]+)\r?\n```$/.exec(text)?.[1] ?? text;
+			if (!Object.hasOwn(questions.review.criteria, label)) throw new Error("自动审核必须返回完整且唯一的已知标签");
+			return { ...response, text: label };
 		},
 	});
 	return async (action, signal) => {

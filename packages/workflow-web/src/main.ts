@@ -796,17 +796,22 @@ function hydrateTranscript(): void {
 	send(command);
 }
 
-function submit(): void {
+function submit(delivery?: "steer"): void {
 	const text = draft;
 	const slash = parseWorkbenchSlash(text);
+	if (delivery && slash) {
+		pushNotice("warning", "引导仅接收普通文字。命令和技能请从原入口执行。");
+		return;
+	}
 	if (slash) {
 		runWorkbenchCommand(slash.name || "help", slash.args, true);
 		return;
 	}
 	if (submitPending || switchingSession || modelChangePending || state.runtime?.chatWorkRunning || !canSend()) return;
-	const command = submitCommand(state, text, context());
+	const command = submitCommand(state, text, context(), delivery);
 	if (!command) {
 		if (!text.trim()) pushNotice("warning", "草稿为空。");
+		else if (delivery) pushNotice("warning", "这一轮任务已结束或停止，草稿已保留。");
 		return;
 	}
 	if (send(command)) {
@@ -1462,7 +1467,7 @@ function shell(): string {
 				runtime?.queuedMessages?.length
 					? `<section class="message-queue" aria-label="待发送消息">
 				<strong>待发送 · ${runtime.queuedMessages.length}</strong>
-				<ul>${runtime.queuedMessages.map(item => `<li><span>${esc(item.text)}</span><button type="button" data-remove-queued="${esc(item.id)}" ${canSend() ? "" : "disabled"}>撤回</button></li>`).join("")}</ul>
+				<ul>${runtime.queuedMessages.map(item => `<li><span>${item.delivery === "steer" ? "引导 · " : ""}${esc(item.text)}</span><button type="button" data-remove-queued="${esc(item.id)}" ${canSend() ? "" : "disabled"}>撤回</button></li>`).join("")}</ul>
 			</section>`
 					: ""
 			}
@@ -1492,6 +1497,7 @@ function shell(): string {
 					<div class="composer-send">
 						<span class="draft-status">${draftStatus === "saved" ? "草稿已保存" : draftStatus === "saving" ? "保存中…" : draftStatus === "failed" ? "草稿尚未保存" : ""}</span>
 						${running ? `<button type="button" id="stop" aria-keyshortcuts="Escape" ${canSend() ? "" : "disabled"}>停止</button>` : ""}
+						${running && runtime?.steeringRunId && !runtime.chatWorkRunning ? `<button type="button" id="steer-current-task" aria-keyshortcuts="Control+Enter Meta+Enter" title="在当前任务的下一次可接收时机应用这条消息" ${canSend() && !submitPending && !switchingSession && !modelChangePending ? "" : "disabled"}>引导当前任务</button>` : ""}
 						<button type="submit" class="primary" ${runtime && canSend() && !submitPending && !switchingSession && !modelChangePending && !runtime.chatWorkRunning ? "" : "disabled"}>${submitPending ? "发送中…" : runtime?.chatWorkRunning ? "正在处理聊天派单" : running ? "排队发送" : "发送"}</button>
 					</div>
 				</div>
@@ -4056,6 +4062,11 @@ function bind(): void {
 	});
 	textarea?.addEventListener("keydown", event => {
 		if (event.isComposing || composing || event.keyCode === 229) return;
+		if (event.key === "Enter" && !event.shiftKey && (event.ctrlKey || event.metaKey) && isRunning(state)) {
+			event.preventDefault();
+			submit("steer");
+			return;
+		}
 		const commands = visibleWorkbenchCommands();
 		if (commands.length && !event.shiftKey) {
 			switch (event.key) {
@@ -4121,6 +4132,7 @@ function bind(): void {
 		event.preventDefault();
 		if (!composing) submit();
 	});
+	appRoot.querySelector("#steer-current-task")?.addEventListener("click", () => submit("steer"));
 	appRoot.querySelector("#stop")?.addEventListener("click", () => {
 		if (!isRunning(state) || !canSend()) return;
 		const command = stopCommand(state, context());

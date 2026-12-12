@@ -70,6 +70,61 @@ test("auto allows changing ordinary project files without reapproving each conte
 	}
 });
 
+test("auto approves ordinary documentation examples but still asks for a credential in the diff", async () => {
+	const f = await fixture();
+	try {
+		let prompts = 0;
+		f.policy.setApprovalMode("auto");
+		f.policy.setApprover(async () => {
+			prompts++;
+			return "deny";
+		});
+		const target = path.join(f.workspace, "guide.md");
+		await f.policy.authorize({
+			tool: "edit",
+			kind: "write",
+			target,
+			parameters: {
+				previewKind: "replace",
+				diff: "+Store your API key in an environment variable. The command git reset --hard discards local changes.",
+			},
+		});
+		expect(prompts).toBe(0);
+		for (const diff of [
+			"+Authorization: Bearer fixture-credential-for-test",
+			"+| password | fixture-credential-for-test |",
+			"+<password>fixture-credential-for-test</password>",
+		]) {
+			await expect(
+				f.policy.authorize({
+					tool: "edit",
+					kind: "write",
+					target,
+					parameters: {
+						previewKind: "replace",
+						diff,
+					},
+				}),
+			).rejects.toThrow(/拒绝/);
+		}
+		await expect(
+			f.policy.authorize({
+				tool: "edit",
+				kind: "write",
+				target,
+				parameters: {
+					previewKind: "replace",
+					diff: "+Some text",
+					previewTruncated: true,
+				},
+			}),
+		).rejects.toThrow(/拒绝/);
+		expect(prompts).toBe(4);
+	} finally {
+		await fs.rm(f.root, { recursive: true, force: true });
+	}
+});
+
 test("auto reviews commands and defers dangerous or failed reviews to a person before side effects", async () => {
 	const f = await fixture();
 	try {
@@ -226,15 +281,17 @@ test("permission model replies must be exact labels before auto can skip a perso
 		f.policy.setApprovalMode("auto");
 		f.policy.setUserTask("Run the project checks");
 		await f.policy.authorize({ tool: "bash", kind: "execute", target: "python check.py" });
+		model.setReply("`allow`");
+		await f.policy.authorize({ tool: "bash", kind: "execute", target: "python check.py" });
 		expect(prompts).toBe(0);
 		model.setReply("Do not allow this request; uncertain.");
 		await expect(f.policy.authorize({ tool: "bash", kind: "execute", target: "python check.py" })).rejects.toThrow(
 			/拒绝/,
 		);
 		expect(prompts).toBe(1);
-		expect(model.requests).toHaveLength(2);
-		expect(f.policy.reviewUsage.requests).toBe(2);
-		expect(f.policy.reviewUsage.tokens).toBe(60);
+		expect(model.requests).toHaveLength(3);
+		expect(f.policy.reviewUsage.requests).toBe(3);
+		expect(f.policy.reviewUsage.tokens).toBe(90);
 	} finally {
 		model.close();
 		await fs.rm(f.root, { recursive: true, force: true });
@@ -251,6 +308,23 @@ test("permission review includes user constraints after the first 12000 characte
 		await f.policy.authorize({ tool: "bash", kind: "execute", target: "python check.py" });
 		const state = model.requests[0]?.messages.find(message => message.role === "user");
 		expect(JSON.stringify(state?.content).includes(constraint)).toBe(true);
+	} finally {
+		model.close();
+		await fs.rm(f.root, { recursive: true, force: true });
+	}
+});
+
+test("a short steer keeps the original user's constraints in automatic review", async () => {
+	const f = await fixture();
+	const model = reviewServer(f.policy);
+	try {
+		f.policy.setApprovalMode("auto");
+		f.policy.setUserTask("Check the build. Do not publish anything.");
+		f.policy.steerUserTask("Only check the workspace package.");
+		await f.policy.authorize({ tool: "bash", kind: "execute", target: "python check.py" });
+		const input = JSON.stringify(model.requests[0]?.messages);
+		expect(input).toContain("Do not publish anything");
+		expect(input).toContain("Only check the workspace package");
 	} finally {
 		model.close();
 		await fs.rm(f.root, { recursive: true, force: true });

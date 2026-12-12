@@ -226,11 +226,19 @@ export function runtimeScope(state: WorkbenchState): RuntimeScope | undefined {
 	return state.runtime?.scope;
 }
 
-export function submitCommand(state: WorkbenchState, text: string, context: CommandContext): GuiCommand | undefined {
+export function submitCommand(
+	state: WorkbenchState,
+	text: string,
+	context: CommandContext,
+	delivery?: "steer",
+): GuiCommand | undefined {
 	const scope = runtimeScope(state);
 	const slash = parseWorkbenchSlash(text);
 	if (!scope || !text.trim() || (slash && slash.name !== "team")) return undefined;
-	return { ...meta(context), type: "chat.submit", target: scope, text };
+	const command = { ...meta(context), type: "chat.submit" as const, target: scope, text };
+	if (!delivery) return command;
+	const steeringRunId = state.runtime?.steeringRunId;
+	return steeringRunId ? { ...command, delivery, steeringRunId } : undefined;
 }
 
 export function removeQueuedCommand(

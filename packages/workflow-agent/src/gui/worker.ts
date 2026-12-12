@@ -276,6 +276,7 @@ class WorkerRuntime implements RuntimePort {
 	readonly #actions: ProductActions;
 	readonly #queued = new WeakMap<AgentMessage, { view: QueuedMessage; messages: readonly AgentMessage[] }>();
 	#skillPreparation?: AbortController;
+	#steeringRun?: { signal: AbortSignal; user?: AgentMessage; id: string };
 	#chatWorkRunning = false;
 	readonly #sidechat: SideChatService;
 	#changed: () => void = () => {};
@@ -298,6 +299,16 @@ class WorkerRuntime implements RuntimePort {
 
 	status(): RuntimeStatus {
 		return this.#chatWorkRunning || this.#host.session.isStreaming ? "running" : "idle";
+	}
+
+	steeringRunId(): string | undefined {
+		const agent = this.#host.session.agent;
+		const signal = agent.activeRunSignal;
+		if (!signal || this.#chatWorkRunning) return undefined;
+		const user = agent.state.messages.findLast(message => message.role === "user" && !message.steering);
+		if (this.#steeringRun?.signal !== signal || this.#steeringRun.user !== user)
+			this.#steeringRun = { signal, user, id: Bun.randomUUIDv7() };
+		return this.#steeringRun.id;
 	}
 
 	chatWorkRunning(): boolean {
@@ -355,9 +366,13 @@ class WorkerRuntime implements RuntimePort {
 		};
 	}
 
-	async submit(text: string): Promise<{ admitted: boolean; error?: string }> {
+	async submit(text: string, steeringRunId?: string): Promise<{ admitted: boolean; error?: string }> {
+		const isSteerTargetCurrent =
+			steeringRunId === undefined ? undefined : () => steeringRunId === this.steeringRunId();
+		if (isSteerTargetCurrent && !isSteerTargetCurrent())
+			return { admitted: false, error: "这一轮任务已结束或停止，草稿已保留。" };
 		const teamCommand = /^\/team(?:\s+([\s\S]*))?$/u.exec(text.trim());
-		if (teamCommand) {
+		if (teamCommand && !isSteerTargetCurrent) {
 			try {
 				this.#host.state.sessions?.assertSubmissionAllowed();
 				const message = runTeamHumanCommand(this.#host.state, teamCommand[1] ?? "");
@@ -379,6 +394,8 @@ class WorkerRuntime implements RuntimePort {
 					.map(item => item.name),
 			},
 		);
+		if (isSteerTargetCurrent && decision.kind !== "prompt")
+			return { admitted: false, error: "引导仅接收普通文字。命令和技能请从原入口执行。" };
 		switch (decision.kind) {
 			case "handled":
 				return { admitted: false, error: decision.notice?.message ?? "该命令只在终端可用；输入已保留" };
@@ -439,11 +456,16 @@ class WorkerRuntime implements RuntimePort {
 				return this.#actions.submit({
 					text: decision.text,
 					source: "gui",
+					isSteerTargetCurrent,
 					onQueued: messages => {
 						const user = messages.findLast(message => message.role === "user");
 						if (user)
 							this.#queued.set(user, {
-								view: { id: crypto.randomUUID(), text: String(redact(decision.text)).slice(0, 1_000) },
+								view: {
+									id: crypto.randomUUID(),
+									text: String(redact(decision.text)).slice(0, 1_000),
+									...(isSteerTargetCurrent ? { delivery: "steer" as const } : {}),
+								},
 								messages,
 							});
 					},
@@ -511,7 +533,8 @@ class WorkerRuntime implements RuntimePort {
 	}
 
 	queuedMessages(): QueuedMessage[] {
-		return this.#host.session.agent.peekFollowUpQueue().flatMap(message => {
+		const agent = this.#host.session.agent;
+		return [...agent.peekSteeringQueue(), ...agent.peekFollowUpQueue()].flatMap(message => {
 			const queued = this.#queued.get(message);
 			return queued ? [queued.view] : [];
 		});
@@ -519,10 +542,11 @@ class WorkerRuntime implements RuntimePort {
 
 	removeQueuedMessage(id: string): boolean {
 		const agent = this.#host.session.agent;
-		for (const message of agent.peekFollowUpQueue()) {
+		for (const message of [...agent.peekSteeringQueue(), ...agent.peekFollowUpQueue()]) {
 			const queued = this.#queued.get(message);
 			if (queued?.view.id !== id) continue;
-			agent.removeQueuedFollowUp(queued.messages);
+			if (queued.view.delivery === "steer") agent.removeQueuedSteering(queued.messages);
+			else agent.removeQueuedFollowUp(queued.messages);
 			return true;
 		}
 		return false;
@@ -1300,6 +1324,7 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 		scope: workspace.scope(),
 		session: { presetId: presetId(), sessionId: host.state.sessionId },
 		status: runtime.status(),
+		steeringRunId: runtime.steeringRunId(),
 		chatWorkRunning: runtime.chatWorkRunning(),
 		activity: activity.get(workspace.generation),
 		outcome: runtime.outcome(),
@@ -1386,7 +1411,13 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 
 	const unsubscribe = host.session.subscribe(event => {
 		const activityChanged = activity.observe(event, workspace.generation, Date.now());
-		if (activityChanged || event.type === "agent_end" || event.type === "tool_execution_end") emitRuntime();
+		if (
+			activityChanged ||
+			event.type === "agent_start" ||
+			event.type === "agent_end" ||
+			event.type === "tool_execution_end"
+		)
+			emitRuntime();
 		switch (event.type) {
 			case "agent_end":
 				flushDelta();
