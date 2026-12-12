@@ -161,13 +161,15 @@ export async function restoreFromCommand(
 			// result) must abort before anything touches the disk, even in
 			// auto/full mode. The per-file list sits last so the editor cursor,
 			// which starts at the end, opens on the affected paths.
+			const previewTitle =
+				ctx.mode === "tui" ? "恢复预览（Esc 取消，Ctrl+Enter 继续）" : "恢复预览（关闭后确认）";
 			const closed = await ctx.ui.editor(
-				"恢复预览（Esc 取消，Ctrl+Enter 继续）",
+				previewTitle,
 				replaceTabs(
 					JSON.stringify(
 						redact({
 							diffs: pending.map(change => state.journal.diff(change.id)),
-							note: "关闭预览不会修改文件。Esc 取消；确认继续后还需单独确认本次恢复。只恢复列出的直接文本修改；聊天保留。命令、Git、MCP 和外部服务不在范围内。恢复按整批校验：任一文件在预览后变化或冲突，整批都不会写入。",
+							note: "关闭预览不会修改文件。Esc 取消；确认继续后还需单独确认本次恢复。只恢复列出的直接文本修改；聊天保留。命令、Git、MCP 和外部服务不在范围内。恢复会先整批校验；写入中若某文件变化会停止，并列出已恢复文件。",
 							deleteCount: preview.deleteCount,
 							overwriteCount: preview.overwriteCount,
 							recreateCount: preview.recreateCount,
@@ -187,10 +189,14 @@ export async function restoreFromCommand(
 				return;
 			}
 			// A cancel-first select keeps Enter on the safe choice and still shows
-			// every path on hosts whose editor cannot render the preview.
-			const lines = preview.files.map(file => `${actionLabel(file.action)}：${file.path}`);
+			// every path on hosts whose editor cannot render the preview. Keep the
+			// title short enough for the selector; the preview has the full list.
+			const shown = preview.files.slice(0, 8);
+			const lines = shown.map(file => `${actionLabel(file.action)}：${file.path}`);
+			if (preview.files.length > shown.length)
+				lines.push(`……还有 ${preview.files.length - shown.length} 个文件，完整列表见预览。`);
 			const choice = await ctx.ui.select(
-				`确认恢复这些文件？\n共 ${preview.files.length} 个：删除 ${preview.deleteCount}、重建 ${preview.recreateCount}、覆盖 ${preview.overwriteCount}。\n${lines.join("\n")}\n\n确认后会实际修改工作区；任一文件冲突则整批不写入。`,
+				`确认恢复这些文件？\n共 ${preview.files.length} 个：删除 ${preview.deleteCount}、重建 ${preview.recreateCount}、覆盖 ${preview.overwriteCount}。\n${lines.join("\n")}\n\n确认后会实际修改工作区；写入中若某文件变化会停止并列出已恢复文件。`,
 				["取消恢复", "确认恢复"],
 			);
 			if (choice !== "确认恢复") {

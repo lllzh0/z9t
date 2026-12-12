@@ -298,6 +298,53 @@ test("undo preview redacts secrets before display", async () => {
 	}
 });
 
+test("undo confirmation caps long path lists and keeps the full preview", async () => {
+	const changes = Array.from({ length: 10 }, (_value, index) => ({
+		id: `change-${index}`,
+		turn: "turn",
+		path: `/work/file-${index}.txt`,
+		before: "user original",
+		after: "agent edit",
+		mode: 0o644,
+		at: "",
+		restored: false,
+	}));
+	let confirmationText = "";
+	let previewText = "";
+	await restoreFromCommand(
+		{
+			journal: {
+				get: (id: string) => changes.find(change => change.id === id),
+				diff: () => "diff",
+			},
+		} as unknown as RunState,
+		{
+			hasUI: true,
+			mode: "tui",
+			ui: {
+				editor: async (_title: string, text?: string) => {
+					previewText = text ?? "";
+					return "";
+				},
+				select: async (title: string) => {
+					confirmationText = title;
+					return "取消恢复";
+				},
+				notify: () => {},
+			},
+		} as unknown as ExtensionContext,
+		{} as ExtensionAPI,
+		changes as never,
+		() => {},
+	);
+	expect(previewText).toContain("/work/file-9.txt");
+	expect(confirmationText).toContain("/work/file-7.txt");
+	expect(confirmationText).not.toContain("/work/file-8.txt");
+	expect(confirmationText).toContain("还有 2 个文件，完整列表见预览");
+	expect(confirmationText).toContain("写入中若某文件变化会停止并列出已恢复文件");
+	expect(confirmationText).not.toContain("整批都不会写入");
+});
+
 test("unknown journal ids are absent rather than pending", async () => {
 	const notifications: string[] = [];
 	const ctx = {
@@ -622,6 +669,8 @@ test(
 			expect(preview.title).toContain("Esc 取消");
 			expect(preview.text).toContain("删除（本轮创建");
 			expect(preview.text).toContain("覆盖（恢复为修改前的内容）");
+			expect(preview.text).toContain("恢复会先整批校验");
+			expect(preview.text).not.toContain("整批都不会写入");
 			// The editor opens at the end, so the file list must be last.
 			expect(preview.text.lastIndexOf('"files"')).toBeGreaterThan(preview.text.lastIndexOf('"diffs"'));
 			expect(run.result.undoConfirmations).toBe(1);

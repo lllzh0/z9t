@@ -33,6 +33,25 @@ export function sameDraftKey(left: DraftKeyWire | undefined, right: DraftKeyWire
 	);
 }
 
+/** A project with no active session has no draft target to keep or save. */
+export function draftKeyForSession(
+	session: { presetId: string; sessionId: string } | undefined,
+	channelId = "main",
+): DraftKeyWire | undefined {
+	if (!session) return undefined;
+	return { presetId: session.presetId, sessionId: session.sessionId, channelId };
+}
+
+/** Only a reply for the still-loaded project may update its UI revision. */
+export function acceptDraftUiRevision(
+	targetProjectId: string | undefined,
+	currentProjectId: string | undefined,
+	incomingRevision: number,
+	currentRevision: number,
+): boolean {
+	return !!targetProjectId && targetProjectId === currentProjectId && incomingRevision >= currentRevision;
+}
+
 export function serializeStoredDraft(draft: StoredDraft): string {
 	return JSON.stringify({
 		text: draft.text,

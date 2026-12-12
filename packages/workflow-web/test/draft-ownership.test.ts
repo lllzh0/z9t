@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 import {
+	acceptDraftUiRevision,
 	compositionTarget,
 	decideDraftTakeover,
+	draftKeyForSession,
 	parseStoredDraft,
 	sameDraftKey,
 	serializeStoredDraft,
@@ -143,4 +145,32 @@ test("a local draft equal to the server is adopted as saved", () => {
 	if (result.kind !== "saved") throw new Error("expected saved");
 	expect(result.state.dirty).toBe(false);
 	expect(result.state.baseText).toBe("same");
+});
+
+test("save replies only update a UI revision for the still-loaded project", () => {
+	expect(acceptDraftUiRevision("project-a", "project-a", 5, 4)).toBe(true);
+	expect(acceptDraftUiRevision("project-a", "project-b", 9, 1)).toBe(false);
+	expect(acceptDraftUiRevision(undefined, undefined, 9, 1)).toBe(false);
+});
+
+test("a project without an active session has no draft target", () => {
+	expect(draftKeyForSession(undefined)).toBeUndefined();
+	expect(draftKeyForSession({ presetId: "default", sessionId: "session-a" })).toEqual({
+		presetId: "default",
+		sessionId: "session-a",
+		channelId: "main",
+	});
+});
+
+test("a late composition is blocked when the owner draft changed on the server", () => {
+	const ownerBase = "original owner draft";
+	const result = syncDraftWithServer({
+		draft: { text: "late IME text", baseText: ownerBase, baseRevision: 2, dirty: true },
+		serverText: "another window changed it",
+		serverRevision: 7,
+	});
+	expect(result.kind).toBe("conflict");
+	if (result.kind !== "conflict") throw new Error("expected conflict");
+	expect(result.local.text).toBe("late IME text");
+	expect(result.serverText).toBe("another window changed it");
 });

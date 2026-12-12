@@ -51,7 +51,6 @@ import {
 	draftFor,
 	initialState,
 	isRunning,
-	mainDraftKey,
 	newSessionCommand,
 	organizeSessionCommand,
 	orderedProjectTasks,
@@ -76,8 +75,10 @@ import {
 } from "./state";
 import { sessionBadge, skillOptions, tasksForSession } from "./navigation";
 import {
+	acceptDraftUiRevision,
 	compositionTarget,
 	decideDraftTakeover,
+	draftKeyForSession,
 	parseStoredDraft,
 	sameDraftKey,
 	serializeStoredDraft,
@@ -154,6 +155,9 @@ interface DraftConflict {
 	baseRevision: number;
 }
 
+/** Result of re-reading the server draft after a stale save. */
+type DraftRefreshOutcome = "unchanged" | "resolved" | "conflict" | "failed";
+
 const root = document.getElementById("app");
 if (!root) throw new Error("缺少 #app 容器");
 const controllerId = crypto.randomUUID();
@@ -218,7 +222,8 @@ let draftTimer: Timer | undefined;
 let draftSave: Promise<boolean> | undefined;
 let draftSavingText: string | undefined;
 let draftSavingKey: DraftKeyWire | undefined;
-let draftConflictRead: Promise<void> | undefined;
+let draftConflictRead: Promise<DraftRefreshOutcome> | undefined;
+let draftConflictReadKey: DraftKeyWire | undefined;
 let draftNeedsServer = false;
 let draftConflict: DraftConflict | undefined;
 let heldControl = false;
@@ -786,10 +791,36 @@ function refreshWorkspace(): void {
 	}
 }
 
+function resetDraftTarget(): void {
+	// Cache the old target's text before dropping the key (project switched to a
+	// workspace with no active session, or the session disappeared).
+	if (draftDirty && draftKey) cacheDraft(draftKey, draft, undefined, draftProjectId);
+	draftKey = undefined;
+	draftProjectId = state.projectId;
+	draft = "";
+	draftBase = "";
+	draftBaseRevision = 0;
+	draftDirty = false;
+	draftStatus = "idle";
+	draftConflict = undefined;
+	draftNeedsServer = false;
+	draftSavingText = undefined;
+	draftSavingKey = undefined;
+	compositionOwner = undefined;
+	if (draftTimer) {
+		clearTimeout(draftTimer);
+		draftTimer = undefined;
+	}
+}
+
 function syncDraftFromServer(): void {
-	const session = state.session;
-	if (!session) return;
-	const key = mainDraftKey(session);
+	const key = draftKeyForSession(state.session);
+	if (!key) {
+		// A project can be loaded before its first session exists. Do not keep
+		// the previous project's key/text in the composer.
+		resetDraftTarget();
+		return;
+	}
 	const changedKey =
 		draftProjectId !== state.projectId ||
 		!sameDraftKey(draftKey, key);
@@ -1067,29 +1098,62 @@ async function resolveDraftConflict(choice: "local" | "server" | "archive"): Pro
 }
 
 function preserveLateComposition(owner: CompositionOwner, text: string): void {
-	if (text) cacheDraft(owner.key, text, { text: owner.baseText, revision: owner.baseRevision }, owner.projectId);
-	else cacheDraft(owner.key, undefined, undefined, owner.projectId);
+	const projectId = owner.projectId;
+	const base = { text: owner.baseText, revision: owner.baseRevision };
+	if (text) cacheDraft(owner.key, text, base, projectId);
+	else cacheDraft(owner.key, undefined, undefined, projectId);
+	const lateNotice = "输入法完成时已切换到其他会话；文字已存回原会话的草稿，未写入当前会话。";
 	// Write through only when this project still accepts commands. The key is
 	// the original session, never the session that appeared during composition.
-	if (owner.projectId === state.projectId && canSend()) {
-		const command = uiSaveCommand(state, { drafts: [{ key: owner.key, text: text || null }] }, context());
-		if (command)
-			void awaitCommand(command, 4_000).then(reply => {
-				if (reply?.ok) {
-					const ui = reply.data?.ui as WorkbenchState["ui"];
-					if (ui && ui.revision >= (state.ui?.revision ?? 0)) state = { ...state, ui };
-					const stored = localDraft(owner.key, owner.projectId);
-					if (stored?.text === text) cacheDraft(owner.key, undefined, undefined, owner.projectId);
-					render();
-				} else if (reply?.code === "conflict") {
-					state = { ...state, ui: undefined };
-					hydrateWorkspace();
-				}
-				// A failed write keeps the local copy above; it is never retargeted
-				// to the session that is now displayed.
-			});
+	if (projectId !== state.projectId || !canSend()) {
+		pushNotice("warning", lateNotice);
+		return;
 	}
-	pushNotice("warning", "输入法完成时已切换到其他会话；文字已存回原会话的草稿，未写入当前会话。");
+	const sync = syncDraftWithServer({
+		draft: { text, baseText: owner.baseText, baseRevision: owner.baseRevision, dirty: true },
+		serverText: draftFor(state, owner.key) ?? "",
+		serverRevision: state.ui?.revision ?? 0,
+	});
+	if (sync.kind === "conflict") {
+		// Keep the local text for the original key; returning to it recreates the
+		// same two-version choice instead of overwriting the server draft.
+		pushNotice(
+			"warning",
+			"输入法完成时，原会话草稿已被其他窗口修改；本段文字保留在本机，切回原会话后再选择。",
+		);
+		return;
+	}
+	if (sync.kind !== "unchanged") {
+		// The server already holds this text, or the local text had no net edit.
+		cacheDraft(owner.key, undefined, undefined, projectId);
+		pushNotice("warning", lateNotice);
+		return;
+	}
+	const command = uiSaveCommand(state, { drafts: [{ key: owner.key, text: text || null }] }, context());
+	if (command)
+		void awaitCommand(command, 4_000).then(reply => {
+			if (reply?.ok) {
+				const ui = reply.data?.ui as WorkbenchState["ui"];
+				if (
+					ui &&
+					acceptDraftUiRevision(projectId, state.projectId, ui.revision, state.ui?.revision ?? 0)
+				)
+					state = { ...state, ui };
+				const stored = localDraft(owner.key, projectId);
+				if (stored?.text === text) cacheDraft(owner.key, undefined, undefined, projectId);
+				render();
+			} else if (reply?.code === "conflict") {
+				// Keep the local copy; do not reload the newly displayed project's
+				// UI state from this old-key conflict.
+				pushNotice(
+					"warning",
+					"原会话草稿保存冲突；文字仍保留在本机，切回原会话后再选择。",
+				);
+			}
+			// A failed write keeps the local copy above; it is never retargeted
+			// to the session that is now displayed.
+		});
+	pushNotice("warning", lateNotice);
 }
 
 function draftCheckpoint(): DraftCheckpoint {
@@ -1109,7 +1173,7 @@ function raiseDraftConflict(
 	serverRevision: number,
 	local: StoredDraft,
 ): void {
-	if (!draftKey || !sameDraftKey(draftKey, key)) return;
+	if (!draftKey || draftProjectId !== state.projectId || !sameDraftKey(draftKey, key)) return;
 	draftConflict = {
 		key,
 		projectId: state.projectId,
@@ -1138,7 +1202,7 @@ function raiseDraftConflict(
  * and ignoring that event would let the new controller overwrite it.
  */
 function noteServerDraftChange(): void {
-	if (!draftKey || draftConflict || draftConflictRead) return;
+	if (!draftKey || draftProjectId !== state.projectId || draftConflict || draftConflictRead) return;
 	const key = draftKey;
 	const result = syncDraftWithServer({
 		draft: draftCheckpoint(),
@@ -1159,37 +1223,50 @@ function noteServerDraftChange(): void {
 	render();
 }
 
-function refreshDraftAfterSaveConflict(key: DraftKeyWire): Promise<void> {
-	if (draftConflictRead) return draftConflictRead;
-	draftConflictRead = (async () => {
+function refreshDraftAfterSaveConflict(key: DraftKeyWire, projectId = draftProjectId): Promise<DraftRefreshOutcome> {
+	if (draftConflictRead) {
+		if (sameDraftKey(draftConflictReadKey, key)) return draftConflictRead;
+		// A different draft is being compared; wait for it before reading this
+		// key so the two refreshes cannot overwrite each other's state.
+		return draftConflictRead.then(() => refreshDraftAfterSaveConflict(key, projectId));
+	}
+	draftConflictReadKey = key;
+	draftConflictRead = (async (): Promise<DraftRefreshOutcome> => {
 		try {
 			draftNeedsServer = true;
-			const command = uiReadCommand(state, context());
-			if (!command) return;
+			const command = state.projectId === projectId ? uiReadCommand(state, context()) : undefined;
+			if (!command) return "failed";
 			const reply = await awaitCommand(command, 4_000);
 			const ui = reply?.ok ? (reply.data?.ui as WorkbenchState["ui"] | undefined) : undefined;
-			if (!ui) return;
-			if (ui.revision >= (state.ui?.revision ?? 0)) state = { ...state, ui };
+			if (!ui || projectId !== state.projectId) return "failed";
+			if (acceptDraftUiRevision(projectId, state.projectId, ui.revision, state.ui?.revision ?? 0))
+				state = { ...state, ui };
 			draftNeedsServer = false;
-			if (!draftKey || !sameDraftKey(draftKey, key)) return;
-			const serverText = draftFor(state, key) ?? "";
-			const revision = state.ui?.revision ?? ui.revision;
-			if (serverText === draft) {
-				draftBase = serverText;
-				draftBaseRevision = revision;
-				draftDirty = false;
-				draftStatus = "saved";
-				cacheDraft(key);
-				return;
-			}
-			raiseDraftConflict(key, serverText, revision, {
-				text: draft,
-				baseText: draftBase,
-				baseRevision: draftBaseRevision,
-				updatedAt: Date.now(),
+			if (!draftKey || !sameDraftKey(draftKey, key)) return "failed";
+			const sync = syncDraftWithServer({
+				draft: draftCheckpoint(),
+				serverText: draftFor(state, key) ?? "",
+				serverRevision: state.ui?.revision ?? ui.revision,
 			});
+			switch (sync.kind) {
+				case "unchanged":
+					// The save only lost a revision race; the edit's base is still
+					// current, so retrying the save is safe.
+					draftStatus = "idle";
+					return "unchanged";
+				case "saved":
+				case "adopted":
+					applyDraftCheckpoint(sync.state);
+					cacheDraft(key);
+					draftStatus = "saved";
+					return "resolved";
+				case "conflict":
+					raiseDraftConflict(key, sync.serverText, sync.serverRevision, sync.local);
+					return "conflict";
+			}
 		} finally {
 			draftConflictRead = undefined;
+			draftConflictReadKey = undefined;
 			if (draftNeedsServer || (!draftConflict && draftStatus === "saving")) draftStatus = "failed";
 			render();
 		}
@@ -1198,6 +1275,10 @@ function refreshDraftAfterSaveConflict(key: DraftKeyWire): Promise<void> {
 }
 
 function scheduleDraftSave(): void {
+	if (draftProjectId !== state.projectId) {
+		if (draftDirty && draftKey) cacheDraft(draftKey, draft, undefined, draftProjectId);
+		return;
+	}
 	if (draftConflict) {
 		render();
 		return;
@@ -1213,19 +1294,26 @@ function scheduleDraftSave(): void {
 	draftTimer = setTimeout(() => void flushDraft(), 500);
 }
 
-async function flushDraft(): Promise<boolean> {
+async function flushDraft(retryAfterCompare = true): Promise<boolean> {
 	if (draftTimer) clearTimeout(draftTimer);
 	draftTimer = undefined;
-	// A pending conflict or a not-yet-compared server draft must never be
-	// overwritten by a save or retry.
-	if (draftConflict) return false;
+	// The target project changed; the old text was cached on switch and the new
+	// project must not inherit or be blocked by it.
+	if (draftProjectId !== state.projectId) return true;
+	// A cached conflict is already preserved locally; navigation may proceed
+	// and will recreate the comparison when the user returns to that draft.
+	if (draftConflict) return true;
 	if (draftConflictRead) {
-		await draftConflictRead;
+		const outcome = await draftConflictRead;
+		if (outcome === "unchanged" && retryAfterCompare && !draftConflict && !draftNeedsServer && draftDirty)
+			return flushDraft(false);
 		return !draftDirty && !draftConflict && !draftNeedsServer;
 	}
 	while (draftSave) if (!(await draftSave)) return false;
 	if (draftNeedsServer && draftKey) {
-		await refreshDraftAfterSaveConflict(draftKey);
+		const outcome = await refreshDraftAfterSaveConflict(draftKey, draftProjectId);
+		if (outcome === "unchanged" && retryAfterCompare && !draftConflict && draftDirty)
+			return flushDraft(false);
 		return !draftDirty && !draftConflict && !draftNeedsServer;
 	}
 	if (!draftDirty) return true;
@@ -1276,7 +1364,18 @@ async function flushDraft(): Promise<boolean> {
 			draftSavingKey = undefined;
 		}
 		const ui = reply?.ok ? (reply.data?.ui as WorkbenchState["ui"] | undefined) : undefined;
-		if (ui && ui.revision >= (state.ui?.revision ?? 0)) state = { ...state, ui };
+		if (ui && acceptDraftUiRevision(projectId, state.projectId, ui.revision, state.ui?.revision ?? 0))
+			state = { ...state, ui };
+		if (state.projectId !== projectId) {
+			// A project switch happened while saving. The old project's local
+			// copy is handled below; never update the new project's draft state.
+			if (reply?.ok) {
+				const stored = localDraft(key, projectId);
+				if (stored?.text === text) cacheDraft(key, undefined, undefined, projectId);
+			}
+			render();
+			return true;
+		}
 		if (reply?.ok) {
 			if (draftConflict && sameDraftKey(draftConflict.key, key)) {
 				// A newer server draft surfaced while this save was in flight. Do
@@ -1319,7 +1418,9 @@ async function flushDraft(): Promise<boolean> {
 		if (reply?.code === "conflict" && draftKey === key) {
 			draftStatus = "saving";
 			render();
-			await refreshDraftAfterSaveConflict(key);
+			const outcome = await refreshDraftAfterSaveConflict(key, projectId);
+			if (outcome === "unchanged" && retryAfterCompare && !draftConflict && draftDirty)
+				return flushDraft(false);
 			return !draftDirty && !draftConflict && !draftNeedsServer;
 		}
 		draftStatus = "failed";
@@ -2032,7 +2133,7 @@ function shell(): string {
 				${renderWorkbenchCommands()}
 				${renderSkills()}
 				${renderDraftConflict()}
-				<textarea id="draft" rows="2" aria-label="输入任务" aria-autocomplete="list" ${switchingSession || draftConflict ? "readonly" : ""}
+				<textarea id="draft" rows="2" aria-label="输入任务" aria-autocomplete="list" ${switchingSession || !state.session || draftConflict ? "readonly" : ""}
 					aria-controls="${visibleWorkbenchCommands().length ? "slash-list" : "skill-list"}"
 					placeholder="输入任务，/ 命令，$ 技能，Shift+Enter 换行"></textarea>
 				<div class="composer-toolbar">
