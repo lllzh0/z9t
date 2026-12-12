@@ -3404,7 +3404,7 @@ function renderApprovalSummary(summary: ApprovalSummary, requestId: string, incl
 	const parameters =
 		includeParameters && summary.parameters && Object.keys(summary.parameters).length
 			? `<details class="approval-details" id="approval-params-${esc(requestId)}">
-				<summary>完整参数（JSON，不截断）</summary>
+				<summary>完整参数（JSON；敏感值已遮盖，过大时省略）</summary>
 				<pre>${esc(JSON.stringify(summary.parameters, null, 2))}</pre>
 			</details>`
 			: "";
@@ -3434,8 +3434,15 @@ function renderInteraction(pending: WorkbenchState["pending"][number]): string {
 	const heading = filePreview
 		? renderFileApproval(filePreview, `approval-details-${pending.scope.generation}-${pending.requestId}`)
 		: `<h3>${esc(pending.title)}</h3>`;
+	const exactTarget =
+		summary && pending.detail
+			? `<details class="approval-details" id="approval-target-${esc(pending.requestId)}">
+				<summary>完整目标（卡片显示已截断）</summary>
+				<pre>${esc(pending.detail)}</pre>
+			</details>`
+			: "";
 	const title = summary
-		? `${heading}${renderApprovalSummary(summary, pending.requestId, !filePreview)}`
+		? `${heading}${renderApprovalSummary(summary, pending.requestId, !filePreview)}${exactTarget}`
 		: `${heading}${!filePreview && pending.detail ? `<pre>${esc(pending.detail)}</pre>` : ""}`;
 	const request = `data-request="${esc(pending.requestId)}"`;
 	const target = `id="interaction-${esc(pending.requestId)}" tabindex="-1"`;

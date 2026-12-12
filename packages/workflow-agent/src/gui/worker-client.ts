@@ -13,7 +13,7 @@ import {
 import {
 	GUI_WORKER_TOKEN_ENV,
 	parseWorkerReply,
-	recoverInvalidInteractions,
+	recoverRejectedWorkerReply,
 	type WorkerReply,
 	type WorkerScopeInfo,
 } from "./worker-protocol";
@@ -80,6 +80,46 @@ interface Pending {
 	resolve: (value: WorkerReply) => void;
 	reject: (error: Error) => void;
 	timer: NodeJS.Timeout;
+}
+
+export interface RejectedReplyHost {
+	scope?: WorkerScopeInfo;
+	pending: Map<number, Pick<Pending, "reject" | "timer">>;
+	cancel(requestId: string): void;
+	emit(event: GuiEvent): void;
+}
+
+const REJECTED_REPLY_NOTICE =
+	"交互请求包含无效或过长的信息，已取消；模型会收到拒绝结果。请重试或缩小请求内容。";
+
+/**
+ * Settles a reply that failed protocol validation: the matching snapshot/result
+ * request is rejected immediately, invalid worker interactions are cancelled,
+ * and a visible notice explains the drop. Without the explicit rejection the
+ * caller would wait for the 120s request timeout.
+ */
+export function settleRejectedWorkerReply(value: unknown, error: Error, host: RejectedReplyHost): void {
+	const recovery = recoverRejectedWorkerReply(value, host.scope, error.message);
+	if (recovery.rejectRequestId !== undefined) {
+		const pending = host.pending.get(recovery.rejectRequestId);
+		if (pending) {
+			host.pending.delete(recovery.rejectRequestId);
+			clearTimeout(pending.timer);
+			pending.reject(new Error(`GUI worker 协议校验失败：${recovery.error}`));
+		}
+	}
+	for (const requestId of recovery.cancelRequestIds) host.cancel(requestId);
+	for (const notice of recovery.notices) {
+		if (!notice.target) continue;
+		host.emit({
+			v: GUI_PROTOCOL_VERSION,
+			serverEpoch: notice.serverEpoch,
+			seq: notice.seq,
+			target: notice.target,
+			type: "notice",
+			payload: { level: "error", message: REJECTED_REPLY_NOTICE },
+		} as GuiEvent);
+	}
 }
 
 /**
@@ -177,8 +217,20 @@ export class GuiWorkerClient {
 		try {
 			reply = parseWorkerReply(value, this.#token);
 		} catch (error) {
-			this.#stderrTail += `\n[protocol] ${error instanceof Error ? error.message : String(error)}`;
-			this.#recoverInvalidInteractions(value);
+			const failure = error instanceof Error ? error : new Error(String(error));
+			this.#stderrTail += `\n[protocol] ${failure.message}`;
+			settleRejectedWorkerReply(value, failure, {
+				scope: this.#scope,
+				pending: this.#pending,
+				cancel: requestId => {
+					try {
+						this.#child.send({ v: 1, token: this.#token, type: "interaction.cancel", requestId });
+					} catch {
+						// The worker may already be gone; the error notice still explains it.
+					}
+				},
+				emit: event => this.#emit(event),
+			});
 			return;
 		}
 		switch (reply.type) {
@@ -205,38 +257,6 @@ export class GuiWorkerClient {
 				pending.resolve(reply);
 				break;
 			}
-		}
-	}
-
-	/**
-	 * A rejected pending card must not strand the model. Cancel the worker-side
-	 * prompt (best effort) and publish a visible error so the browser/user knows
-	 * the request was dropped instead of waiting for a card that will not appear.
-	 */
-	#recoverInvalidInteractions(value: unknown): void {
-		for (const failure of recoverInvalidInteractions(value)) {
-			try {
-				this.#child.send({
-					v: 1,
-					token: this.#token,
-					type: "interaction.cancel",
-					requestId: failure.requestId,
-				});
-			} catch {
-				// The worker may already be gone; the error notice still explains it.
-			}
-			if (!failure.event) continue;
-			this.#emit({
-				v: GUI_PROTOCOL_VERSION,
-				serverEpoch: failure.event.serverEpoch,
-				seq: failure.event.seq,
-				target: failure.event.target,
-				type: "notice",
-				payload: {
-					level: "error",
-					message: "审批请求包含无效或过长的信息，已取消；模型会收到拒绝结果。请重试或缩小请求内容。",
-				},
-			} as GuiEvent);
 		}
 	}
 

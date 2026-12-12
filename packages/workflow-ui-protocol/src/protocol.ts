@@ -189,6 +189,9 @@ export const MAX_APPROVAL_REASON_CHARS = 2_000;
 export const MAX_APPROVAL_TOOL_CHARS = 2_000;
 export const MAX_APPROVAL_REVIEW_CHARS = 4_000;
 export const MAX_APPROVAL_PARAMETERS_CHARS = 2_000_000;
+/** Display target bound; the exact value may travel separately in `detail`. */
+export const MAX_APPROVAL_TARGET_CHARS = 20_000;
+export const MAX_INTERACTION_DETAIL_CHARS = 100_000;
 /** ask_user must enforce these before opening a card the validator would reject. */
 export const MAX_INTERACTION_TITLE_CHARS = 4_000;
 export const MAX_INTERACTION_OPTIONS = 50;

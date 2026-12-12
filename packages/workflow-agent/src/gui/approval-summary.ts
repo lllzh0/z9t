@@ -1,7 +1,9 @@
 import {
 	MAX_APPROVAL_PARAMETERS_CHARS,
 	MAX_APPROVAL_REVIEW_CHARS,
+	MAX_APPROVAL_TARGET_CHARS,
 	MAX_APPROVAL_TOOL_CHARS,
+	MAX_INTERACTION_DETAIL_CHARS,
 	type ApprovalSummary,
 	type GuiInteractionAnswer,
 } from "@z9t/workflow-ui-protocol";
@@ -36,8 +38,9 @@ export function redactApprovalParameters(value: unknown, depth = 0): unknown {
 	if (value && typeof value === "object") {
 		const output: Record<string, unknown> = {};
 		for (const [key, entry] of Object.entries(value)) {
-			if (PROTOTYPE_PARAMETER_KEYS.has(key)) continue;
-			output[key] = SENSITIVE_PARAMETER_KEYS.test(key)
+			const normalizedKey = key.trim();
+			if (PROTOTYPE_PARAMETER_KEYS.has(normalizedKey)) continue;
+			output[key] = SENSITIVE_PARAMETER_KEYS.test(normalizedKey)
 				? "[REDACTED]"
 				: redactApprovalParameters(entry, depth + 1);
 		}
@@ -80,7 +83,7 @@ export function approvalSummary(request: Request, context: ApprovalContext): App
 	return {
 		tool: displayToolName(request.tool),
 		kind: request.kind,
-		target: String(redact(request.target)),
+		target: truncateText(String(redact(request.target)), MAX_APPROVAL_TARGET_CHARS),
 		cwd: context.cwd,
 		...(parameters ? { parameters } : {}),
 		sandboxed: !context.sandbox.fullAccess,
@@ -113,7 +116,14 @@ function truncateJson(value: unknown): string {
 /** Legacy detail for a producer without a summary; never carries raw credentials. */
 export function approvalFallbackDetail(request: Request): string {
 	const payload = request.parameters ? redactApprovalParameters(request.parameters) : undefined;
-	return `${request.kind} · ${String(redact(request.target))}${payload === undefined ? "" : `\n${truncateJson(payload)}`}`;
+	const target = truncateText(String(redact(request.target)), MAX_INTERACTION_DETAIL_CHARS);
+	const detail = `${request.kind} · ${target}${payload === undefined ? "" : `\n${truncateJson(payload)}`}`;
+	return truncateText(detail, MAX_INTERACTION_DETAIL_CHARS);
+}
+
+/** Temporary tool access has no structured summary; keep its detail display-safe. */
+export function temporaryToolDetail(reason: string, args: Record<string, unknown>): string {
+	return reason ? String(redact(reason)) : truncateJson(redactApprovalParameters(args));
 }
 
 /** Normalizes the browser answer into the policy's one-shot approval shape. */

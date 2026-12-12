@@ -546,6 +546,8 @@ test("sensitive approval parameters are accepted only after display redaction", 
 		arguments: {
 			env: "[REDACTED]",
 			token: "[REDACTED]",
+			" token": "[REDACTED]",
+			" env ": "[REDACTED]",
 			auth: "[REDACTED]",
 			credentials: "[REDACTED]",
 			apiKey: "[REDACTED]",
@@ -623,4 +625,19 @@ test("a fractional timeout is rejected at the wire; producers must round", () =>
 		"bad_field",
 	);
 	expect(parseApprovalSummary({ ...approvalSummary, timeoutMs: 1000 })).toMatchObject({ timeoutMs: 1000 });
+});
+
+test("the display target is bounded while detail can carry the full value", () => {
+	const exact = "x".repeat(25_000);
+	expectProtocolError(() => parseApprovalSummary({ ...approvalSummary, target: exact }), "bad_field");
+	const truncated = `${exact.slice(0, 19_999)}…`;
+	expect(parseApprovalSummary({ ...approvalSummary, target: truncated })).toMatchObject({ target: truncated });
+	expect(
+		parsePendingInteraction(
+			pendingInteraction({
+				detail: exact,
+				approvalSummary: { ...approvalSummary, target: truncated },
+			}),
+		),
+	).toMatchObject({ detail: exact });
 });

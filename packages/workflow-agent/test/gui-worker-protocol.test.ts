@@ -3,7 +3,7 @@ import { GUI_PROTOCOL_VERSION, type GuiCommand } from "@z9t/workflow-ui-protocol
 import {
 	parseWorkerMessage,
 	parseWorkerReply,
-	recoverInvalidInteractions,
+	recoverRejectedWorkerReply,
 	WorkerProtocolError,
 } from "../src/gui/worker-protocol";
 
@@ -164,38 +164,70 @@ test("interaction events carry a validated pending request", () => {
 	);
 });
 
-test("invalid interaction replies expose request ids so the prompt can be cancelled", () => {
-	const scope = { kind: "runtime" as const, projectId: "p", presetId: "default", sessionId: "s", generation: 1 };
+test("invalid interaction replies expose request ids and notice envelopes", () => {
+	const workspace = { kind: "workspace" as const, projectId: "p" };
+	const runtime = {
+		kind: "runtime" as const,
+		projectId: "p",
+		presetId: "default",
+		sessionId: "s",
+		generation: 1,
+	};
+	const scope = { workspace, runtime };
 	const event = {
 		v: 1,
 		serverEpoch: "epoch",
 		seq: 7,
-		target: scope,
+		target: runtime,
 		type: "interaction",
 		payload: { requestId: "interaction-9", kind: "approval" },
 	};
-	expect(recoverInvalidInteractions({ v: 1, token, type: "event", event })).toEqual([
-		{
-			requestId: "interaction-9",
-			event: { serverEpoch: "epoch", seq: 7, target: scope },
-		},
-	]);
+	expect(recoverRejectedWorkerReply({ v: 1, token, type: "event", event }, scope, "bad")).toEqual({
+		cancelRequestIds: ["interaction-9"],
+		notices: [{ serverEpoch: "epoch", seq: 7, target: runtime }],
+		error: "bad",
+	});
+	// A malformed envelope still yields a cancellation and a notice at the known scope.
 	expect(
-		recoverInvalidInteractions({
-			v: 1,
-			token,
-			type: "snapshot",
-			id: 1,
-			snapshot: {
-				pending: [
-					{ requestId: "valid", scope, kind: "approval", title: "仍有效", createdAt: 1 },
-					{ requestId: "a" },
-					{ requestId: "b" },
-					{ bad: true },
-					{ requestId: "a" },
-				],
+		recoverRejectedWorkerReply(
+			{ v: 1, token, type: "event", event: { type: "interaction", payload: { requestId: "bare" } } },
+			scope,
+			"bad",
+		),
+	).toMatchObject({
+		cancelRequestIds: ["bare"],
+		notices: [{ target: runtime }],
+	});
+	expect(
+		recoverRejectedWorkerReply(
+			{
+				v: 1,
+				token,
+				type: "snapshot",
+				id: 4,
+				snapshot: {
+					serverEpoch: "epoch",
+					runtime: { scope: runtime },
+					workspace,
+					pending: [
+						{ requestId: "valid", scope: runtime, kind: "approval", title: "仍有效", createdAt: 1 },
+						{ requestId: "a" },
+						{ requestId: "b" },
+						{ bad: true },
+						{ requestId: "a" },
+					],
+				},
 			},
-		}),
-	).toEqual([{ requestId: "a" }, { requestId: "b" }]);
-	expect(recoverInvalidInteractions({ v: 1, token, type: "fatal", message: "x" })).toEqual([]);
+			scope,
+			"bad",
+		),
+	).toMatchObject({
+		rejectRequestId: 4,
+		cancelRequestIds: ["a", "b"],
+		notices: [{ serverEpoch: "epoch", target: runtime }],
+	});
+	expect(recoverRejectedWorkerReply({ v: 1, token, type: "fatal", message: "x" }, scope, "bad")).toMatchObject({
+		cancelRequestIds: [],
+		notices: [],
+	});
 });

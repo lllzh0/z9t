@@ -33,5 +33,7 @@ test("oversized questions and too many options fail with a model-visible error",
 test("blank or invalid options never open a card", () => {
 	expect(() => askUserPrompt({ question: "  " })).toThrow("问题不能为空");
 	expect(() => askUserPrompt({ question: "问题", options: ["  "] })).toThrow("选项不能为空");
-	expect(() => askUserPrompt({ question: "问题", options: ["ok\0bad"] })).toThrow("无效字符");
+	for (const option of ["ok\0bad", "line\nbreak", "tab\there", "esc\x1b[31m", "del\x7f"]) {
+		expect(() => askUserPrompt({ question: "问题", options: [option] })).toThrow("控制字符");
+	}
 });

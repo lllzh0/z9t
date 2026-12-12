@@ -9,6 +9,9 @@ export interface AskUserPrompt {
 	options?: string[];
 }
 
+/** C0 controls and DEL cannot survive the option-label protocol parser. */
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
 /**
  * The model owns ask_user input, so reject oversized or empty fields here with
  * a visible tool error before an interaction is created. The pending-card
@@ -26,7 +29,8 @@ export function askUserPrompt(input: { question: string; options?: readonly stri
 		throw new Error(`选项最多 ${MAX_INTERACTION_OPTIONS} 个，请减少选项或改用自由回答。`);
 	const options = input.options.map(option => option.trim());
 	if (options.some(option => !option)) throw new Error("选项不能为空字符串。");
-	if (options.some(option => option.includes("\0"))) throw new Error("选项包含无效字符，请重新提问。");
+	if (options.some(option => CONTROL_CHARS.test(option)))
+		throw new Error("选项包含换行、制表符或其它控制字符；请改成单行文本。");
 	if (options.some(option => option.length > MAX_INTERACTION_OPTION_CHARS))
 		throw new Error(`选项过长（每个最多 ${MAX_INTERACTION_OPTION_CHARS} 字），请缩短选项。`);
 	return { question, options };

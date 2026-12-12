@@ -2,12 +2,17 @@ import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { MAX_APPROVAL_TOOL_CHARS, parsePendingInteraction } from "@z9t/workflow-ui-protocol";
+import {
+	MAX_APPROVAL_TARGET_CHARS,
+	MAX_APPROVAL_TOOL_CHARS,
+	parsePendingInteraction,
+} from "@z9t/workflow-ui-protocol";
 import {
 	approvalAnswerToPolicy,
 	approvalFallbackDetail,
 	approvalSummary,
 	redactApprovalParameters,
+	temporaryToolDetail,
 } from "../src/gui/approval-summary";
 import { Policy, type Request } from "../src/policy/policy";
 
@@ -112,12 +117,18 @@ test("display redaction drops prototype keys and masks secret-looking values", (
 			prototype: "y",
 			plain: "Bearer token-value",
 			list: ["sk-abc123"],
+			" token": "padded-secret",
+			" env ": "padded-env",
+			" __proto__ ": "padded-prototype",
 		},
 	}) as { arguments: Record<string, unknown> };
 	expect(Object.hasOwn(redacted.arguments, "constructor")).toBe(false);
 	expect(Object.hasOwn(redacted.arguments, "prototype")).toBe(false);
+	expect(Object.hasOwn(redacted.arguments, " __proto__ ")).toBe(false);
 	expect(redacted.arguments.plain).toBe("[REDACTED]");
 	expect(redacted.arguments.list).toEqual(["[REDACTED]"]);
+	expect(redacted.arguments[" token"]).toBe("[REDACTED]");
+	expect(redacted.arguments[" env "]).toBe("[REDACTED]");
 });
 
 test("the legacy detail is redacted when no summary can be sent", () => {
@@ -130,12 +141,30 @@ test("the legacy detail is redacted when no summary can be sent", () => {
 	expect(detail).not.toContain("HOME");
 });
 
+test("temporary tool details redact reasons and arguments", () => {
+	const reason = temporaryToolDetail("Bearer secret-token", {});
+	expect(reason).toContain("[REDACTED]");
+	expect(reason).not.toContain("secret-token");
+	const args = temporaryToolDetail("", { arguments: { token: "plain-token", nested: [{ env: "HOME" }] } });
+	expect(args).toContain("[REDACTED]");
+	expect(args).not.toContain("plain-token");
+	expect(args).not.toContain("HOME");
+});
+
 test("long MCP display names are truncated while the exact target is preserved", () => {
 	const tool = `mcp-call:${"s".repeat(MAX_APPROVAL_TOOL_CHARS + 100)}/tool`;
 	const summary = approvalSummary(command({ tool }), context);
 	expect(summary.tool.length).toBeLessThanOrEqual(MAX_APPROVAL_TOOL_CHARS);
 	expect(summary.tool.endsWith("…")).toBe(true);
 	expect(summary.target).toBe("bun add left-pad");
+});
+
+test("huge targets are truncated for display instead of becoming invalid", () => {
+	const target = "x".repeat(MAX_APPROVAL_TARGET_CHARS + 10);
+	const summary = approvalSummary(command({ target }), context);
+	expect(summary.target.length).toBeLessThanOrEqual(MAX_APPROVAL_TARGET_CHARS);
+	expect(summary.target.endsWith("…")).toBe(true);
+	expect(summary.target).not.toBe(target);
 });
 
 test("fractional timeouts are rounded for display", () => {

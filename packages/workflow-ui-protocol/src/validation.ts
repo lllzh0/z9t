@@ -4,7 +4,9 @@ import {
 	MAX_APPROVAL_PARAMETERS_CHARS,
 	MAX_APPROVAL_REASON_CHARS,
 	MAX_APPROVAL_REVIEW_CHARS,
+	MAX_APPROVAL_TARGET_CHARS,
 	MAX_APPROVAL_TOOL_CHARS,
+	MAX_INTERACTION_DETAIL_CHARS,
 	MAX_INTERACTION_OPTION_CHARS,
 	MAX_INTERACTION_OPTIONS,
 	MAX_INTERACTION_TITLE_CHARS,
@@ -30,8 +32,6 @@ const MAX_MESSAGE_CHARS = 100_000;
 const MAX_PROMPT_CHARS = 20_000;
 const MAX_TICKET_CHARS = 512;
 const MAX_WORKSPACE_PATH_CHARS = 4096;
-const MAX_APPROVAL_TARGET_CHARS = 100_000;
-const MAX_INTERACTION_DETAIL_CHARS = 20_000;
 const MAX_FILE_PREVIEW_DIFF_CHARS = 2_000_000;
 
 export type GuiProtocolErrorCode =
@@ -213,9 +213,10 @@ function validateApprovalParameters(value: unknown, path: string, depth = 0): vo
 	}
 	if (!isObject(value)) return;
 	for (const [key, entry] of Object.entries(value)) {
-		if (APPROVAL_PROTOTYPE_KEYS.has(key))
+		const normalizedKey = key.trim();
+		if (APPROVAL_PROTOTYPE_KEYS.has(normalizedKey))
 			fail("forbidden_payload", `${path}.${key}`, "参数不允许原型污染字段");
-		if (APPROVAL_SENSITIVE_PARAMETER_KEYS.test(key)) {
+		if (APPROVAL_SENSITIVE_PARAMETER_KEYS.test(normalizedKey)) {
 			if (entry !== "[REDACTED]")
 				fail("forbidden_payload", `${path}.${key}`, "敏感参数必须先遮盖为 [REDACTED]");
 			continue;

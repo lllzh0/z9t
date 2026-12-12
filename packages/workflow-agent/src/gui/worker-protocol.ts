@@ -178,51 +178,87 @@ function parseInteraction(value: unknown): PendingInteraction {
 	}
 }
 
-export interface InvalidInteractionRecovery {
-	requestId: string;
-	/** Present for a malformed interaction event; absent for a snapshot. */
-	event?: { serverEpoch: string; seq: number; target: GuiTarget };
+export interface RejectedReplyRecovery {
+	cancelRequestIds: string[];
+	notices: { serverEpoch: string; seq: number; target?: GuiTarget }[];
+	/** Set when a snapshot/result request was rejected before it reached the caller. */
+	rejectRequestId?: number;
+	error: string;
 }
 
 /**
- * Extracts request ids from a reply that failed protocol validation so the
- * parent can cancel the worker-side prompt and show a visible error. Without
- * this, a validator/producer mismatch would drop the event and leave the model
- * waiting on an approval forever.
+ * Works out how to recover a reply that failed protocol validation. Interaction
+ * payloads yield request ids to cancel and an envelope for a visible notice;
+ * a rejected snapshot also yields the pending request id so its promise can be
+ * rejected immediately instead of waiting for the request timeout.
  */
-export function recoverInvalidInteractions(value: unknown): InvalidInteractionRecovery[] {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return [];
+export function recoverRejectedWorkerReply(
+	value: unknown,
+	scope: WorkerScopeInfo | undefined,
+	error: string,
+): RejectedReplyRecovery {
+	const recovery: RejectedReplyRecovery = { cancelRequestIds: [], notices: [], error };
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return recovery;
 	const record = value as Record<string, unknown>;
+	const fallbackTarget = scope?.runtime ?? scope?.workspace;
 	if (record.type === "event") {
 		const event = record.event;
-		if (typeof event !== "object" || event === null || Array.isArray(event)) return [];
+		if (typeof event !== "object" || event === null || Array.isArray(event)) return recovery;
 		const typed = event as Record<string, unknown>;
-		if (typed.type !== "interaction") return [];
+		if (typed.type !== "interaction") return recovery;
 		const requestId = interactionRequestId(typed.payload);
-		if (!requestId) return [];
+		if (requestId) addCancel(recovery, requestId);
 		const envelope = interactionEnvelope(typed);
-		return [{ requestId, ...(envelope ? { event: envelope } : {}) }];
+		recovery.notices.push({
+			serverEpoch: envelope?.serverEpoch ?? "",
+			seq: envelope?.seq ?? 0,
+			target: envelope?.target ?? fallbackTarget,
+		});
+		return recovery;
 	}
 	if (record.type === "snapshot") {
+		const id = requestIdNumber(record.id);
+		if (id !== undefined) recovery.rejectRequestId = id;
 		const snapshot = record.snapshot;
-		if (typeof snapshot !== "object" || snapshot === null || Array.isArray(snapshot)) return [];
-		const pending = (snapshot as Record<string, unknown>).pending;
-		if (!Array.isArray(pending)) return [];
-		const ids = new Set<string>();
-		for (const item of pending) {
-			const requestId = interactionRequestId(item);
-			if (!requestId) continue;
-			try {
-				parsePendingInteraction(item);
-			} catch {
-				// Only the entries that actually failed validation are cancelled;
-				// a valid sibling prompt must keep waiting for its answer.
-				ids.add(requestId);
+		if (typeof snapshot === "object" && snapshot !== null && !Array.isArray(snapshot)) {
+			const typed = snapshot as Record<string, unknown>;
+			const pending = typed.pending;
+			if (Array.isArray(pending)) {
+				for (const item of pending) {
+					const requestId = interactionRequestId(item);
+					if (!requestId) continue;
+					try {
+						parsePendingInteraction(item);
+					} catch {
+						// Only the entries that actually failed validation are cancelled;
+						// a valid sibling prompt must keep waiting for its answer.
+						addCancel(recovery, requestId);
+					}
+				}
 			}
+			recovery.notices.push({
+				serverEpoch: typeof typed.serverEpoch === "string" ? typed.serverEpoch : "",
+				seq: 0,
+				target: snapshotTarget(typed) ?? fallbackTarget,
+			});
+		} else {
+			recovery.notices.push({ serverEpoch: "", seq: 0, target: fallbackTarget });
 		}
-		return [...ids].map(requestId => ({ requestId }));
+		return recovery;
 	}
-	return [];
+	if (record.type === "result") {
+		const id = requestIdNumber(record.id);
+		if (id !== undefined) recovery.rejectRequestId = id;
+	}
+	return recovery;
+}
+
+function addCancel(recovery: RejectedReplyRecovery, requestId: string): void {
+	if (!recovery.cancelRequestIds.includes(requestId)) recovery.cancelRequestIds.push(requestId);
+}
+
+function requestIdNumber(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
 function interactionRequestId(value: unknown): string | undefined {
@@ -231,29 +267,46 @@ function interactionRequestId(value: unknown): string | undefined {
 	return typeof requestId === "string" && requestId.length > 0 ? requestId : undefined;
 }
 
-function interactionEnvelope(event: Record<string, unknown>): InvalidInteractionRecovery["event"] {
-	const target = event.target;
+function validTarget(value: unknown): GuiTarget | undefined {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return;
+	const target = value as Record<string, unknown>;
+	if (target.kind !== "workspace" && target.kind !== "runtime") return;
+	if (typeof target.projectId !== "string") return;
+	if (
+		target.kind === "runtime" &&
+		(typeof target.presetId !== "string" ||
+			typeof target.sessionId !== "string" ||
+			typeof target.generation !== "number")
+	)
+		return;
+	return target as unknown as GuiTarget;
+}
+
+function interactionEnvelope(event: Record<string, unknown>): RejectedReplyRecovery["notices"][number] | undefined {
+	const target = validTarget(event.target);
 	if (
 		typeof event.serverEpoch !== "string" ||
 		typeof event.seq !== "number" ||
 		!Number.isSafeInteger(event.seq) ||
 		event.seq < 0 ||
-		typeof target !== "object" ||
-		target === null
+		!target
 	)
 		return;
-	const kind = (target as Record<string, unknown>).kind;
-	const typedTarget = target as Record<string, unknown>;
-	if (
-		typeof typedTarget.projectId !== "string" ||
-		(kind === "runtime" &&
-			(typeof typedTarget.presetId !== "string" ||
-				typeof typedTarget.sessionId !== "string" ||
-				typeof typedTarget.generation !== "number"))
-	)
-		return;
-	if (kind !== "workspace" && kind !== "runtime") return;
-	return { serverEpoch: event.serverEpoch, seq: event.seq, target: typedTarget as unknown as GuiTarget };
+	return { serverEpoch: event.serverEpoch, seq: event.seq, target };
+}
+
+function snapshotTarget(snapshot: Record<string, unknown>): GuiTarget | undefined {
+	const runtime = snapshot.runtime;
+	if (typeof runtime === "object" && runtime !== null && !Array.isArray(runtime)) {
+		const target = validTarget((runtime as Record<string, unknown>).scope);
+		if (target) return target;
+	}
+	const workspace = snapshot.workspace;
+	if (typeof workspace === "object" && workspace !== null && !Array.isArray(workspace)) {
+		const projectId = (workspace as Record<string, unknown>).projectId;
+		if (typeof projectId === "string") return { kind: "workspace", projectId };
+	}
+	return;
 }
 
 /** Version of the GUI protocol mirrored here so worker/server cannot drift silently. */

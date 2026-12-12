@@ -20,6 +20,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { setSessionArchived, setSessionPinned } from "@oh-my-pi/pi-coding-agent/session/session-pins";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { MAX_INTERACTION_DETAIL_CHARS } from "@z9t/workflow-ui-protocol";
 import { MODEL_LOGIN_REQUIRED_EXIT, ModelLoginRequiredError } from "../models/login-required";
 import type {
 	ApprovalSummary,
@@ -73,7 +74,7 @@ import {
 	approvalAnswerToPolicy,
 	approvalFallbackDetail,
 	approvalSummary,
-	redactApprovalParameters,
+	temporaryToolDetail,
 	type ApprovalContext,
 } from "./approval-summary";
 import type { Request } from "../policy/policy";
@@ -1113,11 +1114,6 @@ class WorkerWorkspace implements WorkspacePort {
 	}
 }
 
-function truncateJson(value: unknown): string {
-	const text = JSON.stringify(value);
-	return text.length > 2000 ? `${text.slice(0, 2000)}…` : text;
-}
-
 function fileApprovalPreview(request: Request): FileApprovalPreview | undefined {
 	if (request.kind !== "write" || !["write", "edit", "write_report"].includes(request.tool)) return;
 	const fields = request.parameters;
@@ -1163,6 +1159,9 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 		const filePreview = fileApprovalPreview(request);
 		const detailedSummary = approvalSummary(request, approvalContext);
 		const summary = filePreview ? withoutApprovalParameters(detailedSummary) : detailedSummary;
+		const exactTarget = String(redact(request.target));
+		const targetDetail =
+			exactTarget !== summary.target ? exactTarget.slice(0, MAX_INTERACTION_DETAIL_CHARS) : undefined;
 		const title =
 			request.kind === "execute"
 				? "允许运行命令？"
@@ -1174,7 +1173,9 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 				kind: "approval",
 				sideChannelId: chatWorkOrigin.getStore(),
 				title,
-				...(summary ? { approvalSummary: summary } : { detail: approvalFallbackDetail(request) }),
+				...(summary
+					? { approvalSummary: summary, ...(targetDetail ? { detail: targetDetail } : {}) }
+					: { detail: approvalFallbackDetail(request) }),
 				...(filePreview ? { filePreview } : {}),
 			},
 			signal,
@@ -1190,7 +1191,7 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 				kind: "tool-access",
 				sideChannelId: chatWorkOrigin.getStore(),
 				title: `临时使用工具 ${request.tool}？`,
-				detail: request.reason || truncateJson(redactApprovalParameters(request.arguments)),
+				detail: temporaryToolDetail(request.reason, request.arguments),
 			},
 			signal,
 		);

@@ -1242,6 +1242,7 @@ test("approval cards explain escalation, keep full parameters and send a denial 
 		scope,
 		kind: "approval" as const,
 		title: "允许运行命令？",
+		detail: "bun add left-pad --exact-full-command",
 		createdAt: 1,
 		approvalSummary: {
 			tool: "bash",
@@ -1267,8 +1268,10 @@ test("approval cards explain escalation, keep full parameters and send a denial 
 	expect(text).toContain("仅本次");
 	expect(text).toContain("本会话");
 	expect(text).toContain("开始处理你的下一条消息");
-	expect(text).toContain("完整参数（JSON，不截断）");
+	expect(text).toContain("完整参数（JSON；敏感值已遮盖，过大时省略）");
 	expect(text).toContain("FULL_PARAMETER_VALUE");
+	expect(text).toContain("完整目标（卡片显示已截断）");
+	expect(text).toContain("exact-full-command");
 
 	gui.select('[data-deny-reason="approval-1"]').click();
 	const input = gui.select<HTMLTextAreaElement>("#deny-reason-approval-1");
