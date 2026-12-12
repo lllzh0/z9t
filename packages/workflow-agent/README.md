@@ -191,7 +191,7 @@ OpenCode Go 要求的 `x-opencode-session` 已由 OMP 自动附加：同一会�
 | `/todo`、`/mcp` | 查看产品任务进度，或打开已有受控 MCP 菜单 |
 | `/goal [set\|show\|budget\|pause\|resume\|drop]` | 管理持续目标，复用 OMP 自动续跑、预算及暂停恢复；仅正常交互模式可用 |
 | `/btw [问题]` | 独立旁问，不执行工具；无参数查看本会话的旁问历史 |
-| `/permissions [manual\|auto\|full]` | 切换手动授权、自动授权或完整授权（无沙箱）；升到完整授权前会先说明影响范围并可取消
+| `/permissions [manual\|auto\|full]` | 切换手动授权、自动授权或完整授权（无沙箱）；升到完整授权前会先说明影响范围并可取消 |
 | `/plan`、`/agent-plan` | 在只读计划与执行模式间切换；切换时清除会话授权 |
 | `/compact [soft] [关注内容]` | 使用 OMP 摘要压缩；真实模式可能产生模型请求。当前不开放 `remote` 和 `snapcompact` |
 | `$名称 [需求]` | 调用本次选择的技能；输入 `$` 显示技能补全 |

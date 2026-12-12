@@ -2,11 +2,13 @@ import {
 	GUI_PROTOCOL_VERSION,
 	parseGuiAnswerFrame,
 	parseGuiCommand,
+	parsePendingInteraction,
 	type CommandResult,
 	type GuiCommand,
 	type GuiEvent,
 	type GuiInteractionAnswer,
 	type GuiSnapshot,
+	type PendingInteraction,
 	type RuntimeScope,
 } from "@z9t/workflow-ui-protocol";
 
@@ -85,13 +87,29 @@ export function parseWorkerReply(value: unknown, token: string): WorkerReply {
 			positiveId(record.id);
 			if (typeof record.result !== "object" || record.result === null) fail("bad_message", "result 缺少结果");
 			return { v: 1, token, type: "result", id: record.id as number, result: record.result as CommandResult };
-		case "snapshot":
+		case "snapshot": {
 			positiveId(record.id);
 			if (typeof record.snapshot !== "object" || record.snapshot === null) fail("bad_message", "snapshot 缺少快照");
+			const snapshot = record.snapshot as Record<string, unknown>;
+			// Older workers may omit pending; when supplied, every entry must be renderable.
+			if (snapshot.pending !== undefined) {
+				if (!Array.isArray(snapshot.pending)) fail("bad_message", "snapshot.pending 必须是数组");
+				for (const interaction of snapshot.pending) parseInteraction(interaction);
+			}
 			return { v: 1, token, type: "snapshot", id: record.id as number, snapshot: record.snapshot as GuiSnapshot };
-		case "event":
+		}
+		case "event": {
 			if (typeof record.event !== "object" || record.event === null) fail("bad_message", "event 缺少事件");
+			const event = record.event as Record<string, unknown>;
+			if (event.type === "interaction")
+				return {
+					v: 1,
+					token,
+					type: "event",
+					event: { ...event, payload: parseInteraction(event.payload) } as unknown as GuiEvent,
+				};
 			return { v: 1, token, type: "event", event: record.event as GuiEvent };
+		}
 		case "interaction":
 			if (typeof record.requestId !== "string" || !record.requestId) fail("bad_message", "interaction 缺少请求 ID");
 			return { v: 1, token, type: "interaction", requestId: record.requestId };
@@ -148,6 +166,14 @@ function parseCommand(value: unknown): GuiCommand {
 		return parseGuiCommand(value);
 	} catch (error) {
 		fail("bad_message", error instanceof Error ? error.message : "命令校验失败");
+	}
+}
+
+function parseInteraction(value: unknown): PendingInteraction {
+	try {
+		return parsePendingInteraction(value);
+	} catch (error) {
+		fail("bad_message", error instanceof Error ? error.message : "交互请求校验失败");
 	}
 }
 

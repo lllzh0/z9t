@@ -5,9 +5,11 @@ import {
 	MAX_SESSION_TITLE_CHARS,
 	MAX_TASK_NEXT_STEP_CHARS,
 	type ApprovalMode,
+	type ApprovalSummary,
 	type CodeMode,
 	type GuiCommand,
 	type GuiInteractionAnswer,
+	type PendingInteraction,
 	type ProjectApplyCommandWire,
 	type RuntimeScope,
 	type UiStateUpdateWire,
@@ -22,6 +24,14 @@ const MAX_MESSAGE_CHARS = 100_000;
 const MAX_PROMPT_CHARS = 20_000;
 const MAX_TICKET_CHARS = 512;
 const MAX_WORKSPACE_PATH_CHARS = 4096;
+const MAX_APPROVAL_TOOL_CHARS = 200;
+const MAX_APPROVAL_TARGET_CHARS = 100_000;
+const MAX_APPROVAL_REVIEW_CHARS = 4_000;
+const MAX_APPROVAL_PARAMETERS_CHARS = 2_000_000;
+const MAX_INTERACTION_TITLE_CHARS = 500;
+const MAX_INTERACTION_DETAIL_CHARS = 20_000;
+const MAX_INTERACTION_OPTIONS = 50;
+const MAX_FILE_PREVIEW_DIFF_CHARS = 2_000_000;
 
 export type GuiProtocolErrorCode =
 	| "not_object"
@@ -80,6 +90,28 @@ function requireBoolean(value: Record<string, unknown>, key: string, path: strin
 	if (typeof value[key] !== "boolean") fail("bad_field", `${path}.${key}`, `${key} 必须是布尔值`);
 }
 
+function optionalBoolean(value: Record<string, unknown>, key: string, path: string): void {
+	if (value[key] !== undefined) requireBoolean(value, key, path);
+}
+
+/** Free text may contain newlines (commands, reasons); IDs use requireString. */
+function requireText(value: Record<string, unknown>, key: string, path: string, maxLength: number): string {
+	const raw = value[key];
+	if (typeof raw !== "string" || raw.trim().length === 0)
+		fail("bad_field", `${path}.${key}`, `${key} 必须是非空字符串`);
+	if (raw.length > maxLength) fail("bad_field", `${path}.${key}`, `${key} 超出长度上限`);
+	if (raw.includes("\0")) fail("bad_field", `${path}.${key}`, `${key} 包含无效字符`);
+	return raw;
+}
+
+function requireBoundedText(value: Record<string, unknown>, key: string, path: string, maxLength: number): string {
+	const raw = value[key];
+	if (typeof raw !== "string") fail("bad_field", `${path}.${key}`, `${key} 必须是字符串`);
+	if (raw.length > maxLength) fail("bad_field", `${path}.${key}`, `${key} 超出长度上限`);
+	if (raw.includes("\0")) fail("bad_field", `${path}.${key}`, `${key} 包含无效字符`);
+	return raw;
+}
+
 function requireEnum(value: Record<string, unknown>, key: string, path: string, allowed: readonly string[]): void {
 	const raw = value[key];
 	if (typeof raw !== "string" || !allowed.includes(raw))
@@ -114,6 +146,10 @@ function requireModel(value: Record<string, unknown>, path: string): void {
 
 const APPROVAL_DECISIONS = ["once", "session", "deny"] as const;
 const ACCESS_DECISIONS = ["once", "run", "deny"] as const;
+const INTERACTION_KINDS = ["approval", "tool-access", "resource-access", "question"] as const;
+const APPROVAL_SUMMARY_KINDS = ["read", "write", "execute", "network", "external", "unknown"] as const;
+const APPROVAL_RISK_LEVELS = ["low", "medium", "high", "unknown"] as const;
+const FILE_PREVIEW_OPERATIONS = ["create", "overwrite", "replace"] as const;
 
 function requireAnswer(value: Record<string, unknown>, path: string): void {
 	const raw = value.answer;
@@ -159,6 +195,135 @@ function requireAnswer(value: Record<string, unknown>, path: string): void {
 			fail("bad_field", `${path}.answer.kind`, "未知的交互类型");
 	}
 	requireNoForbiddenKeys(raw, `${path}.answer`);
+}
+
+/**
+ * Validates the structured approval context before a workbench renders it.
+ * `manual` summaries are allowed to carry an unknown risk; they still need a
+ * reason because that reason is what the card explains.
+ */
+export function parseApprovalSummary(input: unknown, path = "approvalSummary"): ApprovalSummary {
+	if (!isObject(input)) fail("not_object", path, "授权摘要必须是对象");
+	requireOnlyKeys(
+		input,
+		["tool", "kind", "target", "cwd", "parameters", "sandboxed", "networkAllowed", "timeoutMs", "review"],
+		path,
+	);
+	requireString(input, "tool", path, MAX_APPROVAL_TOOL_CHARS);
+	requireEnum(input, "kind", path, APPROVAL_SUMMARY_KINDS);
+	requireText(input, "target", path, MAX_APPROVAL_TARGET_CHARS);
+	requireString(input, "cwd", path, MAX_WORKSPACE_PATH_CHARS);
+	if (input.parameters !== undefined) {
+		if (!isObject(input.parameters)) fail("bad_field", `${path}.parameters`, "parameters 必须是对象");
+		let serialized: string | undefined;
+		try {
+			serialized = JSON.stringify(input.parameters);
+		} catch {
+			fail("bad_field", `${path}.parameters`, "parameters 必须是可序列化的对象");
+		}
+		if (typeof serialized !== "string") fail("bad_field", `${path}.parameters`, "parameters 必须是可序列化的对象");
+		if (serialized.length > MAX_APPROVAL_PARAMETERS_CHARS)
+			fail("bad_field", `${path}.parameters`, "parameters 超出长度上限");
+	}
+	requireBoolean(input, "sandboxed", path);
+	requireBoolean(input, "networkAllowed", path);
+	optionalNonNegativeInteger(input, "timeoutMs", path);
+	const review = input.review;
+	if (!isObject(review)) fail("bad_field", `${path}.review`, "review 必须是对象");
+	requireOnlyKeys(review, ["risk", "reason", "manual"], `${path}.review`);
+	requireEnum(review, "risk", `${path}.review`, APPROVAL_RISK_LEVELS);
+	// A reviewer is allowed to return an empty reason; the card can still say why.
+	requireBoundedText(review, "reason", `${path}.review`, MAX_APPROVAL_REVIEW_CHARS);
+	requireBoolean(review, "manual", `${path}.review`);
+	return { ...input } as unknown as ApprovalSummary;
+}
+
+function validateFilePreview(input: unknown, path: string): void {
+	if (!isObject(input)) fail("bad_field", path, "filePreview 必须是对象");
+	requireOnlyKeys(
+		input,
+		[
+			"target",
+			"operation",
+			"diff",
+			"addedLines",
+			"removedLines",
+			"replaceAll",
+			"truncated",
+			"redacted",
+			"hiddenControls",
+		],
+		path,
+	);
+	requireText(input, "target", path, MAX_APPROVAL_TARGET_CHARS);
+	requireEnum(input, "operation", path, FILE_PREVIEW_OPERATIONS);
+	requireBoundedText(input, "diff", path, MAX_FILE_PREVIEW_DIFF_CHARS);
+	optionalNonNegativeInteger(input, "addedLines", path);
+	optionalNonNegativeInteger(input, "removedLines", path);
+	optionalBoolean(input, "replaceAll", path);
+	requireBoolean(input, "truncated", path);
+	optionalBoolean(input, "redacted", path);
+	optionalBoolean(input, "hiddenControls", path);
+}
+
+function requireRuntimeScope(value: unknown, path: string): void {
+	if (!isObject(value)) fail("bad_target", path, "交互作用域必须是对象");
+	requireOnlyKeys(value, ["kind", "projectId", "presetId", "sessionId", "generation"], path);
+	if (value.kind !== "runtime") fail("bad_target", `${path}.kind`, "交互作用域必须是 runtime");
+	requireString(value, "projectId", path, MAX_ID_CHARS);
+	requireString(value, "presetId", path, MAX_ID_CHARS);
+	requireString(value, "sessionId", path, MAX_ID_CHARS);
+	requireNonNegativeInteger(value, "generation", path);
+}
+
+/**
+ * Machine-checked shape for a pending interaction. An omitted `approvalSummary`
+ * is valid so an older worker can still ask questions; when present, the
+ * structured fields are validated rather than trusted because the card renders
+ * them as the reason a human is being asked.
+ */
+export function parsePendingInteraction(input: unknown): PendingInteraction {
+	const path = "interaction";
+	if (!isObject(input)) fail("not_object", path, "交互请求必须是对象");
+	requireOnlyKeys(
+		input,
+		[
+			"requestId",
+			"scope",
+			"kind",
+			"title",
+			"sideChannelId",
+			"detail",
+			"filePreview",
+			"approvalSummary",
+			"options",
+			"createdAt",
+		],
+		path,
+	);
+	requireString(input, "requestId", path, MAX_ID_CHARS);
+	requireRuntimeScope(input.scope, `${path}.scope`);
+	requireEnum(input, "kind", path, INTERACTION_KINDS);
+	requireText(input, "title", path, MAX_INTERACTION_TITLE_CHARS);
+	if (input.sideChannelId !== undefined) requireString(input, "sideChannelId", path, MAX_ID_CHARS);
+	if (input.detail !== undefined) requireText(input, "detail", path, MAX_INTERACTION_DETAIL_CHARS);
+	if (input.filePreview !== undefined) validateFilePreview(input.filePreview, `${path}.filePreview`);
+	if (input.approvalSummary !== undefined) parseApprovalSummary(input.approvalSummary, `${path}.approvalSummary`);
+	if (input.options !== undefined) {
+		if (!Array.isArray(input.options) || input.options.length > MAX_INTERACTION_OPTIONS)
+			fail("bad_field", `${path}.options`, "options 必须是最多 50 项的数组");
+		for (const [index, option] of input.options.entries()) {
+			const optionPath = `${path}.options.${index}`;
+			if (!isObject(option)) fail("bad_field", optionPath, "选项必须是对象");
+			requireOnlyKeys(option, ["value", "label", "description"], optionPath);
+			requireString(option, "value", optionPath, MAX_TITLE_CHARS);
+			requireString(option, "label", optionPath, MAX_TITLE_CHARS);
+			optionalString(option, "description", optionPath, MAX_TITLE_CHARS);
+		}
+	}
+	requireNonNegativeInteger(input, "createdAt", path);
+	requireNoForbiddenKeys(input, path);
+	return { ...input } as unknown as PendingInteraction;
 }
 
 function requireTarget(value: Record<string, unknown>, kind: "workspace" | "runtime"): void {

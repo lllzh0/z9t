@@ -7,9 +7,11 @@ import {
 	approvalModeLabel,
 	fullAccessConfirmation,
 	isGuiEventPayload,
+	parseApprovalSummary,
 	parseGuiCommand,
 	parseGuiInteractionAnswer,
 	parseGuiTicket,
+	parsePendingInteraction,
 	parseProjectApplyCommand,
 	parseUiStateUpdate,
 	runInputHint,
@@ -391,9 +393,11 @@ test("the pre-decision full-access explanation names scope, isolation, connectio
 	const details = fullAccessConfirmation({ cwd: "/work/项目", connections: ["remote-a", "remote-b"] });
 	expect(details.title).toBe("切换到完整授权（无沙箱）？");
 	for (const text of [
+		"不再逐项批准",
 		"工作区之外",
 		"访问网络",
 		"命令不再使用沙箱隔离",
+		"计划模式仍禁止写入和命令执行",
 		"当前工作目录：/work/项目",
 		"remote-a、remote-b",
 		"会在切换时断开",
@@ -450,6 +454,89 @@ test("approval answers accept a bounded reason only with a denial", () => {
 	);
 	expectProtocolError(
 		() => parseGuiInteractionAnswer({ kind: "approval", decision: "deny", reason: 42 }),
+		"bad_field",
+	);
+});
+
+const approvalSummary = {
+	tool: "bash",
+	kind: "execute" as const,
+	target: "bun add left-pad",
+	cwd: "/work",
+	parameters: { timeoutMs: 120_000 },
+	sandboxed: true,
+	networkAllowed: false,
+	timeoutMs: 120_000,
+	review: { risk: "high" as const, reason: "安装全局依赖会修改系统环境", manual: false },
+};
+
+function pendingInteraction(extra: Record<string, unknown> = {}) {
+	return {
+		requestId: "interaction-1",
+		scope: runtime,
+		kind: "approval" as const,
+		title: "允许运行命令？",
+		detail: "execute · bun add left-pad",
+		createdAt: 12,
+		...extra,
+	};
+}
+
+test("a structured approval summary is validated and returned", () => {
+	expect(parseApprovalSummary(approvalSummary)).toEqual(approvalSummary);
+	expect(parseApprovalSummary({ ...approvalSummary, parameters: undefined }).parameters).toBeUndefined();
+});
+
+test("malformed approval summaries are rejected instead of rendered as trust", () => {
+	expectProtocolError(() => parseApprovalSummary({ ...approvalSummary, kind: "run" }), "bad_field");
+	expectProtocolError(() => parseApprovalSummary({ ...approvalSummary, target: "" }), "bad_field");
+	expectProtocolError(() => parseApprovalSummary({ ...approvalSummary, cwd: "" }), "bad_field");
+	expectProtocolError(() => parseApprovalSummary({ ...approvalSummary, sandboxed: "yes" }), "bad_field");
+	expectProtocolError(() => parseApprovalSummary({ ...approvalSummary, timeoutMs: -1 }), "bad_field");
+	expectProtocolError(() => parseApprovalSummary({ ...approvalSummary, review: null }), "bad_field");
+	expectProtocolError(
+		() => parseApprovalSummary({ ...approvalSummary, review: { ...approvalSummary.review, risk: "severe" } }),
+		"bad_field",
+	);
+	expectProtocolError(
+		() => parseApprovalSummary({ ...approvalSummary, review: { ...approvalSummary.review, manual: "no" } }),
+		"bad_field",
+	);
+	expectProtocolError(() => parseApprovalSummary({ ...approvalSummary, parameters: ["not", "an", "object"] }), "bad_field");
+	expectProtocolError(
+		() => parseApprovalSummary({ ...approvalSummary, parameters: { payload: "长".repeat(2_000_001) } }),
+		"bad_field",
+	);
+	expectProtocolError(() => parseApprovalSummary({ ...approvalSummary, unexpected: true }), "bad_field");
+});
+
+test("pending interactions accept an older producer without a summary and a validated summary with one", () => {
+	const legacy = pendingInteraction();
+	expect(parsePendingInteraction(legacy)).toMatchObject({ requestId: "interaction-1", kind: "approval" });
+	expect(parsePendingInteraction(legacy)).not.toHaveProperty("approvalSummary");
+	const current = pendingInteraction({ approvalSummary });
+	expect(parsePendingInteraction(current)).toMatchObject({ approvalSummary });
+});
+
+test("malformed pending interactions are rejected before they reach a card", () => {
+	expectProtocolError(() => parsePendingInteraction({ ...pendingInteraction(), requestId: "" }), "bad_field");
+	expectProtocolError(() => parsePendingInteraction({ ...pendingInteraction(), kind: "permission" }), "bad_field");
+	expectProtocolError(() => parsePendingInteraction({ ...pendingInteraction(), title: "" }), "bad_field");
+	expectProtocolError(
+		() => parsePendingInteraction({ ...pendingInteraction(), scope: { kind: "workspace", projectId: "p" } }),
+		"bad_target",
+	);
+	expectProtocolError(() => parsePendingInteraction({ ...pendingInteraction(), createdAt: -1 }), "bad_field");
+	expectProtocolError(
+		() => parsePendingInteraction({ ...pendingInteraction(), options: [{ value: "x" }] }),
+		"bad_field",
+	);
+	expectProtocolError(
+		() => parsePendingInteraction({ ...pendingInteraction(), approvalSummary: { ...approvalSummary, kind: "bad" } }),
+		"bad_field",
+	);
+	expectProtocolError(
+		() => parsePendingInteraction({ ...pendingInteraction(), unexpected: true }),
 		"bad_field",
 	);
 });

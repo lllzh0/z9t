@@ -107,3 +107,54 @@ test("worker replies are validated before the server trusts them", () => {
 	});
 	expectWorkerError(() => parseWorkerReply({ v: 1, token, type: "event" }, token), "bad_message");
 });
+
+test("interaction events carry a validated pending request", () => {
+	const scope = { kind: "runtime", projectId: "p", presetId: "default", sessionId: "s", generation: 1 };
+	const interaction = {
+		requestId: "interaction-1",
+		scope,
+		kind: "approval",
+		title: "允许运行命令？",
+		createdAt: 1,
+		approvalSummary: {
+			tool: "bash",
+			kind: "execute",
+			target: "bun add left-pad",
+			cwd: "/work",
+			parameters: { timeoutMs: 120_000 },
+			sandboxed: true,
+			networkAllowed: false,
+			timeoutMs: 120_000,
+			review: { risk: "high", reason: "安装全局依赖", manual: false },
+		},
+	};
+	const event = { v: 1, serverEpoch: "e", seq: 1, target: scope, type: "interaction", payload: interaction };
+	expect(parseWorkerReply({ v: 1, token, type: "event", event }, token)).toMatchObject({
+		type: "event",
+		event: { type: "interaction", payload: { requestId: "interaction-1" } },
+	});
+	expectWorkerError(
+		() =>
+			parseWorkerReply(
+				{ v: 1, token, type: "event", event: { ...event, payload: { ...interaction, title: "" } } },
+				token,
+			),
+		"bad_message",
+	);
+	expectWorkerError(
+		() =>
+			parseWorkerReply(
+				{
+					v: 1,
+					token,
+					type: "event",
+					event: {
+						...event,
+						payload: { ...interaction, approvalSummary: { ...interaction.approvalSummary, review: null } },
+					},
+				},
+				token,
+			),
+		"bad_message",
+	);
+});

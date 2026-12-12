@@ -38,7 +38,12 @@ export function approvalModeNotice(mode: ApprovalMode): string {
 
 /** Builds the pre-decision explanation from live connections instead of static copy. */
 export function fullAccessDetails(state: Pick<RunState, "cwd" | "mcp">): FullAccessDetails {
-	const connections = state.mcp.status().map(entry => entry.name);
+	const connections = state.mcp
+		.status()
+		// Disabled and invalid entries are configuration, not live connections;
+		// they would make the warning claim a disconnect that cannot happen.
+		.filter(entry => entry.status !== "disabled" && entry.status !== "invalid")
+		.map(entry => entry.name);
 	return { ...fullAccessConfirmation({ cwd: state.cwd, connections }), cwd: state.cwd, connections };
 }
 
@@ -63,10 +68,12 @@ export async function applyApprovalMode(state: RunState, mode: ApprovalMode, hos
 		if (!(await host.confirmFullAccess(fullAccessDetails(state)))) return false;
 	}
 	if (!changed) return false;
-	// A server launched in full mode must not survive a return to sandboxed mode.
-	await Promise.all(state.mcp.status().map(entry => state.mcp.disconnect(entry.name)));
+	// The confirmation can take time; re-check before disconnecting anything so a
+	// turn that started meanwhile is not disturbed by a switch that will fail.
 	host.ensureIdle();
 	if (state.jobs.hasActiveJobs) throw new Error("后台任务正在运行，未切换授权方式");
+	// A server launched in full mode must not survive a return to sandboxed mode.
+	await Promise.all(state.mcp.status().map(entry => state.mcp.disconnect(entry.name)));
 	state.policy.setApprovalMode(mode);
 	state.sandbox.fullAccess = mode === "full";
 	host.notify?.(approvalModeNotice(mode));

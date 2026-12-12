@@ -728,8 +728,17 @@ macPresetTest(
 			ui.send("/model review max\r");
 			await ui.wait(() => ui.screen().includes("已切换到 review") && ui.idle(), "A connection and effort changed");
 			ui.send("/permissions full\r");
-			await ui.wait(() => ui.screen().includes("切换到完整授权（无沙箱）？"), "full access pre-decision confirmation");
-			expect(ui.screen()).toContain("命令不再使用沙箱隔离");
+			// Wait for the dialog body and its selector options, not only the
+			// title: the Ink render can paint the title before the rest.
+			await ui.wait(
+				() =>
+					ui.screen().includes("切换到完整授权（无沙箱）？") &&
+					ui.screen().includes("命令不再使用沙箱隔离") &&
+					ui.screen().includes("Yes") &&
+					ui.screen().includes("No"),
+				"full access pre-decision confirmation",
+			);
+			expect(ui.screen()).toContain("计划模式仍禁止写入和命令执行");
 			// The cursor starts on "No"; move to "Yes" explicitly.
 			ui.send("\x1b[A\r");
 			await ui.wait(() => ui.screen().includes("本会话已完整授权"), "isolated full grant");

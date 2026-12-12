@@ -6,6 +6,7 @@ import {
 	CHAT_SOULS,
 	fullAccessConfirmation,
 	isChatSoul,
+	MAX_APPROVAL_REASON_CHARS,
 	MAX_PERSONAL_MEMORY_CHARS,
 	MAX_PROJECT_MEMORY_CHARS,
 	MAX_SESSION_TITLE_CHARS,
@@ -2135,7 +2136,7 @@ function shell(): string {
 				<textarea id="draft" rows="2" aria-label="输入任务" aria-autocomplete="list" ${switchingSession || draftConflict ? "readonly" : ""}
 					aria-controls="${visibleWorkbenchCommands().length ? "slash-list" : "skill-list"}"
 					placeholder="输入任务，/ 命令，$ 技能，Shift+Enter 换行"></textarea>
-				${running ? `<p class="run-input-hint" id="run-input-hint" role="note">${esc(runInputHint({ stop: "Esc", steer: "Ctrl/⌘+Enter", queue: "Enter" }))}</p>` : ""}
+				${running && canSend() ? `<p class="run-input-hint" id="run-input-hint" role="note">${esc(runInputHint({ stop: "Esc", steer: "Ctrl/⌘+Enter", queue: "Enter" }))}</p>` : ""}
 				<div class="composer-toolbar">
 					${renderModelControls()}
 					<div class="composer-actions">
@@ -3419,7 +3420,7 @@ function renderDenyReasonForm(requestId: string): string {
 	if (!denyReasonOpen.has(requestId)) return "";
 	return `<div class="deny-reason">
 		<label for="deny-reason-${esc(requestId)}">拒绝理由（会作为工具错误返回给模型，本次操作不会执行）</label>
-		<textarea id="deny-reason-${esc(requestId)}" class="free-answer" data-deny-input="${esc(requestId)}" rows="2" maxlength="2000" placeholder="例如：不要安装全局依赖，改用项目已有依赖">${esc(denyReasonDrafts.get(requestId) ?? "")}</textarea>
+		<textarea id="deny-reason-${esc(requestId)}" class="free-answer" data-deny-input="${esc(requestId)}" rows="2" maxlength="${MAX_APPROVAL_REASON_CHARS}" placeholder="例如：不要安装全局依赖，改用项目已有依赖">${esc(denyReasonDrafts.get(requestId) ?? "")}</textarea>
 		<div class="interaction-actions">
 			<button type="button" data-deny-submit="${esc(requestId)}">提交拒绝并说明</button>
 			<button type="button" data-deny-cancel="${esc(requestId)}">取消说明</button>
@@ -3471,7 +3472,7 @@ function renderInteraction(pending: WorkbenchState["pending"][number]): string {
 		.map(decision => `<button data-decision="${decision.value}" ${request}>${decision.label}</button>`)
 		.join("")}${denyButton}</div>${denyForm}${
 		pending.kind === "approval"
-			? `<p class="approval-scope">${filePreview ? "开始处理你的下一条消息时，本会话许可会失效。" : ""}${esc(APPROVAL_DURATION_LABELS.once)} ${esc(APPROVAL_DURATION_LABELS.session)}</p>`
+			? `<p class="approval-scope">${esc(APPROVAL_DURATION_LABELS.once)} ${esc(APPROVAL_DURATION_LABELS.session)}</p>`
 			: ""
 	}</div>`;
 }

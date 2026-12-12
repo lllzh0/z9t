@@ -39,6 +39,8 @@ export async function selectPermissions(
 		if (!choice) return;
 		mode = choice === labels[0] ? "manual" : choice === labels[1] ? "auto" : "full";
 	}
+	if (mode === "full" && !ctx.hasUI)
+		throw new Error("完整授权需要人工确认；请在交互式终端中选择，或从浏览器工作台确认。");
 	ensureIdle();
 	await applyApprovalMode(state, mode, {
 		ensureIdle,
@@ -53,7 +55,7 @@ export async function selectPermissions(
 							initialIndex: 1,
 						}),
 				}
-			: { fullAccessConfirmed: true }),
+			: {}),
 	});
 	updateProductStatus(state, ctx);
 }

@@ -1193,7 +1193,9 @@ test("full access explains its effects before switching and cancel keeps the act
 	expect(panel.textContent).toContain("切换到完整授权（无沙箱）？");
 	expect(panel.textContent).toContain("/fixture");
 	expect(panel.textContent).toContain("工作区之外");
+	expect(panel.textContent).toContain("不再逐项批准");
 	expect(panel.textContent).toContain("命令不再使用沙箱隔离");
+	expect(panel.textContent).toContain("计划模式仍禁止写入和命令执行");
 	expect(panel.textContent).toContain("仅对本次会话生效");
 	expect(gui.select("#permission-confirm-cancel").textContent).toContain("取消");
 	gui.select("#permission-confirm-cancel").click();
@@ -1264,7 +1266,7 @@ test("approval cards explain escalation, keep full parameters and send a denial 
 	expect(text).toContain("安装全局依赖会修改系统环境");
 	expect(text).toContain("仅本次");
 	expect(text).toContain("本会话");
-	expect(text).toContain("发送下一条消息");
+	expect(text).toContain("开始处理你的下一条消息");
 	expect(text).toContain("完整参数（JSON，不截断）");
 	expect(text).toContain("FULL_PARAMETER_VALUE");
 

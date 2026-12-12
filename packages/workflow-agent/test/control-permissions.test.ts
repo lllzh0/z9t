@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
+import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent/sdk";
 import { applyApprovalMode, fullAccessDetails } from "../src/control/permissions";
-import { permissionLabel } from "../src/tui/permissions";
+import { permissionLabel, selectPermissions } from "../src/tui/permissions";
 import type { ApprovalMode } from "../src/policy/policy";
 import type { RunState } from "../src/runtime/state";
 
@@ -85,14 +86,69 @@ test("cancelling the full-access confirmation changes nothing and keeps the curr
 test("full-access confirmation names every risk and does not require a confirmation word", () => {
 	const details = fullAccessDetails(stubState({ mcp: ["server-a", "server-b"] }).state);
 	expect(details.title).toBe("切换到完整授权（无沙箱）？");
+	expect(details.body).toContain("不再逐项批准");
 	expect(details.body).toContain("工作区之外");
 	expect(details.body).toContain("网络");
 	expect(details.body).toContain("命令不再使用沙箱隔离");
+	expect(details.body).toContain("计划模式仍禁止写入和命令执行");
 	expect(details.body).toContain("当前工作目录：/workspace/project");
 	expect(details.body).toContain("server-a、server-b");
 	expect(details.body).toContain("仅对本次会话生效");
 	expect(details.body).toContain("重启");
 	expect(details.body).toContain("不需要输入确认词");
+});
+
+test("the confirmation lists only live MCP connections", () => {
+	const details = fullAccessDetails({
+		cwd: "/workspace/project",
+		mcp: {
+			status: () => [
+				{ name: "connected", status: "connected" },
+				{ name: "disabled", status: "disabled" },
+				{ name: "invalid", status: "invalid" },
+				{ name: "error", status: "error" },
+			],
+		},
+	} as unknown as Pick<RunState, "cwd" | "mcp">);
+	expect(details.connections).toEqual(["connected", "error"]);
+});
+
+function stubContext(options: { hasUI: boolean; confirm?: () => Promise<boolean> }) {
+	const statuses: string[] = [];
+	const ctx = {
+		hasUI: options.hasUI,
+		signal: undefined,
+		ui: {
+			confirm: async () => options.confirm?.() ?? false,
+			notify: () => {},
+			setStatus: (_key: string, text: string | undefined) => {
+				if (text) statuses.push(text);
+			},
+		},
+	} as unknown as ExtensionContext;
+	return { ctx, statuses };
+}
+
+test("cancelling the TUI full-access confirmation leaves policy, sandbox and connections unchanged", async () => {
+	const { state, events, notices } = stubState({ mcp: ["server-a"] });
+	const { ctx, statuses } = stubContext({ hasUI: true, confirm: async () => false });
+	await selectPermissions(state, ctx, "full", () => {});
+	expect(events).toEqual([]);
+	expect(state.sandbox.fullAccess).toBe(false);
+	expect(notices).toEqual([]);
+	expect(statuses.at(-1)).toContain("手动授权");
+});
+
+test("the TUI refuses full access without a human-facing surface", async () => {
+	const { state, events } = stubState({ mcp: ["server-a"] });
+	const { ctx } = stubContext({ hasUI: false });
+	await expect(selectPermissions(state, ctx, "full", () => {})).rejects.toThrow("人工确认");
+	expect(events).toEqual([]);
+	expect(state.sandbox.fullAccess).toBe(false);
+
+	// Lower levels do not need a dialog and still work on a headless host.
+	await selectPermissions(state, ctx, "auto", () => {});
+	expect(events).toEqual(["disconnect:server-a", "mode:auto"]);
 });
 
 test("a headless caller without an informed confirmation is refused before mutation", async () => {

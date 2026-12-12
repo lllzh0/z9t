@@ -50,9 +50,11 @@ export function fullAccessConfirmation(input: {
 	const title = `切换到${APPROVAL_MODE_LABELS.full}？`;
 	const body = [
 		"切换后本会话将：",
+		"· 不再逐项批准",
 		"· 可以读写工作区之外的文件（整台机器）",
 		"· 可以访问网络",
 		"· 命令不再使用沙箱隔离",
+		"· 计划模式仍禁止写入和命令执行（与授权方式独立）",
 		`当前工作目录：${input.cwd}`,
 		connectionLine,
 		"仅对本次会话生效；重启或新建会话后不会继承，恢复为已保存的默认授权方式。",
@@ -84,7 +86,7 @@ export function runInputHint(keys: { stop?: string; steer?: string; queue?: stri
 /** How long an approval answer stays valid; mirrors `Policy.clearGrants`. */
 export const APPROVAL_DURATION_LABELS = {
 	once: "仅本次：只批准这一次操作，完成后失效。",
-	session: "本会话：只对完全相同的请求自动批准；你发送下一条消息（包括引导）时失效。",
+	session: "本会话：只对完全相同的请求自动批准；开始处理你的下一条消息（包括引导）时失效。",
 	deny: "拒绝：本次操作不会执行，模型会收到拒绝结果。",
 } as const;
 

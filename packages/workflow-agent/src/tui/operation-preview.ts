@@ -72,7 +72,7 @@ export async function chooseApproval(
 	while (true) {
 		const choice = await select(formatApproval(request, true), [
 			"仅本次允许（本次操作完成后失效）",
-			"本会话允许完全相同的请求（下一条消息前有效）",
+			"本会话允许完全相同的请求（开始处理下一条消息前有效）",
 			"拒绝",
 			"查看修改详情（只读）",
 		]);
@@ -82,7 +82,7 @@ export async function chooseApproval(
 		}
 		return choice === "仅本次允许（本次操作完成后失效）"
 			? "once"
-			: choice === "本会话允许完全相同的请求（下一条消息前有效）"
+			: choice === "本会话允许完全相同的请求（开始处理下一条消息前有效）"
 				? "session"
 				: "deny";
 	}

@@ -1,5 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { approvalModeLabel } from "@z9t/workflow-ui-protocol";
 import type { Config } from "../config/config";
 import { changePreview } from "../changes/preview";
 import { discoverExternalSkills } from "../skills/external";
@@ -163,8 +164,10 @@ async function editPermissions(
 			const selected = await ui.select("联网范围仍受共享域名列表限制", ["允许受控联网", "禁止联网", "返回"]);
 			if (selected && selected !== "返回") permissions.allowNetwork = selected === "允许受控联网";
 		} else {
-			const selected = await ui.select("持久审批方式", ["manual", "auto", "返回"]);
-			if (selected === "manual" || selected === "auto") permissions.approval = selected;
+			const manual = approvalModeLabel("manual");
+			const auto = approvalModeLabel("auto");
+			const selected = await ui.select("持久审批方式", [manual, auto, "返回"]);
+			if (selected === manual || selected === auto) permissions.approval = selected === manual ? "manual" : "auto";
 		}
 	}
 }

@@ -22,6 +22,7 @@ import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-st
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { MODEL_LOGIN_REQUIRED_EXIT, ModelLoginRequiredError } from "../models/login-required";
 import type {
+	ApprovalSummary,
 	ChatSoul,
 	CommandResult,
 	FileApprovalPreview,
@@ -1134,6 +1135,13 @@ function fileApprovalPreview(request: Request): FileApprovalPreview | undefined 
 	};
 }
 
+/** File approvals already show the diff; do not duplicate the file body in JSON. */
+function withoutApprovalParameters(summary: ApprovalSummary): ApprovalSummary {
+	const copy = { ...summary };
+	delete copy.parameters;
+	return copy;
+}
+
 export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvironment()): Promise<void> {
 	const channel = new WorkerChannel(settings.token);
 	const interactions = new WorkerInteractions(channel);
@@ -1147,7 +1155,8 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 
 	const approve = async (request: Request, signal?: AbortSignal) => {
 		const filePreview = fileApprovalPreview(request);
-		const summary = approvalSummary(request, approvalContext);
+		const detailedSummary = approvalSummary(request, approvalContext);
+		const summary = filePreview ? withoutApprovalParameters(detailedSummary) : detailedSummary;
 		const title =
 			request.kind === "execute"
 				? "允许运行命令？"
