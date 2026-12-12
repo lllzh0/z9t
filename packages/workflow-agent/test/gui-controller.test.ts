@@ -177,7 +177,7 @@ function fixture(overrides: { allows?: boolean; goal?: boolean; withRuntime?: bo
 			return undefined;
 		},
 		selectModel: async () => undefined,
-		setTracesEnabled: () => undefined,
+		setTracesEnabled: async enabled => ({ enabled }),
 		sidechatSubmit: async (channelId, prompt) => ({
 			channelId,
 			conversationKey: "side-key",

@@ -601,7 +601,7 @@ export interface GuiEventEnvelope<T extends string = string, P = unknown> {
 export type GuiEvent =
 	| GuiEventEnvelope<"snapshot", GuiSnapshot>
 	| GuiEventEnvelope<"sessions", { sessions: SessionSummary[] }>
-	| GuiEventEnvelope<"resources", { resources: ResourceSummary[] }>
+	| GuiEventEnvelope<"resources", { resources: ResourceSummary[]; tracesEnabled: boolean }>
 	| GuiEventEnvelope<"transcript.replace", TranscriptPage>
 	| GuiEventEnvelope<"transcript.delta", { session: SessionKey; entries: TranscriptEntry[] }>
 	| GuiEventEnvelope<"transcript.append", { session: SessionKey; entries: TranscriptEntry[] }>

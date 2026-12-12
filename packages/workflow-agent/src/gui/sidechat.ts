@@ -1,3 +1,4 @@
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isChatSoul, type ChatSoul, type RuntimeScope, type SideChatReplyWire } from "@z9t/workflow-ui-protocol";
 import { atomicJson, readJson } from "../storage";
@@ -71,7 +72,7 @@ export class SideChatService {
 	readonly #persona?: (input: SideChatPersonaInput) => Promise<SideChatPersonaReply>;
 	readonly #work: ChatWorkQueue;
 	#channels = new Map<string, ChannelState>();
-	#active?: { channelKey: string; controller: AbortController; settled: Promise<void> };
+	#active?: { channelKey: string; scope: RuntimeScope; controller: AbortController; settled: Promise<void> };
 	#records?: SideChatRecord[];
 	#loadError?: string;
 
@@ -204,7 +205,7 @@ export class SideChatService {
 		}
 		channel.controller = controller;
 		const { promise: settled, resolve } = Promise.withResolvers<void>();
-		this.#active = { channelKey, controller, settled };
+		this.#active = { channelKey, scope, controller, settled };
 		try {
 			const history = [...channel.history];
 			const result: SideChatPersonaReply = this.#persona
@@ -251,6 +252,83 @@ export class SideChatService {
 			signal?.removeEventListener("abort", onAbort);
 			resolve();
 		}
+	}
+
+	/**
+	 * Removes every local side-chat copy of one deleted session: persisted
+	 * prompt/reply records (all generations), per-channel soul choices, local
+	 * chat-work receipts and in-memory conversation history. Other sessions keep
+	 * their records and files. A corrupt record file is reported instead of
+	 * being silently replaced.
+	 */
+	async purgeSession(target: {
+		projectId: string;
+		presetId: string;
+		sessionId: string;
+	}): Promise<{ records: number; groups: number }> {
+		const presetId = target.presetId.trim();
+		const sessionId = target.sessionId.trim();
+		if (!presetId || !sessionId)
+			throw Object.assign(new Error("会话标识不能为空，侧聊副本未清理"), { code: "invalid" });
+		const matches = (scope: RuntimeScope): boolean =>
+			scope.projectId === target.projectId &&
+			scope.presetId === presetId &&
+			scope.sessionId === sessionId;
+		if (this.#active && matches(this.#active.scope)) await this.cancelActive();
+		// Read the durable file instead of trusting this process's cache: the
+		// record may have been written before this service loaded, while records
+		// kept only in memory (a failed write) must not be lost either.
+		const cached = this.#records;
+		this.#records = undefined;
+		this.#loadError = undefined;
+		const onDisk = await this.#loadRecords();
+		if (this.#loadError)
+			throw new Error(`侧聊记录不可读，无法确认已清理这个会话的副本：${this.#loadError}`);
+		const identity = (record: SideChatRecord): string =>
+			JSON.stringify([
+				record.channelId,
+				record.scope.projectId,
+				record.scope.presetId,
+				record.scope.sessionId,
+				record.scope.generation,
+				record.at,
+				record.prompt,
+				record.replyText,
+			]);
+		const seen = new Set(onDisk.map(identity));
+		const records = [...onDisk, ...(cached ?? []).filter(record => !seen.has(identity(record)))];
+		const matching = records.filter(record => matches(record.scope));
+		const channels = new Set(matching.map(record => record.channelId));
+		const prefix = `${presetId}:${sessionId}:`;
+		for (const key of this.#channels.keys()) {
+			if (!key.startsWith(prefix)) continue;
+			const channelId = key.split(":").slice(3).join(":");
+			if (channelId) channels.add(channelId);
+		}
+		if (matching.length) {
+			const kept = records.filter(record => !matches(record.scope));
+			await atomicJson(this.file, { schemaVersion: SIDE_CHAT_SCHEMA_VERSION, records: kept });
+			this.#records = kept;
+		} else this.#records = records;
+		// The UI's default channel may never have produced a record but can still
+		// hold a saved soul choice and an empty chat-work directory.
+		channels.add("main");
+		const scope: RuntimeScope = {
+			kind: "runtime",
+			projectId: target.projectId,
+			presetId,
+			sessionId,
+			generation: 0,
+		};
+		for (const channelId of channels) {
+			await fs.rm(this.#soulFile(scope, channelId), { force: true });
+			await fs.rm(path.join(this.#dir, "chat-work", chatGroupKey(scope, channelId)), {
+				recursive: true,
+				force: true,
+			});
+		}
+		for (const key of [...this.#channels.keys()]) if (key.startsWith(prefix)) this.#channels.delete(key);
+		return { records: matching.length, groups: channels.size };
 	}
 
 	async stop(scope: RuntimeScope, channelId: string): Promise<void> {

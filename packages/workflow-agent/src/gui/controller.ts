@@ -104,7 +104,7 @@ export interface RuntimePort {
 	setCodeMode?(mode: CodeMode): void;
 	setPermissions(mode: ApprovalMode, options?: { confirmed?: boolean }): Promise<string | undefined>;
 	selectModel(model: ModelSelection): Promise<void>;
-	setTracesEnabled(enabled: boolean): void;
+	setTracesEnabled(enabled: boolean): Promise<{ enabled: boolean; warning?: string }>;
 	sidechatSubmit(channelId: string, prompt: string): Promise<SideChatReplyWire>;
 	sidechatStop(channelId: string): Promise<void>;
 	sidechatWork?(channelId: string): Promise<SideChatWorkWire[]>;
@@ -375,8 +375,9 @@ export class GuiController {
 				return approvalModeNotice ? { approvalModeNotice } : undefined;
 			}
 			case "traces.setEnabled":
-				runtime.setTracesEnabled(command.enabled);
-				return undefined;
+				// The toggle reports the worker's committed state, not the checkbox
+				// the browser just changed; a failure leaves the old state in place.
+				return { traces: await runtime.setTracesEnabled(command.enabled) };
 			case "sidechat.submit":
 				return { sidechat: await runtime.sidechatSubmit(command.channelId, command.prompt) };
 			case "sidechat.work": {

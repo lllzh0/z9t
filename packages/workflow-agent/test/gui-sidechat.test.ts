@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { RuntimeScope } from "@z9t/workflow-ui-protocol";
+import { chatGroupKey } from "../src/gui/chat-work";
 import { SideChatService, type SideChatSession } from "../src/gui/sidechat";
 
 const scope: RuntimeScope = {
@@ -249,6 +250,52 @@ test("chat can keep talking while dispatched work runs and its result stays in t
 		]);
 		const reopened = new SideChatService({ session, scope: () => scope, dir });
 		expect(await reopened.work(scope, "personal")).toMatchObject([{ id: first.work!.id, status: "completed" }]);
+	} finally {
+		await cleanup();
+	}
+});
+
+test("permanent delete purges only that session's records, souls and work receipts", async () => {
+	const ref = { current: scope };
+	const { dir, service, cleanup } = await fixture({ scopeRef: ref });
+	try {
+		await service.submit(scope, "main", "A 的旁问", new AbortController().signal);
+		await service.submit(scope, "extra", "A 另一個频道", new AbortController().signal);
+		await service.setSoul(scope, "main", "radio");
+		await service.setSoul(scope, "extra", "radio");
+		const otherSession = { ...scope, sessionId: "session-2" };
+		ref.current = otherSession;
+		await service.submit(otherSession, "main", "B 的旁问", new AbortController().signal);
+		await service.setSoul(otherSession, "main", "direct");
+		ref.current = scope;
+		const groupA = chatGroupKey(scope, "main");
+		const groupExtra = chatGroupKey(scope, "extra");
+		const groupB = chatGroupKey(otherSession, "main");
+		await fs.mkdir(path.join(dir, "chat-work", groupA), { recursive: true });
+		await Bun.write(path.join(dir, "chat-work", groupA, "receipt.json"), "SIDE_WORK_A");
+		await fs.mkdir(path.join(dir, "chat-work", groupB), { recursive: true });
+		await Bun.write(path.join(dir, "chat-work", groupB, "receipt.json"), "SIDE_WORK_B");
+
+		const purged = await service.purgeSession({
+			projectId: scope.projectId,
+			presetId: scope.presetId,
+			sessionId: scope.sessionId,
+		});
+		expect(purged.records).toBe(2);
+		expect(await service.list("main", scope)).toEqual([]);
+		expect(await service.list("extra", scope)).toEqual([]);
+		expect(await service.list("main", otherSession)).toHaveLength(1);
+		expect(await Bun.file(service.file).text()).not.toContain("A 的旁问");
+		expect(await Bun.file(service.file).text()).toContain("B 的旁问");
+		expect(await Bun.file(path.join(dir, "chat-souls", `${groupA}.json`)).exists()).toBe(false);
+		expect(await Bun.file(path.join(dir, "chat-souls", `${groupExtra}.json`)).exists()).toBe(false);
+		expect(await Bun.file(path.join(dir, "chat-souls", `${groupB}.json`)).exists()).toBe(true);
+		expect(await Bun.file(path.join(dir, "chat-work", groupA, "receipt.json")).exists()).toBe(false);
+		expect(await Bun.file(path.join(dir, "chat-work", groupB, "receipt.json")).exists()).toBe(true);
+		// A restart sees the same purged file: deleted side chats do not return.
+		const reopened = new SideChatService({ session: new FakeSession(), scope: () => scope, dir });
+		expect(await reopened.list(undefined, scope)).toEqual([]);
+		expect(await reopened.list(undefined, otherSession)).toHaveLength(1);
 	} finally {
 		await cleanup();
 	}

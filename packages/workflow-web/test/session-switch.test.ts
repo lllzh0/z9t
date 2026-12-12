@@ -108,9 +108,11 @@ test("resources events refresh the workspace resource list", () => {
 			target: { kind: "workspace", projectId: "project-1" },
 			payload: {
 				resources: [{ kind: "tool", key: "bash", enabled: false, temporary: false, label: "bash" }],
+				tracesEnabled: true,
 			},
 		}),
 	);
+	expect(refreshed.resourcesEnabled).toBe(true);
 	expect(refreshed.resources).toEqual([
 		{ kind: "tool", key: "bash", enabled: false, temporary: false, label: "bash" },
 	]);

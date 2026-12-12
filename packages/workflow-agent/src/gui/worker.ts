@@ -6,6 +6,7 @@
  * only through the server, which re-validates every message.
  */
 import { realpath } from "node:fs/promises";
+import * as fs from "node:fs/promises";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { codeMode, setCodeMode } from "../code-mode/control";
 import * as path from "node:path";
@@ -80,8 +81,9 @@ import {
 } from "./approval-summary";
 import type { Request } from "../policy/policy";
 import { openHost, type Host } from "../runtime/host";
+import { sessionStateDirectory } from "../runtime/session-state";
 import type { ModelBinding } from "../models/controller";
-import { redact } from "../storage";
+import { redact, readJson } from "../storage";
 import type { PreparedSkill } from "../skills/temporary";
 import { GuiController, type RuntimePort, type WorkspacePort } from "./controller";
 import {
@@ -218,6 +220,32 @@ function uiWire(state: WorkspaceUiState): WorkspaceUiStateWire {
 
 function uiUpdateOf(update: UiStateUpdateWire): UiStateUpdate {
 	return structuredClone(update) as UiStateUpdate;
+}
+
+/**
+ * Removes the per-session runtime state directory (jobs, traces, collaboration
+ * data, journal members, etc.) after its session file was deleted. A manifest
+ * that names another preset/session is treated as foreign and left alone.
+ */
+async function removeSessionStateDirectory(home: string, key: SessionKey): Promise<void> {
+	const directory = sessionStateDirectory(home, key.sessionId);
+	let manifest: unknown;
+	try {
+		manifest = await readJson(path.join(directory, "manifest.json"));
+	} catch (error) {
+		throw new Error(`会话状态清单不可读，未删除：${error instanceof Error ? error.message : String(error)}`);
+	}
+	if (manifest !== undefined) {
+		if (typeof manifest !== "object" || manifest === null)
+			throw new Error("会话状态清单结构无效，未删除");
+		const record = manifest as Record<string, unknown>;
+		if (record.sessionId !== undefined && record.sessionId !== key.sessionId)
+			throw new Error("会话状态清单属于其他会话，未删除");
+		const preset = record.preset;
+		if (preset && typeof preset === "object" && (preset as { id?: unknown }).id !== key.presetId)
+			throw new Error("会话状态清单属于其他预设，未删除");
+	}
+	await fs.rm(directory, { recursive: true, force: true });
 }
 
 /** Sends validated envelopes to the supervising parent and assigns event seqs. */
@@ -816,9 +844,16 @@ class WorkerRuntime implements RuntimePort {
 		this.#changed();
 	}
 
-	setTracesEnabled(enabled: boolean): void {
-		this.#host.state.traces?.setEnabled(enabled);
+	async setTracesEnabled(enabled: boolean): Promise<{ enabled: boolean; warning?: string }> {
+		const traces = this.#host.state.traces;
+		if (!traces) throw new Error("当前运行没有轨迹记录器，开关未改变。");
+		traces.setEnabled(enabled);
+		// Report the state the recorder actually committed. The live resources
+		// event publishes the same value to every open window.
+		if (traces.enabled !== enabled) throw new Error("轨迹记录状态未能切换；开关保持原值。");
 		this.#changed();
+		const warning = traces.warning;
+		return { enabled: traces.enabled, ...(warning ? { warning } : {}) };
 	}
 
 	sidechatSubmit(channelId: string, prompt: string): Promise<SideChatReplyWire> {
@@ -1154,7 +1189,43 @@ class WorkerWorkspace implements WorkspacePort {
 			} finally {
 				release();
 			}
+			// The session file is gone; now remove the copies the UI can surface
+			// later (drafts, side-chat records, state/artifacts). Every failure is
+			// collected and reported because the visible list no longer proves
+			// those copies are gone.
+			const failures = await this.#cleanupDeletedSessionCopies(key);
+			this.#changed();
+			if (failures.length)
+				throw new Error(`会话文件已删除，但本地副本未完全清理：${failures.join("；")}`);
 		});
+	}
+
+	/** Purges UI drafts, side-chat copies and the session state directory. */
+	async #cleanupDeletedSessionCopies(key: SessionKey): Promise<string[]> {
+		const failures: string[] = [];
+		try {
+			const { ui } = await this.#stores();
+			const cleaned = await ui.removeSessionDrafts(key.presetId, key.sessionId);
+			if (cleaned.removed)
+				this.#channel.event(this.workspaceScope(), "ui", uiWire(cleaned.state));
+		} catch (error) {
+			failures.push(`工作台草稿：${error instanceof Error ? error.message : String(error)}`);
+		}
+		try {
+			await this.#sidechat().purgeSession({
+				projectId: this.#projectId,
+				presetId: key.presetId,
+				sessionId: key.sessionId,
+			});
+		} catch (error) {
+			failures.push(`聊天窗记录：${error instanceof Error ? error.message : String(error)}`);
+		}
+		try {
+			await removeSessionStateDirectory(this.#host.state.home, key);
+		} catch (error) {
+			failures.push(`会话状态目录：${error instanceof Error ? error.message : String(error)}`);
+		}
+		return failures;
 	}
 
 	async readSession(key: SessionKey, cursor?: string, match?: TranscriptMatch, sourceId?: string) {
@@ -1602,7 +1673,11 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 	emitRuntime = () => channel.event(workspace.scope(), "runtime", runtimeSnapshot());
 	emitSessions = async () =>
 		channel.event(workspace.workspaceScope(), "sessions", { sessions: await workspace.sessions() });
-	emitResources = () => channel.event(workspace.workspaceScope(), "resources", { resources: workspace.resources() });
+	emitResources = () =>
+		channel.event(workspace.workspaceScope(), "resources", {
+			resources: workspace.resources(),
+			tracesEnabled: host.state.traces?.enabled ?? false,
+		});
 	const emitAll = () => {
 		emitRuntime();
 		emitResources();
