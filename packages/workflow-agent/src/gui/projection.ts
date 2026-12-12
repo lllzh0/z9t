@@ -1,18 +1,15 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { isTerminalTextAssistantAnswer } from "@oh-my-pi/pi-coding-agent/session/queued-messages";
-import {
-	isUserInterruptAbort,
-	operatorTitleText,
-	USER_INTERRUPT_LABEL,
-} from "@oh-my-pi/pi-coding-agent/session/messages";
+import { isUserInterruptAbort, operatorTitleText } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
-import type {
-	JobSummary,
-	RecoveryOperation,
-	RecoveryUnknownOperation,
-	SessionSummary,
-	TranscriptEntry,
-	TranscriptRecovery,
+import {
+	MAX_CHAT_MESSAGE_CHARS,
+	type JobSummary,
+	type RecoveryOperation,
+	type RecoveryUnknownOperation,
+	type SessionSummary,
+	type TranscriptEntry,
+	type TranscriptRecovery,
 } from "@z9t/workflow-ui-protocol";
 import type { Job } from "../processes/supervisor";
 import { CODE_RUN_TOOL, codeRunSteps } from "../code-mode/control";
@@ -165,8 +162,6 @@ function entry(
 
 /** Keep recovery lists bounded; unknown calls take priority over completed ones. */
 const MAX_RECOVERY_OPERATIONS = 25;
-/** Prompt text is carried for edit-and-resend; this is its wire cap. */
-const MAX_RECOVERY_PROMPT_CHARS = 100_000;
 
 interface TurnOperations {
 	completed: RecoveryOperation[];
@@ -177,10 +172,17 @@ interface TurnOperations {
 /**
  * A restored process-exit/fork result says the side effect was not observed.
  * An interrupted tool result is also not a completed operation, so both stay
- * in `unknown` where retry must ask for confirmation.
+ * in `unknown` where retry must ask for confirmation. Match only structured
+ * markers, never prose that merely contains "interrupted" or "cancelled".
  */
-const UNKNOWN_TOOL_OUTCOME =
-	/outcome (?:is )?unknown|结果未知|may still be running|aborted|cancell?ed|interrupted|已(?:中止|取消|中断)/i;
+function unknownToolOutcome(message: ReadableMessage, text: string): boolean {
+	if (message.isError !== true) return false;
+	if (/^Interrupted by user\.?$/i.test(text)) return true;
+	if (/\boutcome is unknown\b/i.test(text)) return true;
+	if (/\bmay still be running\b/i.test(text)) return true;
+	const details = message.details as { outcome?: unknown; pendingToolCall?: unknown } | undefined;
+	return details?.outcome === "unknown" || details?.pendingToolCall === true;
+}
 
 /**
  * Lists the tool work that happened after the last user prompt and before the
@@ -211,7 +213,7 @@ function turnOperations(messages: readonly AgentMessage[], endExclusive: number)
 		const callId = typeof message.toolCallId === "string" ? message.toolCallId : undefined;
 		if (!callId) continue;
 		const text = textOfContent(message.content).trim();
-		if (UNKNOWN_TOOL_OUTCOME.test(text)) continue;
+		if (unknownToolOutcome(message, text)) continue;
 		results.set(callId, {
 			name: typeof message.toolName === "string" ? message.toolName : (calls.get(callId) ?? "tool"),
 			status: message.isError === true ? "failed" : "succeeded",
@@ -236,12 +238,32 @@ function turnOperations(messages: readonly AgentMessage[], endExclusive: number)
 	};
 }
 
-/** The operator-authored prompt for the turn, without harness-only reminders. */
-function promptTextOf(message: ReadableMessage): string | undefined {
-	const text = textOfContent(message.content)
-		.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, "")
-		.trim();
-	return text || undefined;
+/** The operator-authored prompt for the turn, without harness-only reminders or image placeholders. */
+function promptTextOf(message: ReadableMessage): { text: string; hasImages: boolean } | undefined {
+	let text = "";
+	let hasImages = false;
+	if (typeof message.content === "string") text = message.content;
+	else if (Array.isArray(message.content)) {
+		const parts: string[] = [];
+		for (const block of message.content as ReadableContentBlock[]) {
+			if (block?.type === "text" && typeof block.text === "string") parts.push(block.text);
+			else if (block?.type === "image") hasImages = true;
+		}
+		text = parts.join("\n");
+	}
+	text = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, "").trim();
+	if (!text) return undefined;
+	return { text, hasImages };
+}
+
+/** Short stable hash so same-millisecond failures with different text do not share a key. */
+function stableTextHash(value: string): string {
+	let hash = 2166136261;
+	for (let index = 0; index < value.length; index++) {
+		hash ^= value.charCodeAt(index);
+		hash = Math.imul(hash, 16777619);
+	}
+	return (hash >>> 0).toString(36);
 }
 
 /** Recovery metadata for a failed or user-stopped assistant reply. */
@@ -254,13 +276,24 @@ function turnRecovery(
 ): TranscriptRecovery {
 	const operations = turnOperations(messages, endExclusive);
 	let prompt: string | undefined;
+	let promptHasImages = false;
 	for (let index = endExclusive - 1; index >= 0; index--) {
-		const previous = readable(messages[index]!);
-		if (previous.role !== "user") continue;
-		prompt = promptTextOf(previous);
+		const raw = messages[index]!;
+		const previous = readable(raw);
+		if (previous.role === "custom") {
+			const title = operatorTitleText(raw)?.trim();
+			if (!title) continue;
+			prompt = title;
+			break;
+		}
+		if (previous.role !== "user" || previous.synthetic === true) continue;
+		const candidate = promptTextOf(previous);
+		if (!candidate) continue;
+		prompt = candidate.text;
+		promptHasImages = candidate.hasImages;
 		break;
 	}
-	const promptTruncated = prompt !== undefined && prompt.length > MAX_RECOVERY_PROMPT_CHARS;
+	const promptTruncated = prompt !== undefined && prompt.length > MAX_CHAT_MESSAGE_CHARS;
 	return {
 		kind: classification.kind,
 		delivery: classification.delivery,
@@ -271,10 +304,11 @@ function turnRecovery(
 		...(prompt === undefined
 			? {}
 			: {
-					prompt: promptTruncated ? prompt.slice(0, MAX_RECOVERY_PROMPT_CHARS) : prompt,
+					prompt: promptTruncated ? prompt.slice(0, MAX_CHAT_MESSAGE_CHARS) : prompt,
 					...(promptTruncated ? { promptTruncated: true } : {}),
+					...(promptHasImages ? { promptHasImages: true } : {}),
 				}),
-		key: `${messageAt}:${classification.kind}:${errorText.length}`,
+		key: `${messageAt}:${classification.kind}:${stableTextHash(errorText)}:${stableTextHash(prompt ?? "")}`,
 	};
 }
 
@@ -307,9 +341,10 @@ function interruptedToolRecovery(
 	index: number,
 ): TranscriptRecovery | undefined {
 	if (message.isError !== true) return undefined;
-	if (!text.includes(USER_INTERRUPT_LABEL)) return undefined;
+	if (!/^Interrupted by user\.?$/i.test(text)) return undefined;
 	for (let cursor = index + 1; cursor < messages.length; cursor++) {
-		if (readable(messages[cursor]!).role === "assistant") return undefined;
+		const next = readable(messages[cursor]!).role;
+		if (next === "assistant" || next === "user") return undefined;
 	}
 	return turnRecovery(
 		messages,
@@ -318,6 +353,17 @@ function interruptedToolRecovery(
 		text,
 		at(message),
 	);
+}
+
+/** Parallel interrupted calls share one stopped card; only the last result emits it. */
+function hasLaterInterruptedResult(messages: readonly AgentMessage[], from: number): boolean {
+	for (let cursor = from + 1; cursor < messages.length; cursor++) {
+		const next = readable(messages[cursor]!);
+		if (next.role === "user") return false;
+		if (next.role !== "toolResult" || next.isError !== true) continue;
+		if (/^Interrupted by user\.?$/i.test(textOfContent(next.content).trim())) return true;
+	}
+	return false;
 }
 
 /**
@@ -512,7 +558,7 @@ export function transcriptEntriesFromMessages(
 					...(message.isError === true ? { error: true } : {}),
 				}),
 			);
-			if (!searchText) {
+			if (!searchText && !hasLaterInterruptedResult(messages, index)) {
 				const stopped = interruptedToolRecovery(messages, message, text, index);
 				if (stopped)
 					entries.push(

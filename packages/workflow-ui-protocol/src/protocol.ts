@@ -11,6 +11,8 @@ import type { PersonalMemoryKind } from "./personal-memory";
 import type { ChatSoul } from "./chat-soul";
 
 export const GUI_PROTOCOL_VERSION = 1;
+/** Maximum text accepted by `chat.submit`; recovery prompts share this bound. */
+export const MAX_CHAT_MESSAGE_CHARS = 100_000;
 export const GUI_LOOPBACK_HOST = "127.0.0.1";
 /** The browser never receives an API key or a model credential object. */
 export const GUI_FORBIDDEN_PAYLOAD_KEYS = ["apiKey", "auth", "credentials", "env", "token"] as const;
@@ -209,6 +211,8 @@ export interface TranscriptRecovery {
 	prompt?: string;
 	/** True when `prompt` itself was capped before crossing the wire. */
 	promptTruncated?: boolean;
+	/** True when the original prompt carried images that cannot be restored here. */
+	promptHasImages?: boolean;
 	/** True when completed or unknown operation lists were capped. */
 	truncated?: boolean;
 	/** Stable across live and restored history projections for dismissal. */

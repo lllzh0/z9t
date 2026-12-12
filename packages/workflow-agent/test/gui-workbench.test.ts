@@ -4367,7 +4367,7 @@ test("edit and resend restores the full recovery prompt instead of the clipped d
 	const draft = gui.select<HTMLTextAreaElement>("#draft");
 	expect(draft.value).toBe(prompt);
 	expect(draft.value).not.toContain("已截断");
-	expect(gui.document.querySelector(".notices")?.textContent).toContain("完整放回");
+	expect(gui.document.querySelector(".notices")?.textContent).toContain("可编辑文字");
 });
 
 test("a capped recovery prompt is restored with an explicit truncation warning", async () => {
@@ -4398,7 +4398,7 @@ test("a capped recovery prompt is restored with an explicit truncation warning",
 	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("PARTIAL_PROMPT");
 	const notices = gui.document.querySelector(".notices")?.textContent ?? "";
 	expect(notices).toContain("截断");
-	expect(notices).not.toContain("完整放回");
+	expect(notices).not.toContain("可编辑文字已放回");
 });
 
 test("a stopped reply uses a stopped heading and gates edit on the history check", async () => {
@@ -4484,4 +4484,35 @@ test("a finished compaction keeps its result while the runtime drains, then clea
 	expect(gui.select(".runtime-strip").textContent).toContain("上次整理被跳过");
 	expect(gui.select<HTMLButtonElement>("#compact-context").disabled).toBe(false);
 	expect(gui.select("#composer button[type=submit]").textContent).toBe("发送");
+});
+
+test("an image prompt is flagged instead of claiming the full input was restored", async () => {
+	const failed: TranscriptEntry = {
+		id: "1:error",
+		role: "notice",
+		text: "timeout",
+		at: 2,
+		error: true,
+		recovery: {
+			kind: "timeout",
+			delivery: "confirmed",
+			retryable: true,
+			completed: [],
+			unknown: [],
+			prompt: "看图调整布局",
+			promptHasImages: true,
+			key: "image-key",
+		},
+	};
+	const gui = await workbench(new Map(), {
+		...snapshot,
+		runtime: { ...snapshot.runtime!, status: "idle" as const },
+		transcript: [{ id: "0:user", role: "user" as const, text: "看图调整布局\n[图片]", at: 1 }, failed],
+	});
+	gui.control(true);
+	gui.select<HTMLButtonElement>('[data-recovery-edit="1:error"]').click();
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("看图调整布局");
+	const notices = gui.document.querySelector(".notices")?.textContent ?? "";
+	expect(notices).toContain("包含图片");
+	expect(notices).not.toContain("可编辑文字已放回");
 });

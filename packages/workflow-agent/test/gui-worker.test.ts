@@ -2503,3 +2503,71 @@ test(
 	},
 	HOST_TEST_TIMEOUT,
 );
+
+test(
+	"parallel interrupted calls render one actionable stopped card",
+	async () => {
+		const f = await fixture();
+		const restoreKey = await setFixtureKey();
+		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+		f.callTools([
+			{ name: "bash", arguments: { command: "sleep 30" } },
+			{ name: "bash", arguments: { command: "sleep 30" } },
+		]);
+		f.reviewReply("allow");
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		try {
+			const { runtime: target } = await client.waitReady();
+			await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "parallel-stop-test",
+				type: "permissions.set",
+				target,
+				mode: "auto",
+			});
+			const submit = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "parallel-stop-test",
+				type: "chat.submit",
+				target,
+				text: "PARALLEL_BASH_STOP",
+			});
+			expect(submit.ok, submit.message).toBe(true);
+			for (let n = 0; n < 300; n++) {
+				const snapshot = await client.snapshot();
+				if (snapshot.runtime?.activity?.kind === "tool") break;
+				await Bun.sleep(20);
+			}
+			expect(
+				(
+					await client.execute({
+						v: GUI_PROTOCOL_VERSION,
+						commandId: Bun.randomUUIDv7(),
+						controllerId: "parallel-stop-test",
+						type: "chat.stop",
+						target,
+					})
+				).ok,
+			).toBe(true);
+			let stopped: TranscriptEntry[] = [];
+			for (let n = 0; n < 500; n++) {
+				const snapshot = await client.snapshot();
+				stopped = (snapshot.transcript ?? []).filter(entry => entry.id.endsWith(":stopped"));
+				if (stopped.length) {
+					await Bun.sleep(200);
+					stopped = ((await client.snapshot()).transcript ?? []).filter(entry => entry.id.endsWith(":stopped"));
+					break;
+				}
+				await Bun.sleep(20);
+			}
+			expect(stopped).toHaveLength(1);
+		} finally {
+			await client.close();
+			restoreKey();
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);

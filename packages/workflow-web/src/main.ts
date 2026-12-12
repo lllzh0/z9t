@@ -2120,9 +2120,11 @@ function adoptRecoveryPrompt(entryId: string): void {
 	scheduleDraftSave();
 	render();
 	appRoot.querySelector<HTMLTextAreaElement>("#draft")?.focus({ preventScroll: true });
-	if (recoveryPromptTruncated(state.transcript, entryId))
+	if (entry.recovery.promptHasImages)
+		pushNotice("warning", "原输入包含图片；这里只能恢复可编辑的文字部分，请核对后再发送。");
+	else if (recoveryPromptTruncated(state.transcript, entryId))
 		pushNotice("warning", "原输入超过可恢复上限，只放回了截断内容；请核对后再发送。");
-	else pushNotice("info", "原输入已完整放回输入框，尚未发送；可修改后决定是否重发。");
+	else pushNotice("info", "原输入的可编辑文字已放回输入框，尚未发送；可修改后决定是否重发。");
 }
 
 function requestRecoveryRetry(entryId: string): void {

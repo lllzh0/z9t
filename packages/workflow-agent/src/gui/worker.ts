@@ -2191,6 +2191,20 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 				if (message.role === "assistant") partial = undefined;
 				const projected = projectMessage(message, key);
 				if (!projected.length) break;
+				if (projected.some(entry => entry.id.endsWith(":stopped"))) {
+					// Parallel interrupted results each end with their own message:
+					// keep one stopped card for the current turn.
+					let lastUser = -1;
+					for (let index = completedEntries.length - 1; index >= 0; index--) {
+						if (completedEntries[index]?.role === "user") {
+							lastUser = index;
+							break;
+						}
+					}
+					completedEntries = completedEntries.filter(
+						(entry, index) => index <= lastUser || !entry.id.endsWith(":stopped"),
+					);
+				}
 				const sourceId = persistedSourceId(message);
 				const entries = sourceId ? sourcedEntries(projected, sourceId) : projected;
 				completedEntries = [...completedEntries, ...entries].slice(-100);

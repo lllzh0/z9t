@@ -173,6 +173,13 @@ test("recovery dismissal needs a runtime scope and a bounded recovery id", () =>
 	);
 	expectProtocolError(() => parseGuiCommand({ ...dismiss, recoveryId: "" }), "bad_field");
 	expectProtocolError(() => parseGuiCommand({ ...dismiss, recoveryId: "x".repeat(201) }), "bad_field");
+	// The field was renamed from entryId during this batch; older browsers must
+	// still be attributable instead of failing silently.
+	const legacy = command({ type: "chat.recovery.dismiss", target: runtime, entryId: "legacy-id" } as never);
+	expect(parseGuiCommand(legacy)).toMatchObject({
+		type: "chat.recovery.dismiss",
+		recoveryId: "legacy-id",
+	});
 });
 
 test("paused message resume and discard need a runtime scope and a bounded id", () => {
