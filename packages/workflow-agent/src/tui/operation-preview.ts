@@ -69,8 +69,13 @@ export function formatDetailPreviewText(
 	lines = DETAIL_PREVIEW_LINES,
 	maxBytes = DETAIL_PREVIEW_BYTES,
 ): string {
-	const bounded = boundPreview(replaceTabs(String(redact(sanitizeText(text)))), lines, maxBytes);
-	return bounded.truncated ? `${bounded.content}\n…预览已截断` : bounded.content;
+	const suffix = "\n…预览已截断";
+	const bounded = boundPreview(
+		replaceTabs(String(redact(sanitizeText(text)))),
+		lines,
+		Math.max(1, maxBytes - Buffer.byteLength(suffix)),
+	);
+	return bounded.truncated ? `${bounded.content}${suffix}` : bounded.content;
 }
 
 function approvalAction(value: Request): string {
@@ -144,7 +149,7 @@ export function formatApprovalBody(request: Request): string {
 	// Keep the complete target/command here: the header wraps at most two
 	// lines, so the paged detail is where an extremely long value stays exact.
 	return formatDetailPreviewText(
-		`${facts.targetLabel}：${facts.target}\n\n${approvalPreview(value, false)}`,
+		`审核：${facts.review}\n${facts.targetLabel}：${facts.target}\n\n${approvalPreview(value, false)}`,
 		DETAIL_PREVIEW_LINES,
 		DETAIL_PREVIEW_BYTES,
 	);

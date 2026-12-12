@@ -292,6 +292,33 @@ test("long diff detail starts at the top, reaches the last line and states the o
 	expect(decisions).toEqual([]);
 });
 
+test("60-column approval detail keeps the complete automatic review reason", () => {
+	const reason =
+		"自动审核认为这次写入会修改发布配置，目标位于受保护的部署目录；请核对具体目标和本次影响范围，确认无误后再批准。";
+	const request: Request = {
+		tool: "write",
+		kind: "write",
+		target: APPROVAL_TARGET,
+		parameters: changePreview(APPROVAL_TARGET, "old\n", "new\n"),
+		review: { decision: "ask", risk: "high", reason },
+	};
+	const body = formatApprovalBody(request);
+	expect(body).toContain(reason);
+	expect(body).toContain("审核：自动审核 · 风险高");
+	const decisions: (string | undefined)[] = [];
+	const ink = approvalScreen(request, 60, 14, value => decisions.push(value));
+	ink.handleInput("\r");
+	const pages: string[] = [];
+	for (let index = 0; index < 12; index++) {
+		const rows = ink.render(60).map(row => Bun.stripANSI(row));
+		const title = rows.findIndex(row => row.includes("修改详情 · 只读 · 仍未批准"));
+		pages.push(title < 0 ? "" : rows.slice(title + 1, -2).join("\n"));
+		ink.handleInput("\x1b[6~");
+	}
+	expect(pages.join("\n").replace(/\s+/g, "")).toContain(reason.replace(/\s+/g, ""));
+	expect(decisions).toEqual([]);
+});
+
 test("an open approval replaces the Esc-stop status and hint", () => {
 	const confirm = taskStatus({
 		approval: "confirm",
