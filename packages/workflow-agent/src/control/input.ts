@@ -46,11 +46,14 @@ const HUMAN_ONLY_COMMANDS = [
 	"skills",
 	"mcp",
 	"code-mode",
+	// Project tasks can resume a linked session; keep that decision with the user.
+	"project",
 ];
 const HUMAN_ONLY_SESSION_COMMANDS = ["resume", "new"];
 const HUMAN_ONLY_GOAL_COMMANDS = ["goal", "btw"];
 const HUMAN_ONLY_PERMISSIONS = /^\/permissions(?:\s|$)/;
-const HUMAN_ONLY_COMMAND_NOTICE = "资源开关、预设管理、产品菜单、轨迹记录、模型连接和独立代码审查只能由用户主动调用。";
+const HUMAN_ONLY_COMMAND_NOTICE =
+	"资源开关、预设管理、产品菜单、轨迹记录、模型连接、项目任务和独立代码审查只能由用户主动调用。";
 
 /**
  * Surface capabilities. `commands` is the surface's command whitelist: a command

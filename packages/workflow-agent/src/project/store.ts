@@ -327,8 +327,17 @@ export class ProjectStore {
 		return this.#dir;
 	}
 
+	get file(): string {
+		return this.#file();
+	}
+
 	#file(): string {
 		return path.join(this.#dir, PROJECT_FILE);
+	}
+
+	/** Distinguishes "no project file yet" from an existing board with no tasks. */
+	async exists(): Promise<boolean> {
+		return Bun.file(this.#file()).exists();
 	}
 
 	async #readFile(): Promise<ProjectSnapshot> {

@@ -188,7 +188,8 @@ OpenCode Go 要求的 `x-opencode-session` 已由 OMP 自动附加：同一会�
 | `/usage` | 查看当前会话累计 token 与估算费用；不查询账户额度或消耗重置机会 |
 | `/trace [on\|off\|list\|show <ID>\|compare <ID-A> <ID-B>]` | 手动开启本地请求正文记录，查看或比较已记录请求；默认关闭，对比不调用模型 |
 | `/jobs`、`/jobs output <id> [cursor]`、`/jobs stop <id>` | 查看产品后台任务、按游标读取日志或停止托管进程 |
-| `/todo`、`/mcp` | 查看产品任务进度，或打开已有受控 MCP 菜单 |
+| `/todo`、`/mcp` | 分别查看本轮步骤（Agent 的 `task_list`）与工作台项目任务，或打开已有受控 MCP 菜单 |
+| `/project [list\|find <词>\|memory\|resume <T#>\|<T#>]` | 查看、查找工作台项目任务；恢复关联会话需显式输入 `resume`，不自动发送任务提示；`memory` 显示当前预设可用的项目记忆工具、文件和写入模式 |
 | `/goal [set\|show\|budget\|pause\|resume\|drop]` | 管理持续目标，复用 OMP 自动续跑、预算及暂停恢复；仅正常交互模式可用 |
 | `/btw [问题]` | 独立旁问，不执行工具；无参数查看本会话的旁问历史 |
 | `/permissions [manual\|auto\|full]` | 切换手动授权、自动授权或完整授权（无沙箱）；升到完整授权前会先说明影响范围并可取消 |

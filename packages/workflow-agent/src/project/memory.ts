@@ -80,7 +80,11 @@ async function trustedGitDirectory(cwd: string): Promise<string | undefined> {
 }
 
 export class ProjectMemoryStore {
-	constructor(readonly file: string) {}
+	constructor(
+		readonly file: string,
+		/** `git` means the source is the repository and linked worktrees share it. */
+		readonly scope: "git" | "directory" = "directory",
+	) {}
 
 	static async open(home: string, workspace: string): Promise<ProjectMemoryStore> {
 		const cwd = await fs.realpath(workspace);
@@ -96,7 +100,10 @@ export class ProjectMemoryStore {
 		} else {
 			scope = `directory:${await workspaceStorageKey(home, cwd)}`;
 		}
-		return new ProjectMemoryStore(path.join(home, "memory", "projects", digest(scope), "memory.json"));
+		return new ProjectMemoryStore(
+			path.join(home, "memory", "projects", digest(scope), "memory.json"),
+			gitDir ? "git" : "directory",
+		);
 	}
 
 	async read(): Promise<ProjectMemorySnapshot> {
