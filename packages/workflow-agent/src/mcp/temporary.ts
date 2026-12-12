@@ -28,8 +28,46 @@ export interface TemporaryMcpCandidate {
 	error?: string;
 }
 
-const connectionKey = (server: string) => JSON.stringify([server, "connect"]);
-const toolKey = (server: string, tool: string) => JSON.stringify([server, "tool", tool]);
+export interface McpGrantKey {
+	server: string;
+	scope: "connection" | "tool";
+	tool?: string;
+}
+
+export const mcpConnectionGrantKey = (server: string): string => JSON.stringify([server, "connect"]);
+export const mcpToolGrantKey = (server: string, tool: string): string => JSON.stringify([server, "tool", tool]);
+
+/** Resource summaries carry this opaque key; only this parser decides its meaning. */
+export function parseMcpGrantKey(key: string): McpGrantKey | undefined {
+	let value: unknown;
+	try {
+		value = JSON.parse(key);
+	} catch {
+		return undefined;
+	}
+	if (!Array.isArray(value) || typeof value[0] !== "string") return undefined;
+	if (value.length === 2 && value[1] === "connect") return { server: value[0], scope: "connection" };
+	if (value.length === 3 && value[1] === "tool" && typeof value[2] === "string")
+		return { server: value[0], scope: "tool", tool: value[2] };
+	return undefined;
+}
+
+export interface TemporaryMcpGrant {
+	key: string;
+	server: string;
+	tool?: string;
+	scope: "connection" | "tool";
+	label: string;
+	expires: string;
+	/** The server is configured in the active preset rather than a temporary candidate. */
+	baseline: boolean;
+	connected: boolean;
+	/** The saved grant no longer matches the current config or advertised schema. */
+	stale: boolean;
+}
+
+const connectionKey = mcpConnectionGrantKey;
+const toolKey = mcpToolGrantKey;
 
 /** Candidate registration is cold. Resource approval never enables mcp_call or mcp_list themselves. */
 export class TemporaryMcp {
@@ -53,10 +91,16 @@ export class TemporaryMcp {
 	rebind(): void {
 		if (this.#closed || this.#state.light || this.#manager === this.#state.mcp) return;
 		this.#manager = this.#state.mcp;
+		const previous = new Map(this.#candidates);
 		this.#candidates.clear();
 		for (const name of Object.keys(this.#base.mcpServers)) {
 			const candidate = this.#candidate(name);
 			if (!candidate) continue;
+			// The tool catalogue belongs to the run, not the session. Keep it when
+			// the config is unchanged so existing tool grants do not look stale
+			// after a new/resumed conversation.
+			const known = previous.get(name);
+			if (known?.fingerprint === candidate.fingerprint) candidate.tools = structuredClone(known.tools);
 			this.#candidates.set(name, candidate);
 		}
 	}
@@ -131,10 +175,72 @@ export class TemporaryMcp {
 		else {
 			this.#access.revoke("mcp", connectionKey(server));
 			for (const entry of this.#access.entries("mcp")) {
-				const key: unknown = JSON.parse(entry.key);
-				if (Array.isArray(key) && key[0] === server) this.#access.revoke("mcp", entry.key);
+				const key = parseMcpGrantKey(entry.key);
+				if (key?.server === server) this.#access.revoke("mcp", entry.key);
 			}
 		}
+		await this.#disconnectOwners(server);
+	}
+
+	/**
+	 * User-visible grants, including connection grants that are still open but
+	 * have no tool grant. Baseline servers never need a grant and are omitted.
+	 */
+	grants(): TemporaryMcpGrant[] {
+		if (this.#closed || this.#state.light) return [];
+		const statuses = this.#state.mcp.status();
+		return this.#access
+			.entries("mcp")
+			.flatMap(entry => {
+				const key = parseMcpGrantKey(entry.key);
+				if (!key) return [];
+				const current = this.#candidate(key.server);
+				const known = this.#candidates.get(key.server);
+				const toolDefinition = key.tool ? known?.tools.find(tool => tool.name === key.tool) : undefined;
+				const valid =
+					current !== undefined &&
+					(key.scope === "connection"
+						? entry.fingerprint === current.fingerprint
+						: toolDefinition !== undefined &&
+							entry.fingerprint === this.#toolFingerprint(current, toolDefinition));
+				const status = statuses.find(item => item.name === key.server);
+				return [
+					{
+						key: entry.key,
+						server: key.server,
+						...(key.tool ? { tool: key.tool } : {}),
+						scope: key.scope,
+						label: key.scope === "connection" ? `${key.server} · 后台连接` : `${key.server}/${key.tool}`,
+						expires: "本次Agent运行结束",
+						baseline: current?.enabled ?? false,
+						connected: valid && status?.status === "connected",
+						stale: !valid,
+					},
+				];
+			})
+			.sort((left, right) => left.server.localeCompare(right.server) || left.scope.localeCompare(right.scope));
+	}
+
+	/**
+	 * Revokes exactly one grant. A tool revoke keeps a separately granted
+	 * background connection alive; a connection revoke keeps other tool grants,
+	 * which will ask for a new connection next time.
+	 */
+	async revokeGrant(key: string): Promise<void> {
+		const parsed = parseMcpGrantKey(key);
+		if (!parsed) throw new Error("MCP 临时授权标识无效；请刷新资源列表后重试。");
+		if (!this.#access.entries("mcp").some(entry => entry.key === key))
+			throw new Error("该 MCP 临时授权已不存在；请刷新资源列表后重试。");
+		this.#access.revoke("mcp", key);
+		if (parsed.scope === "connection") {
+			await this.#disconnectOwners(parsed.server);
+			return;
+		}
+		// Keep the connection only when another grant (connection or tool) still needs it.
+		if (!this.grants().some(grant => grant.server === parsed.server)) await this.#disconnectOwners(parsed.server);
+	}
+
+	async #disconnectOwners(server?: string): Promise<void> {
 		await Promise.all(
 			[...this.#owners].flatMap(([manager, names]) =>
 				[...names].filter(name => server === undefined || name === server).map(name => manager.disconnect(name)),

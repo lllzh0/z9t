@@ -16,17 +16,26 @@ function singleLine(value: string): string {
 }
 
 function status(entry: ResourceSwitch): string {
+	if (entry.unavailable) return "! 不可用";
+	if (entry.temporary && !entry.enabled) return "◐ 临时授权";
+	if (entry.scoped && !entry.enabled) return "◐ 任务收尾（仅关联任务）";
 	if (!entry.enabled) return entry.active ? "! 已关闭 · 当前仍可用" : "○ 已关闭";
+	if (entry.temporary) return "● 可用 · 另有临时授权";
 	return entry.active ? "● 可用" : "◐ 已开启 · 未生效";
 }
 
 /** Show saved selection and current availability separately, using actual runtime data. */
 export function formatResourceStatus(entries: readonly ResourceSwitch[]): string {
-	const available = entries.filter(entry => entry.active).length;
-	const inactive = entries.filter(entry => entry.enabled && !entry.active).length;
-	const disabled = entries.filter(entry => !entry.enabled).length;
+	const available = entries.filter(entry => entry.active && !entry.unavailable).length;
+	const inactive = entries.filter(entry => entry.enabled && !entry.active && !entry.unavailable).length;
+	const temporary = entries.filter(entry => entry.temporary && !entry.enabled).length;
+	const scoped = entries.filter(entry => entry.scoped && !entry.enabled && !entry.temporary).length;
+	const unavailable = entries.filter(entry => entry.unavailable).length;
+	const disabled = entries.filter(
+		entry => !entry.enabled && !entry.temporary && !entry.scoped && !entry.unavailable,
+	).length;
 	const lines = [
-		`共 ${entries.length} 项资源 · ${available} 项可用 · ${inactive} 项已开启但未生效 · ${disabled} 项已关闭`,
+		`共 ${entries.length} 项资源 · ${available} 项可用 · ${inactive} 项已开启但未生效 · ${disabled} 项已关闭 · ${temporary} 项临时授权 · ${scoped} 项任务收尾 · ${unavailable} 项不可用`,
 		"",
 	];
 	const sections = [...groups];
@@ -40,8 +49,12 @@ export function formatResourceStatus(entries: readonly ResourceSwitch[]): string
 		if (!items.length) lines.push("  尚未配置");
 		if (group.kind === "tool") {
 			for (const label of new Set(items.map(status))) {
-				const names = items.filter(entry => status(entry) === label).map(entry => singleLine(entry.name));
-				lines.push(`  ${label}  ${names.join(" · ")}`);
+				const members = items.filter(entry => status(entry) === label);
+				lines.push(`  ${label}  ${members.map(entry => singleLine(entry.name)).join(" · ")}`);
+				if (label === "! 不可用") {
+					for (const entry of members)
+						lines.push(`    ${singleLine(entry.name)}：${singleLine(entry.reason ?? "缺少配置")}`);
+				}
 			}
 			if (items.some(entry => entry.name === "goal" && entry.enabled && !entry.active))
 				lines.push("  goal 已开启，进入目标模式后才可用。");
@@ -51,6 +64,7 @@ export function formatResourceStatus(entries: readonly ResourceSwitch[]): string
 				const name = file ? path.basename(entry.name) : `${entry.kind === "skill" ? "$" : ""}${entry.name}`;
 				lines.push(`  ${status(entry)}  ${singleLine(name)}`);
 				if (file) lines.push(`    路径：${singleLine(shortenPath(entry.name))}`);
+				if (entry.reason) lines.push(`    原因：${singleLine(entry.reason)}`);
 				// IDs remain exact for /resources on|off, including full paths for file resources.
 				lines.push(`    ID：${singleLine(entry.id)}`);
 			}
@@ -61,6 +75,8 @@ export function formatResourceStatus(entries: readonly ResourceSwitch[]): string
 		"使用说明",
 		"  技能用 $名称 调用；可用表示已注册，技能正文会在需要时读取。",
 		"  工具仍受当前授权和计划模式限制；已开启不代表可以跳过审批。",
+		"  临时授权保留到本次Agent运行结束；任务收尾只对关联的后台任务有效。",
+		"  不可用项需要先补齐配置，不能通过开关伪装为可用。",
 		"  Esc 返回资源菜单调整开关；设置已保存，后续请求生效，已有聊天保留。",
 		"  命令开关：/resources on <ID> 或 /resources off <ID>。工具 ID 为 tool:名称。",
 	);

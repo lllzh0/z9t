@@ -6,6 +6,7 @@ import { updateProductStatus } from "./permissions";
 import { listPresets } from "../presets/store";
 import { presetHistory, type PresetSessionInfo } from "../presets/history";
 import { requestPresetTransition } from "./preset-transition";
+import { authorizationSnapshot, authorizationTransition } from "../runtime/authorization";
 
 /** Only a target owned by another preset needs a process handoff. Comparing
  *  against "legacy" first wrongly restarted every named-preset resume. */
@@ -84,12 +85,18 @@ export async function resumeFromCommand(
 		requestPresetTransition(state, ctx, { preset: target.preset, resume: target.path });
 		return;
 	}
+	const before = authorizationSnapshot(state);
 	const result = await controller.resume(selected, ctx.signal);
 	updateProductStatus(state, ctx);
 	ctx.ui.notify(
-		result.refreshFailed
-			? "旧会话和相关记录已恢复，授权已重置，但界面刷新失败；如显示异常，请退出后使用 --resume 重新打开该会话。"
-			: "旧会话已恢复，聊天、任务、来源和文件修改记录已切换；授权按当前配置重新开始。",
+		authorizationTransition(
+			"resume",
+			before,
+			authorizationSnapshot(state),
+			result.refreshFailed
+				? "聊天、任务、来源和文件修改记录已切换，但界面刷新失败；如显示异常，请退出后使用 --resume 重新打开该会话。"
+				: "聊天、任务、来源和文件修改记录已切换。",
+		),
 		result.refreshFailed ? "warning" : "info",
 	);
 }

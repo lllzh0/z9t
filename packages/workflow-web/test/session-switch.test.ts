@@ -107,14 +107,18 @@ test("resources events refresh the workspace resource list", () => {
 			seq: 4,
 			target: { kind: "workspace", projectId: "project-1" },
 			payload: {
-				resources: [{ kind: "tool", key: "bash", enabled: false, temporary: false, label: "bash" }],
+				resources: [
+					{ kind: "tool", key: "bash", enabled: false, temporary: false, label: "bash", state: "disabled" },
+				],
 				tracesEnabled: true,
+				resourceNotice: "此面板只显示实际状态并允许撤销临时授权。",
 			},
 		}),
 	);
 	expect(refreshed.resourcesEnabled).toBe(true);
+	expect(refreshed.resourceNotice).toContain("只显示实际状态");
 	expect(refreshed.resources).toEqual([
-		{ kind: "tool", key: "bash", enabled: false, temporary: false, label: "bash" },
+		{ kind: "tool", key: "bash", enabled: false, temporary: false, label: "bash", state: "disabled" },
 	]);
 });
 

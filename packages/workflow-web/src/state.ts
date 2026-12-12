@@ -11,6 +11,7 @@ import type {
 	ModelSummaryWire,
 	PresetSummary,
 	ProjectApplyCommandWire,
+	ProjectRulesSnapshot,
 	ProjectSnapshotWire,
 	ProjectTaskWire,
 	ResourceSummary,
@@ -46,8 +47,10 @@ export interface WorkbenchState {
 	sessions: SessionSummary[];
 	presets: PresetSummary[];
 	resources: ResourceSummary[];
+	resourceNotice?: string;
 	resourcesEnabled: boolean;
 	models: ModelSummaryWire[];
+	projectRules?: ProjectRulesSnapshot;
 	session?: SessionKey;
 	runtime?: RuntimeSnapshot;
 	transcript: TranscriptEntry[];
@@ -97,8 +100,10 @@ function fromSnapshot(previous: WorkbenchState, snapshot: GuiSnapshot): Workbenc
 		sessions: snapshot.workspace.sessions,
 		presets: snapshot.workspace.presets,
 		resources: snapshot.workspace.resources,
+		resourceNotice: snapshot.workspace.resourceNotice,
 		resourcesEnabled: snapshot.workspace.tracesEnabled,
 		models: snapshot.workspace.models ?? [],
+		projectRules: snapshot.workspace.projectRules,
 		runtime,
 		session: runtime?.session,
 		transcript: snapshot.transcript ?? (sessionChanged ? [] : previous.transcript),
@@ -140,6 +145,7 @@ export function applyEvent(state: WorkbenchState, event: GuiEvent): WorkbenchSta
 			return {
 				...next,
 				resources: event.payload.resources,
+				resourceNotice: event.payload.resourceNotice,
 				resourcesEnabled: event.payload.tracesEnabled,
 			};
 		case "transcript.append": {

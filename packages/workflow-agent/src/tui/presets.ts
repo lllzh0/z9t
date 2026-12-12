@@ -8,8 +8,11 @@ import { presetCommand } from "../presets/cli";
 import { presetDefaults, setPresetDefault } from "../presets/defaults";
 import { InkDocument } from "./ink-document";
 import { presetHistory } from "../presets/history";
-import { readPreset, samePreset, resolvePreset } from "../presets/presets";
+import { builtinPreset, readPreset, samePreset, resolvePreset } from "../presets/presets";
+import { presetCapabilities } from "../presets/capabilities";
+import { PRESET_SWITCH_LIFETIME, formatPresetCapabilities } from "@z9t/workflow-ui-protocol";
 import { presetBaseConfig } from "../presets/store";
+import { PRODUCT_TOOL_NAMES } from "../runtime/tool-catalog";
 import { requestPresetTransition } from "./preset-transition";
 import { updateProductStatus } from "./permissions";
 import { loadResources } from "../runtime/resources";
@@ -112,7 +115,6 @@ export async function presetFromCommand(
 		if (target && target !== "--new") throw new Error("用法：/preset use ID [--new]");
 		id ??= await pick();
 		if (!id) return;
-		if (id !== "legacy") await readPreset(state.home, id);
 		let changed = false;
 		if (id === (state.preset?.id ?? "legacy")) {
 			const compiled =
@@ -151,6 +153,33 @@ export async function presetFromCommand(
 				return;
 			}
 		}
+		const definition =
+			id === "legacy"
+				? undefined
+				: id === "chat" || id === "bare"
+					? builtinPreset(id)
+					: await readPreset(state.home, id);
+		const legacyConfig = definition ? undefined : await presetBaseConfig(state.home);
+		const capabilities = definition
+			? presetCapabilities(definition.tools, definition.mcpServers, definition.resources)
+			: presetCapabilities(
+					PRODUCT_TOOL_NAMES.filter(
+						name => !legacyConfig!.resources.disabled?.includes(`tool:${name}`),
+					),
+					Object.keys(legacyConfig!.mcpServers),
+					legacyConfig!.resources,
+				);
+		const preview = [
+			definition
+				? `切换到预设 ${id} · ${definition.name}`
+				: "切换到预设 legacy · 原配置入口",
+			definition?.description ?? "沿用共享 config.json 的资源、工具和权限。",
+			formatPresetCapabilities(capabilities),
+			PRESET_SWITCH_LIFETIME,
+			"切换后请核对状态栏的工具、临时授权和操作许可数量。",
+		];
+		const proceed = await ui.select(clean(preview.filter(Boolean).join("\n")), ["继续切换", "取消"]);
+		if (proceed !== "继续切换") return;
 		const histories = target || changed ? [] : await presetHistory(state.home, state.cwd, id, state.sessionId);
 		let resume: string | undefined;
 		const labels = histories.map(info => `恢复 ${info.id} · ${info.title ?? info.firstMessage.slice(0, 60)}`);

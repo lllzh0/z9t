@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent/sdk";
 import { applyApprovalMode, fullAccessDetails } from "../src/control/permissions";
-import { permissionLabel, selectPermissions } from "../src/tui/permissions";
+import { authorizationStatusText, permissionLabel, selectPermissions } from "../src/tui/permissions";
 import type { ApprovalMode } from "../src/policy/policy";
 import type { RunState } from "../src/runtime/state";
 
@@ -186,4 +186,19 @@ test("running work or an active background job refuses the switch before mutatin
 	).rejects.toThrow("回答仍在运行");
 	expect(running.events).toEqual([]);
 	expect(running.state.sandbox.fullAccess).toBe(false);
+});
+
+test("authorization view keeps sandbox and network facts beside the three layers", () => {
+	const { state } = stubState({ mode: "manual" });
+	Object.assign(state.sandbox, { status: "已启用（fixture-sandbox）" });
+	Object.assign(state, {
+		config: { sandbox: { allowedDomains: ["example.test"] } },
+		policy: { ...state.policy, grantCount: 1 },
+		resources: { entries: [], instructions: [], skills: [] },
+	});
+	const text = authorizationStatusText(state);
+	expect(text).toContain("授权分三层");
+	expect(text).toContain("可用工具");
+	expect(text).toContain("命令沙箱：已启用（fixture-sandbox）");
+	expect(text).toContain("允许联网域名：example.test");
 });

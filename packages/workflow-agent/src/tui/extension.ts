@@ -8,7 +8,7 @@ import { resourcesFromCommand } from "./resources";
 import { traceFromCommand } from "./trace";
 import { mcpMenu } from "./mcp-menu";
 import { handleProductCommand, restoreFromCommand, showProductData, toggleProductPlan } from "./commands";
-import { permissionLabel, selectPermissions, updateProductStatus } from "./permissions";
+import { authorizationStatusText, selectPermissions, updateProductStatus } from "./permissions";
 import { registerProductGuards } from "../control/extension";
 import { assertSurfaceAccepting, classifyProductInput } from "../control/input";
 import type { ProductNotice } from "../control/interactions";
@@ -21,6 +21,9 @@ import type { ToolAccessApprover } from "../runtime/temporary-tools";
 import { chooseToolAccess } from "./tool-access";
 import type { AccessApprover } from "../runtime/temporary-access";
 import { chooseResourceAccess, showResourceDocument } from "./resource-access";
+import { formatProjectRules, steeringAuthorizationNotice } from "@z9t/workflow-ui-protocol";
+import { authorizationSnapshot } from "../runtime/authorization";
+import { projectRulesSnapshot } from "../project/rules";
 
 /** Route a control-layer notice to the active surface without changing terminal output. */
 function notifySurface(state: RunState, ctx: ExtensionContext, notice: ProductNotice): void {
@@ -214,6 +217,11 @@ export function productExtension(
 					// A visible continue turn is not a new task: automatic review must
 					// keep seeing the interrupted request, not the continuation text.
 					if (event.continueAction) state.preserveUserTaskForNextMessage = true;
+					if (!ctx.isIdle() || getSession()?.isStreaming)
+						notifySurface(state, ctx, {
+							message: steeringAuthorizationNotice(authorizationSnapshot(state, getSession())),
+							level: "info",
+						});
 					return;
 				case "command":
 					return handleProductCommand(decision.text, state, ctx, api, getSession);
@@ -262,6 +270,7 @@ export function productExtension(
 				"修改资源选择",
 				"模型请求轨迹",
 				"权限状态",
+				"项目规则来源",
 				"切换授权方式",
 				"MCP 外部工具",
 				"研究来源",
@@ -312,13 +321,9 @@ export function productExtension(
 					supportsEditor: ctx.ui.supportsEditor,
 				});
 			else if (choice === "权限状态") {
-				await show(ctx, "权限", {
-					mode: state.policy.mode,
-					permissions: permissionLabel(state.policy.approvalMode),
-					sandbox: state.sandbox.status,
-					allowedDomains: state.config.sandbox.allowedDomains,
-					note: "使用 /permissions 切换授权；完整授权不使用命令沙箱。计划模式独立保持只读。",
-				});
+				await showResourceDocument(ctx, "授权分层 · 只读", authorizationStatusText(state, getSession()));
+			} else if (choice === "项目规则来源") {
+				await showResourceDocument(ctx, "项目规则来源 · 只读", formatProjectRules(projectRulesSnapshot(state)));
 			} else if (choice === "研究来源")
 				await show(
 					ctx,

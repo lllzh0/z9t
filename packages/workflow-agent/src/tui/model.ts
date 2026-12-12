@@ -1,6 +1,7 @@
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent/sdk";
 import { CLI_THINKING_LEVELS } from "@oh-my-pi/pi-tui/thinking";
 import type { RunState } from "../runtime/state";
+import { authorizationSnapshot, authorizationTransition } from "../runtime/authorization";
 import { updateProductStatus } from "./permissions";
 
 export async function selectModel(
@@ -39,11 +40,15 @@ export async function selectModel(
 	if (extra.length || (effort !== undefined && level === undefined))
 		throw new Error("用法：/model [key] [思考强度]；不带参数打开模型选择器");
 	ctx.signal?.throwIfAborted();
+	const before = authorizationSnapshot(state);
 	try {
 		await models.select(key, level, { remember: true });
 	} finally {
 		updateProductStatus(state, ctx);
 	}
 	const saved = models.mode === "demo" ? "" : " 已保存为下次启动的默认模型。";
-	ctx.ui.notify(`已切换到 ${models.current().key}，旧会话授权已清除。${saved}`, "info");
+	ctx.ui.notify(
+		authorizationTransition("model", before, authorizationSnapshot(state), `当前模型 ${models.current().key}。${saved}`),
+		"info",
+	);
 }

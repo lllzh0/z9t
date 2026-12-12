@@ -15,6 +15,13 @@ export interface ResourceSwitch {
 	name: string;
 	enabled: boolean;
 	active: boolean;
+	/** Available only through a run-scoped grant. */
+	temporary?: boolean;
+	/** Temporary cleanup access for a specific background job. */
+	scoped?: boolean;
+	/** Registered but missing configuration (for example MCP without a server). */
+	unavailable?: boolean;
+	reason?: string;
 }
 
 /** Human-owned selection, applied only while all consumers are idle. */
@@ -45,24 +52,72 @@ export class LiveResources {
 	list(): ResourceSwitch[] {
 		const state = this.#state;
 		const active = new Set(this.#session.getEnabledToolNames());
+		const skillCandidates = new Map((state.skillAccess?.list() ?? []).map(item => [item.name, item]));
+		const toolStates = state.toolAccess?.states([...active]);
 		return [
-			...this.#toolNames
-				.filter(name => name !== CODE_RUN_TOOL)
-				.map(name => ({
-					id: `tool:${name}`,
-					kind: "tool",
-					name,
-					enabled: !resourceDisabled(state.config, `tool:${name}`) || state.toolAccess?.isEnabled(name) === true,
-					active: active.has(name),
-				})),
+			...(toolStates
+				? toolStates
+						.filter(tool => tool.name !== CODE_RUN_TOOL)
+						.map(tool => ({
+							id: `tool:${tool.name}`,
+							kind: "tool",
+							name: tool.name,
+							enabled: tool.enabled,
+							active: tool.active,
+							temporary: tool.temporary,
+							scoped: tool.scoped,
+							unavailable: !tool.available,
+							reason: tool.reason,
+						}))
+				: this.#toolNames
+						.filter(name => name !== CODE_RUN_TOOL)
+						.map(name => ({
+							id: `tool:${name}`,
+							kind: "tool",
+							name,
+							enabled:
+								!resourceDisabled(state.config, `tool:${name}`) || state.toolAccess?.isEnabled(name) === true,
+							active: active.has(name),
+						}))),
+			// The goal tool is owned by native goal mode and never enters TemporaryTools.
+			...(toolStates &&
+			this.#toolNames.includes("goal") &&
+			!toolStates.some(tool => tool.name === "goal")
+				? [
+						{
+							id: "tool:goal",
+							kind: "tool",
+							name: "goal",
+							enabled: !resourceDisabled(state.config, "tool:goal"),
+							active: active.has("goal"),
+						},
+					]
+				: []),
 			...state.resources.entries
 				.filter(entry => entry.kind !== "extension")
-				.map(entry => ({
-					id: `${entry.kind}:${entry.kind === "skill" ? entry.name : entry.path}`,
-					kind: entry.kind,
-					name: entry.kind === "skill" ? entry.name! : entry.path,
-					enabled: entry.selected,
-					active: entry.loaded,
+				.map(entry => {
+					const candidate = entry.kind === "skill" ? skillCandidates.get(entry.name!) : undefined;
+					return {
+						id: `${entry.kind}:${entry.kind === "skill" ? entry.name : entry.path}`,
+						kind: entry.kind,
+						name: entry.kind === "skill" ? entry.name! : entry.path,
+						enabled: entry.selected,
+						active: entry.loaded,
+						temporary: candidate?.temporary,
+						...(candidate?.error ? { unavailable: true, reason: candidate.error } : {}),
+					};
+				}),
+			// Registered temporary skills that are not part of the baseline selection.
+			...(state.skillAccess?.list() ?? [])
+				.filter(candidate => !state.resources.entries.some(entry => entry.kind === "skill" && entry.name === candidate.name))
+				.map(candidate => ({
+					id: `skill:${candidate.name}`,
+					kind: "skill",
+					name: candidate.name,
+					enabled: false,
+					active: false,
+					temporary: candidate.temporary,
+					...(candidate.error ? { unavailable: true, reason: candidate.error } : {}),
 				})),
 		];
 	}
@@ -89,20 +144,32 @@ export class LiveResources {
 		const goal = session.getGoalModeState();
 		if (goal?.enabled || goal?.mode === "exiting") throw new Error("请先 /goal pause 暂停目标，再切换资源。");
 	}
-	/** Reapply the selection after native goal/session tool snapshots are restored. */
-	async syncTools(messages?: readonly AgentMessage[]): Promise<void> {
-		const session = this.#session;
+	/**
+	 * The tool slate the next request will send. It includes temporary grants
+	 * immediately, even before `syncTools` writes them to the native session.
+	 * In auto code mode, the same message-based preparation used before a model
+	 * call is applied first so a display made between submit and request matches
+	 * the eventual `code_run` inclusion.
+	 */
+	effectiveTools(messages?: readonly AgentMessage[]): string[] {
 		const state = this.#state;
 		const mode = codeMode(state);
-		if (mode === "auto" && messages) state.codeMode?.prepareAuto(state.sessionId, messages);
-		const current = session.getEnabledToolNames();
-		const next = this.#toolNames.filter(name => {
+		const history = messages ?? this.#session.agent.state.messages;
+		if (mode === "auto" && history.length) state.codeMode?.prepareAuto(state.sessionId, history);
+		const current = this.#session.getEnabledToolNames();
+		return this.#toolNames.filter(name => {
 			if (name === CODE_RUN_TOOL)
 				return mode === "on" || (mode === "auto" && state.codeMode?.canAutoRun(state.sessionId));
 			if (resourceDisabled(state.config, `tool:${name}`) && !state.toolAccess?.isEnabled(name)) return false;
 			// Goal owns activation of its lifecycle tool.
 			return name !== "goal" || current.includes("goal");
 		});
+	}
+	/** Reapply the selection after native goal/session tool snapshots are restored. */
+	async syncTools(messages?: readonly AgentMessage[]): Promise<void> {
+		const session = this.#session;
+		const current = session.getEnabledToolNames();
+		const next = this.effectiveTools(messages);
 		if (current.length !== next.length || current.some(name => !next.includes(name)))
 			await session.setActiveToolsByName(next);
 	}
@@ -127,8 +194,10 @@ export class LiveResources {
 		}
 	}
 	setEnabled(id: string, enabled: boolean, signal?: AbortSignal): Promise<void> {
-		if (!this.list().some(item => item.id === id))
-			throw new Error(`资源不存在：${id}；使用 /resources list 查看 ID。`);
+		const entry = this.list().find(item => item.id === id);
+		if (!entry) throw new Error(`资源不存在：${id}；使用 /resources list 查看 ID。`);
+		if (entry.unavailable && enabled)
+			throw new Error(`资源当前不可用：${entry.reason ?? "缺少配置"}；请先补齐配置或运行 /mcp 检查。`);
 		const next = structuredClone(this.#state.config);
 		const disabled = new Set(next.resources.disabled ?? []);
 		if (enabled) disabled.delete(id);

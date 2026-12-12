@@ -29,11 +29,15 @@ export interface ApprovalModeHost {
 }
 
 export function approvalModeNotice(mode: ApprovalMode): string {
-	return mode === "full"
-		? "本会话已完整授权（无沙箱）：不再逐项批准，命令不使用沙箱，可访问工作区外文件和网络。重启后不会继承。"
-		: mode === "auto"
-			? "自动授权已启用：普通操作自动批准；高风险、判断不清或审核失败时询问你。审核会增加模型请求。"
-			: "手动授权已启用：副作用需要逐项批准。";
+	const lifetime =
+		"本次切换清空了之前缓存的逐项操作许可；临时工具/技能/MCP 授权保留到本次Agent运行结束。";
+	return `${
+		mode === "full"
+			? "本会话已完整授权（无沙箱）：不再逐项批准，命令不使用沙箱，可访问工作区外文件和网络。重启后不会继承。"
+			: mode === "auto"
+				? "自动授权已启用：普通操作自动批准；高风险、判断不清或审核失败时询问你。审核会增加模型请求。"
+				: "手动授权已启用：副作用需要逐项批准。"
+	}${lifetime}`;
 }
 
 /** Builds the pre-decision explanation from live connections instead of static copy. */

@@ -1090,7 +1090,13 @@ test("the runtime panel offers preset switching and a failed select reverts the 
 	const select = gui.select<HTMLSelectElement>("#preset-select");
 	expect(select.querySelectorAll("option")).toHaveLength(2);
 	expect(select.value).toBe("alpha");
+	// The dropdown only opens a capability preview; switching needs confirmation.
 	choose(gui, "legacy");
+	await Bun.sleep(0);
+	expect(gui.commands.some(command => command.type === "presets.select")).toBe(false);
+	expect(gui.document.body.textContent).toContain("切换到 legacy 前请确认");
+	expect(gui.document.body.textContent).toContain("临时工具/技能/MCP 授权和本会话操作许可全部清空");
+	gui.select("#preset-preview-confirm").click();
 	await Bun.sleep(0);
 	const command = gui.commands.at(-1)!;
 	expect(command).toMatchObject({ type: "presets.select", presetId: "legacy" });
@@ -1101,6 +1107,8 @@ test("the runtime panel offers preset switching and a failed select reverts the 
 	// A successful switch re-renders from the fresh scope once the server
 	// confirms and the replacement worker's snapshot lands.
 	choose(gui, "legacy");
+	await Bun.sleep(0);
+	gui.select("#preset-preview-confirm").click();
 	await Bun.sleep(0);
 	const retry = gui.commands.at(-1)!;
 	gui.reply({ commandId: retry.commandId, ok: true, data: { preset: "legacy" } });
@@ -1918,7 +1926,7 @@ test("approval cards explain escalation, keep full parameters and send a denial 
 	expect(text).toContain("风险高");
 	expect(text).toContain("安装全局依赖会修改系统环境");
 	expect(text).toContain("仅本次");
-	expect(text).toContain("本会话");
+	expect(text).toContain("直到下一条消息");
 	expect(text).toContain("开始处理你的下一条消息");
 	expect(text).toContain("完整参数（JSON；敏感值已遮盖，过大时省略）");
 	expect(text).toContain("FULL_PARAMETER_VALUE");
@@ -1981,6 +1989,110 @@ test("the run-input hint stays visible while running and survives typing", async
 	draft.value = "运行中补充的限制";
 	gui.dispatch(draft, "input");
 	expect(hint()).toContain("引导（下一次可接收步骤）");
+});
+
+test("runtime settings show live resource states, project-rule sources and revoke temporary MCP grants", async () => {
+	const temporaryGrant = {
+		kind: "mcp" as const,
+		key: '["fixture","tool","lookup"]',
+		enabled: false,
+		temporary: true,
+		label: "fixture/lookup",
+		state: "temporary" as const,
+		description: "单工具授权 · 服务状态：connected · 到期：本次Agent运行结束",
+		server: "fixture",
+		tool: "lookup",
+		scope: "tool" as const,
+		expires: "本次Agent运行结束",
+	};
+	const gui = await workbench(new Map(), {
+		...snapshot,
+		workspace: {
+			...snapshot.workspace,
+			resources: [
+				temporaryGrant,
+				{ kind: "tool", key: "write", enabled: false, temporary: false, label: "写入文件", state: "disabled" },
+				{
+					kind: "tool",
+					key: "mcp_call",
+					enabled: false,
+					temporary: false,
+					label: "调用 MCP",
+					state: "unavailable",
+					stateReason: "未配置或未选择 MCP 服务",
+				},
+			],
+			resourceNotice:
+				"普通工具/技能的启用或停用、技能导入和 MCP 服务登记保存在配置或预设定义中；此面板只显示实际状态并允许撤销临时授权。",
+			projectRules: {
+				cwd: "/fixture",
+				surface: "workbench",
+				mode: "agent",
+				loaded: true,
+				sources: [
+					{ kind: "agents", path: "/fixture/AGENTS.md", loaded: true },
+					{ kind: "instruction", path: "/fixture/rules.md", loaded: false, reason: "已在资源选择中关闭" },
+				],
+				skipped: "已在资源选择中关闭",
+			},
+		},
+		runtime: {
+			...snapshot.runtime!,
+			status: "idle",
+			jobs: [],
+			permissions: "manual",
+			plan: false,
+			authorization: {
+				activeTools: ["read", "write"],
+				temporaryGrants: [
+					{
+						kind: "mcp",
+						key: temporaryGrant.key,
+						label: "fixture/lookup",
+						scope: "tool",
+						expires: "本次Agent运行结束",
+					},
+				],
+				approvalMode: "manual",
+				operationGrants: 1,
+				plan: false,
+			},
+		},
+	});
+	gui.control(true);
+	expect(gui.select("#project-rules-badge").textContent).toContain("规则 · AGENTS.md");
+	gui.select("[data-panel=runtime]").click();
+	const panel = gui.select("[data-panel-view=runtime]").textContent ?? "";
+	expect(panel).toContain("授权分层");
+	expect(panel).toContain("可用工具（本次运行）：2 项");
+	expect(panel).toContain("fixture/lookup（单工具授权，不等于操作批准）");
+	expect(panel).toContain("操作许可（逐项审批）：手动授权，当前 1 条仍有效");
+	expect(panel).toContain("项目规则");
+	expect(panel).toContain("AGENTS.md：已加载");
+	expect(panel).toContain("/fixture/rules.md：未加载 — 已在资源选择中关闭");
+	expect(panel).toContain("单工具授权");
+	expect(panel).toContain("不可用");
+	expect(panel).toContain("未配置或未选择 MCP 服务");
+	expect(panel).toContain("此面板只显示实际状态并允许撤销临时授权");
+
+	const revoke = gui.select<HTMLButtonElement>('[data-revoke-kind="mcp"]');
+	expect(revoke.disabled).toBe(false);
+	revoke.click();
+	await Bun.sleep(0);
+	const command = gui.commands.at(-1)!;
+	expect(command).toMatchObject({ type: "resources.revoke", kind: "mcp", key: temporaryGrant.key });
+	gui.reply({
+		commandId: command.commandId,
+		ok: true,
+		data: {
+			resources: [
+				{ kind: "tool", key: "write", enabled: false, temporary: false, label: "写入文件", state: "disabled" },
+			],
+		},
+	});
+	await Bun.sleep(0);
+	expect(gui.document.querySelector('[data-revoke-kind="mcp"]')).toBeNull();
+	expect(gui.select("[data-panel-view=runtime]").textContent).toContain("写入文件");
 });
 
 test("a read-only window browses history, search and files but keeps every mutation locked", async () => {
