@@ -122,6 +122,7 @@ export interface WorkbenchSettingsWire extends WorkbenchSettingsValues {
  *   outside goal mode);
  * - `disabled`: not selected and no temporary grant;
  * - `temporary`: available only through a run-scoped grant;
+ * - `scoped`: temporary cleanup access only for a specific background job;
  * - `unavailable`: cannot be used because configuration or the surface is missing.
  */
 export type ResourceState =

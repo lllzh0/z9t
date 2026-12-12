@@ -44,7 +44,13 @@ const commands: SlashCommand[] = [
 		allowArgs: true,
 	},
 	{ name: "context", description: "查看上下文用量和已加载资源" },
-	{ name: "access", aliases: ["authorization"], description: "查看可用工具、临时授权和操作许可三层状态" },
+	{
+		name: "access",
+		aliases: ["authorization"],
+		description: "查看可用工具、临时授权和操作许可三层状态",
+		argumentHint: "[list]",
+		allowArgs: true,
+	},
 	{ name: "rules", description: "查看工作目录、项目规则来源和跳过原因" },
 	{
 		name: "btw",
@@ -355,7 +361,7 @@ export async function handleProductCommand(
 				await resourcesFromCommand(state, ctx, args);
 				break;
 			case "access":
-				if (args) return usage();
+				if (args && args !== "list" && args !== "status") return usage();
 				await showResourceDocument(ctx, "授权分层 · 只读", authorizationStatusText(state, session));
 				break;
 			case "rules":

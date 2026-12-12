@@ -17,6 +17,8 @@ export interface ResourceSwitch {
 	active: boolean;
 	/** Available only through a run-scoped grant. */
 	temporary?: boolean;
+	/** Temporary cleanup access for a specific background job. */
+	scoped?: boolean;
 	/** Registered but missing configuration (for example MCP without a server). */
 	unavailable?: boolean;
 	reason?: string;
@@ -63,6 +65,7 @@ export class LiveResources {
 							enabled: tool.enabled,
 							active: tool.active,
 							temporary: tool.temporary,
+							scoped: tool.scoped,
 							unavailable: !tool.available,
 							reason: tool.reason,
 						}))
@@ -144,10 +147,15 @@ export class LiveResources {
 	/**
 	 * The tool slate the next request will send. It includes temporary grants
 	 * immediately, even before `syncTools` writes them to the native session.
+	 * In auto code mode, the same message-based preparation used before a model
+	 * call is applied first so a display made between submit and request matches
+	 * the eventual `code_run` inclusion.
 	 */
-	effectiveTools(): string[] {
+	effectiveTools(messages?: readonly AgentMessage[]): string[] {
 		const state = this.#state;
 		const mode = codeMode(state);
+		const history = messages ?? this.#session.agent.state.messages;
+		if (mode === "auto" && history.length) state.codeMode?.prepareAuto(state.sessionId, history);
 		const current = this.#session.getEnabledToolNames();
 		return this.#toolNames.filter(name => {
 			if (name === CODE_RUN_TOOL)
@@ -160,11 +168,8 @@ export class LiveResources {
 	/** Reapply the selection after native goal/session tool snapshots are restored. */
 	async syncTools(messages?: readonly AgentMessage[]): Promise<void> {
 		const session = this.#session;
-		const state = this.#state;
-		const mode = codeMode(state);
-		if (mode === "auto" && messages) state.codeMode?.prepareAuto(state.sessionId, messages);
 		const current = session.getEnabledToolNames();
-		const next = this.effectiveTools();
+		const next = this.effectiveTools(messages);
 		if (current.length !== next.length || current.some(name => !next.includes(name)))
 			await session.setActiveToolsByName(next);
 	}

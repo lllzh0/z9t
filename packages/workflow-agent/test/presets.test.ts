@@ -129,9 +129,25 @@ test("built-in names and capability previews describe what bare and chat actuall
 	});
 	const chat = builtinPreset("chat");
 	const chatCapabilities = presetCapabilities(chat.tools, chat.mcpServers, chat.resources);
-	expect(chatCapabilities).toMatchObject({ read: false, write: false, execute: false, network: false, search: false, mcp: false, tools: 0 });
+	expect(chatCapabilities).toMatchObject({
+		read: false,
+		write: false,
+		execute: false,
+		network: false,
+		search: false,
+		mcp: false,
+		tools: 0,
+	});
 	const partial = presetCapabilities(["read", "web_search", "mcp_list", "mcp_call"], ["fixture"]);
-	expect(partial).toMatchObject({ read: true, write: false, execute: false, network: true, search: true, mcp: true, tools: 4 });
+	expect(partial).toMatchObject({
+		read: true,
+		write: false,
+		execute: false,
+		network: true,
+		search: true,
+		mcp: true,
+		tools: 4,
+	});
 });
 
 test("invalid capabilities, implicit dependencies and persistent full grants fail before execution", () => {

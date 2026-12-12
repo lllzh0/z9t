@@ -62,3 +62,24 @@ test(
 	},
 	HOST_TEST_TIMEOUT,
 );
+
+test(
+	"auto code mode shows code_run before the first prompt when the prepared messages offer it",
+	async () => {
+		const f = await fixture();
+		try {
+			const run = await f.run({ action: "authorization-code-auto" });
+			expect(run.code, run.stderr).toBe(0);
+			const result = run.result.actionResult;
+			expect(result.withMessages).toContain("code_run");
+			// Without a user message there is nothing for prepareAuto to inspect.
+			expect(result.withoutMessages).not.toContain("code_run");
+			expect(result.effectiveAfterPrompt).toContain("code_run");
+			expect(result.afterPrompt.activeTools).toContain("code_run");
+			expect((f.requests.at(-1)?.tools ?? []).map(tool => tool.function.name)).toContain("code_run");
+		} finally {
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);

@@ -13,6 +13,8 @@ import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import type { TUI } from "@oh-my-pi/pi-tui";
 import { resourceScenario } from "./resource-scenarios";
 import { traceScenario } from "./trace-scenarios";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { setCodeMode } from "../src/code-mode/control";
 import { authorizationSnapshot, authorizationTransition } from "../src/runtime/authorization";
 import { projectRulesSnapshot } from "../src/project/rules";
 import { resourceSummaries, revokeResource } from "../src/gui/resources";
@@ -327,6 +329,20 @@ try {
 				temporaryToolsBefore,
 				temporaryTools: access.list().filter(tool => tool.temporary).map(tool => tool.name),
 				policyGrants: host.state.policy.grantCount,
+			};
+		} else if (options.action === "authorization-code-auto") {
+			setCodeMode(host.state, "auto");
+			const messages = [
+				{ role: "user", content: "INSPECT_AUTO_CODE_PREVIEW", timestamp: Date.now() },
+			] as unknown as AgentMessage[];
+			const withoutMessages = host.state.liveResources!.effectiveTools([]);
+			const withMessages = host.state.liveResources!.effectiveTools(messages);
+			await host.session.prompt("INSPECT_AUTO_CODE_PREVIEW");
+			actionResult = {
+				withMessages,
+				withoutMessages,
+				afterPrompt: authorizationSnapshot(host.state, host.session),
+				effectiveAfterPrompt: host.state.liveResources!.effectiveTools(host.session.agent.state.messages),
 			};
 		} else if (options.action === "mcp-grants-in-resources") {
 			const access = host.state.mcpAccess!;

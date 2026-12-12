@@ -19,7 +19,7 @@ export function updateProductStatus(state: RunState, ctx: Pick<ExtensionContext,
 	const rules = projectRulesSnapshot(state);
 	ctx.ui.setStatus(
 		"my-agent",
-		`z9t${state.preset ? ` · 预设 ${state.preset.id}` : ""} · ${state.light ? "轻量 · " : ""}${state.policy.mode === "plan" ? "计划" : "执行"} · ${permissionLabel(state.policy.approvalMode)} · 工具${authorization.activeTools.length}/临时${authorization.temporaryGrants.length}/许可${authorization.operationGrants} · 规则 ${projectRulesStatusLabel(rules)}${state.models ? ` · ${state.models.current().key}` : ""}`,
+		`z9t${state.preset ? ` · 预设 ${state.preset.id}` : ""} · ${state.light ? "轻量 · " : ""}${state.policy.mode === "plan" ? "计划" : "执行"} · ${permissionLabel(state.policy.approvalMode)} · 工具 ${authorization.activeTools.length} · 临时 ${authorization.temporaryGrants.length} · 许可 ${authorization.operationGrants} · 规则 ${projectRulesStatusLabel(rules)}${state.models ? ` · ${state.models.current().key}` : ""}`,
 	);
 }
 

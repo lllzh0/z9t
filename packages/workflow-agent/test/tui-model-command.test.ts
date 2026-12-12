@@ -99,7 +99,7 @@ test("/model without arguments opens a selector and switches only the session mo
 	expect(h.notified.join(" ")).toContain("操作许可");
 	expect(h.notified.join(" ")).not.toContain("旧会话授权已清除");
 	expect(h.statuses.length).toBe(1);
-	expect(h.statuses[0]).toContain("工具0/临时0/许可0");
+	expect(h.statuses[0]).toContain("工具 0 · 临时 0 · 许可 0");
 });
 
 test("/model selecting the active model reports it without switching", async () => {
