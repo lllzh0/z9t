@@ -25,6 +25,20 @@ class RunInputHintLine implements Component {
 	}
 }
 
+/** Composer header that follows the live session (cold resume, in-process resume,
+ *  /new) instead of freezing the first frame's summary. */
+class HistoryHeaderLine implements Component {
+	#cache?: { value: string; width: number; lines: readonly string[] };
+	constructor(readonly text: () => string) {}
+	render(width: number): readonly string[] {
+		const value = this.text();
+		if (this.#cache?.value === value && this.#cache.width === width) return this.#cache.lines;
+		const lines = new Text(value, 1, 1).render(width);
+		this.#cache = { value, width, lines };
+		return lines;
+	}
+}
+
 /** The header owns Esc while a dialog is open; it must not promise a task stop. */
 export function taskStatus(input: {
 	approval?: "confirm" | "detail";
@@ -46,10 +60,53 @@ export function approvalHint(detail: boolean): string {
 		: "安全确认 · ↑↓ 选择 · Enter 查看详情 · Esc 拒绝本次（不会停止任务）";
 }
 
+export interface HistorySummaryInput {
+	messages: readonly { role: string; content?: unknown }[];
+	sessionId: string;
+	sessionName?: string;
+	presetId?: string;
+	cwd: string;
+	permission: string;
+}
+
+function messageText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content
+		.filter(
+			part =>
+				part &&
+				typeof part === "object" &&
+				(part as { type?: unknown }).type === "text" &&
+				typeof (part as { text?: unknown }).text === "string",
+		)
+		.map(part => (part as { text: string }).text)
+		.join(" ");
+}
+
+/** First screen of a restored session: what is loaded, what the next request
+ *  already carries, and where the user is. Keeps "start from a task" only for
+ *  genuinely empty conversations. */
+export function historyHeader(input: HistorySummaryInput): string | undefined {
+	if (!input.messages.length) return undefined;
+	const turns = input.messages.filter(message => message.role === "user").length;
+	const task = input.messages
+		.filter(message => message.role === "user")
+		.map(message => messageText(message.content).replace(/\s+/g, " ").trim())
+		.find(text => text.length > 0);
+	const label = input.sessionName?.trim() || input.sessionId.slice(0, 8);
+	return [
+		`已载入历史 · ${input.messages.length} 条消息 · ${turns} 轮对话${task ? ` · 原任务：${task.slice(0, 80)}${task.length > 80 ? "…" : ""}` : ""}`,
+		`会话 ${label} · 预设 ${input.presetId ?? "legacy"} · 目录 ${input.cwd}`,
+		`权限 ${input.permission} · 输入新任务继续；/new 另开空白会话 · /resume 查看历史`,
+	].join("\n");
+}
+
 /** Product navigation over the existing session and permission controllers. */
 export class InkShell {
 	readonly #lifetime = new AbortController();
 	readonly #layout: InkLayout;
+	readonly #header = new HistoryHeaderLine(() => this.#headerText());
 	#sessions: SessionInfo[] = [];
 	#removeInput?: () => void;
 	#busy = false;
@@ -99,6 +156,24 @@ export class InkShell {
 			return approvalHint((this.state.approvalUi?.detail ?? 0) > 0);
 		return this.mode.session.isStreaming ? this.#runHintText() : undefined;
 	}
+	#headerText(): string {
+		const permission = `${this.state.policy.mode === "plan" ? "计划 · " : ""}${permissionLabel(this.state.policy.approvalMode)}${this.state.policy.approvalMode === "full" ? " · 仅本会话" : ""}`;
+		return (
+			historyHeader({
+				messages: this.mode.session.messages,
+				sessionId: this.state.sessionId,
+				sessionName: this.mode.sessionName,
+				presetId: this.state.preset?.id,
+				cwd: this.state.cwd,
+				permission,
+			}) ?? "从一个任务开始\n描述要修改的代码或需要研究的问题。\n\nCtrl+P 查看操作 · $ 选择技能"
+		);
+	}
+	/** Session switches and cold resumes replace the transcript; the header that
+	 *  says whether anything was loaded is dynamic, so a repaint is enough. */
+	refreshHeader(): void {
+		if (!this.#disposed) this.mode.ui.requestRender();
+	}
 	async start(): Promise<void> {
 		cfgComposerShape.override(this.mode.settings, "rule");
 		cfgStatusLinePreset.override(this.mode.settings, "compact");
@@ -109,10 +184,7 @@ export class InkShell {
 		};
 		this.mode.editor.setPromptGutter("› ");
 		this.mode.composer.setPreferences({ quiet: true });
-		this.mode.composer.setHeaderExtras(
-			[new Text("从一个任务开始\n描述要修改的代码或需要研究的问题。\n\nCtrl+P 查看操作 · $ 选择技能", 1, 1)],
-			[],
-		);
+		this.mode.composer.setHeaderExtras([this.#header], []);
 		if (!isNativeRendering()) this.mode.composer.setFrameDecoration(this.#layout);
 		this.mode.hookWidgetContainerBelow.addChild(new Text("Ctrl+P 操作  F2 会话  F3 资源  / 命令  $ 技能", 0, 0));
 		this.mode.hookWidgetContainerBelow.addChild(

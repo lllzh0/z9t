@@ -292,7 +292,10 @@ async function run(): Promise<void> {
 		);
 		host.setResumeUI(target => {
 			mode.showStatus("正在切换会话，输入暂不可用；完成后恢复草稿。");
-			return drafts.switch(() => mode.handleResumeSession(target, { keepModel: true }));
+			return drafts.switch(async () => {
+				await mode.handleResumeSession(target, { keepModel: true });
+				ink?.refreshHeader();
+			});
 		});
 		const ink = values.ui === "classic" ? undefined : new InkShell(mode, host.state);
 		const handoffClosed = Promise.withResolvers<void>();
@@ -329,6 +332,24 @@ async function run(): Promise<void> {
 						mode.cancelGoalContinuation();
 						await host.session.goalRuntime.pauseGoal();
 					}
+					// The native entry replays the loaded transcript after init; without
+					// this a --resume / preset-handoff start looks like an empty chat while
+					// the model still carries the old records. Replay exactly once.
+					let historyError: unknown;
+					try {
+						await mode.renderInitialMessages({ preserveExistingChat: true });
+					} catch (error) {
+						historyError = error;
+					}
+					// A replaced preset process cannot keep its in-memory draft; the
+					// target prepares this file before activation and consumes it here.
+					const restoredDraft = preparing
+						? await drafts.restoreHandoff(home, cwd, values.preset ?? "legacy")
+						: false;
+					if (historyError)
+						mode.showWarning(
+							`历史记录渲染失败（已载入历史 ${mode.session.messages.length} 条，可用 /resume 查看或 /new 另开）：${historyError instanceof Error ? historyError.message : String(historyError)}`,
+						);
 					mode.addAutocompleteProvider(current =>
 						createSkillAutocompleteProvider(
 							current,
@@ -336,6 +357,8 @@ async function run(): Promise<void> {
 						),
 					);
 					await ink?.start();
+					if (restoredDraft)
+						mode.showStatus("已恢复切换预设前的未发送草稿；确认后再发送。 / 命令 · $ 技能");
 				},
 				host.closed,
 			);
@@ -344,18 +367,28 @@ async function run(): Promise<void> {
 			handoff?.attach(
 				host,
 				cancel => {
-					mode.showStatus("正在准备预设，输入已冻结；Esc 取消。");
+					mode.showStatus("正在准备预设，输入已冻结；未发送草稿会带到目标预设；Esc 取消。");
+					let discarded = false;
 					const release = mode.ui.addInputListener(data => {
 						if (data === "\u001b") cancel();
+						else discarded = true;
 						return { consume: true };
 					});
 					return () => {
 						mode.ui.terminal.discardPendingInput?.();
 						release();
-						mode.showStatus("交接未完成，原会话已保留。");
+						mode.showStatus(
+							discarded
+								? "交接未完成，原会话已保留；切换期间的按键未录入，草稿仍在输入区。"
+								: "交接未完成，原会话已保留；草稿仍在输入区。",
+						);
 					};
 				},
 				() => handoffClosed.resolve(),
+				{
+					save: target => drafts.saveForHandoff(home, cwd, target.preset),
+					discard: target => drafts.discardHandoff(home, cwd, target.preset),
+				},
 			);
 			const selectionUi = signedIn ? mode.getToolUIContext() : undefined;
 			if (selectionUi) {

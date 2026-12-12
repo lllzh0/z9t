@@ -14,6 +14,12 @@ export interface PresetHandoff {
 	switch(target: PresetTarget, signal?: AbortSignal): Promise<void>;
 }
 
+/** The TUI optionally carries an unsent composer draft across the process swap. */
+export interface HandoffDraftCarrier {
+	save(target: PresetTarget): Promise<boolean | void>;
+	discard(target: PresetTarget): Promise<void>;
+}
+
 /** This channel exists only for the launcher-owned child, never model text/stdout. */
 export class HandoffConnection implements PresetHandoff {
 	readonly #token: string;
@@ -22,6 +28,7 @@ export class HandoffConnection implements PresetHandoff {
 	#host?: Host;
 	#freeze?: (cancel: () => void) => () => void;
 	#close?: () => void;
+	#draft?: HandoffDraftCarrier;
 	#requestId?: string;
 	committed = false;
 	busy = false;
@@ -58,10 +65,16 @@ export class HandoffConnection implements PresetHandoff {
 			deadline.dispose();
 		}
 	}
-	attach(host: Host, freeze: (cancel: () => void) => () => void, close: () => void): void {
+	attach(
+		host: Host,
+		freeze: (cancel: () => void) => () => void,
+		close: () => void,
+		draft?: HandoffDraftCarrier,
+	): void {
 		this.#host = host;
 		this.#freeze = freeze;
 		this.#close = close;
+		this.#draft = draft;
 		host.state.handoff = this;
 		this.send({ type: "online", session: this.session(host) });
 	}
@@ -73,6 +86,7 @@ export class HandoffConnection implements PresetHandoff {
 		this.#requestId = Bun.randomUUIDv7();
 		const id = this.#requestId;
 		let cancelled = false;
+		let draftSaved = false;
 		const release = this.#freeze(() => {
 			cancelled = true;
 			this.send({ type: "cancel", requestId: id });
@@ -80,6 +94,9 @@ export class HandoffConnection implements PresetHandoff {
 		const deadline = handoffDeadline(200_000, [this.#lifetime.signal, ...(signal ? [signal] : [])]);
 		try {
 			await saveSessionSnapshot(host.state, host.session);
+			if (cancelled) throw new Error("交接已取消，原会话保留。");
+			// A replaced process cannot keep memory drafts; the target reads this file.
+			draftSaved = (await this.#draft?.save(target)) === true;
 			if (cancelled) throw new Error("交接已取消，原会话保留。");
 			this.send({ type: "request", requestId: id, target, session: this.session(host) });
 			for (;;) {
@@ -96,6 +113,7 @@ export class HandoffConnection implements PresetHandoff {
 		} finally {
 			deadline.dispose();
 			if (!this.committed) {
+				if (draftSaved) await this.#draft?.discard(target).catch(() => {});
 				this.send({ type: "cancel", requestId: id });
 				release();
 				this.busy = false;

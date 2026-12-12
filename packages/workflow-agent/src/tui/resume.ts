@@ -7,6 +7,16 @@ import { listPresets } from "../presets/store";
 import { presetHistory, type PresetSessionInfo } from "../presets/history";
 import { requestPresetTransition } from "./preset-transition";
 
+/** Only a target owned by another preset needs a process handoff. Comparing
+ *  against "legacy" first wrongly restarted every named-preset resume. */
+export function resumeNeedsPresetTransition(
+	target: { preset: string } | undefined,
+	handoff: unknown,
+	currentPreset: string | undefined,
+): boolean {
+	return !!target && !!handoff && target.preset !== (currentPreset ?? "legacy");
+}
+
 export async function resumeFromCommand(
 	state: RunState,
 	ctx: ExtensionContext,
@@ -67,7 +77,10 @@ export async function resumeFromCommand(
 	if (!selected) return;
 	ensureIdle();
 	const target = sessions.find(info => info.path === selected);
-	if (target && state.handoff && (target.preset !== "legacy" || target.preset !== (state.preset?.id ?? "legacy"))) {
+	// Only a different preset needs a new process. Re-opening a session in the
+	// current preset must stay in-process so SessionDrafts (text, images, links)
+	// survives an F2 A→B→A round trip; a handoff would drop it with the old process.
+	if (target && resumeNeedsPresetTransition(target, state.handoff, state.preset?.id)) {
 		requestPresetTransition(state, ctx, { preset: target.preset, resume: target.path });
 		return;
 	}

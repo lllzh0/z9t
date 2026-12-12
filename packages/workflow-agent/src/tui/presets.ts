@@ -11,6 +11,7 @@ import { presetHistory } from "../presets/history";
 import { readPreset, samePreset, resolvePreset } from "../presets/presets";
 import { presetBaseConfig } from "../presets/store";
 import { requestPresetTransition } from "./preset-transition";
+import { updateProductStatus } from "./permissions";
 import { loadResources } from "../runtime/resources";
 
 export async function presetFromCommand(
@@ -113,28 +114,42 @@ export async function presetFromCommand(
 		if (!id) return;
 		if (id !== "legacy") await readPreset(state.home, id);
 		let changed = false;
-		if (id === (state.preset?.id ?? "legacy") && !target) {
+		if (id === (state.preset?.id ?? "legacy")) {
 			const compiled =
 				id === "legacy"
 					? undefined
 					: await resolvePreset(state.home, state.cwd, id, await presetBaseConfig(state.home));
 			const resources = compiled ? await loadResources(compiled.config, state.cwd, compiled.light) : state.resources;
-			if (samePreset(state.preset, compiled?.identity) && resources.signature === state.resources.signature) {
+			changed = !(samePreset(state.preset, compiled?.identity) && resources.signature === state.resources.signature);
+			if (!target && !changed) {
 				ui.notify("已在此预设；可加 --new 新建独立会话。");
 				return;
 			}
-			changed = true;
-			await ui.preview(
-				"磁盘定义已改变，只能新建（当前生效快照保留）",
-				JSON.stringify(
-					{
-						currentResources: state.resources.entries,
-						next: await readPreset(state.home, id),
-					},
-					null,
-					2,
-				),
-			);
+			if (changed)
+				await ui.preview(
+					"磁盘定义已改变，只能新建（当前生效快照保留）",
+					JSON.stringify(
+						{
+							currentResources: state.resources.entries,
+							next: await readPreset(state.home, id),
+						},
+						null,
+						2,
+					),
+				);
+			// Same preset and unchanged resources: a new session belongs in this
+			// process so SessionDrafts keeps the unsent composer content.
+			if (target === "--new" && !changed && state.sessions) {
+				ensureIdle();
+				const result = await state.sessions.startNew(ctx.signal);
+				updateProductStatus(state, ctx);
+				ui.notify(
+					result.refreshFailed
+						? "新会话已创建，旧聊天已保存；界面刷新失败，请退出后用 --resume 重新打开当前会话。"
+						: "已在此预设开始空白会话；旧聊天可通过 /resume 找回，未发送草稿保留。",
+				);
+				return;
+			}
 		}
 		const histories = target || changed ? [] : await presetHistory(state.home, state.cwd, id, state.sessionId);
 		let resume: string | undefined;

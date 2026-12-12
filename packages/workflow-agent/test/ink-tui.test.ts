@@ -1,6 +1,10 @@
 import { beforeAll, expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { TUI, visibleWidth } from "@oh-my-pi/pi-tui";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent/sdk";
 import { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 import { changePreview } from "../src/changes/preview";
@@ -8,8 +12,9 @@ import type { Request } from "../src/policy/policy";
 import { InkApproval } from "../src/tui/ink-approval";
 import { InkLayout } from "../src/tui/ink-layout";
 import { InkPicker } from "../src/tui/ink-picker";
-import { approvalHint, taskStatus } from "../src/tui/ink-shell";
+import { approvalHint, historyHeader, taskStatus } from "../src/tui/ink-shell";
 import { formatApprovalBody } from "../src/tui/operation-preview";
+import { productCommandCatalog, showProductData } from "../src/tui/commands";
 import { SessionDrafts } from "../src/tui/session-drafts";
 
 beforeAll(() => initTheme());
@@ -356,4 +361,147 @@ test("an open approval replaces the Esc-stop status and hint", () => {
 	expect(text).toContain("Esc 拒绝本次");
 	expect(text).not.toContain("Esc 停止");
 	expect(text).not.toContain("立即中止");
+});
+
+test("a named-preset F2 A→B→A round trip keeps multiline text, images, links and the caret", async () => {
+	const tui = new TUI(new VirtualTerminal());
+	const editor = new CustomEditor(tui);
+	let session = "a";
+	const preset = "bare";
+	const drafts = new SessionDrafts(
+		() => editor,
+		() => `${preset}:${session}`,
+		tui,
+	);
+	editor.setDraft("第一行草稿\n第二行草稿", [
+		{ type: "image", data: "aW1hZ2U=", mimeType: "image/png" },
+	]);
+	editor.pendingImageLinks = ["file:///tmp/pasted.png"];
+	editor.imageLinks = [...editor.pendingImageLinks];
+	editor.applyHostEdit({ from: 3, to: 3, text: "", cursor: 3, len: editor.getText().length });
+	const caret = editor.getCursor();
+	await drafts.switch(async () => {
+		session = "b";
+		editor.clearDraft();
+	});
+	expect(editor.getText()).toBe("");
+	editor.setDraft("B 的草稿");
+	await drafts.switch(async () => {
+		session = "a";
+		editor.clearDraft();
+	});
+	expect(editor.getExpandedText()).toBe("第一行草稿\n第二行草稿");
+	expect(editor.pendingImages).toHaveLength(1);
+	expect(editor.pendingImages[0]?.data).toBe("aW1hZ2U=");
+	expect(editor.pendingImageLinks).toEqual(["file:///tmp/pasted.png"]);
+	expect(editor.getCursor()).toEqual(caret);
+});
+
+test("cross-preset handoff carries the draft to the target process exactly once and a cancel keeps it", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "handoff-draft-"));
+	const cwd = path.join(root, "workspace");
+	await fs.mkdir(cwd);
+	try {
+		const sourceTui = new TUI(new VirtualTerminal());
+		const sourceEditor = new CustomEditor(sourceTui);
+		const source = new SessionDrafts(
+			() => sourceEditor,
+			() => "a",
+			sourceTui,
+		);
+		sourceEditor.setDraft("CROSS_PRESET_LINE1\nLINE2", [
+			{ type: "image", data: "c291cmNl", mimeType: "image/png" },
+		]);
+		sourceEditor.pendingImageLinks = ["file:///tmp/source.png"];
+		sourceEditor.imageLinks = [...sourceEditor.pendingImageLinks];
+		expect(await source.saveForHandoff(root, cwd, "b")).toBe(true);
+
+		const targetTui = new TUI(new VirtualTerminal());
+		const targetEditor = new CustomEditor(targetTui);
+		const target = new SessionDrafts(
+			() => targetEditor,
+			() => "b",
+			targetTui,
+		);
+		expect(await target.restoreHandoff(root, cwd, "b")).toBe(true);
+		expect(targetEditor.getExpandedText()).toBe("CROSS_PRESET_LINE1\nLINE2");
+		expect(targetEditor.pendingImages[0]?.data).toBe("c291cmNl");
+		expect(targetEditor.pendingImageLinks).toEqual(["file:///tmp/source.png"]);
+		expect(await target.restoreHandoff(root, cwd, "b")).toBe(false);
+
+		// A canceled or failed switch leaves the live editor untouched and drops the copy.
+		expect(await source.saveForHandoff(root, cwd, "b")).toBe(true);
+		await source.discardHandoff(root, cwd, "b");
+		expect(await target.restoreHandoff(root, cwd, "b")).toBe(false);
+		expect(sourceEditor.getExpandedText()).toBe("CROSS_PRESET_LINE1\nLINE2");
+		sourceEditor.clearDraft();
+		expect(await source.saveForHandoff(root, cwd, "b")).toBe(false);
+		expect(await target.restoreHandoff(root, cwd, "b")).toBe(false);
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});
+
+test("a resumed first screen summarizes the loaded history instead of claiming a blank chat", () => {
+	const empty = historyHeader({
+		messages: [],
+		sessionId: "abcd1234",
+		cwd: "/work/project",
+		permission: "手动授权",
+	});
+	expect(empty).toBeUndefined();
+	const text = historyHeader({
+		messages: [
+			{ role: "user", content: [{ type: "text", text: "  修复登录入口\n并补充测试  " }] },
+			{ role: "assistant", content: [{ type: "text", text: "完成" }] },
+			{ role: "user", content: "再检查一遍" },
+		],
+		sessionId: "abcd1234",
+		sessionName: "登录修复",
+		presetId: "bare",
+		cwd: "/work/project",
+		permission: "手动授权",
+	});
+	expect(text).toContain("已载入历史 · 3 条消息 · 2 轮对话");
+	expect(text).toContain("原任务：修复登录入口 并补充测试");
+	expect(text).toContain("会话 登录修复 · 预设 bare · 目录 /work/project");
+	expect(text).toContain("权限 手动授权");
+	expect(text).toContain("/new");
+	expect(text).toContain("/resume");
+});
+
+test("read-only product output opens the paged document at the top instead of the editable editor", async () => {
+	const body =
+		productCommandCatalog({ resources: {} } as never)
+			.map(command => `/${command.name} — ${command.description}`)
+			.join("\n") + "\n\n技能单独使用 $名称 [需求] 调用；输入 $ 查看已启用技能。";
+	let rendered = "";
+	let editorCalls = 0;
+	const ctx = {
+		mode: "tui",
+		hasUI: true,
+		signal: undefined,
+		ui: {
+			supportsEditor: true,
+			async editor() {
+				editorCalls++;
+				return "";
+			},
+			async custom(factory: (...args: unknown[]) => unknown) {
+				const component = factory({ terminal: { rows: 24, columns: 80 } } as never, undefined, undefined, () => {});
+				rendered = (component as { render(width: number): string[] }).render(80).join("\n");
+				(component as { handleInput(data: string): void }).handleInput("\x1b[F");
+				rendered += `\n---\n${(component as { render(width: number): string[] }).render(80).join("\n")}`;
+			},
+		},
+	} as unknown as ExtensionContext;
+	await showProductData(ctx, "命令帮助", body);
+	expect(editorCalls).toBe(0);
+	const [firstPage, lastPage] = rendered.split("\n---\n");
+	const first = Bun.stripANSI(firstPage!);
+	expect(first).toContain("/help — 显示当前产品支持的命令");
+	expect(first.indexOf("/retry")).toBeGreaterThan(first.indexOf("/help —"));
+	expect(first).not.toContain("技能单独使用 $名称");
+	expect(first).not.toMatch(/Ctrl\+G|external editor|提交/);
+	expect(Bun.stripANSI(lastPage!)).toContain("技能单独使用 $名称");
 });

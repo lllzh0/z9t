@@ -10,8 +10,13 @@ import { Database } from "bun:sqlite";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { defaultConfig, saveConfig } from "../src/config/config";
 
-function openTerminal(home: string, cwd: string, args: string[] = []) {
-	const terminal = new VirtualTerminal(120, 42);
+function openTerminal(
+	home: string,
+	cwd: string,
+	args: string[] = [],
+	size: { cols: number; rows: number } = { cols: 120, rows: 42 },
+) {
+	const terminal = new VirtualTerminal(size.cols, size.rows);
 	const decoder = new TextDecoder();
 	let output = "";
 	const child = Bun.spawn(
@@ -35,8 +40,8 @@ function openTerminal(home: string, cwd: string, args: string[] = []) {
 				PI_TEST_SESSION_OWNERS_DIR: process.env.PI_TEST_SESSION_OWNERS_DIR,
 			},
 			terminal: {
-				cols: 120,
-				rows: 42,
+				cols: size.cols,
+				rows: size.rows,
 				data(_terminal, data) {
 					const text = decoder.decode(data, { stream: true });
 					output += text;
@@ -61,6 +66,7 @@ function openTerminal(home: string, cwd: string, args: string[] = []) {
 	return {
 		screen,
 		wait,
+		output: () => output,
 		send: (text: string) => child.terminal!.write(text),
 		exited: child.exited,
 		ready: () => wait(() => output.includes("输入已就绪"), "input ready"),
@@ -1035,4 +1041,152 @@ macPresetTest(
 		}
 	},
 	60_000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"cold --resume paints the saved transcript once and the next request carries it",
+	async () => {
+		const f = await fixture();
+		try {
+			const old = await f.run();
+			expect(old.code, old.stderr).toBe(0);
+			expect(f.requests).toHaveLength(1);
+			const ui = openTerminal(f.home, f.cwd, ["--resume", old.result.sessionFile]);
+			try {
+				await ui.ready();
+				await ui.wait(() => ui.screen().includes("PRODUCT_HISTORY"), "restored transcript");
+				const screen = ui.screen();
+				// The replays must not duplicate the saved turn on the first screen.
+				expect(screen.split("LOCAL_PRODUCT_OK").length - 1).toBe(1);
+				expect(screen).toContain("已载入历史");
+				expect(screen).toContain("预设 legacy");
+				expect(screen).toContain("目录");
+				expect(screen).toContain(await fs.realpath(f.cwd));
+				expect(screen).toContain("权限 手动授权");
+				expect(screen).not.toContain("从一个任务开始");
+				expect(f.requests).toHaveLength(1);
+				ui.send("AFTER_COLD_RESUME\r");
+				await ui.wait(() => f.requests.length === 2 && ui.idle(), "request after cold resume");
+				const wire = JSON.stringify(f.requests[1]?.messages);
+				expect(wire).toContain("PRODUCT_HISTORY");
+				expect(wire).toContain("AFTER_COLD_RESUME");
+				expect(f.requestHeaders[1]?.sessionId).toBe(f.requestHeaders[0]?.sessionId);
+				await ui.capture("cold-resume");
+				await ui.quit();
+			} finally {
+				await ui.close();
+			}
+		} finally {
+			await f.close();
+		}
+	},
+	45_000,
+);
+
+for (const size of [
+	{ cols: 80, rows: 24 },
+	{ cols: 120, rows: 40 },
+])
+	test.skipIf(process.platform === "win32")(
+		`read-only /help starts at the top, pages to the end and keeps the draft at ${size.cols}x${size.rows}`,
+		async () => {
+			const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "help-document-")));
+			const home = path.join(root, "home");
+			const cwd = path.join(root, "workspace");
+			await fs.mkdir(cwd);
+			const git = Bun.spawn(["git", "init", "-q"], { cwd });
+			expect(await git.exited).toBe(0);
+			const ui = openTerminal(home, cwd, ["--demo"], size);
+			try {
+				await ui.ready();
+				ui.send("/help\r");
+				await ui.wait(
+					() => ui.screen().includes("命令帮助") && ui.screen().includes("/help — 显示当前产品支持的命令"),
+					"help starts at the first command",
+				);
+				const first = ui.screen();
+				expect(first.indexOf("/help — 显示当前产品支持的命令")).toBeGreaterThanOrEqual(0);
+				expect(first.indexOf("/retry")).toBeGreaterThan(first.indexOf("/help — 显示当前产品支持的命令"));
+				if (size.rows < 40) expect(first).not.toContain("技能单独使用 $名称");
+				expect(first).not.toMatch(/Ctrl\+G|external editor|提交/);
+				ui.send("\x1b[F");
+				await ui.wait(() => ui.screen().includes("技能单独使用 $名称"), "help reaches the last line");
+				expect(ui.screen()).not.toMatch(/Ctrl\+G|external editor|提交/);
+				ui.send("\x1b");
+				await ui.wait(() => !ui.screen().includes("命令帮助"), "help closed with Esc");
+				// A draft that is not submitted survives a read-only document overlay.
+				ui.send("KEEP_DRAFT_TEXT");
+				await ui.wait(() => ui.screen().includes("KEEP_DRAFT_TEXT"), "draft typed");
+				ui.send("\x10");
+				await ui.wait(() => ui.screen().includes("操作面板"), "palette open");
+				ui.send("\x1b[B\x1b[B\x1b[B\r");
+				await ui.wait(() => ui.screen().includes("文件差异 · 只读"), "read-only diff open");
+				expect(ui.screen()).not.toMatch(/Ctrl\+G|external editor|提交/);
+				ui.send("\x1b");
+				await ui.wait(() => !ui.screen().includes("文件差异 · 只读"), "read-only diff closed");
+				expect(ui.screen()).toContain("KEEP_DRAFT_TEXT");
+				await ui.capture(`help-document-${size.cols}x${size.rows}`);
+				ui.send("\x15");
+				await Bun.sleep(100);
+				await ui.quit();
+			} finally {
+				await ui.close();
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		},
+		45_000,
+	);
+
+test.skipIf(process.platform === "win32")(
+	"named-preset F2 A→B→A keeps the unsent draft in-process",
+	async () => {
+		const f = await fixture();
+		try {
+			await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+			const ui = openTerminal(f.home, f.cwd, ["--preset", "bare"]);
+			try {
+				await ui.ready();
+				ui.send("PRESET_DRAFT_HISTORY\r");
+				await ui.wait(() => f.requests.length === 1 && ui.idle(), "A history turn");
+				ui.send("UNSENT_F2_DRAFT");
+				await ui.wait(() => ui.screen().includes("UNSENT_F2_DRAFT"), "draft typed");
+				// F2 → new session B in the same named preset.
+				ui.send("\x1bOQ");
+				await ui.wait(() => ui.screen().includes("会话 · 当前工作区"), "session picker A→B");
+				ui.send("\r");
+				await ui.wait(
+					() => ui.screen().includes("从一个任务开始") && ui.idle(),
+					"new session in the same preset",
+				);
+				// Let the picker's dispatch/refresh finish so the next F2 is not
+				// swallowed while the shell is still busy with /new.
+				await Bun.sleep(400);
+				// F2 → back to A: must stay in-process and restore the draft.
+				ui.send("\x1bOQ");
+				await ui.wait(
+					() =>
+						ui.screen().includes("会话 · 当前工作区") && ui.screen().includes("PRESET_DRAFT_HISTORY"),
+					"session picker B→A",
+				);
+				await Bun.sleep(150);
+				ui.send("\x1b[B\r");
+				await ui.wait(
+					() => ui.screen().includes("UNSENT_F2_DRAFT") && ui.screen().includes("PRESET_DRAFT_HISTORY"),
+					"draft and history restored in A",
+				);
+				expect(ui.screen()).toContain("已载入历史");
+				expect(ui.output()).not.toContain("正在准备预设");
+				expect(f.requests).toHaveLength(1);
+				await ui.capture("named-preset-draft-roundtrip");
+				ui.send("\x15");
+				await Bun.sleep(100);
+				await ui.quit();
+			} finally {
+				await ui.close();
+			}
+		} finally {
+			await f.close();
+		}
+	},
+	45_000,
 );

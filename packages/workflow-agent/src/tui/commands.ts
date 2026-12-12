@@ -24,6 +24,7 @@ import { traceFromCommand } from "./trace";
 import { presetFromCommand } from "./presets";
 import { toolsFromCommand } from "./tool-access";
 import { skillsFromCommand, temporaryMcpMenu } from "./resource-access";
+import { InkDocument } from "./ink-document";
 
 const commands: SlashCommand[] = [
 	{ name: "help", description: "显示当前产品支持的命令" },
@@ -116,8 +117,28 @@ export function productCommandCatalog(_state: Pick<RunState, "resources">): Slas
 
 export { parseProductCommand } from "../control/input";
 
+/** Read-only command output: starts at the top, pages, and never offers submit or
+ *  external-editor actions. The editable preview stays reserved for /undo (issue 01). */
 export async function showProductData(ctx: ExtensionContext, title: string, data: unknown): Promise<void> {
-	await ctx.ui.editor(title, replaceTabs(typeof data === "string" ? data : JSON.stringify(redact(data), null, 2)));
+	const body = replaceTabs(typeof data === "string" ? data : JSON.stringify(redact(data), null, 2));
+	if (ctx.mode === "tui" && ctx.hasUI && ctx.ui.supportsEditor === true) {
+		await ctx.ui.custom<void>(
+			(tui, _theme, _keys, done) =>
+				new InkDocument(
+					title,
+					body,
+					() => Math.max(5, tui.terminal.rows - 2),
+					() => done(),
+				),
+			{
+				overlay: true,
+				overlayOptions: { fullscreen: true, width: "100%", maxHeight: "100%", margin: 1, mouseTracking: false },
+				signal: ctx.signal,
+			},
+		);
+		return;
+	}
+	await ctx.ui.editor(title, body);
 }
 
 export function toggleProductPlan(state: RunState, ctx: ExtensionContext, session?: AgentSession): void {
