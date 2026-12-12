@@ -6,6 +6,7 @@ import { expect, test } from "bun:test";
 import {
 	GUI_PROTOCOL_VERSION,
 	type GuiCommand,
+	type GuiEvent,
 	type PersonalMemoryView,
 	type ProjectSnapshotWire,
 	type SessionKey,
@@ -15,6 +16,10 @@ import {
 } from "@z9t/workflow-ui-protocol";
 import { guiWorkerEnvironment, GuiWorkerClient } from "../src/gui/worker-client";
 import { GuiWorkerSupervisor } from "../src/gui/worker-supervisor";
+import { chatGroupKey } from "../src/gui/chat-work";
+import { workspaceSessionRoot } from "../src/gui/history";
+import { removeSessionStateDirectory } from "../src/gui/worker";
+import { ProjectStore } from "../src/project/store";
 import { sessionStateDirectory } from "../src/runtime/session-state";
 import { fixture, HOST_TEST_TIMEOUT } from "./helpers";
 
@@ -1187,3 +1192,591 @@ test(
 	},
 	HOST_TEST_TIMEOUT,
 );
+
+test(
+	"trace toggle reports the worker's committed state and stops adding records",
+	async () => {
+		const f = await fixture();
+		const keyBefore = process.env.PRODUCT_TEST_KEY;
+		process.env.PRODUCT_TEST_KEY = "local-fixture-key";
+		await fs.mkdir(f.home, { recursive: true });
+		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+		const events: GuiEvent[] = [];
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		const off = client.onEvent(event => events.push(event));
+		try {
+			const scope = await client.waitReady();
+			const base = {
+				v: GUI_PROTOCOL_VERSION,
+				controllerId: "trace-test",
+				target: scope.workspace,
+			} as const;
+			const run = { ...base, target: scope.runtime };
+			const toggle = (enabled: boolean) =>
+				client.execute({ ...run, commandId: Bun.randomUUIDv7(), type: "traces.setEnabled", enabled });
+			const submit = (text: string) =>
+				client.execute({ ...run, commandId: Bun.randomUUIDv7(), type: "chat.submit", text });
+			const waitRequests = async (count: number) => {
+				for (let n = 0; n < 500 && f.requests.length < count; n++) await Bun.sleep(10);
+			};
+			const waitIdle = async () => {
+				for (let n = 0; n < 500; n++) {
+					if ((await client.snapshot()).runtime?.status === "idle") return;
+					await Bun.sleep(10);
+				}
+			};
+
+			expect((await client.snapshot()).workspace.tracesEnabled).toBe(false);
+			const enabled = await toggle(true);
+			expect(enabled.ok, enabled.message).toBe(true);
+			expect(enabled.data?.traces).toMatchObject({ enabled: true });
+			expect((await client.snapshot()).workspace.tracesEnabled).toBe(true);
+			// Every window learns the committed state from a live resources event,
+			// not only from a fresh snapshot.
+			for (let n = 0; n < 100; n++) {
+				if (
+					events.some(
+						event =>
+							event.type === "resources" &&
+							(event.payload as { tracesEnabled?: boolean }).tracesEnabled === true,
+					)
+				)
+					break;
+				await Bun.sleep(10);
+			}
+			expect(
+				events.some(
+					event =>
+						event.type === "resources" &&
+						(event.payload as { tracesEnabled?: boolean }).tracesEnabled === true,
+				),
+			).toBe(true);
+
+			expect((await submit("TRACE_MARKER_ENABLED")).ok).toBe(true);
+			await waitRequests(1);
+			await waitIdle();
+			let traces: { id: string }[] = [];
+			for (let n = 0; n < 100; n++) {
+				const list = await client.execute({ ...base, commandId: Bun.randomUUIDv7(), type: "traces.list" });
+				traces = (list.data as { traces?: { id: string }[] } | undefined)?.traces ?? [];
+				if (traces.length) break;
+				await Bun.sleep(20);
+			}
+			expect(traces.length).toBeGreaterThan(0);
+			const detail = await client.execute({
+				...base,
+				commandId: Bun.randomUUIDv7(),
+				type: "traces.read",
+				traceId: traces[0]!.id,
+			});
+			expect(detail.ok, detail.message).toBe(true);
+			expect(JSON.stringify(detail.data?.trace)).toContain("TRACE_MARKER_ENABLED");
+			const recorded = traces.length;
+
+			const disabled = await toggle(false);
+			expect(disabled.ok, disabled.message).toBe(true);
+			expect(disabled.data?.traces).toMatchObject({ enabled: false });
+			expect((await client.snapshot()).workspace.tracesEnabled).toBe(false);
+			expect((await submit("TRACE_MARKER_DISABLED")).ok).toBe(true);
+			await waitRequests(2);
+			await waitIdle();
+			const after = await client.execute({ ...base, commandId: Bun.randomUUIDv7(), type: "traces.list" });
+			const afterTraces = (after.data as { traces?: unknown[] } | undefined)?.traces ?? [];
+			// The request still reached the model, but the recorder did not add a
+			// record for it after the confirmed stop.
+			expect(afterTraces).toHaveLength(recorded);
+			expect(JSON.stringify(f.requests.at(-1)?.messages)).toContain("TRACE_MARKER_DISABLED");
+		} finally {
+			off();
+			await client.close();
+			if (keyBefore === undefined) delete process.env.PRODUCT_TEST_KEY;
+			else process.env.PRODUCT_TEST_KEY = keyBefore;
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT * 2,
+);
+
+test(
+	"permanent delete removes drafts, side chats and session state, and a restart cannot restore them",
+	async () => {
+		const f = await fixture();
+		const keyBefore = process.env.PRODUCT_TEST_KEY;
+		process.env.PRODUCT_TEST_KEY = "local-fixture-key";
+		await fs.mkdir(f.home, { recursive: true });
+		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+		let client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		try {
+			const scope = await client.waitReady();
+			const projectId = scope.workspace.projectId;
+			const presetId = scope.runtime.presetId;
+			const source = { presetId, sessionId: scope.runtime.sessionId };
+			const base = { v: GUI_PROTOCOL_VERSION, controllerId: "delete-test", target: scope.workspace } as const;
+			const command = async (body: Record<string, unknown>) =>
+				client.execute({ ...base, commandId: Bun.randomUUIDv7(), ...body } as GuiCommand);
+			const draftsOf = async (): Promise<{ key: SessionKey & { channelId: string }; text: string }[]> => {
+				const result = await command({ type: "ui.read" });
+				expect(result.ok, result.message).toBe(true);
+				return (result.data as { ui: { drafts: { key: SessionKey & { channelId: string }; text: string }[] } }).ui
+					.drafts;
+			};
+			const saveDrafts = async (session: SessionKey, marker: string) => {
+				const read = (await command({ type: "ui.read" })).data as { ui: { revision: number } };
+				const saved = await command({
+					type: "ui.save",
+					expectedRevision: read.ui.revision,
+					update: {
+						drafts: [
+							{ key: { ...session, channelId: "main" }, text: `${marker}_MAIN` },
+							{ key: { ...session, channelId: "chat" }, text: `${marker}_CHAT` },
+						],
+					},
+				});
+				expect(saved.ok, saved.message).toBe(true);
+			};
+			const projectDir = (await ProjectStore.open(f.home, f.cwd)).dir;
+			const sidechatFile = path.join(projectDir, "sidechats.json");
+			const writeSidechats = async (records: unknown[]) =>
+				Bun.write(sidechatFile, JSON.stringify({ schemaVersion: 1, records }));
+			const groupA = chatGroupKey(scope.runtime, "main");
+
+			await saveDrafts(source, "DRAFT_A");
+			const sourceSessionDir = workspaceSessionRoot(f.home, f.cwd, presetId).sessionDir;
+			const sourceFile = (await fs.readdir(sourceSessionDir)).find(name =>
+				name.endsWith(`${source.sessionId}.jsonl`),
+			)!;
+			const sourceArtifacts = `${path.join(sourceSessionDir, sourceFile).slice(0, -6)}`;
+			await fs.mkdir(sourceArtifacts, { recursive: true });
+			await Bun.write(path.join(sourceArtifacts, "image.bin"), "ATTACHMENT_A");
+			await fs.mkdir(sessionStateDirectory(f.home, source.sessionId), { recursive: true });
+			await Bun.write(path.join(sessionStateDirectory(f.home, source.sessionId), "DELETE_ME_A"), "STATE_A_SECRET");
+			await fs.mkdir(path.join(projectDir, "chat-souls"), { recursive: true });
+			await Bun.write(path.join(projectDir, "chat-souls", `${groupA}.json`), JSON.stringify("radio"));
+			await fs.mkdir(path.join(projectDir, "chat-work", groupA), { recursive: true });
+			await Bun.write(path.join(projectDir, "chat-work", groupA, "marker.json"), "{}");
+
+			// A second session survives the delete and keeps its own copies.
+			const created = await command({ type: "sessions.new" });
+			expect(created.ok, created.message).toBe(true);
+			const runtimeB = (await client.snapshot()).runtime!;
+			const targetB = { presetId: runtimeB.scope.presetId, sessionId: runtimeB.scope.sessionId };
+			await saveDrafts(targetB, "DRAFT_B");
+			const record = (channelId: string, sessionId: string, text: string) => ({
+				channelId,
+				scope: {
+					kind: "runtime",
+					projectId,
+					presetId,
+					sessionId,
+					generation: 1,
+				},
+				prompt: text,
+				replyText: `${text}_REPLY`,
+				at: 1,
+			});
+			await writeSidechats([
+				record("main", source.sessionId, "SIDECHAT_A"),
+				record("main", targetB.sessionId, "SIDECHAT_B"),
+			]);
+			const groupB = chatGroupKey(runtimeB.scope, "main");
+			await Bun.write(path.join(projectDir, "chat-souls", `${groupB}.json`), JSON.stringify("direct"));
+
+			// A task link blocks deletion so evidence and task history stay intact.
+			const projectRead = await command({ type: "project.read" });
+			const project = (projectRead.data as { project: { revision: number } }).project;
+			const createdTask = await command({
+				type: "project.apply",
+				expectedRevision: project.revision,
+				command: { type: "create", title: "保留任务" },
+			});
+			const task = (createdTask.data as { project: { revision: number; tasks: { id: string }[] } }).project;
+			const linked = await command({
+				type: "project.apply",
+				expectedRevision: task.revision,
+				command: { type: "linkSession", taskId: task.tasks[0]!.id, session: source },
+			});
+			expect(linked.ok, linked.message).toBe(true);
+			const blocked = await command({
+				type: "sessions.organize",
+				session: source,
+				action: { kind: "delete", confirmed: true },
+			});
+			expect(blocked.ok).toBe(false);
+			expect(blocked.message).toContain("关联项目任务");
+			expect((await draftsOf()).some(entry => entry.key.sessionId === source.sessionId)).toBe(true);
+			expect(await Bun.file(sidechatFile).text()).toContain("SIDECHAT_A");
+			expect(await Bun.file(path.join(sessionStateDirectory(f.home, source.sessionId), "DELETE_ME_A")).exists()).toBe(
+				true,
+			);
+
+			const afterLink = (await command({ type: "project.read" })).data as {
+				project: { revision: number };
+			};
+			const unlinked = await command({
+				type: "project.apply",
+				expectedRevision: afterLink.project.revision,
+				command: { type: "unlinkSession", taskId: task.tasks[0]!.id, session: source },
+			});
+			expect(unlinked.ok, unlinked.message).toBe(true);
+			const deleted = await command({
+				type: "sessions.organize",
+				session: source,
+				action: { kind: "delete", confirmed: true },
+			});
+			expect(deleted.ok, deleted.message).toBe(true);
+
+			// Every local copy the UI could surface later is gone.
+			const remainingDrafts = await draftsOf();
+			expect(remainingDrafts.some(entry => entry.key.sessionId === source.sessionId)).toBe(false);
+			expect(remainingDrafts.some(entry => entry.key.sessionId === targetB.sessionId)).toBe(true);
+			const sidechats = await Bun.file(sidechatFile).text();
+			expect(sidechats).not.toContain("SIDECHAT_A");
+			expect(sidechats).toContain("SIDECHAT_B");
+			expect(await Bun.file(path.join(sessionStateDirectory(f.home, source.sessionId), "DELETE_ME_A")).exists()).toBe(
+				false,
+			);
+			expect(await Bun.file(path.join(projectDir, "chat-souls", `${groupA}.json`)).exists()).toBe(false);
+			expect(await Bun.file(path.join(projectDir, "chat-souls", `${groupB}.json`)).exists()).toBe(true);
+			expect(await Bun.file(path.join(projectDir, "chat-work", groupA, "marker.json")).exists()).toBe(false);
+			expect(await Bun.file(path.join(sourceArtifacts, "image.bin")).exists()).toBe(false);
+			const sessionDir = workspaceSessionRoot(f.home, f.cwd, presetId).sessionDir;
+			const sessionFiles = (await fs.readdir(sessionDir)).filter(name => name.startsWith(source.sessionId));
+			expect(sessionFiles).toEqual([]);
+			const snapshot = await client.snapshot();
+			expect(snapshot.workspace.sessions.some(item => item.key.sessionId === source.sessionId)).toBe(false);
+			expect(snapshot.workspace.sessions.some(item => item.key.sessionId === targetB.sessionId)).toBe(true);
+
+			// A worker restart re-reads the same files; deleted content stays gone.
+			await client.close();
+			client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+			await client.waitReady();
+			expect((await draftsOf()).some(entry => entry.key.sessionId === source.sessionId)).toBe(false);
+			expect(await Bun.file(sidechatFile).text()).not.toContain("SIDECHAT_A");
+			expect((await client.snapshot()).workspace.sessions.some(item => item.key.sessionId === source.sessionId)).toBe(
+				false,
+			);
+		} finally {
+			await client.close();
+			if (keyBefore === undefined) delete process.env.PRODUCT_TEST_KEY;
+			else process.env.PRODUCT_TEST_KEY = keyBefore;
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT * 3,
+);
+
+test(
+	"a failed artifact removal still purges drafts, side chats and state and reports the residue",
+	async () => {
+		const f = await fixture();
+		const keyBefore = process.env.PRODUCT_TEST_KEY;
+		process.env.PRODUCT_TEST_KEY = "local-fixture-key";
+		await fs.mkdir(f.home, { recursive: true });
+		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		let artifacts: string | undefined;
+		try {
+			const scope = await client.waitReady();
+			const projectId = scope.workspace.projectId;
+			const presetId = scope.runtime.presetId;
+			const source = { presetId, sessionId: scope.runtime.sessionId };
+			const base = { v: GUI_PROTOCOL_VERSION, controllerId: "delete-artifacts", target: scope.workspace } as const;
+			const command = async (body: Record<string, unknown>) =>
+				client.execute({ ...base, commandId: Bun.randomUUIDv7(), ...body } as GuiCommand);
+			const read = (await command({ type: "ui.read" })).data as { ui: { revision: number } };
+			const saved = await command({
+				type: "ui.save",
+				expectedRevision: read.ui.revision,
+				update: { drafts: [{ key: { ...source, channelId: "main" }, text: "DRAFT_ARTIFACT_FAIL" }] },
+			});
+			expect(saved.ok, saved.message).toBe(true);
+			await fs.mkdir(sessionStateDirectory(f.home, source.sessionId), { recursive: true });
+			const stateMarker = path.join(sessionStateDirectory(f.home, source.sessionId), "STATE_SECRET");
+			await Bun.write(stateMarker, "STATE_SECRET");
+			const projectDir = (await ProjectStore.open(f.home, f.cwd)).dir;
+			const sidechatFile = path.join(projectDir, "sidechats.json");
+			await Bun.write(
+				sidechatFile,
+				JSON.stringify({
+					schemaVersion: 1,
+					records: [
+						{
+							channelId: "main",
+							scope: { kind: "runtime", projectId, presetId, sessionId: source.sessionId, generation: 1 },
+							prompt: "SIDECHAT_ARTIFACT_FAIL",
+							replyText: "reply",
+							at: 1,
+						},
+					],
+				}),
+			);
+
+			const created = await command({ type: "sessions.new" });
+			expect(created.ok, created.message).toBe(true);
+			const sourceSessionDir = workspaceSessionRoot(f.home, f.cwd, presetId).sessionDir;
+			const sourceFile = (await fs.readdir(sourceSessionDir)).find(name =>
+				name.endsWith(`${source.sessionId}.jsonl`),
+			)!;
+			artifacts = `${path.join(sourceSessionDir, sourceFile).slice(0, -6)}`;
+			const staleBackup = path.join(sourceSessionDir, `${sourceFile}.123456.bak`);
+			await Bun.write(staleBackup, "STALE_SESSION_BACKUP");
+			await fs.mkdir(artifacts, { recursive: true });
+			await Bun.write(path.join(artifacts, "image.bin"), "ATTACHMENT_SECRET");
+			await fs.chmod(artifacts, 0o500);
+
+			const deleted = await command({
+				type: "sessions.organize",
+				session: source,
+				action: { kind: "delete", confirmed: true },
+			});
+			// The .jsonl is already unlinked but the artifacts directory remains:
+			// the command must report partial cleanup, not stop after the throw.
+			expect(deleted.ok).toBe(false);
+			expect(deleted.message).toContain("会话删除未完成");
+			expect(deleted.message).toContain(artifacts);
+			expect(await Bun.file(path.join(artifacts, "image.bin")).exists()).toBe(true);
+
+			const ui = await command({ type: "ui.read" });
+			const drafts = (ui.data as { ui: { drafts: { key: SessionKey }[] } }).ui.drafts;
+			expect(drafts.some(entry => entry.key.sessionId === source.sessionId)).toBe(false);
+			expect(await Bun.file(sidechatFile).text()).not.toContain("SIDECHAT_ARTIFACT_FAIL");
+			expect(await Bun.file(stateMarker).exists()).toBe(false);
+			// The storage helper threw before its best-effort .bak cleanup; the
+			// worker cleanup must still remove the stale backup copy.
+			expect(await Bun.file(staleBackup).exists()).toBe(false);
+		} finally {
+			if (artifacts) {
+				await fs.chmod(artifacts, 0o700).catch(() => {});
+				await fs.rm(artifacts, { recursive: true, force: true }).catch(() => {});
+			}
+			await client.close();
+			if (keyBefore === undefined) delete process.env.PRODUCT_TEST_KEY;
+			else process.env.PRODUCT_TEST_KEY = keyBefore;
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT * 2,
+);
+
+test(
+	"an unlink failure keeps the session file and every companion copy",
+	async () => {
+		const f = await fixture();
+		const keyBefore = process.env.PRODUCT_TEST_KEY;
+		process.env.PRODUCT_TEST_KEY = "local-fixture-key";
+		await fs.mkdir(f.home, { recursive: true });
+		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		let sessionDir: string | undefined;
+		try {
+			const scope = await client.waitReady();
+			const projectId = scope.workspace.projectId;
+			const presetId = scope.runtime.presetId;
+			const source = { presetId, sessionId: scope.runtime.sessionId };
+			const base = { v: GUI_PROTOCOL_VERSION, controllerId: "delete-unlink", target: scope.workspace } as const;
+			const command = async (body: Record<string, unknown>) =>
+				client.execute({ ...base, commandId: Bun.randomUUIDv7(), ...body } as GuiCommand);
+			const read = (await command({ type: "ui.read" })).data as { ui: { revision: number } };
+			await command({
+				type: "ui.save",
+				expectedRevision: read.ui.revision,
+				update: { drafts: [{ key: { ...source, channelId: "main" }, text: "DRAFT_UNLINK_FAIL" }] },
+			});
+			const stateMarker = path.join(sessionStateDirectory(f.home, source.sessionId), "STATE_UNLINK_SECRET");
+			await Bun.write(stateMarker, "STATE_UNLINK_SECRET");
+			const projectDir = (await ProjectStore.open(f.home, f.cwd)).dir;
+			const sidechatFile = path.join(projectDir, "sidechats.json");
+			await Bun.write(
+				sidechatFile,
+				JSON.stringify({
+					schemaVersion: 1,
+					records: [
+						{
+							channelId: "main",
+							scope: { kind: "runtime", projectId, presetId, sessionId: source.sessionId, generation: 1 },
+							prompt: "SIDECHAT_UNLINK_FAIL",
+							replyText: "reply",
+							at: 1,
+						},
+					],
+				}),
+			);
+			expect((await command({ type: "sessions.new" })).ok).toBe(true);
+			sessionDir = workspaceSessionRoot(f.home, f.cwd, presetId).sessionDir;
+			const sourceFile = (await fs.readdir(sessionDir)).find(name =>
+				name.endsWith(`${source.sessionId}.jsonl`),
+			)!;
+			const sourcePath = path.join(sessionDir, sourceFile);
+			const staleBackup = path.join(sessionDir, `${sourceFile}.123456.bak`);
+			await Bun.write(staleBackup, "STALE_BACKUP");
+			await fs.chmod(sessionDir, 0o500);
+
+			const deleted = await command({
+				type: "sessions.organize",
+				session: source,
+				action: { kind: "delete", confirmed: true },
+			});
+			expect(deleted.ok).toBe(false);
+			expect(await Bun.file(sourcePath).exists()).toBe(true);
+			expect(await Bun.file(staleBackup).exists()).toBe(true);
+			const ui = await command({ type: "ui.read" });
+			const drafts = (ui.data as { ui: { drafts: { key: SessionKey }[] } }).ui.drafts;
+			expect(drafts.some(entry => entry.key.sessionId === source.sessionId)).toBe(true);
+			expect(await Bun.file(sidechatFile).text()).toContain("SIDECHAT_UNLINK_FAIL");
+			expect(await Bun.file(stateMarker).exists()).toBe(true);
+		} finally {
+			if (sessionDir) await fs.chmod(sessionDir, 0o700).catch(() => {});
+			await client.close();
+			if (keyBefore === undefined) delete process.env.PRODUCT_TEST_KEY;
+			else process.env.PRODUCT_TEST_KEY = keyBefore;
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT * 2,
+);
+
+test(
+	"a paused-message refusal leaves the session file and all companion copies intact",
+	async () => {
+		const f = await fixture();
+		const keyBefore = process.env.PRODUCT_TEST_KEY;
+		process.env.PRODUCT_TEST_KEY = "local-fixture-key";
+		await fs.mkdir(f.home, { recursive: true });
+		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+		const first = "PAUSE_DELETE_START";
+		const follow = "PAUSE_DELETE_FOLLOW";
+		const latest = (request: (typeof f.requests)[number]) => {
+			const content = request.messages.findLast(message => message.role === "user")?.content;
+			const text =
+				typeof content === "string"
+					? content
+					: Array.isArray(content)
+						? content.map(part => part.text ?? "").join("\n")
+						: undefined;
+			return text?.split("\n").at(-1);
+		};
+		f.respond(request =>
+			latest(request) === first
+				? { timedStream: [{ delayMs: 0, delta: { role: "assistant", content: "正在处理" } }], finishDelayMs: 2_000 }
+				: { text: "已收到" },
+		);
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		try {
+			const scope = await client.waitReady();
+			const projectId = scope.workspace.projectId;
+			const presetId = scope.runtime.presetId;
+			const source = { presetId, sessionId: scope.runtime.sessionId };
+			const base = {
+				v: GUI_PROTOCOL_VERSION,
+				controllerId: "delete-paused",
+				target: scope.workspace,
+			} as const;
+			const runtime = { ...base, target: scope.runtime };
+			const submit = (text: string) =>
+				client.execute({ ...runtime, commandId: Bun.randomUUIDv7(), type: "chat.submit", text });
+			expect((await submit(first)).ok).toBe(true);
+			for (let n = 0; n < 300 && !f.requests.length; n++) await Bun.sleep(10);
+			expect((await submit(follow)).ok).toBe(true);
+			for (let n = 0; n < 300; n++) {
+				const queued = (await client.snapshot()).runtime?.queuedMessages ?? [];
+				if (queued.some(message => message.text === follow)) break;
+				await Bun.sleep(10);
+			}
+			// Companion copies exist before the stop/delete race. Neither a refusal
+			// nor a pause captured mid-delete may purge them.
+			const read = (await client.execute({ ...base, commandId: Bun.randomUUIDv7(), type: "ui.read" } as GuiCommand))
+				.data as { ui: { revision: number } };
+			await client.execute({
+				...base,
+				commandId: Bun.randomUUIDv7(),
+				type: "ui.save",
+				expectedRevision: read.ui.revision,
+				update: { drafts: [{ key: { ...source, channelId: "main" }, text: "DRAFT_PAUSED_DELETE" }] },
+			} as GuiCommand);
+			const stateMarker = sessionStateDirectory(f.home, source.sessionId);
+			await Bun.write(path.join(stateMarker, "PAUSED_STATE_SECRET"), "state");
+			const projectDir = (await ProjectStore.open(f.home, f.cwd)).dir;
+			const sidechatFile = path.join(projectDir, "sidechats.json");
+			await Bun.write(
+				sidechatFile,
+				JSON.stringify({
+					schemaVersion: 1,
+					records: [
+						{
+							channelId: "main",
+							scope: { kind: "runtime", projectId, presetId, sessionId: source.sessionId, generation: 1 },
+							prompt: "SIDECHAT_PAUSED_DELETE",
+							replyText: "reply",
+							at: 1,
+						},
+					],
+				}),
+			);
+
+			const [stopped, racedDelete] = await Promise.all([
+				client.execute({ ...runtime, commandId: Bun.randomUUIDv7(), type: "chat.stop" }),
+				client.execute({
+					...base,
+					commandId: Bun.randomUUIDv7(),
+					type: "sessions.organize",
+					session: source,
+					action: { kind: "delete", confirmed: true },
+				} as GuiCommand),
+			]);
+			expect(stopped.ok, stopped.message).toBe(true);
+			expect(racedDelete.ok).toBe(false);
+			for (let n = 0; n < 300; n++) {
+				const snapshot = await client.snapshot();
+				if (snapshot.runtime?.status === "idle" && snapshot.runtime.pausedMessages?.length) break;
+				await Bun.sleep(10);
+			}
+			expect((await client.snapshot()).runtime?.pausedMessages?.map(message => message.text)).toContain(follow);
+
+			const deleted = await client.execute({
+				...base,
+				commandId: Bun.randomUUIDv7(),
+				type: "sessions.organize",
+				session: source,
+				action: { kind: "delete", confirmed: true },
+			} as GuiCommand);
+			expect(deleted.ok).toBe(false);
+			expect(deleted.message).toContain("已暂停");
+			const ui = await client.execute({ ...base, commandId: Bun.randomUUIDv7(), type: "ui.read" } as GuiCommand);
+			const drafts = (ui.data as { ui: { drafts: { key: SessionKey }[] } }).ui.drafts;
+			expect(drafts.some(entry => entry.key.sessionId === source.sessionId)).toBe(true);
+			expect(await Bun.file(sidechatFile).text()).toContain("SIDECHAT_PAUSED_DELETE");
+			expect(await Bun.file(path.join(stateMarker, "PAUSED_STATE_SECRET")).exists()).toBe(true);
+		} finally {
+			await client.close();
+			if (keyBefore === undefined) delete process.env.PRODUCT_TEST_KEY;
+			else process.env.PRODUCT_TEST_KEY = keyBefore;
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT * 2,
+);
+
+test("state directory removal refuses a foreign manifest and leaves its files intact", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gui-state-foreign-"));
+	try {
+		const home = path.join(root, "home");
+		const key = { presetId: "legacy", sessionId: "session-x" };
+		const directory = sessionStateDirectory(home, key.sessionId);
+		const marker = path.join(directory, "FOREIGN_STATE_SECRET");
+		await Bun.write(marker, "FOREIGN_STATE_SECRET");
+		await Bun.write(
+			path.join(directory, "manifest.json"),
+			JSON.stringify({ sessionId: "another-session", cwd: root }),
+		);
+		await expect(removeSessionStateDirectory(home, key)).rejects.toThrow("其他会话");
+		expect(await Bun.file(marker).exists()).toBe(true);
+		await Bun.write(
+			path.join(directory, "manifest.json"),
+			JSON.stringify({ sessionId: key.sessionId, preset: { id: key.presetId }, cwd: root }),
+		);
+		await removeSessionStateDirectory(home, key);
+		expect(await Bun.file(marker).exists()).toBe(false);
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});

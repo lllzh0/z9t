@@ -54,6 +54,40 @@ test("drafts are isolated by channel and can be deleted without touching sibling
 	}
 });
 
+test("deleting one session removes all of its drafts and leaves other sessions untouched", async () => {
+	const { root, home, workspace, store } = await fixture();
+	try {
+		let state = await store.read();
+		state = await store.save(
+			{
+				drafts: [
+					{ key: BLOCKED_KEY, text: "A main" },
+					{ key: { ...BLOCKED_KEY, channelId: "chat" }, text: "A chat" },
+					{ key: { ...BLOCKED_KEY, presetId: "coding" }, text: "other preset" },
+					{ key: { ...BLOCKED_KEY, sessionId: "session-c" }, text: "C main" },
+				],
+			},
+			state.revision,
+		);
+		const cleaned = await store.removeSessionDrafts("default", "session-b");
+		expect(cleaned.removed).toBe(2);
+		expect(cleaned.state.revision).toBe(state.revision + 1);
+		expect(draftOf(cleaned.state, BLOCKED_KEY)).toBeUndefined();
+		expect(draftOf(cleaned.state, { ...BLOCKED_KEY, channelId: "chat" })).toBeUndefined();
+		expect(draftOf(cleaned.state, { ...BLOCKED_KEY, presetId: "coding" })?.text).toBe("other preset");
+		expect(draftOf(cleaned.state, { ...BLOCKED_KEY, sessionId: "session-c" })?.text).toBe("C main");
+		// A second purge is a no-op and does not bump the revision.
+		const again = await store.removeSessionDrafts("default", "session-b");
+		expect(again.removed).toBe(0);
+		expect(again.state.revision).toBe(cleaned.state.revision);
+		// The deletion is durable for a fresh store (worker restart).
+		const reopened = await UiStateStore.open(home, workspace);
+		expect(draftOf(await reopened.read(), BLOCKED_KEY)).toBeUndefined();
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});
+
 test("a stale save conflicts and leaves the confirmed server draft intact", async () => {
 	const { root, workspace, store } = await fixture();
 	try {

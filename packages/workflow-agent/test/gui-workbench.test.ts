@@ -1765,6 +1765,353 @@ test("read-only windows cannot flip the trace toggle, retain project retry, and 
 	expect(gui.select(".notices").textContent).toContain("只读窗口不能修改轨迹记录");
 });
 
+test("the trace toggle explains privacy scope, waits for the worker ack and reverts a failed switch", async () => {
+	const idle = { ...snapshot, runtime: { ...snapshot.runtime!, status: "idle" as const } };
+	const gui = await workbench(new Map(), idle);
+	gui.control(true);
+	gui.select("#open-panel-runtime").click();
+	const toggle = () => gui.select<HTMLInputElement & { checked: boolean }>("#traces-toggle");
+	expect(toggle().hasAttribute("checked")).toBe(false);
+
+	// Enabling never sends a command before the privacy scope is accepted.
+	toggle().checked = true;
+	gui.dispatch(toggle(), "change");
+	expect(gui.commands.some(command => command.type === "traces.setEnabled")).toBe(false);
+	const consent = gui.select(".trace-consent").textContent;
+	expect(consent).toContain("提示词");
+	expect(consent).toContain("工具结果");
+	expect(consent).toContain("仅保存在本机");
+	expect(consent).toContain("100 条");
+	expect(consent).toContain("20,000");
+
+	gui.select("#trace-enable-confirm").click();
+	const enable = gui.commands.findLast(command => command.type === "traces.setEnabled")!;
+	expect(enable).toMatchObject({ type: "traces.setEnabled", enabled: true });
+	// Until the worker acknowledges, the toggle is disabled and shows saving.
+	expect(toggle().disabled).toBe(true);
+	expect(toggle().parentElement?.textContent).toContain("保存中");
+
+	// The live resources event is what makes every window agree on the state.
+	gui.emit("resources", { resources: [], tracesEnabled: true });
+	gui.reply({ commandId: enable.commandId, ok: true, data: { traces: { enabled: true } } });
+	await Bun.sleep(0);
+	expect(toggle().hasAttribute("checked")).toBe(true);
+	expect(toggle().disabled).toBe(false);
+	expect(gui.select("#trace-recording-badge").textContent).toContain("记录中");
+	expect(gui.select("#traces-stop")).toBeTruthy();
+
+	// A failed stop must not leave the UI saying "off": the server state wins
+	// and the user gets an explanation.
+	gui.select("#traces-stop").click();
+	const disable = gui.commands.findLast(command => command.type === "traces.setEnabled")!;
+	expect(disable).toMatchObject({ type: "traces.setEnabled", enabled: false });
+	gui.reply({ commandId: disable.commandId, ok: false, code: "internal", message: "轨迹写入失败" });
+	await Bun.sleep(0);
+	expect(toggle().hasAttribute("checked")).toBe(true);
+	expect(gui.select(".notices").textContent).toContain("轨迹开关未改变");
+	expect(gui.select(".notices").textContent).toContain("轨迹写入失败");
+
+	// Another window's live state also clears the badge and checkbox.
+	gui.emit("resources", { resources: [], tracesEnabled: false });
+	expect(toggle().hasAttribute("checked")).toBe(false);
+	expect(gui.document.querySelector("#trace-recording-badge")).toBeNull();
+
+	// A privacy confirmation belongs to the window that opened it: losing
+	// control dismisses it instead of leaving a takeover-less accept button.
+	toggle().checked = true;
+	gui.dispatch(toggle(), "change");
+	expect(gui.document.querySelector(".trace-consent")).toBeTruthy();
+	gui.control(false);
+	expect(gui.document.querySelector(".trace-consent")).toBeNull();
+});
+
+test("trace list, detail, compare and late replies never cross into the next session", async () => {
+	const idle = { ...snapshot, runtime: { ...snapshot.runtime!, status: "idle" as const } };
+	const gui = await workbench(new Map(), idle);
+	gui.control(true);
+	gui.select("#open-panel-trace").click();
+	const loadA = gui.commands.findLast(command => command.type === "traces.list")!;
+	gui.reply({
+		commandId: loadA.commandId,
+		ok: true,
+		data: {
+			traces: [
+				{ id: "trace-a1", status: "ok", startedAt: 2, requestCount: 1 },
+				{ id: "trace-a2", status: "ok", startedAt: 1, requestCount: 1 },
+			],
+		},
+	});
+	await Bun.sleep(0);
+
+	// Start a detail and a compare against A, then switch sessions before the
+	// worker answers. Both replies must be discarded.
+	gui.select('[data-trace="trace-a1"]').click();
+	const readA = gui.commands.findLast(command => command.type === "traces.read")!;
+	gui.select<HTMLInputElement & { checked: boolean }>('[data-compare="trace-a1"]').checked = true;
+	gui.dispatch(gui.select('[data-compare="trace-a1"]'), "change");
+	gui.select<HTMLInputElement & { checked: boolean }>('[data-compare="trace-a2"]').checked = true;
+	gui.dispatch(gui.select('[data-compare="trace-a2"]'), "change");
+	gui.select("#compare-traces").click();
+	const compareA = gui.commands.findLast(command => command.type === "traces.compare")!;
+
+	gui.emit("runtime", {
+		...snapshot.runtime!,
+		status: "idle",
+		scope: { ...scope, sessionId: "session-b", generation: 2 },
+		session: { presetId: scope.presetId, sessionId: "session-b" },
+	});
+	await Bun.sleep(0);
+	// A switched session clears the detail, comparison and selection.
+	expect(gui.document.querySelector(".trace-detail")).toBeNull();
+	expect(gui.document.querySelector("[data-compare]:checked")).toBeNull();
+	const loadB = gui.commands.findLast(command => command.type === "traces.list")!;
+	expect(loadB.commandId).not.toBe(loadA.commandId);
+
+	gui.reply({
+		commandId: readA.commandId,
+		ok: true,
+		data: {
+			trace: {
+				id: "trace-a1",
+				status: "ok",
+				startedAt: 2,
+				requestCount: 1,
+				requests: [{ body: { marker: "SECRET_A_DETAIL" }, truncated: false }],
+				notes: [],
+				truncated: false,
+			},
+		},
+	});
+	gui.reply({
+		commandId: compareA.commandId,
+		ok: true,
+		data: {
+			comparison: { left: "trace-a1", right: "trace-a2", diff: "SECRET_A_COMPARE", truncated: false },
+		},
+	});
+	await Bun.sleep(0);
+	expect(gui.document.body.textContent).not.toContain("SECRET_A_DETAIL");
+	expect(gui.document.body.textContent).not.toContain("SECRET_A_COMPARE");
+
+	gui.reply({
+		commandId: loadB.commandId,
+		ok: true,
+		data: { traces: [{ id: "trace-b1", status: "ok", startedAt: 3, requestCount: 1 }] },
+	});
+	await Bun.sleep(0);
+	const panel = gui.select(".project-panel").textContent;
+	expect(panel).toContain("trace-b1");
+	expect(panel).not.toContain("trace-a1");
+	expect(panel).toContain("仅显示当前会话");
+
+	gui.select('[data-trace="trace-b1"]').click();
+	const readB = gui.commands.findLast(command => command.type === "traces.read")!;
+	gui.reply({
+		commandId: readB.commandId,
+		ok: true,
+		data: {
+			trace: {
+				id: "trace-b1",
+				status: "ok",
+				startedAt: 3,
+				requestCount: 1,
+				requests: [{ body: { marker: "B".repeat(25_000) }, truncated: true }],
+				notes: [],
+				truncated: true,
+			},
+		},
+	});
+	await Bun.sleep(0);
+	const detail = gui.select(".trace-detail").textContent;
+	expect(detail).toContain("20,000");
+	expect(detail).toContain("截取");
+	expect(gui.select(".project-panel").textContent).toContain("捕获时已截断");
+
+	// A reconnect snapshot that lands on another session clears the visible
+	// detail too; the panel then reloads only the new session's list.
+	const reconnectSnapshot: GuiSnapshot = {
+		...snapshot,
+		cursor: 100,
+		runtime: {
+			...snapshot.runtime!,
+			status: "idle",
+			scope: { ...scope, sessionId: "session-c", generation: 3 },
+			session: { presetId: scope.presetId, sessionId: "session-c" },
+		},
+	};
+	gui.emit("snapshot", reconnectSnapshot);
+	await Bun.sleep(0);
+	expect(gui.document.querySelector(".trace-detail")).toBeNull();
+	expect(gui.document.body.textContent).not.toContain("BBBBBBBBBB");
+	expect(gui.commands.findLast(command => command.type === "traces.list")).toBeTruthy();
+});
+
+test("trace refresh, failed detail and a third compare selection clear stale results", async () => {
+	const idle = { ...snapshot, runtime: { ...snapshot.runtime!, status: "idle" as const } };
+	const gui = await workbench(new Map(), idle);
+	gui.control(true);
+	gui.select("#open-panel-trace").click();
+	const list = (commandId: string, ids: string[]) =>
+		gui.reply({
+			commandId,
+			ok: true,
+			data: {
+				traces: ids.map((id, index) => ({ id, status: "ok", startedAt: ids.length - index, requestCount: 1 })),
+			},
+		});
+	const selectPair = (left: string, right: string) => {
+		for (const id of [left, right]) {
+			const checkbox = gui.select<HTMLInputElement & { checked: boolean }>(`[data-compare="${id}"]`);
+			checkbox.checked = true;
+			gui.dispatch(checkbox, "change");
+		}
+	};
+	const load = gui.commands.findLast(command => command.type === "traces.list")!;
+	list(load.commandId, ["trace-1", "trace-2", "trace-3"]);
+	await Bun.sleep(0);
+
+	// A compare result appears, then a detail; a refresh must clear both.
+	selectPair("trace-1", "trace-2");
+	gui.select("#compare-traces").click();
+	const compare = gui.commands.findLast(command => command.type === "traces.compare")!;
+	gui.reply({
+		commandId: compare.commandId,
+		ok: true,
+		data: { comparison: { left: "trace-1", right: "trace-2", diff: "COMPARE_RESULT_MARKER", truncated: false } },
+	});
+	await Bun.sleep(0);
+	gui.select('[data-trace="trace-1"]').click();
+	const read = gui.commands.findLast(command => command.type === "traces.read")!;
+	gui.reply({
+		commandId: read.commandId,
+		ok: true,
+		data: {
+			trace: {
+				id: "trace-1",
+				requests: [{ body: { marker: "DETAIL_MARKER" }, truncated: false }],
+				notes: [],
+				truncated: false,
+			},
+		},
+	});
+	await Bun.sleep(0);
+	expect(gui.select(".project-panel").textContent).toContain("COMPARE_RESULT_MARKER");
+	expect(gui.select(".project-panel").textContent).toContain("DETAIL_MARKER");
+
+	// Refresh drops the old detail/compare/selection and invalidates in-flight
+	// replies; the late detail must not repopulate the refreshed list.
+	gui.select('[data-trace="trace-2"]').click();
+	const lateRead = gui.commands.findLast(command => command.type === "traces.read")!;
+	gui.select("#load-traces").click();
+	expect(gui.document.querySelector(".trace-detail")).toBeNull();
+	expect(gui.document.querySelector("[data-compare]:checked")).toBeNull();
+	gui.reply({
+		commandId: lateRead.commandId,
+		ok: true,
+		data: {
+			trace: {
+				id: "trace-2",
+				requests: [{ body: { marker: "LATE_DETAIL_MUST_NOT_APPEAR" }, truncated: false }],
+				notes: [],
+				truncated: false,
+			},
+		},
+	});
+	await Bun.sleep(0);
+	expect(gui.document.querySelector(".trace-detail")).toBeNull();
+	expect(gui.document.body.textContent).not.toContain("LATE_DETAIL_MUST_NOT_APPEAR");
+	const refreshed = gui.commands.findLast(command => command.type === "traces.list")!;
+	list(refreshed.commandId, ["trace-1", "trace-2", "trace-3"]);
+	await Bun.sleep(0);
+
+	// Adding a third row replaces the oldest selection, so the old pair's
+	// comparison is no longer what the two checked rows describe.
+	selectPair("trace-1", "trace-2");
+	gui.select("#compare-traces").click();
+	const compareAgain = gui.commands.findLast(command => command.type === "traces.compare")!;
+	gui.reply({
+		commandId: compareAgain.commandId,
+		ok: true,
+		data: { comparison: { left: "trace-1", right: "trace-2", diff: "COMPARE_THIRD_MARKER", truncated: false } },
+	});
+	await Bun.sleep(0);
+	expect(gui.select(".project-panel").textContent).toContain("COMPARE_THIRD_MARKER");
+	const third = gui.select<HTMLInputElement & { checked: boolean }>('[data-compare="trace-3"]');
+	third.checked = true;
+	gui.dispatch(third, "change");
+	expect(gui.select(".project-panel").textContent).not.toContain("COMPARE_THIRD_MARKER");
+	expect(gui.document.querySelectorAll("[data-compare]:checked")).toHaveLength(2);
+
+	// A failed detail read must clear whatever detail was visible.
+	gui.select('[data-trace="trace-1"]').click();
+	const beforeFailure = gui.commands.findLast(command => command.type === "traces.read")!;
+	gui.reply({
+		commandId: beforeFailure.commandId,
+		ok: true,
+		data: {
+			trace: {
+				id: "trace-1",
+				requests: [{ body: { marker: "DETAIL_BEFORE_FAILURE" }, truncated: false }],
+				notes: [],
+				truncated: false,
+			},
+		},
+	});
+	await Bun.sleep(0);
+	expect(gui.select(".project-panel").textContent).toContain("DETAIL_BEFORE_FAILURE");
+	gui.select('[data-trace="trace-2"]').click();
+	const failed = gui.commands.findLast(command => command.type === "traces.read")!;
+	gui.reply({ commandId: failed.commandId, ok: false, code: "invalid", message: "TRACE_READ_FAILED" });
+	await Bun.sleep(0);
+	expect(gui.document.querySelector(".trace-detail")).toBeNull();
+	expect(gui.document.body.textContent).not.toContain("DETAIL_BEFORE_FAILURE");
+	expect(gui.select(".notices").textContent).toContain("TRACE_READ_FAILED");
+});
+
+test("the permanent delete confirmation lists deleted and retained copies", async () => {
+	const initial: GuiSnapshot = {
+		...snapshot,
+		runtime: { ...snapshot.runtime!, status: "idle" },
+		workspace: {
+			...snapshot.workspace,
+			sessions: [{ key: session, title: "要删除的会话", updatedAt: 1, active: true }],
+		},
+	};
+	const gui = await workbench(new Map(), initial);
+	gui.control(true);
+	gui.select('[data-manage-session="session"]').click();
+	gui.select('[data-session-action="delete"]').click();
+	const confirm = gui.select(".session-actions").textContent;
+	expect(confirm).toContain("永久删除");
+	expect(confirm).toContain("会删除");
+	expect(confirm).toContain("未发送草稿");
+	expect(confirm).toContain("聊天窗记录");
+	expect(confirm).toContain("会话状态目录");
+	expect(confirm).toContain("会保留");
+	expect(confirm).toContain("任务");
+	expect(confirm).toContain("其他会话不受影响");
+});
+
+test("a reconnect snapshot restores the persisted trace state in every window", async () => {
+	const enabledSnapshot: GuiSnapshot = {
+		...snapshot,
+		runtime: { ...snapshot.runtime!, status: "idle" },
+		workspace: { ...snapshot.workspace, tracesEnabled: true },
+	};
+	const gui = await workbench(new Map(), enabledSnapshot);
+	gui.control(true);
+	gui.select("#open-panel-runtime").click();
+	expect(gui.select<HTMLInputElement & { checked: boolean }>("#traces-toggle").hasAttribute("checked")).toBe(true);
+	expect(gui.select("#trace-recording-badge")).toBeTruthy();
+	gui.disconnect();
+	await gui.reconnect();
+	gui.control(true);
+	// The panel stays open across reconnect; the persisted snapshot keeps the
+	// toggle and the persistent badge on.
+	expect(gui.select<HTMLInputElement & { checked: boolean }>("#traces-toggle").hasAttribute("checked")).toBe(true);
+	expect(gui.select("#trace-recording-badge")).toBeTruthy();
+});
+
 test("losing control removes an open full-access confirmation instead of leaving a doomed confirm", async () => {
 	const idle = { ...snapshot, runtime: { ...snapshot.runtime!, status: "idle" as const } };
 	const gui = await workbench(new Map(), idle);

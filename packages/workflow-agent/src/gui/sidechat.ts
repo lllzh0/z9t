@@ -1,4 +1,6 @@
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { withFileLock } from "@oh-my-pi/pi-utils";
 import { isChatSoul, type ChatSoul, type RuntimeScope, type SideChatReplyWire } from "@z9t/workflow-ui-protocol";
 import { atomicJson, readJson } from "../storage";
 import { ProjectCorruptFileError, readJsonDocument } from "../project/files";
@@ -27,6 +29,65 @@ export interface SideChatPersonaReply {
 
 export const SIDE_CHAT_FILE = "sidechats.json";
 const SIDE_CHAT_SCHEMA_VERSION = 1;
+
+/** Sidecar metadata that makes opaque group keys attributable to a session. */
+interface ChatGroupMeta {
+	version: 1;
+	projectId: string;
+	presetId: string;
+	sessionId: string;
+	channelId: string;
+}
+
+function groupMeta(scope: RuntimeScope, channelId: string): ChatGroupMeta {
+	return {
+		version: 1,
+		projectId: scope.projectId,
+		presetId: scope.presetId,
+		sessionId: scope.sessionId,
+		channelId,
+	};
+}
+
+function recordIdentity(record: SideChatRecord): string {
+	return JSON.stringify([
+		record.channelId,
+		record.scope.projectId,
+		record.scope.presetId,
+		record.scope.sessionId,
+		record.scope.generation,
+		record.at,
+		record.prompt,
+		record.replyText,
+	]);
+}
+
+function addUniqueRecords(
+	base: readonly SideChatRecord[],
+	additions: readonly SideChatRecord[],
+): SideChatRecord[] {
+	const seen = new Set(base.map(recordIdentity));
+	const merged = [...base];
+	for (const record of additions) {
+		const key = recordIdentity(record);
+		if (seen.has(key)) continue;
+		seen.add(key);
+		merged.push(record);
+	}
+	return merged;
+}
+
+function isGroupMeta(value: unknown): value is ChatGroupMeta {
+	if (typeof value !== "object" || value === null) return false;
+	const meta = value as Partial<ChatGroupMeta>;
+	return (
+		meta.version === 1 &&
+		typeof meta.projectId === "string" &&
+		typeof meta.presetId === "string" &&
+		typeof meta.sessionId === "string" &&
+		typeof meta.channelId === "string"
+	);
+}
 
 /** The worker only needs the ephemeral-turn capability of the live session. */
 export interface SideChatSession {
@@ -71,9 +132,11 @@ export class SideChatService {
 	readonly #persona?: (input: SideChatPersonaInput) => Promise<SideChatPersonaReply>;
 	readonly #work: ChatWorkQueue;
 	#channels = new Map<string, ChannelState>();
-	#active?: { channelKey: string; controller: AbortController; settled: Promise<void> };
+	#active?: { channelKey: string; scope: RuntimeScope; controller: AbortController; settled: Promise<void> };
 	#records?: SideChatRecord[];
 	#loadError?: string;
+	/** Records whose disk write failed; only these may be retried by a later append. */
+	#pendingWrites: SideChatRecord[] = [];
 
 	constructor(options: {
 		session: SideChatSession;
@@ -170,6 +233,10 @@ export class SideChatService {
 		return path.join(this.#dir, "chat-souls", `${chatGroupKey(scope, channelId)}.json`);
 	}
 
+	#soulMetaFile(scope: RuntimeScope, channelId: string): string {
+		return path.join(this.#dir, "chat-souls", `${chatGroupKey(scope, channelId)}.meta.json`);
+	}
+
 	async soul(scope: RuntimeScope, channelId: string): Promise<ChatSoul> {
 		if (!sameChatScope(scope, this.#scope())) throw scopeError("聊天来源已变化，请重新打开聊天窗。");
 		const saved = await readJson(this.#soulFile(scope, channelId)).catch(() => undefined);
@@ -179,7 +246,42 @@ export class SideChatService {
 	async setSoul(scope: RuntimeScope, channelId: string, soul: ChatSoul): Promise<ChatSoul> {
 		if (!sameChatScope(scope, this.#scope())) throw scopeError("聊天来源已变化，请重新打开聊天窗。");
 		await atomicJson(this.#soulFile(scope, channelId), soul);
+		// The soul file itself has no scope fields; this sidecar lets a permanent
+		// delete find custom channels that never produced a side-chat record.
+		await atomicJson(this.#soulMetaFile(scope, channelId), groupMeta(scope, channelId));
 		return soul;
+	}
+
+	/**
+	 * Serialized append against the durable store. The process cache is never
+	 * written back wholesale: another worker may have purged this session after
+	 * this process last read the file. Only records whose own write failed are
+	 * retried, together with the new record.
+	 */
+	async #appendRecord(record: SideChatRecord): Promise<void> {
+		await fs.mkdir(this.#dir, { recursive: true, mode: 0o700 });
+		await withFileLock(this.file, async () => {
+			const failed = this.#pendingWrites;
+			this.#records = undefined;
+			this.#loadError = undefined;
+			const onDisk = await this.#loadRecords();
+			if (this.#loadError) {
+				// Never overwrite a corrupt file; keep the new record in memory so the
+				// current window can still show it.
+				this.#pendingWrites = addUniqueRecords(failed, [record]);
+				this.#records = addUniqueRecords(onDisk, this.#pendingWrites);
+				return;
+			}
+			const merged = addUniqueRecords(onDisk, [...failed, record]);
+			try {
+				await atomicJson(this.file, { schemaVersion: SIDE_CHAT_SCHEMA_VERSION, records: merged });
+				this.#pendingWrites = [];
+				this.#records = merged;
+			} catch {
+				this.#pendingWrites = addUniqueRecords(failed, [record]);
+				this.#records = addUniqueRecords(onDisk, this.#pendingWrites);
+			}
+		});
 	}
 
 	async submit(
@@ -204,7 +306,7 @@ export class SideChatService {
 		}
 		channel.controller = controller;
 		const { promise: settled, resolve } = Promise.withResolvers<void>();
-		this.#active = { channelKey, controller, settled };
+		this.#active = { channelKey, scope, controller, settled };
 		try {
 			const history = [...channel.history];
 			const result: SideChatPersonaReply = this.#persona
@@ -229,10 +331,7 @@ export class SideChatService {
 			channel.history.push({ role: "user", content: text, timestamp: Date.now() });
 			if (result.replyText) channel.history.push(result.assistantMessage);
 			const record: SideChatRecord = { channelId, scope, prompt: text, replyText, at: Date.now() };
-			const records = await this.#loadRecords();
-			records.push(record);
-			if (!this.#loadError)
-				await atomicJson(this.file, { schemaVersion: SIDE_CHAT_SCHEMA_VERSION, records }).catch(() => {});
+			await this.#appendRecord(record);
 			return {
 				channelId,
 				conversationKey: channel.conversationKey,
@@ -251,6 +350,105 @@ export class SideChatService {
 			signal?.removeEventListener("abort", onAbort);
 			resolve();
 		}
+	}
+
+	/**
+	 * Removes every local side-chat copy of one deleted session: persisted
+	 * prompt/reply records (all generations), per-channel soul choices, local
+	 * chat-work receipts and in-memory conversation history. Other sessions keep
+	 * their records and files. A corrupt record file is reported instead of
+	 * being silently replaced.
+	 */
+	async purgeSession(target: {
+		projectId: string;
+		presetId: string;
+		sessionId: string;
+	}): Promise<{ records: number; groups: number }> {
+		const presetId = target.presetId.trim();
+		const sessionId = target.sessionId.trim();
+		if (!presetId || !sessionId)
+			throw Object.assign(new Error("会话标识不能为空，侧聊副本未清理"), { code: "invalid" });
+		const matches = (scope: { projectId: string; presetId: string; sessionId: string }): boolean =>
+			scope.projectId === target.projectId &&
+			scope.presetId === presetId &&
+			scope.sessionId === sessionId;
+		if (this.#active && matches(this.#active.scope)) await this.cancelActive();
+		// Serialize the read-modify-write with submits (this and other workers)
+		// so deleting an inactive session cannot resurrect records written
+		// between the read and the write.
+		await fs.mkdir(this.#dir, { recursive: true, mode: 0o700 });
+		const matching = await withFileLock(this.file, async () => {
+			const pending = this.#pendingWrites;
+			this.#records = undefined;
+			this.#loadError = undefined;
+			const onDisk = await this.#loadRecords();
+			if (this.#loadError)
+				throw new Error(`侧聊记录不可读，无法确认已清理这个会话的副本：${this.#loadError}`);
+			const matched = onDisk.filter(record => matches(record.scope));
+			let kept = onDisk;
+			if (matched.length) {
+				kept = onDisk.filter(record => !matches(record.scope));
+				await atomicJson(this.file, { schemaVersion: SIDE_CHAT_SCHEMA_VERSION, records: kept });
+			}
+			// Stale cache rows are never written back. Unsaved rows for other
+			// sessions stay in memory so a later successful append can retry them.
+			this.#pendingWrites = pending.filter(record => !matches(record.scope));
+			this.#records = addUniqueRecords(kept, this.#pendingWrites);
+			return matched;
+		});
+		const channels = new Set(matching.map(record => record.channelId));
+		const prefix = `${presetId}:${sessionId}:`;
+		for (const key of this.#channels.keys()) {
+			if (!key.startsWith(prefix)) continue;
+			const channelId = key.split(":").slice(3).join(":");
+			if (channelId) channels.add(channelId);
+		}
+		// The UI's default channel may never have produced a record but can still
+		// hold a saved soul choice and an empty chat-work directory.
+		channels.add("main");
+		const scope: RuntimeScope = {
+			kind: "runtime",
+			projectId: target.projectId,
+			presetId,
+			sessionId,
+			generation: 0,
+		};
+		const soulGroups = new Set<string>();
+		const workGroups = new Set<string>();
+		for (const channelId of channels) {
+			const group = chatGroupKey(scope, channelId);
+			soulGroups.add(group);
+			workGroups.add(group);
+		}
+		// Custom channel labels accepted by setSoul/enqueue have no record to
+		// enumerate from; their sidecar metadata identifies the owning session.
+		const soulsDirectory = path.join(this.#dir, "chat-souls");
+		for (const name of await fs.readdir(soulsDirectory).catch(() => [] as string[])) {
+			if (!name.endsWith(".meta.json")) continue;
+			const meta = await readJson(path.join(soulsDirectory, name)).catch(() => undefined);
+			if (!isGroupMeta(meta) || !matches(meta)) continue;
+			soulGroups.add(name.slice(0, -".meta.json".length));
+		}
+		const workDirectory = path.join(this.#dir, "chat-work");
+		for (const entry of await fs
+			.readdir(workDirectory, { withFileTypes: true })
+			.catch(() => [] as import("node:fs").Dirent[])) {
+			if (!entry.isDirectory()) continue;
+			const meta = await readJson(path.join(workDirectory, entry.name, "meta.json")).catch(() => undefined);
+			if (!isGroupMeta(meta) || !matches(meta)) continue;
+			workGroups.add(entry.name);
+		}
+		for (const group of soulGroups) {
+			await fs.rm(path.join(soulsDirectory, `${group}.json`), { force: true });
+			await fs.rm(path.join(soulsDirectory, `${group}.meta.json`), { force: true });
+		}
+		for (const group of workGroups)
+			await fs.rm(path.join(workDirectory, group), { recursive: true, force: true });
+		for (const key of [...this.#channels.keys()]) if (key.startsWith(prefix)) this.#channels.delete(key);
+		return {
+			records: matching.length,
+			groups: new Set([...soulGroups, ...workGroups]).size,
+		};
 	}
 
 	async stop(scope: RuntimeScope, channelId: string): Promise<void> {

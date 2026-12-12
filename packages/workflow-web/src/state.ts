@@ -137,7 +137,11 @@ export function applyEvent(state: WorkbenchState, event: GuiEvent): WorkbenchSta
 		case "sessions":
 			return { ...next, sessions: event.payload.sessions };
 		case "resources":
-			return { ...next, resources: event.payload.resources };
+			return {
+				...next,
+				resources: event.payload.resources,
+				resourcesEnabled: event.payload.tracesEnabled,
+			};
 		case "transcript.append": {
 			if (state.session && !sameSession(state.session, event.payload.session)) return next;
 			// A finalized message updates the streamed entry with the same id.

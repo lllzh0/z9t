@@ -232,6 +232,16 @@ let traceList: TraceSummaryWire[] = [];
 let traceDetail: TraceDetailWire | undefined;
 let traceCompareResult: TraceCompareWire | undefined;
 let compareSelection: string[] = [];
+/** Monotonic token: every project/preset/session/generation/epoch change invalidates late replies. */
+let traceScopeToken = 0;
+let traceListRequest = 0;
+let traceDetailRequest = 0;
+let traceCompareRequest = 0;
+let traceListLoading = false;
+let traceTogglePending: { enabled: boolean } | undefined;
+/** The privacy confirmation is open; enabling is not sent until it is accepted. */
+let traceConsent = false;
+const TRACE_DETAIL_CHAR_LIMIT = 20_000;
 let draftKey: DraftKeyWire | undefined;
 let draftProjectId: string | undefined;
 let draftBase = "";
@@ -397,6 +407,7 @@ async function connect(): Promise<void> {
 		finishReplay();
 		clearPermissionNotice();
 		control = undefined;
+		traceConsent = false;
 		delete appRoot.dataset.readonly;
 		for (const resolve of pendingResults.values()) resolve(undefined);
 		pendingResults.clear();
@@ -448,6 +459,7 @@ function receive(raw: unknown): void {
 		const recovered = !!replay && changed && (event.type === "snapshot" || next.cursor >= replay.through);
 		if (recovered) finishReplay();
 		const transcriptChanged = next.transcript !== state.transcript;
+		const traceScopeChanged = traceScopeKey(next) !== traceScopeKey(state);
 		if (next.runtime?.scope.generation !== state.runtime?.scope.generation || next.epoch !== state.epoch) {
 			clearPermissionNotice();
 			// A confirmation belongs to the runtime it described.
@@ -471,10 +483,6 @@ function receive(raw: unknown): void {
 				selectedTask = undefined;
 				sessionMenu = undefined;
 				sessionForm = undefined;
-				traceList = [];
-				traceDetail = undefined;
-				traceCompareResult = undefined;
-				compareSelection = [];
 				projectReader = undefined;
 				uiReader = undefined;
 				filesView = {};
@@ -497,6 +505,12 @@ function receive(raw: unknown): void {
 				delete personalDrafts.soul;
 		}
 		state = next;
+		if (traceScopeChanged) {
+			resetTraceScope();
+			// The panel may stay open across a session switch; its old list/detail
+			// is gone, so fetch the new scope explicitly instead of showing A's.
+			if (activePanel === "trace" && canSend()) void loadTraces();
+		}
 		if (projectChanged) taskForms.switchProject(next.projectId);
 		if (!changed) return;
 		if (recovered && draftDirty && canSend()) resumeOwnDraftSafely();
@@ -561,6 +575,8 @@ function receive(raw: unknown): void {
 		if (!gainedControl) {
 			previewCommand = undefined;
 			approvalExpanded = undefined;
+			// A privacy decision belongs to the controller that opened it.
+			traceConsent = false;
 			// A confirmation describes the former controller's pending action;
 			// it must not stay clickable and send a doomed permissions.set.
 			permissionConfirm = undefined;
@@ -608,6 +624,7 @@ function receive(raw: unknown): void {
 			control = false;
 			previewCommand = undefined;
 			permissionConfirm = undefined;
+			traceConsent = false;
 			submittingAnswers.clear();
 			appRoot.dataset.readonly = "1";
 			if (typeof frame.commandId !== "string")
@@ -840,6 +857,9 @@ function handleResult(result: CommandResult): void {
 	// A superseded read must not reopen a preview or replace current errors.
 	if (result.commandId.startsWith("navigation-")) return;
 	if (result.commandId.startsWith("sidechat-")) return;
+	// Trace commands report their own failures; a late reply must not add a
+	// generic notice after the scope was reset.
+	if (result.commandId.startsWith("traces-")) return;
 	if (submitPending && result.commandId === submitPending.commandId) {
 		const { text, key } = submitPending;
 		submitPending = undefined;
@@ -2402,6 +2422,7 @@ function shell(): string {
 		${state.project ? `<button id="project-capsule" class="project-capsule ${activePanel === "project" ? "active" : ""}">项目 · 已完成 ${progress.done}/${progress.total} · 关注 ${progress.focused} · 等你 ${progress.waiting}</button>` : ""}
 		<div class="panel-tabs top-tabs">${panelTabs()}</div>
 		${control === false ? `<span class="badge readonly-badge">只读</span><button id="take-control">接管控制</button>` : ""}
+		${state.resourcesEnabled ? `<span class="badge trace-recording-badge" id="trace-recording-badge" title="请求轨迹正在记录到本机会话状态目录；可在设置或轨迹面板停止">记录中 · 请求轨迹</span>` : ""}
 		<div class="controls">
 			<label class="toggle"><input type="checkbox" id="plan-toggle" ${runtime?.plan ? "checked" : ""} ${runtime && canSend() && !switchingSession && runtime.goal?.status !== "active" ? "" : "disabled"}/> 计划模式</label>
 			<select id="permissions" aria-label="授权方式" title="${runtime ? `当前：${approvalModeLabel(runtime.permissions)}` : "授权方式"}" ${runtime && canSend() && !running && !switchingSession ? "" : "disabled"}>
@@ -2541,9 +2562,13 @@ function renderSessionActions(item: WorkbenchState["sessions"][number], active: 
 			<button type="button" data-session-action="cancel" ${disabled}>取消</button>
 		</form>`;
 	if (sessionForm?.kind === "delete")
-		return `<div class="session-actions" role="group" aria-label="确认删除会话">
-			<p>永久删除「${esc(item.title)}」的聊天和附件？${active ? "工作台会先新建会话。" : ""}</p>
-			<button type="button" class="danger" data-session-action="confirm-delete" ${disabled}>永久删除</button>
+		return `<div class="session-actions" role="group" aria-label="确认永久删除会话">
+			<p>永久删除「${esc(item.title)}」？${active ? "工作台会先新建会话。" : ""}</p>
+			<ul class="session-delete-scope">
+				<li>会删除：本机会话记录与附件、工作台未发送草稿（所有频道）、聊天窗记录和后台回执、会话状态目录（含请求轨迹）。</li>
+				<li>会保留：项目任务、验收依据和任务片段；若此会话仍被任务引用，删除会被阻止。其他会话不受影响。</li>
+			</ul>
+			<button type="button" class="danger" data-session-action="confirm-delete" ${disabled}>确认永久删除</button>
 			<button type="button" data-session-action="cancel" ${disabled}>取消</button>
 		</div>`;
 	return `<div class="session-actions" role="group" aria-label="会话操作">
@@ -2569,6 +2594,61 @@ function renameSession(key: SessionKey): void {
 	input?.select();
 }
 
+/**
+ * Drops this tab's cached copies of a permanently deleted session. The worker
+ * removes server-side drafts/side chats; localStorage-style draft caches and
+ * rendered side-chat views would otherwise survive until the page reloads.
+ */
+function forgetLocalSessionCopies(key: SessionKey): void {
+	const draftPrefix = "my-agent-draft:";
+	for (const storageKey of [...unsavedDrafts.keys()]) {
+		if (!storageKey.startsWith(draftPrefix)) continue;
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(storageKey.slice(draftPrefix.length));
+		} catch {
+			continue;
+		}
+		if (
+			Array.isArray(parsed) &&
+			parsed[0] === state.projectId &&
+			parsed[1] === key.presetId &&
+			parsed[2] === key.sessionId
+		) {
+			unsavedDrafts.delete(storageKey);
+			try {
+				sessionStorage.removeItem(storageKey);
+			} catch {
+				// Browser storage may be blocked; the in-memory copy is gone.
+			}
+		}
+	}
+	for (const sideKey of [...sideChats.keys()]) {
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(sideKey);
+		} catch {
+			continue;
+		}
+		if (
+			Array.isArray(parsed) &&
+			parsed[0] === state.projectId &&
+			parsed[1] === key.presetId &&
+			parsed[2] === key.sessionId
+		)
+			sideChats.delete(sideKey);
+	}
+	if (draftKey && draftKey.presetId === key.presetId && draftKey.sessionId === key.sessionId) {
+		draft = "";
+		draftKey = undefined;
+		draftDirty = false;
+		draftStatus = "idle";
+		draftBase = "";
+		draftBaseRevision = 0;
+		draftConflict = undefined;
+	}
+}
+
 async function organizeSession(key: SessionKey, action: SessionOrganizationAction): Promise<void> {
 	if (!canSend() || sessionOrganizationPending || switchingSession) return;
 	if (action.kind === "delete" && pausedMessageCount()) {
@@ -2591,9 +2671,10 @@ async function organizeSession(key: SessionKey, action: SessionOrganizationActio
 			sessionMenu = undefined;
 			sessionForm = undefined;
 			if (action.kind === "delete") {
+				forgetLocalSessionCopies(key);
 				if (sameSession(previewSession, key)) closePreview();
 				closeSearch();
-				pushNotice("success", "会话已删除。");
+				pushNotice("success", "会话已删除；本机草稿、聊天窗记录和状态目录已清理。");
 			} else if (action.kind === "archive") {
 				pushNotice("success", action.archived ? "会话已归档。" : "会话已移出归档。");
 			}
@@ -3391,7 +3472,21 @@ function renderRuntimePanel(): string {
 			</select>
 		</label>`
 		}
-		<label class="runtime-row"><input type="checkbox" id="traces-toggle" ${state.resourcesEnabled ? "checked" : ""} ${canSend() ? "" : 'disabled title="只读窗口：修改轨迹记录需要先接管控制"'}/> 记录请求轨迹</label>
+		${(() => {
+			const pending = traceTogglePending;
+			const checked = pending?.enabled ?? state.resourcesEnabled;
+			const disabled = !runtime || !canSend() || pending !== undefined;
+			const title = !runtime
+				? "当前没有可切换的运行时"
+				: !canSend()
+					? "只读窗口：修改轨迹记录需要先接管控制"
+					: pending
+						? "正在等待工作进程确认…"
+						: "";
+			return `<label class="runtime-row"><input type="checkbox" id="traces-toggle" ${checked ? "checked" : ""} ${disabled ? `disabled title="${esc(title)}"` : ""}/> 记录请求轨迹${pending ? " · 保存中…" : state.resourcesEnabled ? ' <span class="badge trace-recording-badge">记录中</span>' : ""}</label>
+			${state.resourcesEnabled && !pending ? `<div class="task-actions"><button type="button" id="traces-stop" ${canSend() ? "" : "disabled"}>停止记录轨迹</button></div>` : ""}
+			${traceConsent ? renderTraceConsent() : ""}`;
+		})()}
 		<div class="runtime-row">计划模式：${runtime?.plan ? "开" : "关"} · 权限：${runtime ? esc(approvalModeLabel(runtime.permissions)) : "-"}（可在顶栏切换${runtime?.permissions === "full" ? "；完整授权仅本会话" : ""}）</div>
 		<div class="runtime-row">预设：<select id="preset-select" ${canSend() && !switchingSession && !presetSwitchBlocked() ? "" : "disabled"}>${state.presets
 			.map(
@@ -3403,6 +3498,23 @@ function renderRuntimePanel(): string {
 			)}</select>（${presetSwitchBlocked() ? (pausedMessageCount() ? "还有已暂停消息：先「继续」或「丢弃」，再切换" : "当前会话忙，结束后可切换") : "切换会重启工作进程并载入新预设"}）</div>
 		<h3>资源</h3>
 		<ul class="resource-list">${resources}</ul>`;
+}
+
+function renderTraceConsent(): string {
+	const disabled = !canSend() || traceTogglePending ? "disabled" : "";
+	return `<section class="trace-consent" role="alertdialog" aria-label="确认开启请求轨迹">
+		<strong>开启后会把模型请求轨迹保存在本机</strong>
+		<ul>
+			<li>内容：提示词、代码、工具结果和响应副本；记录前会脱敏，单条最多 256 KiB。</li>
+			<li>范围：仅保存在本机，不上传；每个会话保留最新 100 条。</li>
+			<li>查看：轨迹面板详情最多显示 20,000 字符；关闭开关后不再新增记录。</li>
+		</ul>
+		<p>关闭只停止新增；已有记录留在本机会话状态目录，删除该会话时一并清除。</p>
+		<div class="task-actions">
+			<button type="button" id="trace-enable-confirm" class="primary" ${disabled}>开始记录</button>
+			<button type="button" id="trace-enable-cancel" ${disabled}>取消</button>
+		</div>
+	</section>`;
 }
 
 function renderTracePanel(): string {
@@ -3418,14 +3530,24 @@ function renderTracePanel(): string {
 			)
 			.join("") ||
 		`<li class="empty">暂无轨迹${state.resourcesEnabled ? "" : "（轨迹未开启，可在运行时面板开启）"}</li>`;
-	return `${!canSend() ? '<p class="task-meta">只读窗口：轨迹读取需要先接管控制。<button type="button" data-take-control>接管控制</button></p>' : ""}<p class="project-summary">仅显示本会话、最新 20 条；列表不含请求体</p>
+	const detailText = traceDetail
+		? `${JSON.stringify(traceDetail.requests, null, 2)}\n\n${traceDetail.notes.join("\n")}`
+		: undefined;
+	const detailClipped = detailText !== undefined && detailText.length > TRACE_DETAIL_CHAR_LIMIT;
+	const compareClipped =
+		traceCompareResult !== undefined && traceCompareResult.diff.length > TRACE_DETAIL_CHAR_LIMIT;
+	return `${!canSend() ? '<p class="task-meta">只读窗口：轨迹读取需要先接管控制。<button type="button" data-take-control>接管控制</button></p>' : ""}
+		<p class="project-summary">仅显示当前会话的最新 20 条；列表不含请求体。切换项目、预设或会话会清空已展开的详情和对比。</p>
 		<div class="task-actions">
-			<button id="load-traces" ${canSend() ? "" : "disabled"}>刷新列表</button>
+			<button id="load-traces" ${canSend() ? "" : "disabled"}>${traceListLoading ? "刷新中…" : "刷新列表"}</button>
 			<button id="compare-traces" ${canSend() && compareSelection.length === 2 ? "" : "disabled"}>对比选中两条</button>
+			${state.resourcesEnabled ? '<span class="badge trace-recording-badge">记录中</span>' : ""}
+			${state.resourcesEnabled && canSend() && !traceTogglePending ? '<button type="button" id="traces-stop">停止记录</button>' : ""}
 		</div>
 		<ul class="trace-list">${list}</ul>
-		${traceDetail ? `<pre class="trace-detail">${esc(JSON.stringify(traceDetail.requests, null, 2)).slice(0, 20_000)}\n\n${esc(traceDetail.notes.join("\n"))}</pre>` : ""}
-		${traceCompareResult ? `<pre class="trace-detail">${esc(traceCompareResult.diff)}${traceCompareResult.truncated ? "\n（存在截断：比较仅覆盖保留部分）" : ""}</pre>` : ""}`;
+		${detailText !== undefined ? `<pre class="trace-detail">${esc(detailText.slice(0, TRACE_DETAIL_CHAR_LIMIT))}${detailClipped ? `\n\n[详情按 ${TRACE_DETAIL_CHAR_LIMIT.toLocaleString()} 字符截取，共 ${detailText.length.toLocaleString()} 字符；完整内容见本机轨迹文件]` : ""}</pre>` : ""}
+		${traceDetail?.truncated ? '<p class="task-meta">这条记录在捕获时已截断；请求体或传输信息可能不完整。</p>' : ""}
+		${traceCompareResult ? `<pre class="trace-detail">${esc(traceCompareResult.diff.slice(0, TRACE_DETAIL_CHAR_LIMIT))}${compareClipped ? `\n\n[比较结果按 ${TRACE_DETAIL_CHAR_LIMIT.toLocaleString()} 字符截取]` : ""}${traceCompareResult.truncated ? "\n（存在截断：比较仅覆盖保留部分）" : ""}</pre>` : ""}`;
 }
 
 function renderTaskFragments(task: ProjectTaskWire): string {
@@ -4119,11 +4241,103 @@ async function stopJob(id: string): Promise<void> {
 	else render();
 }
 
+/** Identity that owns every trace list/detail/compare view. */
+function traceScopeKey(value: WorkbenchState): string {
+	const scope = value.runtime?.scope;
+	return JSON.stringify([
+		value.projectId ?? "",
+		value.epoch ?? "",
+		scope?.projectId ?? "",
+		scope?.presetId ?? "",
+		scope?.sessionId ?? "",
+		scope?.generation ?? 0,
+	]);
+}
+
+/**
+ * Drops all trace projections and invalidates in-flight reads. Trace records
+ * are session-local: keeping A's detail, compare result or selection after a
+ * project/preset/session/generation/epoch switch would show another session's
+ * request bodies.
+ */
+function resetTraceScope(): void {
+	traceScopeToken++;
+	traceList = [];
+	traceDetail = undefined;
+	traceCompareResult = undefined;
+	compareSelection = [];
+	traceListLoading = false;
+	traceTogglePending = undefined;
+	traceConsent = false;
+	traceListRequest++;
+	traceDetailRequest++;
+	traceCompareRequest++;
+}
+
+async function setTraceToggle(enabled: boolean): Promise<void> {
+	if (!state.runtime || traceTogglePending) return;
+	if (!canSend()) {
+		pushNotice("warning", "只读窗口不能修改轨迹记录；请先接管控制。");
+		render();
+		return;
+	}
+	if (enabled === state.resourcesEnabled) {
+		traceConsent = false;
+		render();
+		return;
+	}
+	const token = traceScopeToken;
+	const target = state.runtime.scope;
+	traceConsent = false;
+	traceTogglePending = { enabled };
+	render();
+	const command = manualCommand({ type: "traces.setEnabled", target, enabled }, "traces-");
+	if (!send(command)) {
+		traceTogglePending = undefined;
+		render();
+		return;
+	}
+	const result = await awaitCommand(command, 15_000);
+	// A project/session/epoch switch invalidates both this reply and its notice.
+	if (token !== traceScopeToken) return;
+	traceTogglePending = undefined;
+	if (!result) {
+		pushNotice("warning", "轨迹开关结果未确认；请重新连接后核对实际状态。");
+		render();
+		return;
+	}
+	if (!result.ok) {
+		pushNotice("error", `轨迹开关未改变：${result.message ?? "工作进程拒绝了这次切换"}`);
+		render();
+		return;
+	}
+	const ack = (result.data as { traces?: { enabled?: boolean; warning?: string } } | undefined)?.traces;
+	if (typeof ack?.enabled === "boolean") state = { ...state, resourcesEnabled: ack.enabled };
+	if (ack?.warning) pushNotice("warning", ack.warning);
+	else if (ack?.enabled) pushNotice("success", "已开始记录请求轨迹（仅本机）。");
+	else pushNotice("info", "已停止记录；已有轨迹仍保留在本机。");
+	render();
+}
+
 async function loadTraces(): Promise<void> {
 	if (!state.projectId || !canSend()) return;
+	const token = traceScopeToken;
+	const request = ++traceListRequest;
+	const projectId = state.projectId;
+	// A list refresh describes the new list; showing an old detail/compare from
+	// a record that may no longer exist would misattribute request bodies.
+	traceDetail = undefined;
+	traceCompareResult = undefined;
+	compareSelection = [];
+	traceDetailRequest++;
+	traceCompareRequest++;
+	traceListLoading = true;
+	render();
 	const result = await awaitCommand(
-		manualCommand({ type: "traces.list", target: { kind: "workspace", projectId: state.projectId } }),
+		manualCommand({ type: "traces.list", target: { kind: "workspace", projectId } }, "traces-"),
 	);
+	if (token !== traceScopeToken || request !== traceListRequest) return;
+	traceListLoading = false;
 	if (result?.ok) traceList = (result.data as { traces?: TraceSummaryWire[] }).traces ?? [];
 	else if (result) pushNotice("error", result.message ?? "轨迹读取失败");
 	render();
@@ -4131,25 +4345,47 @@ async function loadTraces(): Promise<void> {
 
 async function openTrace(id: string): Promise<void> {
 	if (!state.projectId || !canSend()) return;
+	const token = traceScopeToken;
+	const request = ++traceDetailRequest;
+	const projectId = state.projectId;
 	const result = await awaitCommand(
-		manualCommand({ type: "traces.read", target: { kind: "workspace", projectId: state.projectId }, traceId: id }),
+		manualCommand(
+			{ type: "traces.read", target: { kind: "workspace", projectId }, traceId: id },
+			"traces-",
+		),
 	);
-	if (result?.ok) traceDetail = (result.data as { trace?: TraceDetailWire }).trace;
-	else if (result) pushNotice("error", result.message ?? "轨迹读取失败");
+	if (token !== traceScopeToken || request !== traceDetailRequest) return;
+	if (result?.ok) {
+		traceDetail = (result.data as { trace?: TraceDetailWire }).trace;
+	} else {
+		// Never leave A's body visible after a failed attempt to open B.
+		traceDetail = undefined;
+		if (result) pushNotice("error", result.message ?? "轨迹读取失败");
+		else pushNotice("warning", "轨迹读取结果未确认；已清空旧详情。");
+	}
 	render();
 }
 
 async function compareTraces(): Promise<void> {
 	if (!state.projectId || !canSend() || compareSelection.length !== 2) return;
-	const [left, right] = compareSelection;
+	const token = traceScopeToken;
+	const request = ++traceCompareRequest;
+	const projectId = state.projectId;
+	const selection = [...compareSelection];
+	const [left, right] = selection;
 	const result = await awaitCommand(
-		manualCommand({
-			type: "traces.compare",
-			target: { kind: "workspace", projectId: state.projectId },
-			left: left ?? "",
-			right: right ?? "",
-		}),
+		manualCommand(
+			{
+				type: "traces.compare",
+				target: { kind: "workspace", projectId },
+				left: left ?? "",
+				right: right ?? "",
+			},
+			"traces-",
+		),
 	);
+	if (token !== traceScopeToken || request !== traceCompareRequest) return;
+	if (compareSelection.length !== 2 || compareSelection.some((id, index) => id !== selection[index])) return;
 	if (result?.ok) traceCompareResult = (result.data as { comparison?: TraceCompareWire }).comparison;
 	else if (result) pushNotice("error", result.message ?? "轨迹对比失败");
 	render();
@@ -5014,7 +5250,10 @@ function bind(): void {
 			compareSelection = checkbox.checked
 				? [...compareSelection.filter(item => item !== id), id].slice(-2)
 				: compareSelection.filter(item => item !== id);
-			if (compareSelection.length < 2) traceCompareResult = undefined;
+			// Any change to the pair makes the old comparison stale, including
+			// adding a third row that replaces the oldest selection.
+			traceCompareResult = undefined;
+			traceCompareRequest++;
 			render();
 		});
 	}
@@ -5038,16 +5277,30 @@ function bind(): void {
 			render();
 			return;
 		}
-		if (!state.runtime) return;
+		if (!state.runtime || traceTogglePending) {
+			render();
+			return;
+		}
 		const enabled = (event.target as HTMLInputElement).checked;
-		send(
-			manualCommand({
-				type: "traces.setEnabled",
-				target: state.runtime.scope,
-				enabled,
-			}),
-		);
+		if (!enabled) {
+			void setTraceToggle(false);
+			return;
+		}
+		// Enabling is a privacy decision: explain what is stored before sending
+		// anything. The checkbox stays unchecked until the worker acknowledges.
+		traceConsent = true;
+		render();
+		appRoot.querySelector<HTMLElement>("#trace-enable-confirm")?.focus({ preventScroll: true });
+		appRoot.querySelector<HTMLElement>(".trace-consent")?.scrollIntoView?.({ block: "nearest" });
 	});
+	appRoot.querySelector("#trace-enable-confirm")?.addEventListener("click", () => void setTraceToggle(true));
+	appRoot.querySelector("#trace-enable-cancel")?.addEventListener("click", () => {
+		traceConsent = false;
+		render();
+	});
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("#traces-stop")) {
+		button.addEventListener("click", () => void setTraceToggle(false));
+	}
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-revoke-kind]")) {
 		button.addEventListener("click", () => {
 			if (!state.projectId) return;

@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { RuntimeScope } from "@z9t/workflow-ui-protocol";
+import { ChatWorkQueue, chatGroupKey } from "../src/gui/chat-work";
 import { SideChatService, type SideChatSession } from "../src/gui/sidechat";
 
 const scope: RuntimeScope = {
@@ -251,5 +252,123 @@ test("chat can keep talking while dispatched work runs and its result stays in t
 		expect(await reopened.work(scope, "personal")).toMatchObject([{ id: first.work!.id, status: "completed" }]);
 	} finally {
 		await cleanup();
+	}
+});
+
+test("permanent delete purges only that session's records, souls and work receipts", async () => {
+	const ref = { current: scope };
+	const { dir, service, cleanup } = await fixture({ scopeRef: ref });
+	try {
+		await service.submit(scope, "main", "A 的旁问", new AbortController().signal);
+		await service.submit(scope, "extra", "A 另一個频道", new AbortController().signal);
+		await service.setSoul(scope, "main", "radio");
+		await service.setSoul(scope, "extra", "radio");
+		// A custom channel needs no record to keep a soul choice or a work receipt.
+		await service.setSoul(scope, "soul-only", "radio");
+		const queue = new ChatWorkQueue({
+			dir,
+			scope: () => scope,
+			run: async () => ({ status: "completed" as const }),
+		});
+		await queue.enqueue(scope, "work-only", "执行任务", "原始请求");
+		for (let attempt = 0; attempt < 100; attempt++) {
+			if ((await queue.list(scope, "work-only"))[0]?.status === "completed") break;
+			await Bun.sleep(5);
+		}
+		const otherSession = { ...scope, sessionId: "session-2" };
+		ref.current = otherSession;
+		await service.submit(otherSession, "main", "B 的旁问", new AbortController().signal);
+		await service.setSoul(otherSession, "main", "direct");
+		await service.setSoul(otherSession, "soul-only", "direct");
+		ref.current = scope;
+		const groupA = chatGroupKey(scope, "main");
+		const groupExtra = chatGroupKey(scope, "extra");
+		const groupSoulOnly = chatGroupKey(scope, "soul-only");
+		const groupWorkOnly = chatGroupKey(scope, "work-only");
+		const groupB = chatGroupKey(otherSession, "main");
+		const groupBSoulOnly = chatGroupKey(otherSession, "soul-only");
+		await fs.mkdir(path.join(dir, "chat-work", groupA), { recursive: true });
+		await Bun.write(path.join(dir, "chat-work", groupA, "receipt.json"), "SIDE_WORK_A");
+		await fs.mkdir(path.join(dir, "chat-work", groupB), { recursive: true });
+		await Bun.write(path.join(dir, "chat-work", groupB, "receipt.json"), "SIDE_WORK_B");
+
+		const purged = await service.purgeSession({
+			projectId: scope.projectId,
+			presetId: scope.presetId,
+			sessionId: scope.sessionId,
+		});
+		expect(purged.records).toBe(2);
+		expect(await service.list("main", scope)).toEqual([]);
+		expect(await service.list("extra", scope)).toEqual([]);
+		expect(await service.list("main", otherSession)).toHaveLength(1);
+		expect(await Bun.file(service.file).text()).not.toContain("A 的旁问");
+		expect(await Bun.file(service.file).text()).toContain("B 的旁问");
+		expect(await Bun.file(path.join(dir, "chat-souls", `${groupA}.json`)).exists()).toBe(false);
+		expect(await Bun.file(path.join(dir, "chat-souls", `${groupExtra}.json`)).exists()).toBe(false);
+		expect(await Bun.file(path.join(dir, "chat-souls", `${groupSoulOnly}.json`)).exists()).toBe(false);
+		expect(await Bun.file(path.join(dir, "chat-souls", `${groupSoulOnly}.meta.json`)).exists()).toBe(false);
+		expect(await Bun.file(path.join(dir, "chat-souls", `${groupB}.json`)).exists()).toBe(true);
+		expect(await Bun.file(path.join(dir, "chat-souls", `${groupBSoulOnly}.json`)).exists()).toBe(true);
+		expect(await Bun.file(path.join(dir, "chat-work", groupA, "receipt.json")).exists()).toBe(false);
+		expect(await Bun.file(path.join(dir, "chat-work", groupWorkOnly, "meta.json")).exists()).toBe(false);
+		expect(await Bun.file(path.join(dir, "chat-work", groupB, "receipt.json")).exists()).toBe(true);
+		// A restart sees the same purged file: deleted side chats do not return.
+		const reopened = new SideChatService({ session: new FakeSession(), scope: () => scope, dir });
+		expect(await reopened.list(undefined, scope)).toEqual([]);
+		expect(await reopened.list(undefined, otherSession)).toHaveLength(1);
+	} finally {
+		await cleanup();
+	}
+});
+
+test("a warmed cache in another worker cannot resurrect a purged record", async () => {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gui-sidechat-cache-"));
+	const serviceA = new SideChatService({ session: new FakeSession(), scope: () => scope, dir });
+	const otherSession = { ...scope, sessionId: "session-2" };
+	const serviceB = new SideChatService({ session: new FakeSession(), scope: () => otherSession, dir });
+	try {
+		await serviceA.submit(scope, "main", "A_MUST_STAY_DELETED", new AbortController().signal);
+		// Warm its cache with A's record before the other worker purges it.
+		expect(await serviceB.list()).toHaveLength(1);
+		await serviceA.purgeSession({
+			projectId: scope.projectId,
+			presetId: scope.presetId,
+			sessionId: scope.sessionId,
+		});
+		await serviceB.submit(otherSession, "main", "B_AFTER_PURGE", new AbortController().signal);
+		const stored = await Bun.file(serviceA.file).text();
+		expect(stored).not.toContain("A_MUST_STAY_DELETED");
+		expect(stored).toContain("B_AFTER_PURGE");
+		const reopened = new SideChatService({ session: new FakeSession(), scope: () => scope, dir });
+		expect(await reopened.list(undefined, scope)).toEqual([]);
+		expect(await reopened.list(undefined, otherSession)).toHaveLength(1);
+	} finally {
+		await fs.rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("purge serializes with a concurrent submit from another worker", async () => {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gui-sidechat-lock-"));
+	const serviceA = new SideChatService({ session: new FakeSession(), scope: () => scope, dir });
+	const otherSession = { ...scope, sessionId: "session-2" };
+	const serviceB = new SideChatService({ session: new FakeSession(), scope: () => otherSession, dir });
+	try {
+		await serviceA.submit(scope, "main", "A_OLD_RECORD", new AbortController().signal);
+		await Promise.all([
+			serviceA.purgeSession({
+				projectId: scope.projectId,
+				presetId: scope.presetId,
+				sessionId: scope.sessionId,
+			}),
+			serviceB.submit(otherSession, "main", "B_CONCURRENT_RECORD", new AbortController().signal),
+		]);
+		const stored = await Bun.file(serviceA.file).text();
+		expect(stored).not.toContain("A_OLD_RECORD");
+		expect(stored).toContain("B_CONCURRENT_RECORD");
+		const reopened = new SideChatService({ session: new FakeSession(), scope: () => scope, dir });
+		expect(await reopened.list(undefined, scope)).toEqual([]);
+		expect(await reopened.list(undefined, otherSession)).toHaveLength(1);
+	} finally {
+		await fs.rm(dir, { recursive: true, force: true });
 	}
 });

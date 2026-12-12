@@ -6,6 +6,7 @@
  * only through the server, which re-validates every message.
  */
 import { realpath } from "node:fs/promises";
+import * as fs from "node:fs/promises";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { codeMode, setCodeMode } from "../code-mode/control";
 import * as path from "node:path";
@@ -80,8 +81,9 @@ import {
 } from "./approval-summary";
 import type { Request } from "../policy/policy";
 import { openHost, type Host } from "../runtime/host";
+import { sessionStateDirectory } from "../runtime/session-state";
 import type { ModelBinding } from "../models/controller";
-import { redact } from "../storage";
+import { redact, readJson } from "../storage";
 import type { PreparedSkill } from "../skills/temporary";
 import { GuiController, type RuntimePort, type WorkspacePort } from "./controller";
 import {
@@ -218,6 +220,50 @@ function uiWire(state: WorkspaceUiState): WorkspaceUiStateWire {
 
 function uiUpdateOf(update: UiStateUpdateWire): UiStateUpdate {
 	return structuredClone(update) as UiStateUpdate;
+}
+
+/**
+ * True only when the session file is absent. Permission errors are treated as
+ * "still present": without proof the file is gone, deleting companion copies
+ * would claim a session was removed while it can still be opened.
+ */
+async function sessionFileRemoved(file: string): Promise<boolean> {
+	try {
+		await fs.lstat(file);
+		return false;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "ENOENT";
+	}
+}
+
+/**
+ * Removes the per-session runtime state directory (jobs, traces, collaboration
+ * data, journal members, etc.) after its session file was deleted. A manifest
+ * that names another preset/session is treated as foreign and left alone; a
+ * missing manifest is treated as owned because the directory path is keyed by
+ * the globally unique session ID.
+ */
+export async function removeSessionStateDirectory(home: string, key: SessionKey): Promise<void> {
+	const directory = sessionStateDirectory(home, key.sessionId);
+	let manifest: unknown;
+	try {
+		manifest = await readJson(path.join(directory, "manifest.json"));
+	} catch (error) {
+		throw new Error(
+			`会话状态清单不可读，未删除 ${directory}：${error instanceof Error ? error.message : String(error)}`,
+		);
+	}
+	if (manifest !== undefined) {
+		if (typeof manifest !== "object" || manifest === null)
+			throw new Error(`会话状态清单结构无效，未删除 ${directory}`);
+		const record = manifest as Record<string, unknown>;
+		if (record.sessionId !== undefined && record.sessionId !== key.sessionId)
+			throw new Error(`会话状态清单属于其他会话，未删除 ${directory}`);
+		const preset = record.preset;
+		if (preset && typeof preset === "object" && (preset as { id?: unknown }).id !== key.presetId)
+			throw new Error(`会话状态清单属于其他预设，未删除 ${directory}`);
+	}
+	await fs.rm(directory, { recursive: true, force: true });
 }
 
 /** Sends validated envelopes to the supervising parent and assigns event seqs. */
@@ -816,9 +862,16 @@ class WorkerRuntime implements RuntimePort {
 		this.#changed();
 	}
 
-	setTracesEnabled(enabled: boolean): void {
-		this.#host.state.traces?.setEnabled(enabled);
+	async setTracesEnabled(enabled: boolean): Promise<{ enabled: boolean; warning?: string }> {
+		const traces = this.#host.state.traces;
+		if (!traces) throw new Error("当前运行没有轨迹记录器，开关未改变。");
+		traces.setEnabled(enabled);
+		// Report the state the recorder actually committed. The live resources
+		// event publishes the same value to every open window.
+		if (traces.enabled !== enabled) throw new Error("轨迹记录状态未能切换；开关保持原值。");
 		this.#changed();
+		const warning = traces.consumeWarning();
+		return { enabled: traces.enabled, ...(warning ? { warning } : {}) };
 	}
 
 	sidechatSubmit(channelId: string, prompt: string): Promise<SideChatReplyWire> {
@@ -1146,15 +1199,79 @@ class WorkerWorkspace implements WorkspacePort {
 			const storage = new FileSessionStorage(configRoot);
 			const release = storage.claimSession(key.sessionId, file);
 			if (!release) throw new Error("会话正在其他窗口中使用，或已经变化。关闭该会话后可重试。");
+			let storageFailure: string | undefined;
 			try {
 				// Re-check after the lock/claim awaits: a stop landing during them may
 				// have just paused messages in the session we are about to delete.
 				this.#assertNoPausedMessages(key);
 				await storage.deleteSessionWithArtifacts(file);
+			} catch (error) {
+				// A refusal (paused messages, unlink permission) must leave every
+				// companion copy untouched while the session file still exists.
+				// deleteSessionWithArtifacts only throws after removal for artifacts
+				// cleanup, which is safe to follow with the companion cleanup below.
+				if (!(await sessionFileRemoved(file))) throw error;
+				storageFailure = `会话文件或附件：${error instanceof Error ? error.message : String(error)}`;
 			} finally {
 				release();
 			}
+			// Companion cleanup only ever runs once the session file is gone. This
+			// keeps a failed unlink from destroying drafts/side chats/state/.bak
+			// while the session can still be opened.
+			const failures = await this.#cleanupDeletedSessionCopies(key, file);
+			this.#changed();
+			const all = [...(storageFailure ? [storageFailure] : []), ...failures];
+			if (all.length)
+				throw new Error(`会话删除未完成，以下本地副本可能仍在：${all.join("；")}`);
 		});
+	}
+
+	/** Purges UI drafts, side-chat copies, state and leftover session backups. */
+	async #cleanupDeletedSessionCopies(key: SessionKey, file: string): Promise<string[]> {
+		const failures: string[] = [];
+		try {
+			const { ui } = await this.#stores();
+			const cleaned = await ui.removeSessionDrafts(key.presetId, key.sessionId);
+			if (cleaned.removed)
+				this.#channel.event(this.workspaceScope(), "ui", uiWire(cleaned.state));
+		} catch (error) {
+			failures.push(`工作台草稿：${error instanceof Error ? error.message : String(error)}`);
+		}
+		try {
+			await this.#sidechat().purgeSession({
+				projectId: this.#projectId,
+				presetId: key.presetId,
+				sessionId: key.sessionId,
+			});
+		} catch (error) {
+			failures.push(`聊天窗记录：${error instanceof Error ? error.message : String(error)}`);
+		}
+		try {
+			// A trace writer that started for this session must not recreate the
+			// state directory after it is removed.
+			await this.#host.state.traces?.discardSession(key.sessionId);
+		} catch (error) {
+			failures.push(`轨迹写入：${error instanceof Error ? error.message : String(error)}`);
+		}
+		try {
+			await removeSessionStateDirectory(this.#host.state.home, key);
+		} catch (error) {
+			failures.push(`会话状态目录：${error instanceof Error ? error.message : String(error)}`);
+		}
+		try {
+			// deleteSessionWithArtifacts already tries to remove these, but a
+			// failed artifacts cleanup can leave a stale session backup behind.
+			const directory = path.dirname(file);
+			const base = path.basename(file);
+			const names = await fs.readdir(directory).catch(() => [] as string[]);
+			for (const name of names) {
+				if (!name.startsWith(`${base}.`) || !name.endsWith(".bak")) continue;
+				await fs.unlink(path.join(directory, name));
+			}
+		} catch (error) {
+			failures.push(`会话备份文件：${error instanceof Error ? error.message : String(error)}`);
+		}
+		return failures;
 	}
 
 	async readSession(key: SessionKey, cursor?: string, match?: TranscriptMatch, sourceId?: string) {
@@ -1602,7 +1719,11 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 	emitRuntime = () => channel.event(workspace.scope(), "runtime", runtimeSnapshot());
 	emitSessions = async () =>
 		channel.event(workspace.workspaceScope(), "sessions", { sessions: await workspace.sessions() });
-	emitResources = () => channel.event(workspace.workspaceScope(), "resources", { resources: workspace.resources() });
+	emitResources = () =>
+		channel.event(workspace.workspaceScope(), "resources", {
+			resources: workspace.resources(),
+			tracesEnabled: host.state.traces?.enabled ?? false,
+		});
 	const emitAll = () => {
 		emitRuntime();
 		emitResources();

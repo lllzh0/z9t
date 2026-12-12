@@ -119,4 +119,35 @@ export class UiStateStore {
 			return next;
 		});
 	}
+
+	/**
+	 * Removes every draft for one session (all channels) after the session was
+	 * permanently deleted, so a later snapshot cannot surface unsent text.
+	 * Returns the unchanged state when there was nothing to remove.
+	 */
+	async removeSessionDrafts(
+		presetId: string,
+		sessionId: string,
+	): Promise<{ state: WorkspaceUiState; removed: number }> {
+		const preset = presetId.trim();
+		const session = sessionId.trim();
+		if (!preset || !session) throw new ProjectStorageError("invalid", "会话标识不能为空");
+		await mkdir(this.#dir, { recursive: true });
+		return withFileLock(this.#file, async () => {
+			const current = await this.#readFile();
+			const drafts = current.drafts.filter(
+				entry => entry.key.presetId !== preset || entry.key.sessionId !== session,
+			);
+			const removed = current.drafts.length - drafts.length;
+			if (!removed) return { state: current, removed };
+			const next: WorkspaceUiState = {
+				...current,
+				drafts,
+				revision: current.revision + 1,
+				updatedAt: Date.now(),
+			};
+			await writeJsonDocument(this.#file, next);
+			return { state: next, removed };
+		});
+	}
 }
