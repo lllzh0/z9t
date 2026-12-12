@@ -440,6 +440,14 @@ try {
 					}
 					return "仅本次允许（本次操作完成后失效）";
 				};
+				// Operation approvals use a custom overlay now, not select. The
+				// factory is invoked so the handler timeout pauses after the
+				// dialog becomes ready, then the mock answers like a slow user.
+				interactiveUI.custom = (async <T>(factory: (...args: never[]) => unknown) => {
+					await factory();
+					await Bun.sleep(dialogWaitMs);
+					return "once" as T;
+				}) as ExtensionUIContext["custom"];
 				await initializeExtensions(host.session, {
 					uiContext: interactiveUI,
 					mode: "tui",

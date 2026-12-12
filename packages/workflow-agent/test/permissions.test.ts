@@ -222,6 +222,27 @@ test("full permits external paths and network but never changes independent plan
 	}
 });
 
+test("denying one approval leaves the session running and the next request can be approved", async () => {
+	const f = await fixture();
+	try {
+		let prompts = 0;
+		f.policy.setApprover(async () => {
+			prompts++;
+			return prompts === 1 ? "deny" : "once";
+		});
+		await expect(
+			f.policy.authorize({ tool: "bash", kind: "execute", target: "first-command" }),
+		).rejects.toThrow(/操作被拒绝/);
+		await expect(
+			f.policy.authorize({ tool: "bash", kind: "execute", target: "second-command" }),
+		).resolves.toBeUndefined();
+		expect(prompts).toBe(2);
+		expect(f.policy.audit.map(item => item.decision)).toEqual(["deny", "once"]);
+	} finally {
+		await fs.rm(f.root, { recursive: true, force: true });
+	}
+});
+
 test("configuration accepts auto but refuses silently persistent full access", () => {
 	const config = defaultConfig();
 	validateConfig({ ...config, permissions: { ...config.permissions, approval: "auto" } });
