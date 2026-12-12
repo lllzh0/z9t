@@ -122,6 +122,13 @@ test("cross-preset history reads the same pinned/archived metadata as the GUI", 
 		const pinnedEmpty = await presetHistory(home, await fs.realpath(cwd), "legacy");
 		expect(pinnedEmpty.some(session => session.id === empty.id)).toBe(true);
 		expect(sessionDisplayTitle(pinnedEmpty.find(session => session.id === empty.id)!)).toBe(EMPTY_SESSION_TITLE);
+
+		// A process-local draft keeps an unpinned empty session reachable.
+		await Bun.write(path.join(agentDir, "session-pins.json"), JSON.stringify([older.id]));
+		const drafted = await presetHistory(home, await fs.realpath(cwd), "legacy", undefined, {
+			hasDraft: sessionId => sessionId === empty.id,
+		});
+		expect(drafted.some(session => session.id === empty.id)).toBe(true);
 	} finally {
 		await fs.rm(home, { recursive: true, force: true });
 	}

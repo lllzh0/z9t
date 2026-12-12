@@ -518,6 +518,54 @@ test("healthz is served without credentials but unknown paths are not", async ()
 	});
 });
 
+test("a read-only window may load sidechat history but not change its context", async () => {
+	await withServer(async (server, worker) => {
+		const session = (await (await redeem(server, originOf(server))).json()) as { token: string };
+		const first = await connect(`ws://127.0.0.1:${server.port}/ws`, ["gui.v1", session.token]);
+		const second = await connect(`ws://127.0.0.1:${server.port}/ws`, ["gui.v1", session.token]);
+		const target: RuntimeScope = {
+			kind: "runtime",
+			projectId: "project-1",
+			presetId: "default",
+			sessionId: "session-1",
+			generation: 1,
+		};
+		const history: GuiCommand = {
+			v: 1,
+			commandId: "side-history",
+			controllerId: "controller-read",
+			type: "sidechat.history",
+			target,
+			channelId: "main",
+		};
+		const reset: GuiCommand = {
+			v: 1,
+			commandId: "side-reset",
+			controllerId: "controller-read",
+			type: "sidechat.context",
+			target,
+			channelId: "main",
+			includeHistory: false,
+		};
+		try {
+			expect((await first.next(frame => frame.type === "hello")).control).toBe(true);
+			expect((await second.next(frame => frame.type === "hello")).control).toBe(false);
+			second.socket.send(JSON.stringify({ type: "command", command: history }));
+			expect((await second.next(frame => frame.type === "result")).result).toMatchObject({ ok: true });
+			expect(worker.commands.map(command => command.type)).toEqual(["sidechat.history"]);
+			second.socket.send(JSON.stringify({ type: "command", command: reset }));
+			expect(await second.next(frame => frame.type === "error")).toMatchObject({
+				code: "read_only",
+				commandId: reset.commandId,
+			});
+			expect(worker.commands.map(command => command.type)).toEqual(["sidechat.history"]);
+		} finally {
+			first.close();
+			second.close();
+		}
+	});
+});
+
 test("read-only windows may issue workspace reads but no mutation; takeover restores control", async () => {
 	await withServer(async (server, worker) => {
 		const session = (await (await redeem(server, originOf(server))).json()) as { token: string };

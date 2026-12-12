@@ -147,9 +147,10 @@ export class ProductSessions {
 			const archived = organization.archived.has(info.id);
 			if (mode === "hide" && archived) return false;
 			if (mode === "only" && !archived) return false;
-			// Empty stubs stay hidden unless the user pinned/archived them; that is
-			// the same rule the browser history list applies.
-			if (isUnusedSession(info) && !pinned && !archived) return false;
+			// Empty stubs stay hidden unless the user pinned/archived them or a
+			// process-local editor draft would otherwise become unreachable.
+			if (isUnusedSession(info) && !pinned && !archived && !this.#state.sessionDrafts?.hasDraft(info.id))
+				return false;
 			return true;
 		});
 		return orderSessions(visible, organization.pinned).map(info => ({

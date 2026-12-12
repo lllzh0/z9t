@@ -292,6 +292,7 @@ export async function fixture(homeInsideWorkspace = false) {
 				resumeSelection?: string;
 				agentMenuSelection?: string;
 				sessionList?: "hide" | "show" | "only";
+				draftSessionIds?: string[];
 				resumeScenario?:
 					| "busy"
 					| "switch-failure"

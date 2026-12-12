@@ -20,6 +20,8 @@ export interface PresetSessionInfo extends SessionInfo {
 
 export interface PresetHistoryOptions {
 	includeArchived?: boolean;
+	/** Process-local drafts keep an otherwise-unused session reachable. */
+	hasDraft?: (sessionId: string) => boolean;
 }
 
 export async function presetHistory(
@@ -59,8 +61,12 @@ export async function presetHistory(
 			const pinned = organization.pinned.has(info.id);
 			const archived = organization.archived.has(info.id);
 			// Same visibility rule as the browser: archived sessions only appear when
-			// asked for, and unused stubs need an explicit pin/archive.
-			if ((archived && !options.includeArchived) || (isUnusedSession(info) && !pinned && !archived)) continue;
+			// asked for, and unused stubs need an explicit pin/archive or a local draft.
+			if (
+				(archived && !options.includeArchived) ||
+				(isUnusedSession(info) && !pinned && !archived && !options.hasDraft?.(info.id))
+			)
+				continue;
 			result.push({
 				...info,
 				preset: id,

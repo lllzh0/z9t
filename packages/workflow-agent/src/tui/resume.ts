@@ -33,19 +33,23 @@ export async function resumeFromCommand(
 	const includeArchived = words.includes("--archived");
 	const query = words.find(word => word !== "--archived") ?? "";
 	const mode = includeArchived ? "show" : "hide";
-	const current = await controller.list({ archived: mode });
+	const hasDraft = (sessionId: string): boolean => state.sessionDrafts?.hasDraft(sessionId) === true;
 	const decorate = (info: PresetSessionInfo): PresetSessionInfo => ({
 		...info,
 		title: `${info.pinned ? "置顶 · " : ""}${info.archived ? "已归档 · " : ""}${sessionDisplayTitle(info)}`,
 	});
-	const sessions: PresetSessionInfo[] = current.map(info =>
-		decorate({ ...info, preset: state.preset?.id ?? "legacy" }),
-	);
-	if (state.handoff) {
+	const collect = async (archived: "hide" | "show", includeAll: boolean): Promise<PresetSessionInfo[]> => {
+		const result = (await controller.list({ archived })).map(info =>
+			decorate({ ...info, preset: state.preset?.id ?? "legacy" }),
+		);
+		if (!state.handoff) return result;
 		for (const item of await listPresets(state.home)) {
 			if (item.id === (state.preset?.id ?? "legacy") || item.status === "invalid") continue;
-			sessions.push(
-				...(await presetHistory(state.home, state.cwd, item.id, state.sessionId, { includeArchived })).map(info =>
+			result.push(
+				...(await presetHistory(state.home, state.cwd, item.id, state.sessionId, {
+					includeArchived: includeAll,
+					hasDraft,
+				})).map(info =>
 					decorate({
 						...info,
 						title: `[${item.id}] ${sessionDisplayTitle(info)}`,
@@ -53,30 +57,24 @@ export async function resumeFromCommand(
 				),
 			);
 		}
-	}
+		return result;
+	};
+	const sessions = await collect(mode, includeArchived);
+	// An explicit ID is a deliberate lookup: it may name a session that the
+	// default picker hides (archived, unused, or outside the current filters).
+	const lookupSessions = includeArchived ? sessions : await collect("show", true);
 	// Archived sessions stay out of the default list; name the explicit path
 	// instead of silently hiding organized work.
 	if (!includeArchived && !query) {
-		const archived = [
-			...(await controller.list({ archived: "only" })),
-			...(state.handoff
-				? await Promise.all(
-						(await listPresets(state.home))
-							.filter(item => item.id !== (state.preset?.id ?? "legacy") && item.status !== "invalid")
-							.map(item =>
-								presetHistory(state.home, state.cwd, item.id, state.sessionId, { includeArchived: true }),
-							),
-					).then(lists => lists.flat().filter(info => info.archived))
-				: []),
-		];
+		const archived = lookupSessions.filter(session => session.archived);
 		if (archived.length) ctx.ui.notify(`另有 ${archived.length} 个已归档会话；用 /resume --archived 查看。`, "info");
 	}
 	let selected: string | undefined;
 	if (query) {
-		const exact = sessions.filter(session => session.id === query);
+		const exact = lookupSessions.filter(session => session.id === query);
 		const matches = exact.length
 			? exact
-			: sessions.filter(session => session.id.toLowerCase().startsWith(query.toLowerCase()));
+			: lookupSessions.filter(session => session.id.toLowerCase().startsWith(query.toLowerCase()));
 		if (!matches.length) throw new Error("当前工作区没有找到这个旧会话；使用 /resume 查看列表。");
 		if (matches.length > 1) throw new Error("会话 ID 前缀对应多个会话，请输入更完整的 ID。");
 		selected = matches[0].path;
@@ -107,7 +105,7 @@ export async function resumeFromCommand(
 	}
 	if (!selected) return;
 	ensureIdle();
-	const target = sessions.find(info => info.path === selected);
+	const target = lookupSessions.find(info => info.path === selected);
 	// Only a different preset needs a new process. Re-opening a session in the
 	// current preset must stay in-process so SessionDrafts (text, images, links)
 	// survives an F2 A→B→A round trip; a handoff would drop it with the old process.

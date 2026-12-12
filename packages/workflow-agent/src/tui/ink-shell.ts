@@ -109,7 +109,6 @@ export class InkShell {
 	readonly #layout: InkLayout;
 	readonly #header = new HistoryHeaderLine(() => this.#headerText());
 	#sessions: ProductSessionInfo[] = [];
-	#archiveMode: SessionArchiveMode = "hide";
 	#removeInput?: () => void;
 	#busy = false;
 	#disposed = false;
@@ -215,11 +214,11 @@ export class InkShell {
 		});
 		await this.refreshSessions();
 	}
-	async refreshSessions(): Promise<void> {
+	async refreshSessions(mode: SessionArchiveMode = "hide"): Promise<void> {
 		try {
 			// The controller already applies archived/empty/pin rules and ordering;
 			// re-sorting here would silently undo the shared pinned-first rule.
-			this.#sessions = (await this.state.sessions?.list({ archived: this.#archiveMode })) ?? [];
+			this.#sessions = (await this.state.sessions?.list({ archived: mode })) ?? [];
 		} catch (error) {
 			if (!this.#disposed)
 				this.mode.showWarning(`读取会话列表失败：${error instanceof Error ? error.message : String(error)}`);
@@ -298,15 +297,21 @@ export class InkShell {
 			switch (action) {
 				case "sessions": {
 					let id: string | undefined;
+					// Each F2 visit starts on the default (non-archived) view; the
+					// archived view is an explicit, temporary inspection mode.
+					let archiveMode: SessionArchiveMode = "hide";
 					for (;;) {
-						await this.refreshSessions();
+						await this.refreshSessions(archiveMode);
 						const archivedCount =
-							this.#archiveMode === "show"
-								? this.#sessions.filter(info => info.archived).length
+							archiveMode === "only"
+								? this.#sessions.length
 								: ((await this.state.sessions?.list({ archived: "only" })) ?? []).length;
-						const toggleLabel = this.#archiveMode === "hide" ? "查看已归档会话" : "隐藏已归档会话";
+						const toggleLabel =
+							archiveMode === "only" ? "返回未归档会话" : "查看已归档会话";
 						id = await this.#choose("会话 · 当前工作区", [
-							{ value: "new", label: "+ 新建会话", description: "保存当前聊天与草稿" },
+							...(archiveMode === "only"
+								? []
+								: [{ value: "new", label: "+ 新建会话", description: "保存当前聊天与草稿" }]),
 							...this.#sessions.map(info => ({
 								value: info.id,
 								label: `${info.pinned ? "置顶 · " : ""}${sessionDisplayTitle(info)}`,
@@ -316,15 +321,15 @@ export class InkShell {
 								value: "toggle-archived",
 								label: toggleLabel,
 								description:
-									this.#archiveMode === "hide"
+									archiveMode === "hide"
 										? archivedCount
-											? `当前列出 ${archivedCount} 个已归档会话`
-											: "没有隐藏的已归档会话"
+											? `列出 ${archivedCount} 个已归档会话`
+											: "没有已归档会话"
 										: "回到未归档列表",
 							},
 						]);
 						if (id !== "toggle-archived") break;
-						this.#archiveMode = this.#archiveMode === "hide" ? "show" : "hide";
+						archiveMode = archiveMode === "hide" ? "only" : "hide";
 					}
 					if (id) await this.#dispatch(id === "new" ? "/new" : `/resume ${id}`);
 					await this.refreshSessions();

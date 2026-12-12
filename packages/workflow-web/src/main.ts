@@ -145,7 +145,9 @@ type TaskForm =
 	| { type: "cancel"; taskId: string; reason: string }
 	| { type: "waiting"; taskId: string; kind: NonNullable<ProjectTaskWire["waiting"]>["kind"]; reason: string };
 
-type SideChatItem = { role: "user" | "assistant"; text: string } | { role: "work"; work: SideChatWorkWire };
+type SideChatItem =
+	| { role: "user" | "assistant"; text: string; historyOnly?: boolean }
+	| { role: "work"; work: SideChatWorkWire };
 
 interface SideChatView {
 	draft: string;
@@ -156,11 +158,14 @@ interface SideChatView {
 	soulError?: string;
 	/** Persisted turns for this group; `items` mirrors them plus work receipts. */
 	records?: SideChatRecordWire[];
-	includeHistory?: boolean;
+	/** Leading records excluded by a context reset. */
+	excludedRecords?: number;
 	historyKey?: string;
 	historyState?: "loading" | "ready" | "failed";
 	historyError?: string;
 	contextPending?: boolean;
+	/** Bumped by submit/context changes so an older history read cannot land late. */
+	historyToken?: number;
 }
 
 interface SideChatPoll {
@@ -306,8 +311,11 @@ let presetSwitchReview:
 			label: string;
 			previousPresetId?: string;
 			previousSessionId?: string;
+			targetSessionId?: string;
 			permissions: string;
 			risks: string[];
+			key?: SessionKey;
+			onSwitched?: () => void;
 	  }
 	| undefined;
 /**
@@ -491,6 +499,7 @@ async function connect(): Promise<void> {
 		submitPending = undefined;
 		previewCommand = undefined;
 		searchRequest = undefined;
+		presetSwitchChecking = false;
 		if (searchLoading) searchError = "连接已断开，请重新搜索";
 		searchLoading = false;
 		if (lostSubmitReceipt)
@@ -747,6 +756,14 @@ function receive(raw: unknown): void {
 			render();
 		} else if (frame.code === "bad_answer" || frame.code === "bad_json" || frame.code === "internal")
 			submittingAnswers.clear();
+		if (frame.code === "snapshot_failed" && presetSwitchChecking) {
+			// The reconcile snapshot failed; keep the unresolved state visible and
+			// let the user retry instead of leaving the button stuck on "checking".
+			presetSwitchChecking = false;
+			pushNotice("warning", "未能读取当前预设状态；连接保持，可再次核对或刷新页面。");
+			render();
+			return;
+		}
 		if (typeof frame.commandId === "string") {
 			handleResult({
 				commandId: frame.commandId,
@@ -2719,7 +2736,7 @@ const presetSwitchPhaseLabels: Record<PresetSwitchProgressWire["phase"], string>
 	saving: "保存草稿",
 	preparing: "准备新工作进程",
 	activating: "激活预设",
-	restoring: "恢复会话与草稿",
+	restoring: "确认会话与界面",
 	ready: "就绪",
 	failed: "失败",
 };
@@ -2747,6 +2764,7 @@ function renderPresetSwitchReview(): string {
 		<h2 id="preset-switch-review-title">切换到预设「${esc(review.label)}」？</h2>
 		<div id="preset-switch-review-body" class="preset-switch-summary">
 			<p>目标预设：${esc(review.label)}（${esc(review.presetId)}）</p>
+			${review.targetSessionId ? `<p>目标会话：${esc(presetSwitchSessionTitle(review.targetSessionId))}（${esc(review.targetSessionId)}）</p>` : ""}
 			<p>当前：${esc(review.previousPresetId ? presetLabel(review.previousPresetId) : "无")} · 会话 ${esc(presetSwitchSessionTitle(review.previousSessionId))} · 授权 ${esc(review.permissions)}</p>
 			<p>工作进程会重启；当前授权结束，由新预设配置重新开始。</p>
 			<p class="hint">${esc(
@@ -3749,7 +3767,8 @@ const sideSoulLabels: Record<ChatSoul, string> = {
 };
 
 function renderSideChatItem(item: SideChatItem): string {
-	if (item.role !== "work") return `<div class="side-msg side-${item.role}">${esc(item.text)}</div>`;
+	if (item.role !== "work")
+		return `<div class="side-msg side-${item.role}${item.historyOnly ? " side-history-only" : ""}">${esc(item.text)}</div>`;
 	const { status, replyText } = item.work;
 	return `<div class="side-msg side-work"><strong>工作区 · ${sideWorkLabels[status]}</strong>${
 		replyText ? `<div>${esc(replyText)}</div>` : ""
@@ -3771,15 +3790,22 @@ function renderSideChatPanel(): string {
 	).join("");
 	const soulDisabled = !view?.soul || view.soulWrite?.pending || !canSend() || !!sideRequest || switchingSession;
 	const historyRecords = view?.records?.length ?? 0;
-	const includeHistory = view?.includeHistory !== false;
-	const contextDisabled = !canSend() || !!sideRequest || switchingSession || !view || view.contextPending === true;
+	const excludedRecords = Math.min(view?.excludedRecords ?? 0, historyRecords);
+	const contextRecords = historyRecords - excludedRecords;
+	const contextDisabled =
+		!canSend() ||
+		!!sideRequest ||
+		switchingSession ||
+		!view ||
+		view.contextPending === true ||
+		view.historyState === "loading";
 	const contextNote =
 		view?.historyState === "loading"
 			? '<p class="side-context" role="status">正在读取本组本地历史…</p>'
 			: historyRecords
-				? includeHistory
-					? `<p class="side-context" role="note">本组 ${historyRecords} 条历史会带入下一次提问。</p>`
-					: `<p class="side-context side-context-reset" role="note">已从新上下文开始：以上 ${historyRecords} 条仅作本机历史，不会发送给模型。</p>`
+				? excludedRecords > 0
+					? `<p class="side-context side-context-reset" role="note">重置前的 ${excludedRecords} 条仅作本机历史；之后 ${contextRecords} 条会带入下一次提问。</p>`
+					: `<p class="side-context" role="note">本组 ${historyRecords} 条历史会带入下一次提问。</p>`
 				: '<p class="side-context" role="note">新分组：下一次提问不会带入旧上下文。</p>';
 	const groupOptions = sideGroupList()
 		.map(
@@ -3811,18 +3837,18 @@ function renderSideChatPanel(): string {
 					: ""
 		}
 		<div class="side-context-actions">
-			<button type="button" id="side-context-include" ${contextDisabled || (includeHistory && historyRecords > 0)}>带入历史</button>
-			<button type="button" id="side-context-reset" ${contextDisabled || (!includeHistory && historyRecords > 0)}>从新上下文开始</button>
+			<button type="button" id="side-context-include" ${contextDisabled || excludedRecords === 0}>带入历史</button>
+			<button type="button" id="side-context-reset" ${contextDisabled || historyRecords === 0 || excludedRecords === historyRecords}>从新上下文开始</button>
 		</div>
 		${view?.soulError ? `<p role="alert">${esc(view.soulError)}</p>` : ""}
 		${workApprovals ? `<button type="button" id="side-check-interactions">工作区有 ${workApprovals} 项待处理 · 前往查看</button>` : ""}
 		${chatApprovals.map(renderInteraction).join("")}
-		<div class="side-messages${includeHistory ? "" : " side-history-only"}" data-scope="${esc(sideChatKey() ?? "")}" role="region" aria-label="聊天窗消息">${messages}</div>
+		<div class="side-messages" data-scope="${esc(sideChatKey() ?? "")}" role="region" aria-label="聊天窗消息">${messages}</div>
 		${view?.error ? `<p role="alert">${esc(view.error)}</p>` : ""}
 		<form class="side-form" id="side-form">
 			<textarea id="side-input" rows="2" aria-label="聊天消息" placeholder="输入聊天消息"></textarea>
 			<div class="task-actions">
-				<button type="submit" class="primary" ${view && canSend() && !sideRequest && !switchingSession && !view.soulWrite?.pending ? "" : "disabled"}>${busy ? "等回复…" : "发送"}</button>
+				<button type="submit" class="primary" ${view && canSend() && !sideRequest && !switchingSession && !view.soulWrite?.pending && view.historyState !== "loading" ? "" : "disabled"}>${busy ? "等回复…" : view?.historyState === "loading" ? "读取历史…" : "发送"}</button>
 				<button type="button" id="side-stop" ${busy && !sideRequest?.stopping && canSend() ? "" : "disabled"}>停止回复</button>
 				<button type="button" id="side-insert" ${hasReply && !switchingSession && !draftConflict ? "" : "disabled"}>插入工作区草稿</button>
 			</div>
@@ -5146,7 +5172,8 @@ function sideGroupList(): SideChatGroupWire[] {
 /** Replaces visible turns with the persisted records the next ask will replay. */
 function applySideHistory(view: SideChatView, history: SideChatHistoryWire): void {
 	view.records = history.records;
-	view.includeHistory = history.includeHistory;
+	const excludedRecords = Math.min(history.excludedRecords ?? 0, history.records.length);
+	view.excludedRecords = excludedRecords;
 	view.historyState = "ready";
 	// A corrupt record file degrades to an empty list; keep that warning visible
 	// instead of claiming the context is empty by design.
@@ -5155,13 +5182,13 @@ function applySideHistory(view: SideChatView, history: SideChatHistoryWire): voi
 	sideGroups = history.groups;
 	const work = view.items.filter(item => item.role === "work");
 	view.items = [
-		...history.records.flatMap(
-			record =>
-				[
-					{ role: "user" as const, text: record.prompt },
-					{ role: "assistant" as const, text: record.replyText },
-				] satisfies SideChatItem[],
-		),
+		...history.records.flatMap((record, index) => {
+			const historyOnly = index < excludedRecords;
+			return [
+				{ role: "user" as const, text: record.prompt, historyOnly },
+				{ role: "assistant" as const, text: record.replyText, historyOnly },
+			] satisfies SideChatItem[];
+		}),
 		...work,
 	];
 }
@@ -5171,11 +5198,19 @@ async function readSideHistory(view: SideChatView, key: string): Promise<void> {
 	if (!scope) return;
 	const channelId = sideChannelId;
 	const request = ++sideHistoryRequest;
+	const token = view.historyToken ?? 0;
 	view.historyState = "loading";
+	// Paint the waiting state even when this read was started from render.
+	void Promise.resolve().then(() => render());
 	const result = await awaitCommand(
 		manualCommand({ type: "sidechat.history", target: scope, channelId }, "sidechat-"),
 	);
-	if (request !== sideHistoryRequest || view !== sideChatView(channelId) || sideHistoryKey() !== key) {
+	if (
+		request !== sideHistoryRequest ||
+		(view.historyToken ?? 0) !== token ||
+		view !== sideChatView(channelId) ||
+		sideHistoryKey() !== key
+	) {
 		// A late reply belongs to a scope that is no longer on screen. Clearing
 		// the loading flag lets the next render read the current group.
 		if (view.historyState === "loading") view.historyState = undefined;
@@ -5200,7 +5235,7 @@ async function readSideHistory(view: SideChatView, key: string): Promise<void> {
 
 /** Driven from render: opening the panel, reload, switch or reconnect re-reads. */
 function syncSideHistoryPoll(): void {
-	if (activePanel !== "sidechat" || !canSend() || switchingSession || sideRequest) return;
+	if (activePanel !== "sidechat" || !canRead() || switchingSession || sideRequest) return;
 	const view = sideChatView();
 	if (!view || view.historyState === "loading") return;
 	const key = sideHistoryKey();
@@ -5213,7 +5248,16 @@ async function setSideContext(includeHistory: boolean): Promise<void> {
 	const view = sideChatView();
 	const scope = state.runtime?.scope;
 	if (!view || !scope || !canSend() || switchingSession || sideRequest || view.contextPending) return;
-	if (view.includeHistory === includeHistory && view.historyState === "ready") return;
+	if (view.historyState === "loading") return;
+	const records = view.records?.length ?? 0;
+	const excluded = view.excludedRecords ?? 0;
+	if (view.historyState === "ready") {
+		if (includeHistory && excluded === 0) return;
+		if (!includeHistory && records > 0 && excluded === records) return;
+	}
+	// Invalidate an older history read and any response that predates this
+	// decision, so it cannot overwrite the new context state.
+	view.historyToken = (view.historyToken ?? 0) + 1;
 	view.contextPending = true;
 	render();
 	const result = await awaitCommand(
@@ -5331,9 +5375,21 @@ async function setSideSoul(soul: string): Promise<void> {
 async function sendSideChat(text: string): Promise<void> {
 	const view = sideChatView();
 	const scope = state.runtime?.scope;
-	if (!view || !scope || !canSend() || switchingSession || !text.trim() || sideRequest || view.soulWrite?.pending)
+	if (
+		!view ||
+		!scope ||
+		!canSend() ||
+		switchingSession ||
+		!text.trim() ||
+		sideRequest ||
+		view.soulWrite?.pending ||
+		view.historyState === "loading"
+	)
 		return;
 	const original = view.draft;
+	// Sending changes the group's visible/model context. Invalidate an older
+	// history read so its response cannot overwrite this turn.
+	view.historyToken = (view.historyToken ?? 0) + 1;
 	const request = { scope, channelId: sideChannelId, view, stopping: false };
 	sideRequest = request;
 	view.error = undefined;
@@ -5597,7 +5653,10 @@ function presetSwitchBlocked(): boolean {
 }
 
 /** Names the target and every condition that makes the switch non-trivial. */
-function requestPresetSwitch(presetId: string): void {
+function requestPresetSwitch(
+	presetId: string,
+	options: { key?: SessionKey; onSwitched?: () => void } = {},
+): void {
 	if (!presetId || presetId === state.session?.presetId) return;
 	if (switchingSession) return;
 	if (presetSwitchUnknown) {
@@ -5611,8 +5670,10 @@ function requestPresetSwitch(presetId: string): void {
 		label: preset?.label || presetId,
 		previousPresetId: state.session?.presetId,
 		previousSessionId: state.session?.sessionId,
+		...(options.key ? { targetSessionId: options.key.sessionId, key: options.key } : {}),
 		permissions: state.runtime ? approvalModeLabel(state.runtime.permissions) : "未知",
 		risks,
+		...(options.onSwitched ? { onSwitched: options.onSwitched } : {}),
 	};
 	presetSwitchReview = review;
 	render();
@@ -5622,7 +5683,27 @@ function requestPresetSwitch(presetId: string): void {
 
 async function startPresetSwitch(review: NonNullable<typeof presetSwitchReview>): Promise<void> {
 	presetSwitchReview = undefined;
-	await switchSession(undefined, review.presetId);
+	const after = review.onSwitched
+		? async (result: CommandResult | undefined) => {
+				if (result?.ok) review.onSwitched?.();
+			}
+		: undefined;
+	await switchSession(review.key, review.presetId, after);
+}
+
+/**
+ * Every entry point that can cross presets (continue, preview activation, a
+ * task's linked session) goes through the same review instead of silently
+ * restarting the worker. Same-preset switches keep their direct path.
+ */
+function requestSessionSwitch(key: SessionKey, onSwitched?: () => void): void {
+	if (key.presetId === state.session?.presetId) {
+		void switchSession(key).then(ok => {
+			if (ok) onSwitched?.();
+		});
+		return;
+	}
+	requestPresetSwitch(key.presetId, { key, onSwitched });
 }
 
 /**
@@ -5759,7 +5840,7 @@ async function switchSession(
 				// The server also emits a ready phase; this covers a client that saw
 				// the result after the event window.
 				if (state.presetSwitch?.phase !== "ready")
-					setPresetPhase("ready", "预设已切换，正在恢复会话与草稿。", {
+					setPresetPhase("ready", "预设已切换，已确认会话与界面。", {
 						...(state.session?.presetId === presetId && state.session?.sessionId
 							? { sessionId: state.session.sessionId }
 							: {}),
@@ -5820,7 +5901,8 @@ async function openTaskSession(task: ProjectTaskWire): Promise<void> {
 		// A linked task that never sent its first message still needs the
 		// editable brief; an already-started task simply resumes its session.
 		if (task.stage === "queued") prepareTaskDraft(task, linked);
-		if (sameSession(linked, state.session) || (await switchSession(linked))) enterTaskChat();
+		if (sameSession(linked, state.session)) enterTaskChat();
+		else requestSessionSwitch(linked, enterTaskChat);
 		return;
 	}
 	const projectId = state.projectId;
@@ -5850,7 +5932,8 @@ async function openTaskSession(task: ProjectTaskWire): Promise<void> {
 		if (retry) {
 			if (await link(retry)) {
 				prepareTaskDraft(task, retry);
-				if (sameSession(retry, state.session) || (await switchSession(retry))) enterTaskChat();
+				if (sameSession(retry, state.session)) enterTaskChat();
+				else requestSessionSwitch(retry, enterTaskChat);
 			}
 			return;
 		}
@@ -5949,7 +6032,7 @@ function bindSessionOrganization(): void {
 			const item = state.sessions.find(session => sameSession(session.key, key));
 			switch (button.dataset.sessionAction) {
 				case "continue":
-					void switchSession(key);
+					requestSessionSwitch(key);
 					break;
 				case "rename":
 					renameSession(key);
@@ -6519,7 +6602,7 @@ function bind(): void {
 			const key = { presetId: button.dataset.continuePreset ?? "", sessionId: button.dataset.continueSession ?? "" };
 			if (!key.presetId || !key.sessionId) return;
 			// Activation stays explicit; the title still opens the read-only preview.
-			void switchSession(key);
+			requestSessionSwitch(key);
 		});
 	}
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>(".session")) {
@@ -6545,7 +6628,7 @@ function bind(): void {
 	});
 	appRoot.querySelector("#close-preview")?.addEventListener("click", closeHistory);
 	appRoot.querySelector("#preview-activate")?.addEventListener("click", () => {
-		if (previewSession) void switchSession(previewSession);
+		if (previewSession) requestSessionSwitch(previewSession);
 	});
 	for (const direction of ["older", "newer"] as const)
 		appRoot.querySelector(`#preview-${direction}`)?.addEventListener("click", () => {

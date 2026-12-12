@@ -28,7 +28,17 @@ export const READ_ONLY_WORKSPACE_COMMANDS = [
 
 export type ReadOnlyWorkspaceCommand = (typeof READ_ONLY_WORKSPACE_COMMANDS)[number];
 
+/**
+ * Runtime reads a non-controller window may issue. Chat history is scoped by
+ * the controller-validated runtime scope and only hydrates model history from
+ * already-persisted records; it never sends a turn.
+ */
+export const READ_ONLY_RUNTIME_COMMANDS = ["sidechat.history"] as const;
+
+export type ReadOnlyRuntimeCommand = (typeof READ_ONLY_RUNTIME_COMMANDS)[number];
+
 const READ_ONLY_WORKSPACE_COMMAND_SET: ReadonlySet<string> = new Set(READ_ONLY_WORKSPACE_COMMANDS);
+const READ_ONLY_RUNTIME_COMMAND_SET: ReadonlySet<string> = new Set(READ_ONLY_RUNTIME_COMMANDS);
 
 /**
  * True only for a parsed, workspace-scoped command from the closed read set.
@@ -39,4 +49,15 @@ export function isReadOnlyWorkspaceCommand(
 	command: Pick<GuiCommand, "type" | "target">,
 ): command is Pick<GuiCommand, "type" | "target"> & { type: ReadOnlyWorkspaceCommand } {
 	return command.target?.kind === "workspace" && READ_ONLY_WORKSPACE_COMMAND_SET.has(command.type);
+}
+
+/** True only for the closed runtime read set, on a runtime target. */
+export function isReadOnlyRuntimeCommand(
+	command: Pick<GuiCommand, "type" | "target">,
+): command is Pick<GuiCommand, "type" | "target"> & { type: ReadOnlyRuntimeCommand } {
+	return command.target?.kind === "runtime" && READ_ONLY_RUNTIME_COMMAND_SET.has(command.type);
+}
+
+export function isReadOnlyCommand(command: Pick<GuiCommand, "type" | "target">): boolean {
+	return isReadOnlyWorkspaceCommand(command) || isReadOnlyRuntimeCommand(command);
 }

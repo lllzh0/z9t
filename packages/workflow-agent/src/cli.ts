@@ -295,6 +295,7 @@ async function run(): Promise<void> {
 					discarded ? "输入已恢复；切换期间的按键未录入，请重新输入。" : "输入已恢复 · 会话草稿已就位",
 				),
 		);
+		host.state.sessionDrafts = drafts;
 		let restoredDraft = false;
 		let handoffDiscarded = false;
 		let draftImport: Awaited<ReturnType<SessionDrafts["importHandoff"]>> | undefined;

@@ -129,6 +129,8 @@ test("session drafts restore text, pasted atoms and images after switching, incl
 	});
 	expect(editor.getText()).toBe("");
 	expect(editor.pendingImages).toHaveLength(0);
+	expect(drafts.hasDraft("a")).toBe(true);
+	expect(drafts.hasDraft("b")).toBe(false);
 	editor.setText("B 的草稿");
 	await expect(
 		drafts.switch(async () => {

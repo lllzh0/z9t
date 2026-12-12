@@ -627,8 +627,10 @@ export interface SideChatHistoryWire {
 	channelId: string;
 	records: SideChatRecordWire[];
 	groups: SideChatGroupWire[];
-	/** True when the next submit includes the records above as model history. */
+	/** True when every record above is included as model history. */
 	includeHistory: boolean;
+	/** Leading records that are display-only because a context reset cut them off. */
+	excludedRecords: number;
 	warning?: string;
 }
 

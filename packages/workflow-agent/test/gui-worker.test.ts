@@ -2088,6 +2088,7 @@ test(
 				(await run({ type: "sidechat.history", channelId: "main" })).data?.sidechatHistory as {
 					records: { prompt: string }[];
 					includeHistory: boolean;
+					excludedRecords: number;
 					groups: { channelId: string; records: number }[];
 				};
 
@@ -2096,19 +2097,27 @@ test(
 				"FIRST_VISIBLE_PROMPT",
 			);
 			const reset = await run({ type: "sidechat.context", channelId: "main", includeHistory: false });
-			expect(reset.data?.sidechatHistory).toMatchObject({ includeHistory: false });
+			expect(reset.data?.sidechatHistory).toMatchObject({ includeHistory: false, excludedRecords: 1 });
 			await submit("SECOND_AFTER_RESET");
 			expect(JSON.stringify(f.requests.at(-1)?.messages ?? [])).not.toContain("FIRST_VISIBLE_PROMPT");
+			// The first turn before the reset stays history-only, but the turn after
+			// the reset is genuine context for the next ask.
+			expect(await history()).toMatchObject({ includeHistory: false, excludedRecords: 1 });
+			await submit("THIRD_AFTER_RESET");
+			const third = JSON.stringify(f.requests.at(-1)?.messages ?? []);
+			expect(third).not.toContain("FIRST_VISIBLE_PROMPT");
+			expect(third).toContain("SECOND_AFTER_RESET");
 			const include = await run({ type: "sidechat.context", channelId: "main", includeHistory: true });
-			expect(include.data?.sidechatHistory).toMatchObject({ includeHistory: true });
+			expect(include.data?.sidechatHistory).toMatchObject({ includeHistory: true, excludedRecords: 0 });
 			expect((await history()).records.map(record => record.prompt)).toEqual([
 				"FIRST_VISIBLE_PROMPT",
 				"SECOND_AFTER_RESET",
+				"THIRD_AFTER_RESET",
 			]);
-			await submit("THIRD_WITH_HISTORY");
-			const third = JSON.stringify(f.requests.at(-1)?.messages ?? []);
-			expect(third).toContain("FIRST_VISIBLE_PROMPT");
-			expect(third).toContain("SECOND_AFTER_RESET");
+			await submit("FOURTH_WITH_HISTORY");
+			const fourth = JSON.stringify(f.requests.at(-1)?.messages ?? []);
+			expect(fourth).toContain("FIRST_VISIBLE_PROMPT");
+			expect(fourth).toContain("THIRD_AFTER_RESET");
 
 			const sessionId = scope.runtime.sessionId;
 			await client.close();
@@ -2128,23 +2137,24 @@ test(
 			});
 			expect(restartedHistory.data?.sidechatHistory).toMatchObject({
 				includeHistory: true,
+				excludedRecords: 0,
 			});
 			expect(
 				(
 					restartedHistory.data?.sidechatHistory as { records: { prompt: string }[] } | undefined
 				)?.records.map(record => record.prompt),
-			).toEqual(["FIRST_VISIBLE_PROMPT", "SECOND_AFTER_RESET", "THIRD_WITH_HISTORY"]);
-			const fourth = await restarted.execute({
+			).toEqual(["FIRST_VISIBLE_PROMPT", "SECOND_AFTER_RESET", "THIRD_AFTER_RESET", "FOURTH_WITH_HISTORY"]);
+			const fifth = await restarted.execute({
 				...restartedBase,
 				commandId: "restart-submit",
 				type: "sidechat.submit",
 				channelId: "main",
-				prompt: "FOURTH_AFTER_RESTART",
+				prompt: "FIFTH_AFTER_RESTART",
 			});
-			expect(fourth.ok, fourth.message).toBe(true);
+			expect(fifth.ok, fifth.message).toBe(true);
 			const request = JSON.stringify(f.requests.at(-1)?.messages ?? []);
 			expect(request).toContain("FIRST_VISIBLE_PROMPT");
-			expect(request).toContain("THIRD_WITH_HISTORY");
+			expect(request).toContain("FOURTH_WITH_HISTORY");
 		} finally {
 			await client.close();
 			await restarted?.close();

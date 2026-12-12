@@ -152,6 +152,7 @@ async function workbench(storage = new Map<string, string>(), initial: GuiSnapsh
 		reply: (result: CommandResult) => socket.receive({ type: "result", result }),
 		reject: (commandId: string) =>
 			socket.receive({ type: "error", commandId, code: "read_only", message: "只读窗口" }),
+		error: (code: string, message: string) => socket.receive({ type: "error", code, message }),
 		runTimer: (delay: number) => {
 			const timer = [...timers].find(([, scheduled]) => scheduled === delay)?.[0];
 			if (!timer) throw new Error(`找不到计时器 ${delay}`);
@@ -642,6 +643,8 @@ test("a failed side question can be retried and a successful reply preserves the
 	const gui = await workbench();
 	gui.control(true);
 	gui.select("[data-panel=sidechat]").click();
+	replySideHistory(gui);
+	await Bun.sleep(0);
 	const side = gui.select<HTMLTextAreaElement>("#side-input");
 	side.value = "保留这个问题";
 	gui.dispatch(side, "input");
@@ -668,6 +671,8 @@ test("chat window keeps accepting messages during work and reconciles one escape
 	const gui = await workbench();
 	gui.control(true);
 	gui.select("#open-panel-sidechat").click();
+	replySideHistory(gui);
+	await Bun.sleep(0);
 	const work = { id: "work-1", channelId: "main", status: "queued", at: 1 } as const;
 	const sendSide = (text: string) => {
 		const input = gui.select<HTMLTextAreaElement>("#side-input");
@@ -833,17 +838,22 @@ test("the chat window loads persisted group history and makes the next context e
 		gui.reply({
 			commandId: gui.commands.findLast(command => command.type === "sidechat.history")!.commandId,
 			ok: true,
-			data: { sidechatHistory: { channelId, records, groups, includeHistory } },
+			data: { sidechatHistory: { channelId, records, groups, includeHistory, excludedRecords: 0 } },
 		});
-	const replyContext = (includeHistory: boolean, records: unknown[]) =>
+	const replyContext = (includeHistory: boolean, records: unknown[], excludedRecords: number) =>
 		gui.reply({
 			commandId: gui.commands.findLast(command => command.type === "sidechat.context")!.commandId,
 			ok: true,
-			data: { sidechatHistory: { channelId: "main", records, groups, includeHistory } },
+			data: { sidechatHistory: { channelId: "main", records, groups, includeHistory, excludedRecords } },
 		});
 	const records = [{ channelId: "main", prompt: "之前的问题", replyText: "之前的回答", at: 1 }];
+	// The composer waits for the group read, so a stale history response can
+	// never land after a new turn was sent.
+	await Bun.sleep(0);
+	expect(gui.select<HTMLButtonElement>('#side-form button[type="submit"]').disabled).toBe(true);
 	replyHistory(true, records);
 	await Bun.sleep(0);
+	expect(gui.select<HTMLButtonElement>('#side-form button[type="submit"]').disabled).toBe(false);
 	expect(gui.select(".side-messages").textContent).toContain("之前的问题");
 	expect(gui.select(".side-messages").textContent).toContain("之前的回答");
 	expect(gui.select(".side-context").textContent).toContain("1 条历史会带入下一次提问");
@@ -855,18 +865,20 @@ test("the chat window loads persisted group history and makes the next context e
 	gui.select("#side-context-reset").click();
 	const reset = gui.commands.findLast(command => command.type === "sidechat.context")!;
 	expect(reset).toMatchObject({ target: scope, channelId: "main", includeHistory: false });
-	replyContext(false, records);
+	replyContext(false, records, 1);
 	await Bun.sleep(0);
-	expect(gui.select(".side-context").textContent).toContain("仅作本机历史");
-	expect(gui.select(".side-messages").className).toContain("side-history-only");
-	expect(gui.select(".side-messages").textContent).toContain("之前的问题");
+	expect(gui.select(".side-context").textContent).toContain("重置前的 1 条仅作本机历史");
+	expect(gui.select(".side-context").textContent).toContain("之后 0 条会带入");
+	expect(gui.select(".side-messages .side-history-only").textContent).toContain("之前的问题");
+	expect(gui.select(".side-messages").className).not.toContain("side-history-only");
 
 	gui.select("#side-context-include").click();
 	const include = gui.commands.findLast(command => command.type === "sidechat.context")!;
 	expect(include).toMatchObject({ includeHistory: true });
-	replyContext(true, records);
+	replyContext(true, records, 0);
 	await Bun.sleep(0);
 	expect(gui.select(".side-context").textContent).toContain("1 条历史会带入下一次提问");
+	expect(gui.document.querySelector(".side-messages .side-history-only")).toBeNull();
 
 	const select = gui.select<HTMLSelectElement>("#side-channel");
 	for (const option of [...select.querySelectorAll("option")])
@@ -1232,6 +1244,33 @@ function choose(gui: Awaited<ReturnType<typeof workbench>>, value: string): void
 	gui.dispatch(select, "change");
 }
 
+/** Answers the latest pending group-history read; the composer is gated on it. */
+function replySideHistory(
+	gui: Awaited<ReturnType<typeof workbench>>,
+	data: Partial<{
+		channelId: string;
+		records: unknown[];
+		groups: unknown[];
+		includeHistory: boolean;
+		excludedRecords: number;
+	}> = {},
+): void {
+	const command = gui.commands.findLast(item => item.type === "sidechat.history")!;
+	gui.reply({
+		commandId: command.commandId,
+		ok: true,
+		data: {
+			sidechatHistory: {
+				channelId: data.channelId ?? command.channelId,
+				records: data.records ?? [],
+				groups: data.groups ?? [],
+				includeHistory: data.includeHistory ?? true,
+				excludedRecords: data.excludedRecords ?? 0,
+			},
+		},
+	});
+}
+
 test("the running workbench can steer without changing regular queued sends", async () => {
 	const gui = await workbench();
 	gui.control(true);
@@ -1379,6 +1418,15 @@ test("a timed-out preset switch waits for reconciliation before retrying", async
 	let progress = gui.select(".preset-switch-progress.unresolved");
 	expect(progress.textContent).toContain("结果未确认");
 	expect(progress.textContent).toContain("不会重复切换");
+	// A failed reconcile snapshot must release the button instead of leaving the
+	// panel stuck on "checking" until the page reloads.
+	gui.select("#preset-switch-reconcile").click();
+	await Bun.sleep(0);
+	expect(gui.select<HTMLButtonElement>("#preset-switch-reconcile").disabled).toBe(true);
+	gui.error("snapshot_failed", "快照读取失败");
+	await Bun.sleep(0);
+	expect(gui.select<HTMLButtonElement>("#preset-switch-reconcile").disabled).toBe(false);
+	expect(gui.select(".notices").textContent).toContain("未能读取当前预设状态");
 	// A second activation is refused until the actual worker state is known.
 	choose(gui, "beta");
 	await Bun.sleep(0);
@@ -1483,6 +1531,30 @@ test("a successful switch restores the saved draft under the new preset session"
 	await Bun.sleep(0);
 	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("切换后应恢复");
 	expect(gui.select(".preset-switch-progress").textContent).toContain("Beta");
+});
+
+test("continuing a session in another preset uses the same risky-switch review", async () => {
+	const other = { presetId: "beta", sessionId: "beta-session" };
+	const gui = await workbench(new Map(), {
+		...presetSwitchSnapshot({ permissions: "auto" }),
+		workspace: {
+			...presetSwitchSnapshot().workspace,
+			sessions: [{ key: other, title: "Beta 的旧会话", updatedAt: 2, active: false }],
+		},
+	});
+	gui.control(true);
+	gui.select("[data-continue-session]").click();
+	await Bun.sleep(0);
+	expect(gui.commands.some(item => item.type === "presets.select")).toBe(false);
+	const review = gui.select(".preset-switch-review");
+	expect(review.textContent).toContain("Beta");
+	expect(review.textContent).toContain("Beta 的旧会话");
+	gui.select("#preset-switch-confirm").click();
+	await Bun.sleep(0);
+	expect(gui.commands.findLast(item => item.type === "presets.select")).toMatchObject({
+		presetId: "beta",
+		sessionId: "beta-session",
+	});
 });
 
 test("the runtime panel offers preset switching and a failed select reverts the choice", async () => {

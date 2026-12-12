@@ -110,10 +110,15 @@ export interface SideChatRecord {
 	assistantMessage?: unknown;
 }
 
-/** Persisted per-group decision about replaying earlier turns to the model. */
+/**
+ * Persisted per-group context reset. `resetAfter` is the number of records
+ * that existed when the user chose "start from a new context": those leading
+ * records stay visible but are never replayed, while later turns accumulate
+ * normally (including after a restart).
+ */
 interface ChatContextState {
-	version: 1;
-	includeHistory: boolean;
+	version: 2;
+	resetAfter?: number;
 }
 
 export interface SideChatHistoryRecord {
@@ -128,6 +133,7 @@ export interface SideChatHistory {
 	records: SideChatHistoryRecord[];
 	groups: { channelId: string; records: number; lastAt: number }[];
 	includeHistory: boolean;
+	excludedRecords: number;
 	warning?: string;
 }
 
@@ -257,11 +263,14 @@ export class SideChatService {
 		return this.#records?.findLast(record => record.channelId === channelId);
 	}
 
-	#matchesProjectSession(record: SideChatRecord, scope: RuntimeScope): boolean {
+	#matchesProjectSession(
+		recordScope: { projectId: string; presetId: string; sessionId: string },
+		scope: RuntimeScope,
+	): boolean {
 		return (
-			record.scope.projectId === scope.projectId &&
-			record.scope.presetId === scope.presetId &&
-			record.scope.sessionId === scope.sessionId
+			recordScope.projectId === scope.projectId &&
+			recordScope.presetId === scope.presetId &&
+			recordScope.sessionId === scope.sessionId
 		);
 	}
 
@@ -271,7 +280,7 @@ export class SideChatService {
 	 * the same groups, while another session never inherits them.
 	 */
 	async #scopedRecords(scope: RuntimeScope): Promise<SideChatRecord[]> {
-		return (await this.#loadRecords()).filter(record => this.#matchesProjectSession(record, scope));
+		return (await this.#loadRecords()).filter(record => this.#matchesProjectSession(record.scope, scope));
 	}
 
 	#contextFile(scope: RuntimeScope, channelId: string): string {
@@ -282,11 +291,26 @@ export class SideChatService {
 		return path.join(this.#dir, "chat-context", `${chatGroupKey(scope, channelId)}.meta.json`);
 	}
 
-	async #includeHistory(scope: RuntimeScope, channelId: string): Promise<boolean> {
+	async #resetAfter(scope: RuntimeScope, channelId: string): Promise<number> {
 		const saved = (await readJson(this.#contextFile(scope, channelId)).catch(() => undefined)) as
 			| Partial<ChatContextState>
+			| { version?: unknown; includeHistory?: unknown }
 			| undefined;
-		return typeof saved?.includeHistory === "boolean" ? saved.includeHistory : true;
+		if (saved?.version === 2) {
+			const resetAfter = (saved as Partial<ChatContextState>).resetAfter;
+			return typeof resetAfter === "number" && Number.isSafeInteger(resetAfter) && resetAfter > 0
+				? resetAfter
+				: 0;
+		}
+		// A v1 file only knew "include everything" or "include nothing"; exclude
+		// every existing record so an upgrade cannot silently replay a reset.
+		if (saved?.version === 1 && saved.includeHistory === false) return Number.MAX_SAFE_INTEGER;
+		return 0;
+	}
+
+	/** Records after the reset watermark; only these are replayed. */
+	#contextRecords(records: readonly SideChatRecord[], resetAfter: number): SideChatRecord[] {
+		return records.slice(Math.min(resetAfter, records.length));
 	}
 
 	#assistantHistoryMessage(record: SideChatRecord): unknown {
@@ -306,7 +330,7 @@ export class SideChatService {
 		};
 	}
 
-	/** Rebuilds the model-facing history from the persisted group records. */
+	/** Rebuilds the model-facing history from records after a reset watermark. */
 	#hydrate(channel: ChannelState, records: readonly SideChatRecord[]): void {
 		channel.history = records.flatMap(record => [
 			{ role: "user", content: record.prompt, timestamp: record.at },
@@ -316,10 +340,44 @@ export class SideChatService {
 	}
 
 	/**
+	 * Groups with local artifacts but no persisted turn (a saved soul, a reset
+	 * marker or a work receipt) still belong in the group picker.
+	 */
+	async #artifactGroupIds(scope: RuntimeScope): Promise<Set<string>> {
+		const ids = new Set<string>();
+		const collect = async (directory: string, metaName: (entry: string) => string | undefined) => {
+			for (const entry of await fs.readdir(directory).catch(() => [] as string[])) {
+				const metaFile = metaName(entry);
+				if (!metaFile) continue;
+				const meta = await readJson(path.join(directory, metaFile)).catch(() => undefined);
+				if (!isGroupMeta(meta) || !this.#matchesProjectSession(meta, scope)) continue;
+				ids.add(meta.channelId);
+			}
+		};
+		await Promise.all([
+			collect(path.join(this.#dir, "chat-souls"), entry => (entry.endsWith(".meta.json") ? entry : undefined)),
+			collect(path.join(this.#dir, "chat-context"), entry => (entry.endsWith(".meta.json") ? entry : undefined)),
+			// Work groups are directories named by their hashed key with meta.json inside.
+			(async () => {
+				const directory = path.join(this.#dir, "chat-work");
+				for (const entry of await fs
+					.readdir(directory, { withFileTypes: true })
+					.catch(() => [] as import("node:fs").Dirent[])) {
+					if (!entry.isDirectory()) continue;
+					const meta = await readJson(path.join(directory, entry.name, "meta.json")).catch(() => undefined);
+					if (!isGroupMeta(meta) || !this.#matchesProjectSession(meta, scope)) continue;
+					ids.add(meta.channelId);
+				}
+			})(),
+		]);
+		return ids;
+	}
+
+	/**
 	 * The read path the browser uses whenever a group opens, the page reloads,
-	 * the session changes or a worker restarts. It returns exactly the persisted
-	 * records that the next submit replays (or none after a context reset) and
-	 * loads them into this process so screen and model history agree.
+	 * the session changes or a worker restarts. It returns every visible record,
+	 * says which leading ones a reset excluded, and loads the post-reset turns so
+	 * screen and model history agree before the next submit.
 	 */
 	async history(scope: RuntimeScope, channelId: string): Promise<SideChatHistory> {
 		if (!sameChatScope(scope, this.#scope())) throw scopeError("聊天来源已变化，请重新打开聊天窗。");
@@ -327,6 +385,9 @@ export class SideChatService {
 		const records = scoped
 			.filter(record => record.channelId === channelId)
 			.sort((left, right) => left.at - right.at);
+		const resetAfter = await this.#resetAfter(scope, channelId);
+		const excludedRecords = Math.min(resetAfter, records.length);
+		const contextRecords = this.#contextRecords(records, resetAfter);
 		const groups = new Map<string, { channelId: string; records: number; lastAt: number }>();
 		for (const record of scoped) {
 			const group = groups.get(record.channelId);
@@ -335,17 +396,13 @@ export class SideChatService {
 				group.lastAt = Math.max(group.lastAt, record.at);
 			} else groups.set(record.channelId, { channelId: record.channelId, records: 1, lastAt: record.at });
 		}
-		const includeHistory = await this.#includeHistory(scope, channelId);
+		for (const id of await this.#artifactGroupIds(scope)) {
+			if (!groups.has(id)) groups.set(id, { channelId: id, records: 0, lastAt: 0 });
+		}
 		const channel = this.#channel(scope, channelId);
 		// Hydrate while no request is running so the next submit sends the same
-		// records the browser now shows. A clear decision stays cleared.
-		if (!channel.loaded && !channel.controller) {
-			if (includeHistory) this.#hydrate(channel, records);
-			else {
-				channel.history = [];
-				channel.loaded = true;
-			}
-		}
+		// post-reset turns the browser now shows.
+		if (!channel.loaded && !channel.controller) this.#hydrate(channel, contextRecords);
 		return {
 			channelId,
 			records: records.map(record => ({
@@ -354,35 +411,35 @@ export class SideChatService {
 				replyText: record.replyText,
 				at: record.at,
 			})),
-			groups: [...groups.values()].sort((left, right) => right.lastAt - left.lastAt),
-			includeHistory,
+			groups: [...groups.values()].sort(
+				(left, right) => right.lastAt - left.lastAt || left.channelId.localeCompare(right.channelId),
+			),
+			includeHistory: excludedRecords === 0,
+			excludedRecords,
 			...(this.#loadError ? { warning: this.#loadError } : {}),
 		};
 	}
 
 	/**
-	 * Explicitly chooses whether the next ask inherits the group's visible
-	 * history. Resetting rotates the provider lineage and keeps the old records
-	 * as display-only history.
+	 * "Start from a new context" records a persistent watermark: every turn that
+	 * exists now stays display-only, while later turns are sent normally (also
+	 * after a restart). "Bring history back" removes the watermark.
 	 */
 	async setContext(scope: RuntimeScope, channelId: string, includeHistory: boolean): Promise<SideChatHistory> {
 		if (!sameChatScope(scope, this.#scope())) throw scopeError("聊天来源已变化，请重新打开聊天窗。");
 		const channel = this.#channel(scope, channelId);
 		if (channel.controller)
 			throw Object.assign(new Error("等这条回复完成后再调整上下文"), { code: "invalid" });
-		await fs.mkdir(path.join(this.#dir, "chat-context"), { recursive: true, mode: 0o700 });
-		await atomicJson(this.#contextFile(scope, channelId), { version: 1, includeHistory } satisfies ChatContextState);
-		// The sidecar has no records to enumerate from when a group is reset
-		// before its first ask; it lets a permanent delete find this file.
-		await atomicJson(this.#contextMetaFile(scope, channelId), groupMeta(scope, channelId));
 		const records = (await this.#scopedRecords(scope))
 			.filter(record => record.channelId === channelId)
 			.sort((left, right) => left.at - right.at);
-		if (includeHistory) this.#hydrate(channel, records);
-		else {
-			channel.history = [];
-			channel.loaded = true;
-		}
+		await fs.mkdir(path.join(this.#dir, "chat-context"), { recursive: true, mode: 0o700 });
+		const state: ChatContextState = includeHistory ? { version: 2 } : { version: 2, resetAfter: records.length };
+		await atomicJson(this.#contextFile(scope, channelId), state);
+		// The sidecar has no records to enumerate from when a group is reset
+		// before its first ask; it lets a permanent delete find this file.
+		await atomicJson(this.#contextMetaFile(scope, channelId), groupMeta(scope, channelId));
+		this.#hydrate(channel, includeHistory ? records : []);
 		// Never resume the previous provider lineage after the visible context
 		// was reset or replaced.
 		this.#rotate(scope, channelId);
@@ -474,15 +531,11 @@ export class SideChatService {
 		this.#active = { channelKey, scope, controller, settled };
 		try {
 			if (!channel.loaded) {
-				const includeHistory = await this.#includeHistory(scope, channelId);
+				const resetAfter = await this.#resetAfter(scope, channelId);
 				const records = (await this.#scopedRecords(scope))
 					.filter(record => record.channelId === channelId)
 					.sort((left, right) => left.at - right.at);
-				if (includeHistory) this.#hydrate(channel, records);
-				else {
-					channel.history = [];
-					channel.loaded = true;
-				}
+				this.#hydrate(channel, this.#contextRecords(records, resetAfter));
 			}
 			const history = [...channel.history];
 			const result: SideChatPersonaReply = this.#persona

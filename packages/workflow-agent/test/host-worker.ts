@@ -46,6 +46,8 @@ const options = JSON.parse(process.argv[2]) as {
 	promptsBefore?: string[];
 	resumeSelection?: string;
 	agentMenuSelection?: string;
+	/** Simulates process-local editor drafts for draft-visibility tests. */
+	draftSessionIds?: string[];
 	/** Archived visibility for the list-sessions action, matching the TUI default. */
 	sessionList?: "hide" | "show" | "only";
 	resumeScenario?:
@@ -172,6 +174,10 @@ try {
 		let undoConfirmationText = "";
 		const resumeChecks: string[] = [];
 		let closedChanges: Change[] | undefined;
+		if (options.draftSessionIds?.length) {
+			const ids = new Set(options.draftSessionIds);
+			host.state.sessionDrafts = { hasDraft: sessionId => ids.has(sessionId) };
+		}
 		for (const text of options.promptsBefore ?? []) await host.session.prompt(text);
 		if (options.action?.startsWith("trace-")) {
 			actionResult = await traceScenario(host, options.action.slice(6));

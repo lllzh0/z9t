@@ -68,6 +68,8 @@ export interface RunState {
 	ui?: ProductUI;
 	/** Terminal approval overlay phase; the shell header describes Esc from this. */
 	approvalUi?: { pending: number; detail: number };
+	/** Process-local editor drafts, used to keep draft-bearing sessions visible. */
+	sessionDrafts?: { hasDraft(sessionId: string): boolean };
 	handoff?: PresetHandoff;
 	snapshotWritable?: boolean;
 	/** The next user message continues an interrupted turn; keep the real task. */

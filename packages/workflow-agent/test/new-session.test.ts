@@ -188,3 +188,46 @@ test(
 	},
 	HOST_TEST_TIMEOUT,
 );
+
+test(
+	"a blank session holding a process-local draft stays visible and directly resumable",
+	async () => {
+		const f = await fixture();
+		try {
+			const first = await f.run({ action: "commands", commands: [] });
+			const hidden = await f.run({ action: "list-sessions" });
+			expect(hidden.result.actionResult).toEqual([]);
+			const visible = await f.run({
+				action: "list-sessions",
+				draftSessionIds: [first.result.stateSessionId],
+			});
+			expect(visible.result.actionResult.map((item: { id: string }) => item.id)).toEqual([
+				first.result.stateSessionId,
+			]);
+			// An explicit ID searches beyond the default picker: a draft-bearing
+			// blank session and an archived blank session are both reachable.
+			const resumed = await f.run({
+				action: "commands",
+				draftSessionIds: [first.result.stateSessionId],
+				commands: [`/resume ${first.result.stateSessionId}`],
+			});
+			expect(resumed.code, resumed.stderr).toBe(0);
+			expect(resumed.result.stateSessionId).toBe(first.result.stateSessionId);
+			const agentDir = path.join(f.home, "omp", "agent");
+			await fs.mkdir(agentDir, { recursive: true });
+			await Bun.write(
+				path.join(agentDir, "session-archives.json"),
+				JSON.stringify([first.result.stateSessionId]),
+			);
+			const archived = await f.run({
+				action: "commands",
+				commands: [`/resume ${first.result.stateSessionId}`],
+			});
+			expect(archived.code, archived.stderr).toBe(0);
+			expect(archived.result.stateSessionId).toBe(first.result.stateSessionId);
+		} finally {
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);

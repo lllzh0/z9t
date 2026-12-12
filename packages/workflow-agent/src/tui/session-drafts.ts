@@ -70,6 +70,11 @@ export class SessionDrafts {
 		readonly tui: TUI,
 		readonly onReady: (discarded: boolean) => void = () => {},
 	) {}
+	/** True when this session holds non-empty text or images waiting in this process. */
+	hasDraft(sessionId: string): boolean {
+		const draft = this.#drafts.get(sessionId);
+		return !!draft && (draft.text.trim().length > 0 || draft.images.length > 0);
+	}
 	async switch(operation: () => Promise<void>): Promise<void> {
 		const editor = this.editor();
 		this.#drafts.set(this.sessionKey(), snapshot(editor));

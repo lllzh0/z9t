@@ -89,6 +89,9 @@ test("a Soul choice survives reopening the same chat group and stays out of othe
 	try {
 		await service.setSoul(scope, "channel-a", "radio");
 		await service.setSoul(scope, "channel-b", "direct");
+		// Soul-only groups have no records yet but still belong in the picker.
+		const groups = await service.history(scope, "channel-a");
+		expect(groups.groups.map(group => group.channelId)).toEqual(["channel-a", "channel-b"]);
 		const reopened = { ...scope, generation: scope.generation + 1 };
 		const restored = new SideChatService({ session, scope: () => reopened, dir });
 		expect(await restored.soul(reopened, "channel-a")).toBe("radio");
@@ -392,6 +395,57 @@ test("resetting the context keeps old turns readable but sends none of them", as
 	}
 });
 
+test("a reset watermark keeps post-reset turns in context across refresh and restart", async () => {
+	const { dir, session, service, cleanup } = await fixture();
+	try {
+		await service.submit(scope, "main", "Q1", new AbortController().signal);
+		const reset = await service.setContext(scope, "main", false);
+		expect(reset).toMatchObject({ includeHistory: false, excludedRecords: 1 });
+		// A same-worker refresh between reset and the next ask reports the same
+		// watermark instead of pretending nothing is excluded.
+		const refreshed = await service.history(scope, "main");
+		expect(refreshed).toMatchObject({ includeHistory: false, excludedRecords: 1 });
+		expect(refreshed.records.map(record => record.prompt)).toEqual(["Q1"]);
+
+		session.calls.length = 0;
+		await service.submit(scope, "main", "Q2", new AbortController().signal);
+		expect(session.calls.at(-1)?.history).toEqual([]);
+		const afterQ2 = await service.history(scope, "main");
+		expect(afterQ2.records.map(record => record.prompt)).toEqual(["Q1", "Q2"]);
+		expect(afterQ2).toMatchObject({ includeHistory: false, excludedRecords: 1 });
+
+		// Q2 happened after the reset, so Q3 must replay Q2/A2 (never Q1).
+		session.calls.length = 0;
+		await service.submit(scope, "main", "Q3", new AbortController().signal);
+		const q3History = session.calls.at(-1)?.history as { role: string; content: unknown }[];
+		expect(q3History).toHaveLength(2);
+		expect(JSON.stringify(q3History)).toContain("Q2");
+		expect(JSON.stringify(q3History)).not.toContain("Q1");
+
+		// A restart keeps the same split: Q2/Q3 remain context, Q1 stays history.
+		const restarted = new SideChatService({ session, scope: () => scope, dir });
+		const restartedHistory = await restarted.history(scope, "main");
+		expect(restartedHistory).toMatchObject({ includeHistory: false, excludedRecords: 1 });
+		expect(restartedHistory.records.map(record => record.prompt)).toEqual(["Q1", "Q2", "Q3"]);
+		session.calls.length = 0;
+		await restarted.submit(scope, "main", "Q4", new AbortController().signal);
+		const q4History = session.calls.at(-1)?.history as { role: string; content: unknown }[];
+		expect(q4History).toHaveLength(4);
+		expect(JSON.stringify(q4History)).toContain("Q2");
+		expect(JSON.stringify(q4History)).toContain("Q3");
+		expect(JSON.stringify(q4History)).not.toContain("Q1");
+
+		// Bringing history back removes the watermark for all visible turns.
+		const included = await restarted.setContext(scope, "main", true);
+		expect(included).toMatchObject({ includeHistory: true, excludedRecords: 0 });
+		session.calls.length = 0;
+		await restarted.submit(scope, "main", "Q5", new AbortController().signal);
+		expect((session.calls.at(-1)?.history as unknown[]).length).toBe(8);
+	} finally {
+		await cleanup();
+	}
+});
+
 test("groups are scoped by project, preset and session, and a purged session leaves none", async () => {
 	const ref = { current: scope };
 	const { dir, session, service, cleanup } = await fixture({ scopeRef: ref });
@@ -434,9 +488,12 @@ test("a group list reflects each session separately and never resurrects deleted
 		await service.submit(otherSession, "main", "另一个会话", new AbortController().signal);
 		ref.current = scope;
 		const first = await service.history(scope, "reset-only");
-		expect(first.includeHistory).toBe(false);
+		// Resetting an empty group records intent but excludes nothing yet; the
+		// group still appears because its context marker is a local artifact.
+		expect(first.includeHistory).toBe(true);
+		expect(first.excludedRecords).toBe(0);
 		expect(first.records).toEqual([]);
-		expect(first.groups.map(group => group.channelId)).toEqual(["main"]);
+		expect(first.groups.map(group => group.channelId)).toEqual(["main", "reset-only"]);
 		// Purging the first session also removes the context decision and the
 		// reset-only group that had no records.
 		await service.purgeSession({

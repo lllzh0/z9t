@@ -13,7 +13,7 @@ import { GuiAuth, tokenFromProtocols } from "./auth";
 import { GuiEventStream, type StreamedEvent } from "./event-stream";
 import type { WorkerScopeInfo } from "./worker-protocol";
 import { GuiModelLogin, type GuiModelLoginOptions } from "./model-login";
-import { isReadOnlyWorkspaceCommand } from "./read-policy";
+import { isReadOnlyCommand } from "./read-policy";
 
 /** The transport-facing subset of the worker; the real client and tests both implement it. */
 export interface GuiWorkerHandle {
@@ -477,7 +477,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 							socket.send(JSON.stringify({ type: "error", code: "unsupported", message: "请使用 answer 消息" }));
 							return;
 						}
-						if (!socket.data.control && !isReadOnlyWorkspaceCommand(command)) {
+						if (!socket.data.control && !isReadOnlyCommand(command)) {
 							wsError(socket, "read_only", "另一窗口持有控制权；请先接管控制", commandId);
 							return;
 						}
