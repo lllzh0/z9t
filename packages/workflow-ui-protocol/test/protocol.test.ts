@@ -84,6 +84,25 @@ test("covers every payload-free command type", () => {
 	expect(workspaceTypes).toHaveLength(6);
 });
 
+test("paused message resume and discard need a runtime scope and a bounded id", () => {
+	const resume = command({ type: "chat.paused.resume", target: runtime, pauseId: "pause-1" });
+	expect(parseGuiCommand(resume)).toMatchObject({
+		type: "chat.paused.resume",
+		target: runtime,
+		pauseId: "pause-1",
+	});
+	expect(parseGuiCommand(command({ type: "chat.paused.discard", target: runtime, pauseId: "pause-1" }))).toMatchObject({
+		type: "chat.paused.discard",
+		pauseId: "pause-1",
+	});
+	expectProtocolError(
+		() => parseGuiCommand(command({ type: "chat.paused.resume", target: workspace, pauseId: "pause-1" } as never)),
+		"bad_target",
+	);
+	expectProtocolError(() => parseGuiCommand({ ...resume, pauseId: "" }), "bad_field");
+	expectProtocolError(() => parseGuiCommand({ ...resume, pauseId: "x".repeat(201) }), "bad_field");
+});
+
 test("rejects the wrong protocol version", () => {
 	expectProtocolError(
 		() => parseGuiCommand({ ...command({ type: "sessions.list", target: workspace }), v: 2 }),

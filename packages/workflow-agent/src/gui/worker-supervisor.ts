@@ -236,6 +236,10 @@ export class GuiWorkerSupervisor implements GuiWorkerHandle {
 	async #assertIdleForSwitch(destination: string): Promise<void> {
 		if (this.#sessionOperations) throw new Error(`当前会话仍在运行，请稍后切换${destination}`);
 		const { runtime, pending } = await this.#client.snapshot();
+		// A replacement worker cannot address runtime-local paused ids, so the
+		// switch would silently strand them. Make the user decide first.
+		if (runtime?.pausedMessages?.length)
+			throw new Error(`当前会话还有已暂停的消息；请先继续或丢弃，再切换${destination}`);
 		if (
 			pending.length ||
 			(runtime &&

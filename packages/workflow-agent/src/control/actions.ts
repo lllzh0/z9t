@@ -88,7 +88,10 @@ export class ProductActions {
 		return Promise.race([dispatched.promise, completion]);
 	}
 
-	async stop(): Promise<RunStopResult> {
+	async stop(captureQueuedMessages?: () => void): Promise<RunStopResult> {
+		// Capture synchronously before the first await: once abort starts, its
+		// cleanup may otherwise drain or record queued input the user never saw.
+		captureQueuedMessages?.();
 		let goalPaused = false;
 		const goal = this.#session.getGoalModeState();
 		if (goal?.enabled && goal.mode === "active") {

@@ -251,6 +251,28 @@ export function removeQueuedCommand(
 	return { ...meta(context), type: "chat.queue.remove", target: scope, queueId };
 }
 
+/** Resume one stopped-but-undelivered message as a new submission. */
+export function resumePausedCommand(
+	state: WorkbenchState,
+	pauseId: string,
+	context: CommandContext,
+): GuiCommand | undefined {
+	const scope = runtimeScope(state);
+	if (!scope || !state.runtime?.pausedMessages?.some(item => item.id === pauseId)) return;
+	return { ...meta(context), type: "chat.paused.resume", target: scope, pauseId };
+}
+
+/** Remove one paused message without sending it (used by discard and to-draft). */
+export function discardPausedCommand(
+	state: WorkbenchState,
+	pauseId: string,
+	context: CommandContext,
+): GuiCommand | undefined {
+	const scope = runtimeScope(state);
+	if (!scope || !state.runtime?.pausedMessages?.some(item => item.id === pauseId)) return;
+	return { ...meta(context), type: "chat.paused.discard", target: scope, pauseId };
+}
+
 export function stopCommand(state: WorkbenchState, context: CommandContext): GuiCommand | undefined {
 	const scope = runtimeScope(state);
 	if (!scope) return undefined;

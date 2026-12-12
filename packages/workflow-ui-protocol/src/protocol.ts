@@ -272,6 +272,23 @@ export interface QueuedMessage {
 	delivery?: "steer";
 }
 
+/**
+ * A still-undelivered steering/follow-up message taken out of the agent queue
+ * when the user stopped the turn. Paused messages never run on their own: the
+ * user must resume (as a new submission) or discard each one.
+ *
+ * `queue` keeps the two original states visible instead of collapsing them:
+ * - `steer`: 中途引导在停止前没有送达模型；
+ * - `followUp`: 排队等待上一轮结束的后续指令。
+ * Background jobs are tracked separately in `RuntimeSnapshot.jobs`.
+ */
+export interface PausedMessage {
+	id: string;
+	text: string;
+	queue: "steer" | "followUp";
+	pausedAt: number;
+}
+
 export type CodeMode = "off" | "on" | "auto";
 
 export type RuntimeActivity =
@@ -293,6 +310,8 @@ export interface RuntimeSnapshot {
 	permissions: ApprovalMode;
 	jobs: JobSummary[];
 	queuedMessages?: QueuedMessage[];
+	/** Stopped but undelivered messages; they never run until explicitly resumed. */
+	pausedMessages?: PausedMessage[];
 	goal?: GoalSnapshot;
 	outcome?: SessionOutcome;
 }
@@ -518,6 +537,8 @@ export type GuiCommand = GuiCommandMeta &
 				| { delivery: "steer"; steeringRunId: string }
 		  ))
 		| { type: "chat.queue.remove"; target: RuntimeScope; queueId: string }
+		| { type: "chat.paused.resume"; target: RuntimeScope; pauseId: string }
+		| { type: "chat.paused.discard"; target: RuntimeScope; pauseId: string }
 		| { type: "chat.stop"; target: RuntimeScope }
 		| { type: "goal.read"; target: RuntimeScope }
 		| { type: "goal.pause"; target: RuntimeScope }

@@ -373,6 +373,11 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 			requireTarget(input, "runtime");
 			requireString(input, "queueId", "", MAX_ID_CHARS);
 			break;
+		case "chat.paused.resume":
+		case "chat.paused.discard":
+			requireTarget(input, "runtime");
+			requireString(input, "pauseId", "", MAX_ID_CHARS);
+			break;
 		case "chat.stop":
 		case "personal.read":
 		case "goal.read":

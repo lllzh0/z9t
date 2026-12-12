@@ -25,6 +25,7 @@ import type {
 	JobSummary,
 	ModelSelection,
 	ModelSummaryWire,
+	PausedMessage,
 	PersonalMemoryKind,
 	PersonalMemoryView,
 	ProjectApplyCommandWire,
@@ -55,6 +56,7 @@ import {
 	activateSessionCommand,
 	applyEvent,
 	answerFor,
+	discardPausedCommand,
 	draftFor,
 	initialState,
 	isRunning,
@@ -68,6 +70,7 @@ import {
 	projectReadCommand,
 	readSessionCommand,
 	removeQueuedCommand,
+	resumePausedCommand,
 	runtimePending,
 	sameSession,
 	selectModelCommand,
@@ -1448,6 +1451,101 @@ function answer(requestId: string, answer: GuiInteractionAnswer): void {
 	if (canSend()) socket?.send(JSON.stringify(answerFor(scope, requestId, answer)));
 }
 
+function pausedMessage(id: string): PausedMessage | undefined {
+	return state.runtime?.pausedMessages?.find(item => item.id === id);
+}
+
+/** Put paused text back in the composer without sending or re-queueing it. */
+function adoptPausedText(text: string): void {
+	draft = draft.trim() ? `${draft.replace(/\s+$/u, "")}\n\n${text}` : text;
+	draftDirty = true;
+	draftStatus = "idle";
+	if (draftKey) cacheDraft(draftKey, draft);
+	scheduleDraftSave();
+	render();
+	appRoot.querySelector<HTMLTextAreaElement>("#draft")?.focus({ preventScroll: true });
+}
+
+async function resumePaused(id: string): Promise<void> {
+	if (!canSend()) return;
+	const command = resumePausedCommand(state, id, context());
+	if (!command) return;
+	const result = await awaitCommand(command);
+	if (!result) {
+		pushNotice("warning", "继续操作的结果未确认；请刷新后核对暂停列表，避免重复发送。");
+		return;
+	}
+	if (!result.ok) pushNotice("warning", result.message ?? "这条消息未能继续；仍保持暂停。");
+}
+
+async function discardPaused(id: string): Promise<void> {
+	if (!canSend()) return;
+	const command = discardPausedCommand(state, id, context());
+	if (!command) return;
+	const result = await awaitCommand(command);
+	if (!result) pushNotice("warning", "丢弃操作的结果未确认；请刷新后核对暂停列表。");
+	else if (!result.ok) pushNotice("warning", result.message ?? "丢弃失败；消息仍保持暂停。");
+}
+
+/** Discard server-side, then restore the exact text locally without sending. */
+async function draftPaused(id: string): Promise<void> {
+	if (!canSend()) return;
+	if (draftConflict || draftConflictRead || draftNeedsServer) {
+		pushNotice("warning", "请先处理草稿冲突或等待服务器草稿核对完成，再转为草稿。");
+		return;
+	}
+	const item = pausedMessage(id);
+	const command = discardPausedCommand(state, id, context());
+	if (!item || !command) return;
+	const result = await awaitCommand(command);
+	if (!result) {
+		pushNotice("warning", "转为草稿的结果未确认；请刷新后核对暂停列表，消息不会被自动发送。");
+		return;
+	}
+	if (!result.ok) {
+		pushNotice("warning", result.message ?? "转为草稿失败；消息仍保持暂停。");
+		return;
+	}
+	adoptPausedText(item.text);
+	pushNotice("info", "已放回输入框，尚未发送。");
+}
+
+async function resumeAllPaused(): Promise<void> {
+	if (!canSend()) return;
+	const ids = (state.runtime?.pausedMessages ?? []).map(item => item.id);
+	for (const id of ids) {
+		const command = resumePausedCommand(state, id, context());
+		if (!command) continue;
+		const result = await awaitCommand(command);
+		if (!result) {
+			pushNotice("warning", "批量继续的结果未确认；请刷新后核对暂停列表，避免重复发送。");
+			return;
+		}
+		if (!result.ok) {
+			pushNotice("warning", result.message ?? "部分消息未能继续；其余消息仍保持暂停。");
+			return;
+		}
+	}
+}
+
+async function discardAllPaused(): Promise<void> {
+	if (!canSend()) return;
+	const ids = (state.runtime?.pausedMessages ?? []).map(item => item.id);
+	for (const id of ids) {
+		const command = discardPausedCommand(state, id, context());
+		if (!command) continue;
+		const result = await awaitCommand(command);
+		if (!result) {
+			pushNotice("warning", "批量丢弃的结果未确认；请刷新后核对暂停列表。");
+			return;
+		}
+		if (!result.ok) {
+			pushNotice("warning", result.message ?? "部分消息丢弃失败；其余消息仍保持暂停。");
+			return;
+		}
+	}
+}
+
 interface ToolReadingPosition {
 	open: Set<string | undefined>;
 	focusedSummary?: string | null;
@@ -1964,7 +2062,10 @@ async function fileAction(type: "files.list" | "files.preview" | "files.open", p
 
 async function forkSession(session: SessionKey, sourceId?: string): Promise<void> {
 	const projectId = state.projectId;
-	if (!projectId || !canSend() || switchingSession || presetSwitchBlocked()) return;
+	if (!projectId || !canSend() || switchingSession || presetSwitchBlocked()) {
+		if (pausedMessageCount()) pushNotice("warning", "当前会话还有已暂停的消息；请先继续或丢弃，再创建分支。");
+		return;
+	}
 	switchingSession = true;
 	render();
 	try {
@@ -2121,6 +2222,27 @@ function shell(): string {
 			</section>`
 					: ""
 			}
+			${
+				runtime?.pausedMessages?.length
+					? `<section class="message-queue paused-queue" aria-label="已暂停的消息">
+				<strong>已暂停 · 待你决定 · ${runtime.pausedMessages.length}</strong>
+				<p class="paused-hint">停止后这些消息不会自动执行。继续会把该消息作为新消息发送${isRunning(state) ? "（排在当前回答之后）" : ""}；转为草稿只放回输入框，不发送。</p>
+				<ul>${runtime.pausedMessages
+					.map(
+						item => `<li data-paused-id="${esc(item.id)}">
+					<div class="paused-content"><span class="paused-label">${item.queue === "steer" ? "引导未送达" : "排队等待上一轮结束"}</span><span class="paused-text">${esc(item.text)}</span></div>
+					<div class="paused-actions"><button type="button" data-resume-paused="${esc(item.id)}" ${canSend() ? "" : "disabled"}>继续</button><button type="button" data-draft-paused="${esc(item.id)}" ${canSend() && !draftConflict && !draftConflictRead && !draftNeedsServer ? "" : "disabled"}>转为草稿</button><button type="button" data-discard-paused="${esc(item.id)}" ${canSend() ? "" : "disabled"}>丢弃</button></div>
+				</li>`,
+					)
+					.join("")}</ul>
+				${
+					runtime.pausedMessages.length > 1
+						? `<div class="paused-bulk"><button type="button" data-resume-all-paused ${canSend() ? "" : "disabled"}>全部继续</button><button type="button" data-discard-all-paused ${canSend() ? "" : "disabled"}>全部丢弃</button></div>`
+						: ""
+				}
+			</section>`
+					: ""
+			}
 			<div class="run-status" id="run-status" hidden>
 				<span id="reply-status" role="status"></span>
 				<span id="reply-elapsed" hidden></span>
@@ -2221,6 +2343,10 @@ function renameSession(key: SessionKey): void {
 
 async function organizeSession(key: SessionKey, action: SessionOrganizationAction): Promise<void> {
 	if (!canSend() || sessionOrganizationPending || switchingSession) return;
+	if (action.kind === "delete" && pausedMessageCount()) {
+		pushNotice("warning", "当前会话还有已暂停的消息；请先继续或丢弃，再删除会话。");
+		return;
+	}
 	const command = organizeSessionCommand(state, key, action, context());
 	if (!command) return;
 	const deletingActive = action.kind === "delete" && sameSession(state.session, key);
@@ -4070,6 +4196,10 @@ function taskFragment(button: HTMLButtonElement, taskId: string | undefined): Pr
 	return state.project?.tasks.find(task => task.id === taskId)?.fragments?.[Number(button.dataset.fragmentIndex)];
 }
 
+function pausedMessageCount(): number {
+	return state.runtime?.pausedMessages?.length ?? 0;
+}
+
 function presetSwitchBlocked(): boolean {
 	const runtime = state.runtime;
 	return !!(
@@ -4080,6 +4210,7 @@ function presetSwitchBlocked(): boolean {
 		(runtime &&
 			(runtime.status !== "idle" ||
 				runtime.queuedMessages?.length ||
+				runtime.pausedMessages?.length ||
 				runtime.goal?.status === "active" ||
 				runtime.jobs.some(job => job.status === "running")))
 	);
@@ -4091,6 +4222,10 @@ async function switchSession(
 	afterSwitch?: (result: CommandResult | undefined) => Promise<void>,
 ): Promise<boolean | undefined> {
 	if (switchingSession || !canSend() || submitPending || modelChangePending || composing) return;
+	if (pausedMessageCount()) {
+		pushNotice("warning", "当前会话还有已暂停的消息；请先继续或丢弃，再切换会话。");
+		return;
+	}
 	const presetId = preset ?? (key && key.presetId !== state.session?.presetId ? key.presetId : undefined);
 	const blocked = () => (presetId ? presetSwitchBlocked() : isRunning(state));
 	if (blocked()) {
@@ -4948,6 +5083,26 @@ function bind(): void {
 			if (command) send(command);
 		});
 	}
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-resume-paused]")) {
+		button.addEventListener("click", () => {
+			const pauseId = button.dataset.resumePaused;
+			if (pauseId && canSend()) void resumePaused(pauseId);
+		});
+	}
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-draft-paused]")) {
+		button.addEventListener("click", () => {
+			const pauseId = button.dataset.draftPaused;
+			if (pauseId && canSend()) void draftPaused(pauseId);
+		});
+	}
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-discard-paused]")) {
+		button.addEventListener("click", () => {
+			const pauseId = button.dataset.discardPaused;
+			if (pauseId && canSend()) void discardPaused(pauseId);
+		});
+	}
+	appRoot.querySelector("[data-resume-all-paused]")?.addEventListener("click", () => void resumeAllPaused());
+	appRoot.querySelector("[data-discard-all-paused]")?.addEventListener("click", () => void discardAllPaused());
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-decision]")) {
 		button.addEventListener("click", () => {
 			const requestId = button.dataset.request ?? "";

@@ -52,7 +52,7 @@ beforeAll(async () => {
 	script = await build.outputs[0]!.text();
 });
 
-async function workbench(storage = new Map<string, string>()) {
+async function workbench(storage = new Map<string, string>(), initial: GuiSnapshot = snapshot) {
 	const { window, document } = parseHTML(html);
 	const commands: GuiCommand[] = [];
 	const answers: unknown[] = [];
@@ -129,7 +129,7 @@ async function workbench(storage = new Map<string, string>()) {
 	}
 
 	await connected.promise;
-	emit("snapshot", snapshot);
+	emit("snapshot", initial);
 	return {
 		commands,
 		answers,
@@ -158,7 +158,7 @@ async function workbench(storage = new Map<string, string>()) {
 			connected = Promise.withResolvers<void>();
 			timer();
 			await connected.promise;
-			emit("snapshot", { ...snapshot, cursor: seq + 1 });
+			emit("snapshot", { ...initial, cursor: seq + 1 });
 		},
 		dispatch: (element: HTMLElement, event: string) =>
 			element.dispatchEvent(new window.Event(event, { bubbles: true, cancelable: true })),
@@ -267,6 +267,65 @@ test("Escape closes overlays and leaves composition and approvals alone before s
 	expect(stops()).toHaveLength(0);
 	escape("#draft");
 	expect(stops()).toHaveLength(1);
+});
+
+const pausedMessages = [
+	{ id: "pause-1", text: "排队 B", queue: "followUp" as const, pausedAt: 10 },
+	{ id: "pause-2", text: "引导 S", queue: "steer" as const, pausedAt: 11 },
+];
+const pausedSnapshot: GuiSnapshot = {
+	...snapshot,
+	runtime: { ...snapshot.runtime!, status: "idle", pausedMessages },
+};
+
+test("stopped messages render a paused section with explicit continue, draft and discard actions", async () => {
+	const gui = await workbench(new Map(), pausedSnapshot);
+	gui.control(true);
+	const section = gui.select(".paused-queue");
+	expect(section.textContent).toContain("已暂停 · 待你决定 · 2");
+	expect(section.textContent).toContain("排队等待上一轮结束");
+	expect(section.textContent).toContain("引导未送达");
+	// Background jobs stay in their own list, never in the paused list.
+	expect(section.textContent).not.toContain(job.command);
+	expect(gui.select("[data-resume-all-paused]")).toBeTruthy();
+	expect(gui.select("[data-discard-all-paused]")).toBeTruthy();
+
+	gui.select('[data-resume-paused="pause-1"]').click();
+	const resume = gui.commands.at(-1)!;
+	expect(resume).toMatchObject({ type: "chat.paused.resume", target: scope, pauseId: "pause-1" });
+	gui.reply({ commandId: resume.commandId, ok: true, data: { status: "resumed" } });
+	await Bun.sleep(0);
+	gui.emit("runtime", { ...pausedSnapshot.runtime!, pausedMessages: [pausedMessages[1]!] });
+	expect(gui.document.querySelector('[data-resume-paused="pause-1"]')).toBeNull();
+
+	gui.select('[data-draft-paused="pause-2"]').click();
+	const discard = gui.commands.at(-1)!;
+	expect(discard).toMatchObject({ type: "chat.paused.discard", target: scope, pauseId: "pause-2" });
+	gui.reply({ commandId: discard.commandId, ok: true, data: { status: "discarded" } });
+	await Bun.sleep(0);
+	// To-draft puts the exact text back in the composer without submitting anything.
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toContain("引导 S");
+	expect(gui.commands.some(command => command.type === "chat.submit")).toBe(false);
+	gui.emit("runtime", { ...pausedSnapshot.runtime!, pausedMessages: [] });
+	expect(gui.document.querySelector(".paused-queue")).toBeNull();
+});
+
+test("a reconnect snapshot keeps paused messages and never auto-resumes them", async () => {
+	const gui = await workbench(new Map(), pausedSnapshot);
+	gui.control(true);
+	expect(gui.select(".paused-queue").textContent).toContain("排队 B");
+	gui.disconnect();
+	await gui.reconnect();
+	expect(gui.select(".paused-queue").textContent).toContain("排队 B");
+	expect(gui.commands.filter(command => command.type.startsWith("chat.paused."))).toHaveLength(0);
+});
+
+test("paused messages block session switches with a visible notice", async () => {
+	const gui = await workbench(new Map(), pausedSnapshot);
+	gui.control(true);
+	gui.select("#new-session").click();
+	expect(gui.commands.some(command => command.type === "sessions.new")).toBe(false);
+	expect(gui.select(".notices").textContent).toContain("已暂停");
 });
 
 test("file approval shows readable changes, labels incomplete previews, and keeps expanded details open", async () => {

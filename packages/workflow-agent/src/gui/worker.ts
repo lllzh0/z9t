@@ -30,6 +30,7 @@ import type {
 	GuiInteractionAnswer,
 	ModelSelection,
 	ModelSummaryWire,
+	PausedMessage,
 	ProjectApplyCommandWire,
 	ProjectMemoryCommand,
 	PersonalMemoryKind,
@@ -277,6 +278,9 @@ class WorkerRuntime implements RuntimePort {
 	readonly #scope: () => RuntimeScope;
 	readonly #actions: ProductActions;
 	readonly #queued = new WeakMap<AgentMessage, { view: QueuedMessage; messages: readonly AgentMessage[] }>();
+	/** Stopped-but-undelivered user messages; never part of the agent queues. */
+	readonly #paused: PausedMessage[] = [];
+	#stopTask?: Promise<void>;
 	#skillPreparation?: AbortController;
 	#steeringRun?: { signal: AbortSignal; user?: AgentMessage; id: string };
 	#chatWorkRunning = false;
@@ -554,9 +558,83 @@ class WorkerRuntime implements RuntimePort {
 		return false;
 	}
 
+	pausedMessages(): PausedMessage[] {
+		return this.#paused.map(item => ({ ...item }));
+	}
+
+	/**
+	 * Stop takes every still-undelivered steer/follow-up out of the agent queue
+	 * *before* aborting. `clearQueue({ forInterrupt: true })` also withdraws
+	 * input the run dequeued but never recorded, so a stopped steer cannot later
+	 * surface as a delivered user/assistant turn or context for the next prompt.
+	 */
 	async stop(): Promise<void> {
-		this.#skillPreparation?.abort(new Error("技能调用已取消"));
-		await this.#actions.stop();
+		if (this.#stopTask) return this.#stopTask;
+		this.#stopTask = (async () => {
+			this.#skillPreparation?.abort(new Error("技能调用已取消"));
+			await this.#actions.stop(() => {
+				this.#pauseCapturedMessages(this.#host.session.clearQueue({ forInterrupt: true }));
+			});
+			this.#changed();
+		})().finally(() => {
+			this.#stopTask = undefined;
+		});
+		return this.#stopTask;
+	}
+
+	#pauseCapturedMessages(captured: {
+		steering: readonly { text: string }[];
+		followUp: readonly { text: string }[];
+	}): void {
+		const pausedAt = Date.now();
+		const add = (text: string, queue: PausedMessage["queue"]): void => {
+			// Preserve the exact queued text; only whitespace-only messages are dropped.
+			if (!text.trim()) return;
+			this.#paused.push({ id: crypto.randomUUID(), text, queue, pausedAt });
+		};
+		for (const message of captured.steering) add(message.text, "steer");
+		for (const message of captured.followUp) add(message.text, "followUp");
+	}
+
+	/**
+	 * Resume sends the paused text as a normal new submission (never a mid-turn
+	 * steer). The entry is removed before the first await so a repeated or
+	 * retried command cannot send the same text twice; a refused submission puts
+	 * the entry back unchanged.
+	 */
+	async resumePausedMessage(id: string): Promise<{ status: "resumed" | "missing" | "refused"; error?: string }> {
+		// A stop may still be aborting the old turn; resuming into that teardown
+		// could strand the message again.
+		await this.#stopTask;
+		const index = this.#paused.findIndex(item => item.id === id);
+		if (index < 0) return { status: "missing" };
+		const [entry] = this.#paused.splice(index, 1);
+		this.#changed();
+		try {
+			const receipt = await this.submit(entry!.text);
+			if (receipt.admitted) return { status: "resumed" };
+			this.#paused.splice(index, 0, entry!);
+			this.#changed();
+			return { status: "refused", error: receipt.error ?? "消息未被接纳；仍保持暂停。" };
+		} catch (error) {
+			this.#paused.splice(index, 0, entry!);
+			this.#changed();
+			return { status: "refused", error: error instanceof Error ? error.message : String(error) };
+		}
+	}
+
+	/** Drop a paused message without sending anything; repeated calls are no-ops. */
+	discardPausedMessage(id: string): { status: "discarded" | "missing" } {
+		const index = this.#paused.findIndex(item => item.id === id);
+		if (index < 0) return { status: "missing" };
+		this.#paused.splice(index, 1);
+		this.#changed();
+		return { status: "discarded" };
+	}
+
+	/** Paused messages pin their session: switching away would make them unaddressable. */
+	pausedMessagesPending(): number {
+		return this.#paused.length;
 	}
 
 	async pauseGoal(): Promise<void> {
@@ -678,6 +756,8 @@ class WorkerWorkspace implements WorkspacePort {
 	#storesReady?: Promise<{ project: ProjectStore; ui: UiStateStore }>;
 	#generation = 0;
 	#changed: () => void = () => {};
+	/** Installed once the runtime exists; paused messages pin their session. */
+	pausedMessagesPending: () => number = () => 0;
 
 	constructor(
 		host: Host,
@@ -730,6 +810,16 @@ class WorkerWorkspace implements WorkspacePort {
 		this.#generation++;
 		this.#interactions.attach(this.scope());
 		this.#onActivated();
+	}
+
+	/**
+	 * Paused messages belong to the current session and cannot be addressed
+	 * after a session switch (their ids are runtime-local). Refuse the switch
+	 * instead of silently dropping them; the user resumes or discards first.
+	 */
+	#assertNoPausedMessages(): void {
+		if (this.pausedMessagesPending() > 0)
+			throw new Error("当前会话还有已暂停的消息；请先继续或丢弃，再切换会话。");
 	}
 
 	cwd(): string {
@@ -813,6 +903,7 @@ class WorkerWorkspace implements WorkspacePort {
 	}
 
 	async newSession(): Promise<SessionKey> {
+		this.#assertNoPausedMessages();
 		const sessions = this.#host.state.sessions;
 		if (!sessions) throw new Error("当前运行没有会话控制器");
 		await this.#sidechat().cancelActive();
@@ -823,6 +914,7 @@ class WorkerWorkspace implements WorkspacePort {
 	}
 
 	async forkSession(key: SessionKey, sourceId?: string): Promise<SessionKey> {
+		this.#assertNoPausedMessages();
 		if (key.presetId !== this.#presetId()) throw new Error("请先切换到该会话的预设。");
 		const sessions = this.#host.state.sessions;
 		if (!sessions) throw new Error("当前运行没有会话控制器");
@@ -835,6 +927,7 @@ class WorkerWorkspace implements WorkspacePort {
 	}
 
 	async activateSession(key: SessionKey): Promise<void> {
+		this.#assertNoPausedMessages();
 		if (key.presetId !== this.#presetId()) throw new Error("会话不属于当前预设；请使用终端交接切换预设");
 		const states = this.#host.state.sessions;
 		if (!states) throw new Error("当前运行没有会话控制器");
@@ -902,6 +995,7 @@ class WorkerWorkspace implements WorkspacePort {
 	}
 
 	async #deleteSession(key: SessionKey, file: string, configRoot: string): Promise<void> {
+		this.#assertNoPausedMessages();
 		const matches = (session: SessionKey | undefined) =>
 			session?.presetId === key.presetId && session.sessionId === key.sessionId;
 		const { project } = await this.#stores();
@@ -1343,6 +1437,7 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 		},
 	});
 	const runtime = new WorkerRuntime(host, () => workspace.scope(), actions, sidechat);
+	workspace.pausedMessagesPending = () => runtime.pausedMessagesPending();
 	const activity = new RuntimeActivityTracker();
 	const runtimeSnapshot = (): RuntimeSnapshot => ({
 		scope: workspace.scope(),
@@ -1359,6 +1454,7 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 		permissions: runtime.permissions(),
 		jobs: workspace.jobs(),
 		queuedMessages: runtime.queuedMessages(),
+		pausedMessages: runtime.pausedMessages(),
 		...(runtime.goal() ? { goal: runtime.goal() } : {}),
 	});
 	emitRuntime = () => channel.event(workspace.scope(), "runtime", runtimeSnapshot());

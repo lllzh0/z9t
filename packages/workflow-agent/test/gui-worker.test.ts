@@ -601,6 +601,192 @@ test(
 );
 
 test(
+	"stopping a turn pauses queued follow-ups and undelivered steers so a later prompt runs first",
+	async () => {
+		const f = await fixture();
+		const keyBefore = process.env.PRODUCT_TEST_KEY;
+		process.env.PRODUCT_TEST_KEY = "local-fixture-key";
+		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+		const original = "PAUSE_TEST_A";
+		const followUp = "PAUSE_TEST_B";
+		const steer = "PAUSE_TEST_STEER";
+		const later = "PAUSE_TEST_C";
+		const latest = (request: (typeof f.requests)[number]) => {
+			const content = request.messages.findLast(message => message.role === "user")?.content;
+			const text =
+				typeof content === "string"
+					? content
+					: Array.isArray(content)
+						? content.map(part => part.text ?? "").join("\n")
+						: undefined;
+			return text?.split("\n").at(-1);
+		};
+		f.respond(request =>
+			latest(request) === original
+				? { timedStream: [{ delayMs: 0, delta: { role: "assistant", content: "正在处理" } }], finishDelayMs: 3_000 }
+				: { text: "已收到" },
+		);
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		try {
+			const { runtime: target, workspace: workspaceTarget } = await client.waitReady();
+			const submit = (text: string, steeringRunId?: string) => {
+				const command: Extract<GuiCommand, { type: "chat.submit" }> = {
+					v: GUI_PROTOCOL_VERSION,
+					commandId: Bun.randomUUIDv7(),
+					controllerId: "pause-test",
+					type: "chat.submit",
+					target,
+					text,
+				};
+				return client.execute(steeringRunId ? { ...command, delivery: "steer", steeringRunId } : command);
+			};
+			const pausedId = (text: string) =>
+				client.snapshot().then(snapshot => snapshot.runtime?.pausedMessages?.find(item => item.text === text)?.id);
+			const waitFor = async <T>(
+				read: () => T | undefined | Promise<T | undefined>,
+				message: string,
+			): Promise<T> => {
+				for (let n = 0; n < 500; n++) {
+					const value = await read();
+					if (value !== undefined) return value;
+					await Bun.sleep(20);
+				}
+				throw new Error(message);
+			};
+
+			expect((await submit(original)).ok).toBe(true);
+			await waitFor(() => (f.requests.length ? true : undefined), "首个模型请求未到达");
+			const { steeringRunId } = (await client.snapshot()).runtime!;
+			expect(steeringRunId).toBeTruthy();
+			expect((await submit(followUp)).ok).toBe(true);
+			expect((await submit(steer, steeringRunId)).ok).toBe(true);
+			await waitFor(
+				async () =>
+					(await client.snapshot()).runtime?.queuedMessages?.length === 2 ? true : undefined,
+				"排队消息未出现在待发送列表",
+			);
+
+			const stoppedResult = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "pause-test",
+				type: "chat.stop",
+				target,
+			});
+			expect(stoppedResult.ok, stoppedResult.message).toBe(true);
+			const paused = await waitFor(async () => {
+				const snapshot = await client.snapshot();
+				return snapshot.runtime?.status === "idle" && snapshot.runtime.pausedMessages?.length === 2
+					? snapshot.runtime.pausedMessages
+					: undefined;
+			}, "停止后没有进入已暂停状态");
+			expect(paused.map(item => [item.text, item.queue])).toEqual([
+				[steer, "steer"],
+				[followUp, "followUp"],
+			]);
+			const stopped = await client.snapshot();
+			expect(stopped.runtime?.queuedMessages ?? []).toEqual([]);
+			// Neither the undelivered steer nor the queued follow-up became a user turn.
+			const userTexts = (stopped.transcript ?? [])
+				.filter(entry => entry.role === "user")
+				.map(entry => entry.text.trim());
+			expect(userTexts).not.toContain(steer);
+			expect(userTexts).not.toContain(followUp);
+
+			// A session switch would make runtime-local paused ids unaddressable; refuse it
+			// instead of silently dropping them.
+			const blocked = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "pause-test",
+				type: "sessions.new",
+				target: workspaceTarget,
+			});
+			expect(blocked.ok).toBe(false);
+			expect(blocked.message).toContain("已暂停");
+
+			// New prompt C runs first; paused B/S never auto-run after it.
+			expect((await submit(later)).ok).toBe(true);
+			await waitFor(
+				async () => (f.requests.length >= 2 && latest(f.requests[1]!) === later ? true : undefined),
+				"新指令没有先于已暂停消息执行",
+			);
+			await Bun.sleep(800);
+			expect(f.requests.map(latest)).toEqual([original, later]);
+			expect(JSON.stringify(f.requests)).not.toContain(steer);
+			expect(JSON.stringify(f.requests)).not.toContain(followUp);
+
+			// A refresh must keep the paused list and send nothing.
+			const refreshed = await client.snapshot();
+			expect(refreshed.runtime?.pausedMessages?.map(item => item.text)).toEqual([steer, followUp]);
+
+			const followUpId = await pausedId(followUp);
+			expect(followUpId).toBeTruthy();
+			const resumed = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "pause-test",
+				type: "chat.paused.resume",
+				target,
+				pauseId: followUpId!,
+			});
+			expect(resumed).toMatchObject({ ok: true, data: { status: "resumed" } });
+			await waitFor(
+				async () => (f.requests.length >= 3 && latest(f.requests[2]!) === followUp ? true : undefined),
+				"继续后没有发送且只发送一次",
+			);
+			expect((await client.snapshot()).runtime?.pausedMessages?.map(item => item.text)).toEqual([steer]);
+			expect(f.requests.filter(request => latest(request) === followUp)).toHaveLength(1);
+
+			// Repeating the same resume is a no-op (missing), not a second send.
+			const repeated = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "pause-test",
+				type: "chat.paused.resume",
+				target,
+				pauseId: followUpId!,
+			});
+			expect(repeated).toMatchObject({ ok: true, data: { status: "missing" } });
+			await Bun.sleep(500);
+			expect(f.requests.filter(request => latest(request) === followUp)).toHaveLength(1);
+			expect(f.requests).toHaveLength(3);
+
+			// Discarding the remaining steer sends nothing and empties the paused list.
+			const steerId = await pausedId(steer);
+			const discarded = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "pause-test",
+				type: "chat.paused.discard",
+				target,
+				pauseId: steerId!,
+			});
+			expect(discarded).toMatchObject({ ok: true, data: { status: "discarded" } });
+			expect((await client.snapshot()).runtime?.pausedMessages ?? []).toEqual([]);
+			await Bun.sleep(500);
+			expect(f.requests).toHaveLength(3);
+
+			// Once decided, the session is switchable again.
+			const created = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "pause-test",
+				type: "sessions.new",
+				target: workspaceTarget,
+			});
+			expect(created.ok, created.message).toBe(true);
+		} finally {
+			await client.close();
+			if (keyBefore === undefined) delete process.env.PRODUCT_TEST_KEY;
+			else process.env.PRODUCT_TEST_KEY = keyBefore;
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT * 2,
+);
+
+test(
 	"worker routes a chat request through main approval and returns only the chat receipt",
 	async () => {
 		const f = await fixture();

@@ -743,6 +743,52 @@ button.primary {
 	text-overflow: ellipsis;
 }
 
+.paused-queue {
+	border-top-color: var(--warning, #b7791f);
+}
+
+.paused-hint {
+	margin: 0.35rem 0 0;
+	color: var(--muted);
+	font-size: 0.85rem;
+}
+
+.paused-queue li {
+	align-items: flex-start;
+}
+
+.paused-queue .paused-content {
+	display: flex;
+	flex-direction: column;
+	gap: 0.15rem;
+	min-width: 0;
+	flex: 1;
+}
+
+.paused-queue .paused-label {
+	white-space: normal;
+	color: var(--warning, #b7791f);
+	font-size: 0.78rem;
+}
+
+.paused-queue .paused-text {
+	white-space: pre-wrap;
+	overflow: visible;
+	text-overflow: clip;
+	overflow-wrap: anywhere;
+}
+
+.paused-actions,
+.paused-bulk {
+	display: flex;
+	gap: 0.35rem;
+	flex-shrink: 0;
+}
+
+.paused-bulk {
+	margin-top: 0.5rem;
+}
+
 .composer {
 	border-top: 1px solid var(--border);
 	background: var(--panel);
