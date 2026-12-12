@@ -220,6 +220,10 @@ let sideRequest: { scope: RuntimeScope; channelId: string; view: SideChatView; s
 let sidePoll: SideChatPoll | undefined;
 let mainSelection: readonly [number, number] | undefined;
 const answerDrafts = new Map<string, string>();
+/** Request ids whose answer frame is in flight; a second click/Enter must not resend it. */
+const submittingAnswers = new Set<string>();
+/** The approval card currently shown as a full-screen detail, if any. */
+let approvalExpanded: string | undefined;
 let jobLog: { id: string; text?: string; truncated?: boolean; loading: boolean; error?: string } | undefined;
 const stoppingJobs = new Set<string>();
 let hasNewMessages = false;
@@ -291,6 +295,8 @@ let skillExpanded = false;
 let previewCommand:
 	| {
 			id: string;
+			/** The project the read belongs to; a late result in another project is stale. */
+			projectId: string;
 			direction?: "older" | "newer";
 			title?: string;
 			returnToTask?: TaskReadingPosition;
@@ -494,24 +500,33 @@ function receive(raw: unknown): void {
 		if (projectChanged) taskForms.switchProject(next.projectId);
 		if (!changed) return;
 		if (recovered && draftDirty && canSend()) resumeOwnDraftSafely();
-		if (event.type === "interaction.settled") answerDrafts.delete(event.payload.requestId);
+		if (event.type === "interaction.settled") {
+			answerDrafts.delete(event.payload.requestId);
+			submittingAnswers.delete(event.payload.requestId);
+			if (approvalExpanded === event.payload.requestId) approvalExpanded = undefined;
+		}
 		if (event.type === "snapshot") {
 			const pendingIds = new Set(state.pending.map(item => item.requestId));
 			for (const id of answerDrafts.keys()) if (!pendingIds.has(id)) answerDrafts.delete(id);
+			for (const id of submittingAnswers) if (!pendingIds.has(id)) submittingAnswers.delete(id);
+			if (approvalExpanded && !pendingIds.has(approvalExpanded)) approvalExpanded = undefined;
 		}
 		if (eventType === "snapshot") {
 			workspaceRefreshNeeded = true;
-			if (canSend()) hydrateSnapshot();
-			if (activePanel === "memory" && canSend()) refreshMemoryPanel();
+			// A read-only tab still hydrates project, UI and transcript reads so
+			// the visible history matches the project it is looking at.
+			if (canRead()) hydrateSnapshot();
+			if (activePanel === "memory" && canRead()) refreshMemoryPanel();
 			syncDraftFromServer();
 			if (draftDirty) noteServerDraftChange();
 		}
 		if (eventType === "runtime") {
 			syncDraftFromServer();
 			if (draftDirty) noteServerDraftChange();
-			if (activePanel === "memory" && canSend()) {
-				if (memoryView === "personal" && (memoryContextChanged || modelChanged)) void requestPersonalMemory();
-				else if (becameIdle) void requestMemory();
+			if (activePanel === "memory" && canRead()) {
+				if (memoryView === "personal" && canSend() && (memoryContextChanged || modelChanged))
+					void requestPersonalMemory();
+				else if (becameIdle && memoryView !== "personal") void requestMemory();
 			}
 		}
 		if (eventType === "ui") {
@@ -540,8 +555,15 @@ function receive(raw: unknown): void {
 		const wasController = heldControl;
 		control = gainedControl;
 		heldControl = gainedControl;
+		// A fresh hello reopens the answer buttons. A frame already in flight is
+		// still rejected by the server when this window no longer controls.
+		submittingAnswers.clear();
 		if (!gainedControl) {
 			previewCommand = undefined;
+			approvalExpanded = undefined;
+			// A confirmation describes the former controller's pending action;
+			// it must not stay clickable and send a doomed permissions.set.
+			permissionConfirm = undefined;
 			appRoot.dataset.readonly = "1";
 			// Keep the local edit for a later takeover, but never treat it as a
 			// formal draft while another window owns the session.
@@ -549,7 +571,12 @@ function receive(raw: unknown): void {
 				cacheDraft(draftKey, draft);
 				pushNotice(
 					"warning",
-					"另一窗口已接管控制；本页未保存的草稿仅保留在本标签页，尚未写入服务器。",
+					"另一窗口已接管控制；本页转为只读，未保存的草稿仅保留在本标签页，尚未写入服务器。",
+				);
+			} else if (wasController) {
+				pushNotice(
+					"warning",
+					"另一窗口已接管控制；本页转为只读。历史、搜索和文件预览仍可查看，输入与审批需先接管控制。",
 				);
 			}
 		} else {
@@ -580,9 +607,17 @@ function receive(raw: unknown): void {
 		if (frame.code === "read_only") {
 			control = false;
 			previewCommand = undefined;
+			permissionConfirm = undefined;
+			submittingAnswers.clear();
 			appRoot.dataset.readonly = "1";
+			if (typeof frame.commandId !== "string")
+				pushNotice(
+					"warning",
+					"控制权已在另一窗口；这次审批/回答没有提交。可继续查阅历史，处理待办前请先接管控制。",
+				);
 			render();
-		}
+		} else if (frame.code === "bad_answer" || frame.code === "bad_json" || frame.code === "internal")
+			submittingAnswers.clear();
 		if (typeof frame.commandId === "string") {
 			handleResult({
 				commandId: frame.commandId,
@@ -604,8 +639,17 @@ function pushNotice(level: "info" | "warning" | "error" | "success", message: st
 	render();
 }
 
+/**
+ * Read-only windows keep the socket open so they can consult the current
+ * project's history, search, files and project metadata. Control is only
+ * needed to mutate anything or answer an approval/question.
+ */
+function canRead(): boolean {
+	return !replay && state.status === "open" && socket?.readyState === WebSocket.OPEN;
+}
+
 function canSend(): boolean {
-	return !replay && state.status === "open" && control === true && socket?.readyState === WebSocket.OPEN;
+	return canRead() && control === true;
 }
 
 function send(command: unknown): boolean {
@@ -677,7 +721,7 @@ async function sendPermissionCommand(mode: "manual" | "auto" | "full", confirmed
 }
 
 function confirmFullAccessSwitch(): void {
-	if (!permissionConfirm || permissionConfirm.busy) return;
+	if (!permissionConfirm || permissionConfirm.busy || !canSend()) return;
 	void sendPermissionCommand("full", true);
 }
 
@@ -751,8 +795,12 @@ function handleResult(result: CommandResult): void {
 		return;
 	}
 	if (previewCommand && result.commandId === previewCommand.id) {
-		const { direction, returnToTask, title } = previewCommand;
+		const { direction, returnToTask, title, projectId } = previewCommand;
 		previewCommand = undefined;
+		// A read issued before the project changed must not paint into the new
+		// project's preview. The snapshot/project handlers already reset the
+		// state; this closes the window between reset and a late result.
+		if (projectId !== state.projectId) return;
 		const page = result.ok ? (result.data as { page?: TranscriptPage } | undefined)?.page : undefined;
 		if (page) {
 			const current = previewPage;
@@ -1550,7 +1598,50 @@ function answer(requestId: string, answer: GuiInteractionAnswer): void {
 		pushNotice("error", "当前没有可答复的运行时；请刷新或重新打开工作台。");
 		return;
 	}
-	if (canSend()) socket?.send(JSON.stringify(answerFor(scope, requestId, answer)));
+	if (!canSend()) {
+		// Never let a disabled-looking card look answered: explain and keep the
+		// pending card visible until the user takes control.
+		pushNotice("warning", "当前窗口只读或连接不可用；这次答复没有发送。审批和回答需要先接管控制。");
+		render();
+		return;
+	}
+	if (submittingAnswers.has(requestId)) return;
+	submittingAnswers.add(requestId);
+	try {
+		socket?.send(JSON.stringify(answerFor(scope, requestId, answer)));
+	} catch {
+		submittingAnswers.delete(requestId);
+		pushNotice("error", "连接已断开，答复未发送。");
+	}
+	render();
+}
+
+/**
+ * The free-answer input is a real form so Enter, IME and the button share one
+ * submit path. Empty/whitespace is rejected locally; a valid answer goes out
+ * as an interaction answer frame (never a queued chat message) and is guarded
+ * by `submittingAnswers` so Enter + click cannot send twice.
+ */
+function submitQuestionForm(form: HTMLFormElement): void {
+	const requestId = form.dataset.questionForm ?? "";
+	if (!requestId) return;
+	if (!canSend()) {
+		pushNotice("warning", "当前窗口只读或连接不可用；回答没有发送。请先接管控制。");
+		render();
+		return;
+	}
+	const input = form.querySelector<HTMLInputElement>("input.free-answer");
+	const value = (input?.value ?? answerDrafts.get(requestId) ?? "").trim();
+	if (!value) {
+		pushNotice("warning", "请先输入回答；空白内容不会发送。");
+		appRoot
+			.querySelector<HTMLInputElement>(
+				`[data-question-form="${CSS.escape(requestId)}"] input.free-answer`,
+			)
+			?.focus({ preventScroll: true });
+		return;
+	}
+	answer(requestId, { kind: "question", status: "answered", value });
 }
 
 function pausedMessage(id: string): PausedMessage | undefined {
@@ -1878,6 +1969,9 @@ function jumpToReplyActivity(): void {
 
 function render(): void {
 	if (firstLoginVisible) return;
+	// Losing the lease (takeover, disconnect, expired credential) while the
+	// full-access confirmation is open must remove the doomed confirm action.
+	if (permissionConfirm && !canSend()) permissionConfirm = undefined;
 	// Drop deny-with-reason drafts once their request is settled so a re-used
 	// request id cannot resurrect a stale explanation.
 	if (denyReasonOpen.size || denyReasonDrafts.size) {
@@ -1910,9 +2004,16 @@ function render(): void {
 		),
 	);
 	const expandedApprovals = [...appRoot.querySelectorAll(".approval-details[open]")].map(details => details.id);
-	const approvalScroll = [...appRoot.querySelectorAll<HTMLElement>(".approval-diff, #interactions")]
+	const approvalScroll = [
+		...appRoot.querySelectorAll<HTMLElement>(".approval-diff, .interaction-body, #interactions"),
+	]
 		.filter(element => element.scrollTop > 0)
 		.map(element => [element.id, element.scrollTop] as const);
+	// A question card focuses its free-answer input only when it appears, so a
+	// later unrelated render never steals focus from the main composer.
+	const previousQuestions = new Set(
+		[...appRoot.querySelectorAll<HTMLElement>("[data-question-form]")].map(form => form.dataset.questionForm),
+	);
 	const previousPanel = appRoot.querySelector<HTMLElement>(".project-panel");
 	if (previousPanel?.dataset.panelView === "project")
 		projectScroll.set(previousPanel.dataset.taskFilter ?? "", previousPanel.scrollTop);
@@ -1979,6 +2080,11 @@ function render(): void {
 			?.querySelector<HTMLElement>(`[data-entry-id="${CSS.escape(focusedEntry)}"]`)
 			?.focus({ preventScroll: true });
 	}
+	const newQuestion = [...appRoot.querySelectorAll<HTMLElement>("[data-question-form]")].find(
+		form => !previousQuestions.has(form.dataset.questionForm),
+	);
+	if (newQuestion && canSend())
+		newQuestion.querySelector<HTMLInputElement>("input.free-answer")?.focus({ preventScroll: true });
 	syncDrawerFocus();
 	syncSideWorkPoll();
 	if (modelPicker.visible && !canChangeModel()) modelPicker.close();
@@ -2160,7 +2266,11 @@ async function readOrSaveSettings(values?: WorkbenchSettingsValues): Promise<voi
 
 async function fileAction(type: "files.list" | "files.preview" | "files.open", path?: string): Promise<void> {
 	const projectId = state.projectId;
-	if (!projectId || !canSend() || switchingSession) return;
+	if (type === "files.open" && !canSend()) {
+		pushNotice("warning", "在编辑器中打开文件需要接管控制；只读窗口可以浏览和预览文件。");
+		return;
+	}
+	if (!projectId || !canRead() || switchingSession) return;
 	const request = ++fileRequest;
 	filesView = { ...filesView, loading: true, error: undefined, opened: false };
 	render();
@@ -2315,12 +2425,13 @@ function shell(): string {
 				<button type="button" id="show-archived-sessions" aria-pressed="${showArchivedSessions}">已归档</button>
 			</div>
 			<label class="session-search-label" for="session-search">搜索会话</label>
-			<input id="session-search" type="search" maxlength="200" value="${esc(searchQuery)}" placeholder="标题或正文" ${control ? "" : "disabled"} />
+			<input id="session-search" type="search" maxlength="200" value="${esc(searchQuery)}" placeholder="标题或正文" ${canRead() ? "" : "disabled"} />
 			${searchOpen && !searchSession && narrowLayout?.matches ? renderSearch() : ""}
 			<ul class="sessions">${visibleSessions.map(renderSession).join("") || `<li class="empty">${showArchivedSessions ? "还没有归档会话" : "还没有会话"}</li>`}</ul>
 			${renderWorkspaceGroups(state.recentWorkspaces, state.cwd, openWorkspaceGroups, workspaceSessionGroups, !canSend() || switchingSession || presetSwitchBlocked())}
 		</aside>
 		<main class="chat" aria-label="工作区">
+			${control === false ? `<p class="readonly-note" role="note">只读窗口：可查阅当前项目的会话历史、搜索、文件预览和项目/记忆；输入、审批和修改需先<button type="button" data-take-control>接管控制</button>。</p>` : ""}
 			${permissionConfirm ? renderPermissionConfirm() : ""}
 			${previewSession ? "" : renderSessionTasks(state.session)}
 			${searchOpen && searchSession ? renderSearch() : ""}
@@ -2370,16 +2481,17 @@ function shell(): string {
 				${renderWorkbenchCommands()}
 				${renderSkills()}
 				${renderDraftConflict()}
-				<textarea id="draft" rows="2" aria-label="输入任务" aria-autocomplete="list" ${switchingSession || !state.session || draftConflict ? "readonly" : ""}
+				${control === false ? `<p class="readonly-explanation" role="note">当前页只读：输入框不可编辑，审批和回答也需先<button type="button" data-take-control>接管控制</button>。历史、搜索和文件预览仍可查看。</p>` : ""}
+				<textarea id="draft" rows="2" aria-label="输入任务" aria-autocomplete="list" ${switchingSession || !state.session || draftConflict || control === false ? "readonly" : ""}
 					aria-controls="${visibleWorkbenchCommands().length ? "slash-list" : "skill-list"}"
-					placeholder="输入任务，/ 命令，$ 技能，Shift+Enter 换行"></textarea>
+					placeholder="${control === false ? "只读窗口；接管控制后可输入" : "输入任务，/ 命令，$ 技能，Shift+Enter 换行"}"></textarea>
 				${running && canSend() ? `<p class="run-input-hint" id="run-input-hint" role="note">${esc(runInputHint({ stop: "Esc", steer: "Ctrl/⌘+Enter", queue: "Enter" }))}</p>` : ""}
 				<div class="composer-toolbar">
 					${renderModelControls()}
 					<div class="composer-actions">
 						<button type="button" id="open-commands" aria-expanded="${visibleWorkbenchCommands().length > 0}" ${canSend() && !draftConflict ? "" : "disabled"}>命令</button>
-						<button type="button" id="open-history" ${state.session && control && !previewCommand ? "" : "disabled"}>历史消息</button>
-						<button type="button" id="find-in-session" aria-keyshortcuts="Control+F Meta+F" ${state.session && canSend() ? "" : "disabled"}>查找本会话</button>
+						<button type="button" id="open-history" ${state.session && canRead() && !previewCommand ? "" : "disabled"}>历史消息</button>
+						<button type="button" id="find-in-session" aria-keyshortcuts="Control+F Meta+F" ${state.session && canRead() ? "" : "disabled"}>查找本会话</button>
 						${runtime?.jobs.length ? `<button type="button" id="open-job-logs" data-panel="jobs" aria-expanded="${activePanel === "jobs"}">命令日志</button>` : ""}
 						${unconfirmedSession ? `<button type="button" id="check-submit-history" ${canSend() ? "" : "disabled"}>查看最近消息</button>` : ""}
 						${draftStatus === "failed" && canSend() && !draftConflict ? '<button type="button" id="retry-draft-save">重试保存</button>' : ""}
@@ -2397,7 +2509,7 @@ function shell(): string {
 	${sidebarOpen || activePanel || previewSession || (searchOpen && !searchSession) ? '<div class="drawer-backdrop" aria-hidden="true"></div>' : ""}
 	${
 		state.projectError
-			? `<div class="project-error">项目文件错误：${esc(state.projectError.message)} <button id="retry-project" ${!canSend() || projectReader ? "disabled" : ""}>重新读取</button></div>`
+			? `<div class="project-error">项目文件错误：${esc(state.projectError.message)} <button id="retry-project" ${!canRead() || projectReader ? "disabled" : ""}>重新读取</button></div>`
 			: ""
 	}
 	${previewSession ? renderPreview() : ""}
@@ -2846,7 +2958,7 @@ function panelContent(): string {
 				workspaceFeedback,
 			);
 		case "files":
-			return renderWorkspaceFiles(filesView);
+			return renderWorkspaceFiles(filesView, { openDisabled: !canSend() });
 		case "trace":
 			return renderTracePanel();
 		default:
@@ -2880,22 +2992,26 @@ function renderMemoryEntries(entries: ProjectMemoryEntry[], pending: boolean, di
 function renderMemoryPanel(): string {
 	const tabs = `<div class="project-actions" aria-label="记忆范围">
 		<button data-memory-view="project" aria-pressed="${memoryView === "project"}">项目记忆</button>
-		<button data-memory-view="personal" aria-pressed="${memoryView === "personal"}">个人与人设</button>
+		<button data-memory-view="personal" aria-pressed="${memoryView === "personal"}" ${canSend() ? "" : 'disabled title="个人记忆与当前运行绑定，接管控制后可查看"'}>个人与人设</button>
 	</div>`;
+	if (memoryView === "personal" && !canSend())
+		return `${tabs}<p class="task-meta">只读窗口：个人记忆需要接管控制后才能查看或修改。</p>`;
 	return tabs + (memoryView === "project" ? renderProjectMemory() : renderPersonalMemory());
 }
 
 function renderProjectMemory(): string {
+	// memory.read is a project read; edits still require the control lease.
+	const readDisabled = !canRead() || memoryPending ? "disabled" : "";
 	const disabled = !canSend() || memoryPending ? "disabled" : "";
 	const feedback = memoryFeedback
 		? `<p role="${memoryFeedback.error ? "alert" : "status"}" class="task-meta">${esc(memoryFeedback.text)}</p>`
 		: "";
 	const controls = `<div class="project-actions">
-		<button id="reload-memory" ${disabled}>重新读取</button>
-		${memory?.entries.length ? `<button id="export-project-memory" ${disabled}>下载 MEMORY.md</button>` : ""}
+		<button id="reload-memory" ${readDisabled}>重新读取</button>
+		${memory?.entries.length ? `<button id="export-project-memory" ${readDisabled}>下载 MEMORY.md</button>` : ""}
 		${memoryPending ? '<span role="status" class="task-meta">正在读取或保存…</span>' : ""}
 	</div>${feedback}`;
-	if (!memory) return controls;
+	if (!memory) return `${controls}${!canSend() ? '<p class="task-meta">只读窗口：可查看项目记忆，修改需先接管控制。</p>' : ""}`;
 	const options = PROJECT_MEMORY_MODES.map(
 		mode => `<option value="${mode}" ${memory?.mode === mode ? "selected" : ""}>${memoryModes[mode][0]}</option>`,
 	).join("");
@@ -2964,7 +3080,7 @@ function renderProjectPanel(): string {
 		<div class="project-actions">
 			<button id="create-task" ${projectWriteDisabled()}>＋ 新任务</button>
 			${selectedTask ? '<button id="all-tasks">全部任务</button>' : ""}
-			<button id="reload-project" ${!canSend() || projectReader || projectSaving ? "disabled" : ""}>重新读取</button>
+			<button id="reload-project" ${!canRead() || projectReader || projectSaving ? "disabled" : ""}>重新读取</button>
 		</div>
 		${renderFragmentFeedback()}
 		${busy}${feedback}${renderTaskForm()}
@@ -3149,6 +3265,7 @@ function renderStopJob(job: JobSummary): string {
 function renderJobs(): string {
 	const jobs = state.runtime?.jobs ?? [];
 	return `<h2>命令日志</h2>
+		${!canSend() ? '<p class="task-meta">只读窗口：日志读取和停止任务需要先接管控制。</p>' : ""}
 		${jobs.length ? `<div class="jobs">${jobs.toReversed().map(renderJob).join("")}</div>` : '<p class="empty">暂无命令记录。</p>'}`;
 }
 
@@ -3230,13 +3347,14 @@ function renderRuntimePanel(): string {
 			.map(
 				resource =>
 					`<li>${esc(resource.label)} <span class="badge">${resource.kind}${resource.temporary ? " · 临时" : ""}</span>${
-						resource.temporary
-							? ` <button data-revoke-kind="${resource.kind}" data-revoke-key="${esc(resource.key)}">撤销</button>`
-							: ""
+							resource.temporary
+								? ` <button data-revoke-kind="${resource.kind}" data-revoke-key="${esc(resource.key)}" ${canSend() ? "" : 'disabled title="撤销临时资源需要接管控制"'}>撤销</button>`
+								: ""
 					}</li>`,
 			)
 			.join("") || `<li class="empty">无临时资源</li>`;
 	return `<h2>设置</h2>
+		${!canSend() ? '<p class="task-meta">只读窗口：设置读取和修改需要先接管控制。<button type="button" data-take-control>接管控制</button></p>' : ""}
 		<section class="settings-section" aria-label="启动默认值">
 			<h3>启动默认值</h3>
 			${
@@ -3273,7 +3391,7 @@ function renderRuntimePanel(): string {
 			</select>
 		</label>`
 		}
-		<label class="runtime-row"><input type="checkbox" id="traces-toggle" ${state.resourcesEnabled ? "checked" : ""}/> 记录请求轨迹</label>
+		<label class="runtime-row"><input type="checkbox" id="traces-toggle" ${state.resourcesEnabled ? "checked" : ""} ${canSend() ? "" : 'disabled title="只读窗口：修改轨迹记录需要先接管控制"'}/> 记录请求轨迹</label>
 		<div class="runtime-row">计划模式：${runtime?.plan ? "开" : "关"} · 权限：${runtime ? esc(approvalModeLabel(runtime.permissions)) : "-"}（可在顶栏切换${runtime?.permissions === "full" ? "；完整授权仅本会话" : ""}）</div>
 		<div class="runtime-row">预设：<select id="preset-select" ${canSend() && !switchingSession && !presetSwitchBlocked() ? "" : "disabled"}>${state.presets
 			.map(
@@ -3288,21 +3406,22 @@ function renderRuntimePanel(): string {
 }
 
 function renderTracePanel(): string {
+	const disabled = canSend() ? "" : "disabled";
 	const list =
 		traceList
 			.map(
 				trace =>
 					`<li class="trace-row ${traceDetail?.id === trace.id ? "active" : ""}">
-						<input type="checkbox" data-compare="${esc(trace.id)}" ${compareSelection.includes(trace.id) ? "checked" : ""}/>
-						<button class="trace-open" data-trace="${esc(trace.id)}">${esc(trace.id.slice(0, 12))} · ${esc(trace.status)} · ${new Date(trace.startedAt).toLocaleTimeString()} · ${trace.requestCount} request(s)</button>
+						<input type="checkbox" data-compare="${esc(trace.id)}" ${compareSelection.includes(trace.id) ? "checked" : ""} ${disabled}/>
+						<button class="trace-open" data-trace="${esc(trace.id)}" ${disabled}>${esc(trace.id.slice(0, 12))} · ${esc(trace.status)} · ${new Date(trace.startedAt).toLocaleTimeString()} · ${trace.requestCount} request(s)</button>
 					</li>`,
 			)
 			.join("") ||
 		`<li class="empty">暂无轨迹${state.resourcesEnabled ? "" : "（轨迹未开启，可在运行时面板开启）"}</li>`;
-	return `<p class="project-summary">仅显示本会话、最新 20 条；列表不含请求体</p>
+	return `${!canSend() ? '<p class="task-meta">只读窗口：轨迹读取需要先接管控制。<button type="button" data-take-control>接管控制</button></p>' : ""}<p class="project-summary">仅显示本会话、最新 20 条；列表不含请求体</p>
 		<div class="task-actions">
-			<button id="load-traces">刷新列表</button>
-			<button id="compare-traces" ${compareSelection.length === 2 ? "" : "disabled"}>对比选中两条</button>
+			<button id="load-traces" ${canSend() ? "" : "disabled"}>刷新列表</button>
+			<button id="compare-traces" ${canSend() && compareSelection.length === 2 ? "" : "disabled"}>对比选中两条</button>
 		</div>
 		<ul class="trace-list">${list}</ul>
 		${traceDetail ? `<pre class="trace-detail">${esc(JSON.stringify(traceDetail.requests, null, 2)).slice(0, 20_000)}\n\n${esc(traceDetail.notes.join("\n"))}</pre>` : ""}
@@ -3316,7 +3435,7 @@ function renderTaskFragments(task: ProjectTaskWire): string {
 		<ol>${task.fragments
 			.map(
 				(fragment, index) => `<li>
-			<button id="fragment-${esc(JSON.stringify([task.id, fragment.session.presetId, fragment.session.sessionId, fragment.sourceId]))}" class="fragment-open" data-open-fragment="${esc(task.id)}" data-fragment-index="${index}" ${control ? "" : "disabled"}>
+			<button id="fragment-${esc(JSON.stringify([task.id, fragment.session.presetId, fragment.session.sessionId, fragment.sourceId]))}" class="fragment-open" data-open-fragment="${esc(task.id)}" data-fragment-index="${index}" ${canRead() ? "" : "disabled"}>
 				<span>${roleLabel(fragment.role)} · ${esc(new Date(fragment.at).toLocaleString())}</span>
 				<span>${esc(fragment.snippet)}</span>
 			</button>
@@ -3347,7 +3466,7 @@ function renderTaskSessions(task: ProjectTaskWire): string {
 		${task.sessions
 			.map(
 				(key, index) => `<div class="task-actions">
-			<button id="task-session-${esc(task.id)}-${index}" data-task-session="${esc(key.sessionId)}" data-linked-task="${esc(task.id)}" data-link-index="${index}" ${canSend() ? "" : "disabled"}>
+			<button id="task-session-${esc(task.id)}-${index}" data-task-session="${esc(key.sessionId)}" data-linked-task="${esc(task.id)}" data-link-index="${index}" ${canRead() ? "" : "disabled"}>
 				${esc(taskSessionTitle(key))} · ${esc(presetLabel(key.presetId))}
 			</button>
 			${control ? `<button data-task="${esc(task.id)}" data-action="unlink" data-link-index="${index}" ${projectWriteDisabled()} aria-label="解除关联：${esc(taskSessionTitle(key))}">解除关联</button>` : ""}
@@ -3590,12 +3709,17 @@ function renderApprovalDiff(lines: string[], id: string): string {
 	return `<pre class="approval-diff" id="${esc(id)}">${text}</pre>`;
 }
 
-function renderFileApproval(preview: FileApprovalPreview, id: string): string {
+function renderFileApprovalHead(preview: FileApprovalPreview): string {
 	const operation = {
 		create: "创建文件",
 		overwrite: "覆盖文件",
 		replace: preview.replaceAll ? "替换全部匹配片段" : "替换一个匹配片段",
 	}[preview.operation];
+	return `<h3>允许${operation}？</h3>
+		<p class="approval-target"><code>${esc(preview.target)}</code></p>`;
+}
+
+function renderFileApprovalBody(preview: FileApprovalPreview, id: string): string {
 	const counts =
 		preview.addedLines !== undefined && preview.removedLines !== undefined
 			? `<p class="approval-counts">${preview.replaceAll ? "每个匹配片段 · " : ""}新增 ${preview.addedLines} 行 · 删除 ${preview.removedLines} 行</p>`
@@ -3604,10 +3728,7 @@ function renderFileApproval(preview: FileApprovalPreview, id: string): string {
 	const firstHunk = lines.findIndex(line => line.startsWith("@@ "));
 	const diff = lines.slice(Math.max(0, firstHunk));
 	const rest = diff.slice(APPROVAL_INLINE_DIFF_LINES);
-	return `<h3>允许${operation}？</h3>
-		<p class="approval-target"><code>${esc(preview.target)}</code></p>
-		${counts}
-		${preview.operation === "replace" && firstHunk >= 0 ? '<p class="approval-counts">差异行号相对于匹配片段。</p>' : ""}
+	return `${counts}${preview.operation === "replace" && firstHunk >= 0 ? '<p class="approval-counts">差异行号相对于匹配片段。</p>' : ""}
 		${preview.truncated ? '<p class="approval-warning">差异预览不完整，未展示的内容也属于本次操作。</p>' : ""}
 		${preview.redacted ? '<p class="approval-warning">预览中的敏感内容已遮盖。</p>' : ""}
 		${preview.hiddenControls ? '<p class="approval-warning">预览中有不可见字符已省略。</p>' : ""}
@@ -3632,16 +3753,28 @@ function formatApprovalTimeout(ms: number): string {
  * Explains what will happen and why the user was asked. The exact target (the
  * complete command) is never replaced by the 2,000-character `detail`
  * summary; full parameters stay in a collapsed detail.
+ *
+ * The pinned head keeps the operation and (for a single-line target) the path
+ * visible while the body scrolls; command bodies and long parameters go in
+ * the scroll region.
  */
-function renderApprovalSummary(summary: ApprovalSummary, requestId: string, includeParameters: boolean): string {
+function renderApprovalSummaryHead(summary: ApprovalSummary): string {
 	const kind = APPROVAL_KIND_LABELS[summary.kind];
+	const target =
+		summary.kind === "execute" || summary.target.includes("\n")
+			? ""
+			: `<p class="approval-target"><code>${esc(summary.target)}</code></p>`;
+	return `<p class="approval-action">操作：<strong>${esc(summary.tool)}</strong> · ${esc(kind)}</p>${target}`;
+}
+
+function renderApprovalSummaryBody(summary: ApprovalSummary, requestId: string, includeParameters: boolean): string {
 	const review = summary.review.manual
 		? "手动授权模式：没有运行自动审核，所以需要你确认。"
 		: `自动审核判定为风险${APPROVAL_RISK_LABELS[summary.review.risk]}：${summary.review.reason}`;
 	const target =
 		summary.kind === "execute" || summary.target.includes("\n")
 			? `<pre class="approval-command" id="approval-command-${esc(requestId)}">${esc(summary.target)}</pre>`
-			: `<p class="approval-target"><code>${esc(summary.target)}</code></p>`;
+			: "";
 	const parameters =
 		includeParameters && summary.parameters && Object.keys(summary.parameters).length
 			? `<details class="approval-details" id="approval-params-${esc(requestId)}">
@@ -3650,31 +3783,33 @@ function renderApprovalSummary(summary: ApprovalSummary, requestId: string, incl
 			</details>`
 			: "";
 	const risk = summary.review.manual ? "" : `风险${APPROVAL_RISK_LABELS[summary.review.risk]} · `;
-	return `<p class="approval-action">操作：<strong>${esc(summary.tool)}</strong> · ${esc(kind)}</p>
-		${target}
+	return `${target}
 		<p class="approval-meta">工作目录：<code>${esc(summary.cwd)}</code> · 命令隔离：${summary.sandboxed ? "已启用（沙箱）" : "已关闭（无沙箱）"} · 联网：${summary.networkAllowed ? "允许" : "阻止"}${summary.timeoutMs !== undefined ? ` · 超时：${esc(formatApprovalTimeout(summary.timeoutMs))}` : ""}</p>
 		<p class="approval-reason"><strong>为什么需要你确认：</strong>${risk}${esc(review)}</p>
 		${parameters}`;
 }
 
-function renderDenyReasonForm(requestId: string): string {
+function renderDenyReasonForm(requestId: string, locked: boolean): string {
 	if (!denyReasonOpen.has(requestId)) return "";
+	const disabled = locked ? "disabled" : "";
 	return `<div class="deny-reason">
 		<label for="deny-reason-${esc(requestId)}">拒绝理由（会作为工具错误返回给模型，本次操作不会执行）</label>
-		<textarea id="deny-reason-${esc(requestId)}" class="free-answer" data-deny-input="${esc(requestId)}" rows="2" maxlength="${MAX_APPROVAL_REASON_CHARS}" placeholder="例如：不要安装全局依赖，改用项目已有依赖">${esc(denyReasonDrafts.get(requestId) ?? "")}</textarea>
+		<textarea id="deny-reason-${esc(requestId)}" class="free-answer" data-deny-input="${esc(requestId)}" rows="2" maxlength="${MAX_APPROVAL_REASON_CHARS}" ${disabled} placeholder="例如：不要安装全局依赖，改用项目已有依赖">${esc(denyReasonDrafts.get(requestId) ?? "")}</textarea>
 		<div class="interaction-actions">
-			<button type="button" data-deny-submit="${esc(requestId)}">提交拒绝并说明</button>
-			<button type="button" data-deny-cancel="${esc(requestId)}">取消说明</button>
+			<button type="button" data-deny-submit="${esc(requestId)}" ${disabled}>提交拒绝并说明</button>
+			<button type="button" data-deny-cancel="${esc(requestId)}" ${disabled}>取消说明</button>
 		</div>
 	</div>`;
 }
 
 function renderInteraction(pending: WorkbenchState["pending"][number]): string {
+	// Read-only windows keep the card visible so the pending work can still be
+	// inspected, but every action is disabled with an explicit takeover path.
+	const locked = !canSend();
+	const answerPending = submittingAnswers.has(pending.requestId);
 	const filePreview = pending.kind === "approval" ? pending.filePreview : undefined;
 	const summary = pending.kind === "approval" ? pending.approvalSummary : undefined;
-	const heading = filePreview
-		? renderFileApproval(filePreview, `approval-details-${pending.scope.generation}-${pending.requestId}`)
-		: `<h3>${esc(pending.title)}</h3>`;
+	const detailId = `approval-details-${pending.scope.generation}-${pending.requestId}`;
 	const exactTarget =
 		summary && pending.detail
 			? `<details class="approval-details" id="approval-target-${esc(pending.requestId)}">
@@ -3682,23 +3817,50 @@ function renderInteraction(pending: WorkbenchState["pending"][number]): string {
 				<pre>${esc(pending.detail)}</pre>
 			</details>`
 			: "";
-	const title = summary
-		? `${heading}${renderApprovalSummary(summary, pending.requestId, !filePreview)}${exactTarget}`
-		: `${heading}${!filePreview && pending.detail ? `<pre>${esc(pending.detail)}</pre>` : ""}`;
+	const pinned = `${
+		filePreview ? renderFileApprovalHead(filePreview) : `<h3>${esc(pending.title)}</h3>`
+	}${summary ? renderApprovalSummaryHead(summary) : ""}`;
+	const scroll = `${
+		filePreview
+			? `${renderFileApprovalBody(filePreview, detailId)}${
+					summary ? renderApprovalSummaryBody(summary, pending.requestId, true) : ""
+				}`
+			: summary
+				? renderApprovalSummaryBody(summary, pending.requestId, true)
+				: pending.detail
+					? `<pre>${esc(pending.detail)}</pre>`
+					: ""
+	}${exactTarget}`;
 	const request = `data-request="${esc(pending.requestId)}"`;
 	const target = `id="interaction-${esc(pending.requestId)}" tabindex="-1"`;
+	// The pinned head keeps the operation/target visible; only the diff,
+	// command body and parameters scroll. The decision row stays outside.
+	const body = `<div class="interaction-body" id="interaction-body-${esc(pending.requestId)}" tabindex="0" aria-label="待处理详情"><div class="interaction-pinned">${pinned}</div><div class="interaction-scroll">${scroll}</div></div>`;
+	const lockedNote = locked
+		? `<p class="interaction-locked" role="note">只读窗口：审批和回答需要控制权。<button type="button" data-take-control>接管控制</button></p>`
+		: "";
+	const pendingNote = answerPending
+		? '<p class="interaction-pending" role="status">答复已提交，等待确认…</p>'
+		: "";
 	if (pending.kind === "question") {
+		const disabled = locked || answerPending ? "disabled" : "";
 		const options = (pending.options ?? [])
 			.map(
 				option =>
-					`<button data-answer="option" data-value="${esc(option.value)}" ${request}>${esc(option.label)}</button>`,
+					`<button type="button" data-answer="option" data-value="${esc(option.value)}" ${request} ${disabled}>${esc(option.label)}</button>`,
 			)
 			.join("");
-		return `<div class="interaction" ${target}>${title}<div class="interaction-actions">${options}
-			<input id="answer-${esc(pending.requestId)}" class="free-answer" ${request} value="${esc(answerDrafts.get(pending.requestId) ?? "")}" placeholder="或输入自己的回答" />
-			<button data-answer="free" ${request}>回答</button>
-			<button data-answer="cancel" ${request}>取消</button></div></div>`;
+		// A real form gives Enter a single submit path (IME composition Enter is
+		// filtered below); the answer is sent as an interaction answer frame,
+		// never as a chat message and never twice.
+		return `<div class="interaction${locked ? " is-locked" : ""}" ${target}>${body}${lockedNote}${pendingNote}<div class="interaction-actions">${options}
+			<form class="free-answer-form" data-question-form="${esc(pending.requestId)}">
+				<input id="answer-${esc(pending.requestId)}" class="free-answer" ${request} value="${esc(answerDrafts.get(pending.requestId) ?? "")}" ${disabled} aria-label="输入自己的回答" autocomplete="off" placeholder="或输入自己的回答" />
+				<button type="submit" class="primary" ${disabled}>${answerPending ? "已提交…" : "回答"}</button>
+			</form>
+			<button type="button" data-answer="cancel" ${request} ${disabled}>取消</button></div></div>`;
 	}
+	const disabled = locked || answerPending ? "disabled" : "";
 	const decisions =
 		pending.kind === "approval"
 			? [
@@ -3711,14 +3873,19 @@ function renderInteraction(pending: WorkbenchState["pending"][number]): string {
 					{ value: "run", label: "本次运行" },
 					{ value: "deny", label: "拒绝" },
 				];
-	const denyForm = pending.kind === "approval" ? renderDenyReasonForm(pending.requestId) : "";
+	const denyForm = pending.kind === "approval" ? renderDenyReasonForm(pending.requestId, locked || answerPending) : "";
 	const denyButton =
 		pending.kind === "approval"
-			? `<button type="button" data-deny-reason="${esc(pending.requestId)}">拒绝并说明</button>`
+			? `<button type="button" data-deny-reason="${esc(pending.requestId)}" ${disabled}>拒绝并说明</button>`
 			: "";
-	return `<div class="interaction${filePreview ? " file-approval" : ""}" ${target}>${title}<div class="interaction-actions">${decisions
-		.map(decision => `<button data-decision="${decision.value}" ${request}>${decision.label}</button>`)
-		.join("")}${denyButton}</div>${denyForm}${
+	const expanded = approvalExpanded === pending.requestId;
+	const modal = expanded ? ' role="dialog" aria-modal="true" aria-label="审批详情全屏"' : "";
+	return `<div class="interaction${filePreview ? " file-approval" : ""}${locked ? " is-locked" : ""}${expanded ? " approval-expanded" : ""}" ${target}${modal}>${body}${lockedNote}${pendingNote}<div class="interaction-actions">${decisions
+		.map(
+			decision =>
+				`<button type="button" data-decision="${decision.value}" ${request} ${disabled}>${decision.label}</button>`,
+		)
+		.join("")}${denyButton}<button type="button" id="approval-expand-${esc(pending.requestId)}" class="approval-expand" data-approval-expand="${esc(pending.requestId)}" aria-pressed="${expanded}">${expanded ? "退出全屏" : "全屏核对"}</button></div>${denyForm}${
 		pending.kind === "approval"
 			? `<p class="approval-scope">${esc(APPROVAL_DURATION_LABELS.once)} ${esc(APPROVAL_DURATION_LABELS.session)}</p>`
 			: ""
@@ -3751,7 +3918,9 @@ function awaitCommand(command: GuiCommand, timeoutMs = 20_000): Promise<CommandR
 async function requestMemory(command?: ProjectMemoryCommand): Promise<void> {
 	const projectId = state.projectId;
 	const revision = memory?.revision;
-	if (!projectId || !canSend() || memoryPending || (command && revision === undefined)) return;
+	// memory.read is in the read-only whitelist; memory.apply still needs control.
+	const allowed = command ? canSend() : canRead();
+	if (!projectId || !allowed || memoryPending || (command && revision === undefined)) return;
 	const target = { kind: "workspace", projectId };
 	memoryPending = true;
 	memoryFeedback = undefined;
@@ -3785,8 +3954,10 @@ async function requestMemory(command?: ProjectMemoryCommand): Promise<void> {
 }
 
 function refreshMemoryPanel(): void {
-	if (memoryView === "personal") void requestPersonalMemory();
-	else void requestMemory();
+	// Personal memory is tied to the runtime and stays behind the control lease.
+	if (memoryView === "personal") {
+		if (canSend()) void requestPersonalMemory();
+	} else void requestMemory();
 }
 
 type PersonalChange =
@@ -3949,7 +4120,7 @@ async function stopJob(id: string): Promise<void> {
 }
 
 async function loadTraces(): Promise<void> {
-	if (!state.projectId) return;
+	if (!state.projectId || !canSend()) return;
 	const result = await awaitCommand(
 		manualCommand({ type: "traces.list", target: { kind: "workspace", projectId: state.projectId } }),
 	);
@@ -3959,7 +4130,7 @@ async function loadTraces(): Promise<void> {
 }
 
 async function openTrace(id: string): Promise<void> {
-	if (!state.projectId) return;
+	if (!state.projectId || !canSend()) return;
 	const result = await awaitCommand(
 		manualCommand({ type: "traces.read", target: { kind: "workspace", projectId: state.projectId }, traceId: id }),
 	);
@@ -3969,7 +4140,7 @@ async function openTrace(id: string): Promise<void> {
 }
 
 async function compareTraces(): Promise<void> {
-	if (!state.projectId || compareSelection.length !== 2) return;
+	if (!state.projectId || !canSend() || compareSelection.length !== 2) return;
 	const [left, right] = compareSelection;
 	const result = await awaitCommand(
 		manualCommand({
@@ -4173,13 +4344,14 @@ function closeSearch(): void {
 }
 
 function findInSession(): void {
-	if (!state.session || !canSend() || previewSession || activePanel || activeDrawer()) return;
+	if (!state.session || !canRead() || previewSession || activePanel || activeDrawer()) return;
 	if (!sameSession(searchSession, state.session)) updateSearch("", state.session);
 	appRoot.querySelector<HTMLInputElement>("#conversation-search")?.focus();
 }
 
 function requestSearch(cursor?: string): void {
-	if (!searchOpen || !state.projectId || !canSend()) return;
+	// Search is a project-scoped read; it must work in a read-only window.
+	if (!searchOpen || !state.projectId || !canRead()) return;
 	const commandId = `navigation-${nextCommandId()}`;
 	searchRequest = { id: commandId, more: cursor !== undefined };
 	searchLoading = true;
@@ -4216,7 +4388,7 @@ function updateSearch(value: string, session?: SessionKey): void {
 		const version = searchVersion;
 		searchTimer = setTimeout(() => {
 			if (version !== searchVersion) return;
-			if (!canSend()) {
+			if (!canRead()) {
 				searchLoading = false;
 				searchError = "连接尚未就绪，请重试";
 				render();
@@ -4251,7 +4423,9 @@ function openPreview(
 		returnToTask?: TaskReadingPosition;
 	} = {},
 ): void {
-	if (!state.projectId || state.status !== "open" || !control) return;
+	// Reading another session is a workspace read: a read-only window may do
+	// it for the current project, but it can never activate or continue one.
+	if (!state.projectId || state.status !== "open" || !canRead()) return;
 	if (!options.direction)
 		previewOpener = searchOpen && searchSession ? "find-in-session" : document.activeElement?.id || previewOpener;
 	navigationVersion++;
@@ -4265,6 +4439,7 @@ function openPreview(
 	if (options.direction && (!cursor || previewCommand)) return;
 	previewCommand = {
 		id: commandId,
+		projectId: state.projectId,
 		direction: options.direction,
 		title: options.title,
 		returnToTask: options.returnToTask,
@@ -4781,7 +4956,7 @@ function bind(): void {
 		button.addEventListener("click", () => {
 			const task = state.project?.tasks.find(item => item.id === button.dataset.linkedTask);
 			const link = task?.sessions[Number(button.dataset.linkIndex)];
-			if (!link || !canSend()) return;
+			if (!link || !canRead()) return;
 			openPreview(
 				{ sessionId: link.sessionId, presetId: link.presetId },
 				{
@@ -4830,6 +5005,11 @@ function bind(): void {
 	appRoot.querySelector("#compare-traces")?.addEventListener("click", () => void compareTraces());
 	for (const checkbox of appRoot.querySelectorAll<HTMLInputElement>("[data-compare]")) {
 		checkbox.addEventListener("change", () => {
+			if (!canSend()) {
+				pushNotice("warning", "只读窗口不能选择轨迹；请先接管控制。");
+				render();
+				return;
+			}
 			const id = checkbox.dataset.compare ?? "";
 			compareSelection = checkbox.checked
 				? [...compareSelection.filter(item => item !== id), id].slice(-2)
@@ -4839,13 +5019,25 @@ function bind(): void {
 		});
 	}
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-trace]")) {
-		button.addEventListener("click", () => void openTrace(button.dataset.trace ?? ""));
+		button.addEventListener("click", () => {
+			if (!canSend()) {
+				pushNotice("warning", "轨迹读取需要先接管控制。");
+				render();
+				return;
+			}
+			void openTrace(button.dataset.trace ?? "");
+		});
 	}
 	appRoot.querySelector("#choose-model")?.addEventListener("click", () => openModelPicker("choose-model"));
 	appRoot.querySelector("#thinking-level")?.addEventListener("change", event => {
 		void chooseEffort((event.currentTarget as HTMLSelectElement).value);
 	});
 	appRoot.querySelector("#traces-toggle")?.addEventListener("change", event => {
+		if (!canSend()) {
+			pushNotice("warning", "只读窗口不能修改轨迹记录；请先接管控制。");
+			render();
+			return;
+		}
 		if (!state.runtime) return;
 		const enabled = (event.target as HTMLInputElement).checked;
 		send(
@@ -4993,9 +5185,11 @@ function bind(): void {
 		showArchivedSessions = false;
 		void switchSession();
 	});
-	appRoot.querySelector("#take-control")?.addEventListener("click", () => {
-		if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "takeControl" }));
-	});
+	for (const button of appRoot.querySelectorAll<HTMLElement>("[data-take-control], #take-control")) {
+		button.addEventListener("click", () => {
+			if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "takeControl" }));
+		});
+	}
 	appRoot.querySelector("#check-submit-history")?.addEventListener("click", () => {
 		if (unconfirmedSession) openPreview(unconfirmedSession);
 	});
@@ -5252,6 +5446,17 @@ function bind(): void {
 				answer(requestId, { kind: "resource-access", decision: decision as "once" | "run" | "deny" });
 		});
 	}
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-approval-expand]")) {
+		button.addEventListener("click", () => {
+			const requestId = button.dataset.approvalExpand ?? "";
+			if (!requestId) return;
+			approvalExpanded = approvalExpanded === requestId ? undefined : requestId;
+			render();
+			appRoot
+				.querySelector<HTMLButtonElement>(`[data-approval-expand="${CSS.escape(requestId)}"]`)
+				?.focus({ preventScroll: true });
+		});
+	}
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-deny-reason]")) {
 		button.addEventListener("click", () => {
 			const requestId = button.dataset.denyReason ?? "";
@@ -5299,19 +5504,32 @@ function bind(): void {
 			render();
 		});
 	}
+	for (const form of appRoot.querySelectorAll<HTMLFormElement>("[data-question-form]")) {
+		const input = form.querySelector<HTMLInputElement>("input.free-answer");
+		form.addEventListener("submit", event => {
+			event.preventDefault();
+			if (composing) return;
+			submitQuestionForm(form);
+		});
+		input?.addEventListener("keydown", event => {
+			if (event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
+			// Enter that confirms an IME candidate belongs to the candidate
+			// window; it must not submit the answer.
+			if (event.isComposing || composing || (event as KeyboardEvent & { keyCode?: number }).keyCode === 229)
+				return;
+			// One explicit submit path: preventing the keydown stops the
+			// browser's implicit form submission from firing a second time.
+			event.preventDefault();
+			submitQuestionForm(form);
+		});
+	}
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-answer]")) {
 		button.addEventListener("click", () => {
 			const requestId = button.dataset.request ?? "";
 			const mode = button.dataset.answer;
 			if (mode === "option")
 				answer(requestId, { kind: "question", status: "answered", value: button.dataset.value ?? "" });
-			else if (mode === "free") {
-				const input = appRoot.querySelector<HTMLInputElement>(
-					`input.free-answer[data-request="${CSS.escape(requestId)}"]`,
-				);
-				const value = input?.value.trim() ?? "";
-				if (value) answer(requestId, { kind: "question", status: "answered", value });
-			} else answer(requestId, { kind: "question", status: "cancelled" });
+			else answer(requestId, { kind: "question", status: "cancelled" });
 		});
 	}
 }
@@ -5368,6 +5586,16 @@ window.addEventListener("keydown", event => {
 		return;
 	}
 	if (shortcuts.escape(event) && !event.repeat) {
+		if (approvalExpanded) {
+			event.preventDefault();
+			const requestId = approvalExpanded;
+			approvalExpanded = undefined;
+			render();
+			appRoot
+				.querySelector<HTMLButtonElement>(`[data-approval-expand="${CSS.escape(requestId)}"]`)
+				?.focus({ preventScroll: true });
+			return;
+		}
 		if (permissionConfirm) {
 			event.preventDefault();
 			cancelPermissionConfirm();
@@ -5412,6 +5640,40 @@ window.addEventListener("keydown", event => {
 			event.preventDefault();
 			appRoot.querySelector<HTMLElement>("#stop")?.click();
 		}
+	}
+	const approvalDialog = approvalExpanded
+		? appRoot.querySelector<HTMLElement>(`#interaction-${CSS.escape(approvalExpanded)}`)
+		: undefined;
+	if (event.key === "Tab" && approvalDialog) {
+		// A full-screen approval is a modal detail view: Tab must not reach the
+		// composer, stop button or another card hidden behind the overlay.
+		const focusable = [
+			...approvalDialog.querySelectorAll<HTMLElement>(
+				"button, [href], input, select, textarea, summary, [tabindex]",
+			),
+		].filter(item => !item.matches(":disabled") && item.tabIndex >= 0 && item.getClientRects().length > 0);
+		const first = focusable[0];
+		const last = focusable.at(-1);
+		if (!first) return;
+		const active = document.activeElement;
+		if (!active || !approvalDialog.contains(active)) {
+			event.preventDefault();
+			(event.shiftKey ? last : first)?.focus({ preventScroll: true });
+			return;
+		}
+		if (first === last) {
+			event.preventDefault();
+			first.focus({ preventScroll: true });
+			return;
+		}
+		if (event.shiftKey && active === first) {
+			event.preventDefault();
+			last?.focus({ preventScroll: true });
+		} else if (!event.shiftKey && active === last) {
+			event.preventDefault();
+			first.focus({ preventScroll: true });
+		}
+		return;
 	}
 	const drawer = activeDrawer();
 	if (event.key !== "Tab" || !drawer) return;

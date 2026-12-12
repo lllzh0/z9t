@@ -13,6 +13,7 @@ import { GuiAuth, tokenFromProtocols } from "./auth";
 import { GuiEventStream, type StreamedEvent } from "./event-stream";
 import type { WorkerScopeInfo } from "./worker-protocol";
 import { GuiModelLogin, type GuiModelLoginOptions } from "./model-login";
+import { isReadOnlyWorkspaceCommand } from "./read-policy";
 
 /** The transport-facing subset of the worker; the real client and tests both implement it. */
 export interface GuiWorkerHandle {
@@ -461,10 +462,10 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 					if (message.type === "command") {
 						const rawCommandId = (message.command as { commandId?: unknown } | null)?.commandId;
 						const commandId = typeof rawCommandId === "string" ? rawCommandId.slice(0, 200) : undefined;
-						if (!socket.data.control) {
-							wsError(socket, "read_only", "另一窗口持有控制权；请先接管控制", commandId);
-							return;
-						}
+						// Parse before the lease gate: a non-controller window may issue the
+						// closed set of workspace reads, and malformed commands must fail as
+						// bad_command instead of masquerading as a control denial. The
+						// controller keeps its target/revision checks after this point.
 						let command: GuiCommand;
 						try {
 							command = parseGuiCommand(message.command);
@@ -476,7 +477,14 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 							socket.send(JSON.stringify({ type: "error", code: "unsupported", message: "请使用 answer 消息" }));
 							return;
 						}
-						const cacheKey = `${command.controllerId}:${command.commandId}`;
+						if (!socket.data.control && !isReadOnlyWorkspaceCommand(command)) {
+							wsError(socket, "read_only", "另一窗口持有控制权；请先接管控制", commandId);
+							return;
+						}
+						// The type is part of the key so a read-only window that
+						// happens to reuse an id cannot receive another command's
+						// cached result.
+						const cacheKey = `${command.controllerId}:${command.type}:${command.commandId}`;
 						const cached = commandResults.get(cacheKey);
 						if (cached) {
 							socket.send(JSON.stringify({ type: "result", result: cached }));

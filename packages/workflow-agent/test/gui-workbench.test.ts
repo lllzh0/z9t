@@ -84,6 +84,16 @@ async function workbench(storage = new Map<string, string>(), initial: GuiSnapsh
 		}
 	}
 
+	// linkedom implements no focus manager, so record focus targets explicitly.
+	// This lets the question card's "focus the input when it appears" behavior
+	// stay covered by a DOM-level regression test.
+	const focused: string[] = [];
+	const htmlPrototype = window.HTMLElement?.prototype as { focus?: (this: HTMLElement) => void } | undefined;
+	if (htmlPrototype)
+		htmlPrototype.focus = function (this: HTMLElement) {
+			focused.push(this.id);
+		};
+
 	runInNewContext(script, {
 		window,
 		document,
@@ -134,6 +144,7 @@ async function workbench(storage = new Map<string, string>(), initial: GuiSnapsh
 		commands,
 		answers,
 		resumes,
+		focused,
 		document,
 		emit,
 		select,
@@ -1472,4 +1483,301 @@ test("the run-input hint stays visible while running and survives typing", async
 	draft.value = "运行中补充的限制";
 	gui.dispatch(draft, "input");
 	expect(hint()).toContain("引导（下一次可接收步骤）");
+});
+
+test("a read-only window browses history, search and files but keeps every mutation locked", async () => {
+	const sessionKey = { presetId: "fixture", sessionId: "history-session" };
+	const gui = await workbench(new Map(), {
+		...snapshot,
+		workspace: {
+			...snapshot.workspace,
+			sessions: [{ key: sessionKey, title: "历史会话", updatedAt: 2, active: false }],
+			resources: [{ kind: "tool", key: "temporary-tool", enabled: true, temporary: true, label: "临时工具" }],
+		},
+		pending: [
+			...snapshot.pending,
+			{
+				requestId: "approval-readonly",
+				scope,
+				kind: "approval",
+				title: "允许修改？",
+				createdAt: 2,
+			},
+		],
+	});
+	gui.control(false);
+
+	// Project and UI reads are issued for the current project even without the
+	// control lease; mutations never are.
+	const workspaceTarget = { kind: "workspace" as const, projectId: scope.projectId };
+	expect(gui.commands.find(command => command.type === "project.read")?.target).toEqual(workspaceTarget);
+	expect(gui.commands.find(command => command.type === "ui.read")?.target).toEqual(workspaceTarget);
+
+	// The page explains what read-only can read and disables the composer.
+	expect(gui.select(".readonly-note").textContent).toContain("历史、搜索");
+	expect(gui.select(".readonly-note").textContent).toContain("接管控制");
+	const draft = gui.select<HTMLTextAreaElement>("#draft");
+	expect(draft.hasAttribute("readonly")).toBe(true);
+	expect(gui.select<HTMLButtonElement>("#composer button[type=submit]").disabled).toBe(true);
+	// Every pending card is visibly locked with a takeover affordance.
+	expect(gui.select<HTMLButtonElement>(".interaction [data-answer]").disabled).toBe(true);
+	expect(gui.select<HTMLButtonElement>('[data-decision="deny"]').disabled).toBe(true);
+	expect(gui.select<HTMLButtonElement>('[data-deny-reason="approval-readonly"]').disabled).toBe(true);
+	expect(gui.select(".interaction-locked").textContent).toContain("接管控制");
+	expect(gui.document.querySelector("[data-question-form] input")?.hasAttribute("disabled")).toBe(true);
+
+	// Clicking another session reads its history instead of doing nothing.
+	gui.select('[data-session="history-session"]').click();
+	const preview = gui.commands.findLast(command => command.type === "sessions.read")!;
+	expect(preview.target).toEqual(workspaceTarget);
+	gui.reply({
+		commandId: preview.commandId,
+		ok: true,
+		data: {
+			page: {
+				v: 1,
+				session: sessionKey,
+				cursor: null,
+				entries: [{ id: "history-entry", role: "user", text: "可见历史正文", at: 1 }],
+			},
+		},
+	});
+	await Bun.sleep(0);
+	expect(gui.select(".preview-overlay").textContent).toContain("可见历史正文");
+	gui.select("#close-preview").click();
+
+	// Search runs as a project read.
+	const searchInput = gui.select<HTMLInputElement>("#session-search");
+	expect(searchInput.disabled).toBe(false);
+	searchInput.value = "可见";
+	gui.dispatch(searchInput, "input");
+	gui.runTimer(250);
+	const search = gui.commands.findLast(command => command.type === "sessions.search")!;
+	expect(search).toMatchObject({ type: "sessions.search", target: workspaceTarget, query: "可见" });
+	gui.reply({ commandId: search.commandId, ok: true, data: { search: { hits: [], unreadable: 0 } } });
+	await Bun.sleep(0);
+
+	// The history button and file list/preview stay available; opening a file
+	// in the editor is the mutation that remains disabled.
+	expect(gui.select<HTMLButtonElement>("#open-history").disabled).toBe(false);
+	gui.select("#open-history").click();
+	expect(gui.commands.findLast(command => command.type === "sessions.read")!.commandId).not.toBe(preview.commandId);
+
+	gui.select("#open-panel-files").click();
+	const listing = gui.commands.findLast(command => command.type === "files.list")!;
+	expect(listing.target).toEqual(workspaceTarget);
+	gui.reply({
+		commandId: listing.commandId,
+		ok: true,
+		data: { listing: { path: "", entries: [{ path: "notes.txt", name: "notes.txt", kind: "file" }], truncated: false } },
+	});
+	await Bun.sleep(0);
+	gui.select('[data-files-preview="notes.txt"]').click();
+	const filePreview = gui.commands.findLast(command => command.type === "files.preview")!;
+	expect(filePreview).toMatchObject({ type: "files.preview", target: workspaceTarget, path: "notes.txt" });
+	gui.reply({
+		commandId: filePreview.commandId,
+		ok: true,
+		data: { preview: { path: "notes.txt", size: 5, content: "hello", truncated: false } },
+	});
+	await Bun.sleep(0);
+	expect(gui.select(".files-preview").textContent).toContain("hello");
+	expect(gui.select<HTMLButtonElement>("[data-files-open]").disabled).toBe(true);
+	expect(gui.select("[data-files-open]").getAttribute("title")).toContain("接管控制");
+
+	// Project memory is readable; personal memory stays behind the lease.
+	gui.select("#open-panel-memory").click();
+	const memory = gui.commands.findLast(command => command.type === "memory.read")!;
+	expect(memory.target).toEqual(workspaceTarget);
+	expect(gui.select<HTMLButtonElement>('[data-memory-view="personal"]').disabled).toBe(true);
+	expect(gui.commands.some(command => command.type === "memory.apply")).toBe(false);
+
+	// Temporary resource revocation is a mutation and stays disabled.
+	gui.select("#open-panel-runtime").click();
+	expect(gui.select<HTMLButtonElement>("[data-revoke-kind]").disabled).toBe(true);
+	expect(gui.commands.some(command => command.type === "settings.read")).toBe(false);
+});
+
+test("long approvals keep their controls outside a bounded body and expand in place", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	const longDiff = ["@@ -1,80 +1,80 @@", ...Array.from({ length: 80 }, (_, index) => `+line ${index}`)].join(
+		"\n",
+	);
+	const focusBefore = gui.focused.length;
+	gui.emit("interaction", {
+		requestId: "approval-long",
+		scope,
+		kind: "approval",
+		title: "允许覆盖文件？",
+		createdAt: 2,
+		filePreview: {
+			target: "/fixture/long.ts",
+			operation: "overwrite",
+			diff: longDiff,
+			addedLines: 80,
+			removedLines: 0,
+			truncated: false,
+		},
+	});
+	gui.emit("interaction", {
+		requestId: "approval-second",
+		scope,
+		kind: "approval",
+		title: "允许运行命令？",
+		createdAt: 3,
+		detail: "bun test",
+	});
+	const long = gui.select<HTMLElement>("#interaction-approval-long");
+	const second = gui.select<HTMLElement>("#interaction-approval-second");
+	// The target/path is pinned, the diff and the rest scroll, and decisions
+	// live outside the scroll region so they cannot be pushed away by 80 lines.
+	const body = gui.select<HTMLElement & { scrollTop: number }>("#interaction-body-approval-long");
+	expect(body.getAttribute("tabindex")).toBe("0");
+	expect(long.querySelector(".interaction-pinned")?.textContent).toContain("/fixture/long.ts");
+	expect(long.querySelector(".interaction-scroll")?.textContent).toContain("查看其余");
+	expect(long.querySelector(".interaction-actions")?.querySelectorAll("[data-decision]")).toHaveLength(3);
+	expect(long.querySelector(".interaction-body [data-decision]")).toBeNull();
+	expect(second.querySelector(".interaction-actions")?.querySelectorAll("[data-decision]")).toHaveLength(3);
+	expect(second.querySelector(".interaction-body")?.getAttribute("tabindex")).toBe("0");
+	// Two pending approvals and the global stop stay reachable.
+	expect(gui.select<HTMLButtonElement>("#stop").disabled).toBe(false);
+	// The approval region must not steal focus when it appears.
+	expect(gui.focused.slice(focusBefore).some(id => id.includes("approval"))).toBe(false);
+
+	// The body scroll survives unrelated renders and full-screen round trips.
+	body.scrollTop = 44;
+	gui.emit("notice", { level: "info", message: "后台任务继续" });
+	expect(gui.select<HTMLElement & { scrollTop: number }>("#interaction-body-approval-long").scrollTop).toBe(44);
+	gui.select('[data-approval-expand="approval-long"]').click();
+	const dialog = gui.select("#interaction-approval-long");
+	expect(dialog.classList.contains("approval-expanded")).toBe(true);
+	expect(dialog.getAttribute("role")).toBe("dialog");
+	expect(dialog.getAttribute("aria-modal")).toBe("true");
+	expect(gui.select('[data-approval-expand="approval-long"]').textContent).toBe("退出全屏");
+	expect(gui.select("#interaction-approval-long .interaction-body")?.getAttribute("tabindex")).toBe("0");
+	expect(gui.focused.at(-1)).toBe("approval-expand-approval-long");
+	// Escape exits the modal and returns focus to the same toggle/place.
+	gui.keydown(dialog, { key: "Escape" });
+	expect(gui.select("#interaction-approval-long").classList.contains("approval-expanded")).toBe(false);
+	expect(gui.focused.at(-1)).toBe("approval-expand-approval-long");
+	expect(gui.select<HTMLElement & { scrollTop: number }>("#interaction-body-approval-long").scrollTop).toBe(44);
+});
+
+test("a question free answer submits once on Enter, rejects blank and IME Enter, and never queues a chat message", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	const focusBefore = gui.focused.length;
+	gui.emit("interaction", {
+		requestId: "ask",
+		scope,
+		kind: "question",
+		title: "继续哪个方案？",
+		createdAt: 2,
+		options: [{ value: "a", label: "方案 A" }],
+	});
+	const form = () => gui.select<HTMLElement>('[data-question-form="ask"]');
+	const input = () => gui.select<HTMLInputElement>('[data-question-form="ask"] input.free-answer');
+	expect(form().tagName).toBe("FORM");
+	expect(gui.focused.slice(focusBefore)).toContain("answer-ask");
+
+	// Empty or whitespace-only text is rejected locally.
+	input().value = "   ";
+	gui.dispatch(input(), "input");
+	gui.keydown(input(), { key: "Enter" });
+	expect(gui.answers).toHaveLength(0);
+	expect(gui.commands.some(command => command.type === "chat.submit")).toBe(false);
+
+	// Enter while an IME candidate window is open must not submit.
+	input().value = "另一个方案";
+	gui.dispatch(input(), "input");
+	gui.dispatch(input(), "compositionstart");
+	gui.keydown(input(), { key: "Enter", isComposing: true });
+	expect(gui.answers).toHaveLength(0);
+	gui.dispatch(input(), "compositionend");
+
+	// One Enter answers exactly once and never becomes a queued message.
+	const enter = gui.keydown(input(), { key: "Enter" });
+	expect(enter.defaultPrevented).toBe(true);
+	expect(gui.answers).toHaveLength(1);
+	expect(gui.answers[0]).toMatchObject({
+		type: "answer",
+		requestId: "ask",
+		answer: { kind: "question", status: "answered", value: "另一个方案" },
+	});
+	expect(gui.commands.some(command => command.type === "chat.submit")).toBe(false);
+
+	// A second Enter or a click on the submit button cannot send twice while
+	// the answer is still in flight.
+	gui.keydown(input(), { key: "Enter" });
+	gui.select('[data-question-form="ask"] button[type=submit]').click();
+	expect(gui.answers).toHaveLength(1);
+
+	// The card disappears when the server confirms the answer settled.
+	gui.emit("interaction.settled", { requestId: "ask" });
+	expect(gui.document.querySelector('[data-question-form="ask"]')).toBeNull();
+});
+
+test("read-only windows cannot flip the trace toggle, retain project retry, and cannot open trace items", async () => {
+	const idle = { ...snapshot, runtime: { ...snapshot.runtime!, status: "idle" as const } };
+	const gui = await workbench(new Map(), idle);
+	gui.control(true);
+	gui.select("#open-panel-trace").click();
+	const load = gui.commands.findLast(command => command.type === "traces.list")!;
+	gui.reply({
+		commandId: load.commandId,
+		ok: true,
+		data: { traces: [{ id: "trace-1", status: "ok", startedAt: 1, requestCount: 1 }] },
+	});
+	await Bun.sleep(0);
+	expect(gui.select<HTMLButtonElement>("[data-trace]").disabled).toBe(false);
+
+	// Project retry is a read (project.read is whitelisted), so it must stay
+	// enabled after the read fails even though control is held elsewhere.
+	const projectRead = gui.commands.findLast(command => command.type === "project.read")!;
+	gui.control(false);
+	gui.reply({ commandId: projectRead.commandId, ok: false, code: "conflict", message: "项目记录损坏" });
+	await Bun.sleep(0);
+	const retry = gui.select<HTMLButtonElement>("#retry-project");
+	expect(retry.disabled).toBe(false);
+	const readsBefore = gui.commands.filter(command => command.type === "project.read").length;
+	retry.click();
+	expect(gui.commands.filter(command => command.type === "project.read").length).toBe(readsBefore + 1);
+
+	// Trace items and compare selection are runtime mutations: disabled with an
+	// explicit takeover path, and a click must not silently do nothing.
+	expect(gui.select<HTMLButtonElement>("[data-trace]").disabled).toBe(true);
+	expect(gui.select<HTMLInputElement>("[data-compare]").disabled).toBe(true);
+	expect(gui.select(".project-panel .task-meta").textContent).toContain("接管控制");
+	const traceReadsBefore = gui.commands.filter(command => command.type === "traces.read").length;
+	gui.select<HTMLButtonElement>("[data-trace]").click();
+	expect(gui.commands.filter(command => command.type === "traces.read").length).toBe(traceReadsBefore);
+	expect(gui.select(".notices").textContent).toContain("轨迹读取需要先接管控制");
+
+	// The trajectory toggle follows the other runtime controls.
+	gui.select("#open-panel-runtime").click();
+	const toggle = gui.select<HTMLInputElement & { checked: boolean }>("#traces-toggle");
+	expect(toggle.disabled).toBe(true);
+	expect(toggle.getAttribute("title")).toContain("接管控制");
+	toggle.checked = !toggle.checked;
+	gui.dispatch(toggle, "change");
+	expect(gui.commands.some(command => command.type === "traces.setEnabled")).toBe(false);
+	expect(gui.select(".notices").textContent).toContain("只读窗口不能修改轨迹记录");
+});
+
+test("losing control removes an open full-access confirmation instead of leaving a doomed confirm", async () => {
+	const idle = { ...snapshot, runtime: { ...snapshot.runtime!, status: "idle" as const } };
+	const gui = await workbench(new Map(), idle);
+	gui.control(true);
+	const permissions = gui.select<HTMLSelectElement>("#permissions");
+	permissions.querySelector("option[selected]")?.removeAttribute("selected");
+	permissions.querySelector('option[value="full"]')?.setAttribute("selected", "");
+	gui.dispatch(permissions, "change");
+	expect(gui.select("#permission-confirm-yes")).toBeDefined();
+	expect(gui.select(".permission-confirm").textContent).toContain("无沙箱");
+
+	gui.control(false);
+	expect(gui.document.querySelector("#permission-confirm-yes")).toBeNull();
+	expect(gui.document.querySelector(".permission-confirm")).toBeNull();
+	expect(gui.commands.some(command => command.type === "permissions.set")).toBe(false);
 });

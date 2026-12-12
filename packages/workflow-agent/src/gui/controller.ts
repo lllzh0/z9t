@@ -37,6 +37,7 @@ import type {
 	WorkspaceScope,
 	WorkspaceUiStateWire,
 } from "@z9t/workflow-ui-protocol";
+import { isReadOnlyWorkspaceCommand } from "./read-policy";
 
 /** Workspace-level services the controller calls without owning their implementations. */
 export interface WorkspacePort {
@@ -203,7 +204,12 @@ export class GuiController {
 	async execute(command: GuiCommand): Promise<CommandResult> {
 		const base = { commandId: command.commandId };
 		try {
-			if (!this.#deps.allowsController(command.controllerId)) fail("lease_lost", "控制租约已失效；请先接管界面控制");
+			// A released lease still allows the closed set of workspace reads;
+			// every mutation and runtime action needs the lease. The scope checks
+			// in #dispatch run afterwards either way, so a read for another
+			// project or a stale runtime generation still fails.
+			if (!isReadOnlyWorkspaceCommand(command) && !this.#deps.allowsController(command.controllerId))
+				fail("lease_lost", "控制租约已失效；请先接管界面控制");
 			const data = await this.#dispatch(command);
 			return { ...base, ok: true, ...(data === undefined ? {} : { data }) };
 		} catch (error) {
