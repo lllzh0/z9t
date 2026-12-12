@@ -4,6 +4,7 @@ import { codeRunSteps, codeRunTitle } from "../code-mode/control";
 import type { RunState } from "../runtime/state";
 import { compareTraceRequests } from "../diagnostics/trace-data";
 import type { ModelTraceRecord } from "../diagnostics/model-trace";
+import { showProductDocument } from "./product-document";
 
 const notice =
 	"本地正文记录默认关闭，开启后可能保存提示词、代码、聊天和工具内容。每会话保留最近 100 条、每条最多 256 KiB；省略和未捕获内容会注明。开关仅本进程有效。记录主对话及会话旁问，不含独立审查、权限审核器或子代理；正文为供应商发送前的请求对象，后续协议转换与传输重试不保证完整。";
@@ -35,9 +36,13 @@ export async function traceFromCommand(state: RunState, ctx: ExtensionContext, a
 			?.runs(state.sessionId)
 			.map(run => [codeRunTitle(run), codeRunSteps(run)].filter(Boolean).join("\n"))
 			.join("\n\n");
-	const show = async (title: string, value: string) => {
-		await ctx.ui.editor(title, replaceTabs(value));
-	};
+	const show = (title: string, value: string) =>
+		showProductDocument(ctx.ui, title, value, {
+			mode: ctx.mode,
+			hasUI: ctx.hasUI,
+			supportsEditor: ctx.ui.supportsEditor,
+			signal: ctx.signal,
+		});
 	if ((action === "on" || action === "off") && parts.length === 1) {
 		traces.setEnabled(action === "on");
 		await traces.flush();

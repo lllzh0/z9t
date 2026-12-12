@@ -16,6 +16,7 @@ import { initializeProductInput } from "./tui/startup-input";
 import { createSkillAutocompleteProvider } from "./tui/skill-input";
 import { InkShell } from "./tui/ink-shell";
 import { SessionDrafts } from "./tui/session-drafts";
+import { cleanupExpiredHandoffBundles } from "./tui/handoff-draft";
 import { diagnosticReport, nativeCredentialStatus, saveDiagnosticReport } from "./diagnostics/report";
 import { classifyError, ModelRequestError } from "./diagnostics/errors";
 import type { ApprovalMode } from "./policy/policy";
@@ -192,6 +193,10 @@ async function run(): Promise<void> {
 		throw new Error("/goal 和 /btw 需要交互终端；请正常启动后输入命令。");
 	if (!values.print && !process.stdin.isTTY) throw new Error("TUI 需要真实终端；可使用 --print --prompt");
 	await fs.mkdir(home, { recursive: true, mode: 0o700 });
+	const handoffDraftFile =
+		typeof values["handoff-drafts"] === "string" && values["handoff-drafts"] ? values["handoff-drafts"] : undefined;
+	// Explicit recovery owns its bundle; only ordinary starts clean stale slots.
+	if (!handoffDraftFile) await cleanupExpiredHandoffBundles(home).catch(() => {});
 	const handoffToken = process.env.MY_AGENT_HANDOFF_TOKEN;
 	const preparing = process.env.MY_AGENT_HANDOFF_PREPARE === "1";
 	const startPlan = process.env.MY_AGENT_HANDOFF_PLAN === "1";
@@ -290,9 +295,16 @@ async function run(): Promise<void> {
 					discarded ? "输入已恢复；切换期间的按键未录入，请重新输入。" : "输入已恢复 · 会话草稿已就位",
 				),
 		);
+		let restoredDraft = false;
+		let handoffDiscarded = false;
+		let draftImport: Awaited<ReturnType<SessionDrafts["importHandoff"]>> | undefined;
+		let handoffTyped = false;
 		host.setResumeUI(target => {
 			mode.showStatus("正在切换会话，输入暂不可用；完成后恢复草稿。");
-			return drafts.switch(() => mode.handleResumeSession(target, { keepModel: true }));
+			return drafts.switch(async () => {
+				await mode.handleResumeSession(target, { keepModel: true });
+				ink?.refreshHeader();
+			});
 		});
 		const ink = values.ui === "classic" ? undefined : new InkShell(mode, host.state);
 		const handoffClosed = Promise.withResolvers<void>();
@@ -329,6 +341,37 @@ async function run(): Promise<void> {
 						mode.cancelGoalContinuation();
 						await host.session.goalRuntime.pauseGoal();
 					}
+					// The native entry replays the loaded transcript after init; without
+					// this a --resume / preset-handoff start looks like an empty chat while
+					// the model still carries the old records. Replay exactly once.
+					let historyError: unknown;
+					try {
+						await mode.renderInitialMessages({ preserveExistingChat: true });
+					} catch (error) {
+						historyError = error;
+					}
+					// A replaced preset process cannot keep its in-memory drafts. The
+					// bundle carries the focused draft and every parked session draft;
+					// the target claims it and the active draft is restored here.
+					if (handoffDraftFile) {
+						draftImport = await drafts.importHandoff({
+							home,
+							cwd,
+							file: handoffDraftFile,
+							activeSession: host.session.sessionManager.getSessionId(),
+							// The rollback child arrives without PREPARE and may take
+							// over the lock left by a target that crashed. Explicit
+							// recovery may also read a bundle past its normal TTL.
+							takeover: !preparing,
+							allowExpired: !preparing,
+						});
+						restoredDraft = draftImport?.restoredActive === true;
+						handoffDiscarded = draftImport?.discarded === true;
+					}
+					if (historyError)
+						mode.showWarning(
+							`历史记录渲染失败（已载入历史 ${mode.session.messages.length} 条，可用 /resume 查看或 /new 另开）：${historyError instanceof Error ? historyError.message : String(historyError)}`,
+						);
 					mode.addAutocompleteProvider(current =>
 						createSkillAutocompleteProvider(
 							current,
@@ -338,25 +381,58 @@ async function run(): Promise<void> {
 					await ink?.start();
 				},
 				host.closed,
+				() => {
+					const currentPreset = host.state.preset?.id ?? "legacy";
+					const notices = [
+						restoredDraft
+							? draftImport?.sourcePreset && draftImport.sourcePreset !== currentPreset
+								? `已恢复预设 ${draftImport.sourcePreset} 的未发送草稿，请确认后再发送`
+								: "已恢复切换预设前的未发送草稿，请确认后再发送"
+							: undefined,
+						handoffDiscarded ? "切换期间的按键未录入，请重新输入" : undefined,
+					].filter((notice): notice is string => !!notice);
+					return notices.length ? notices.join("；") : undefined;
+				},
 			);
 			host.state.snapshotWritable = true;
 			if (signedIn) mode.showStatus("登录完成 · 输入 /model 选择模型");
 			handoff?.attach(
 				host,
 				cancel => {
-					mode.showStatus("正在准备预设，输入已冻结；Esc 取消。");
+					handoffTyped = false;
+					mode.showStatus("正在准备预设，输入已冻结；未发送草稿会带到目标预设；Esc 取消。");
 					const release = mode.ui.addInputListener(data => {
 						if (data === "\u001b") cancel();
+						else handoffTyped = true;
 						return { consume: true };
 					});
 					return () => {
 						mode.ui.terminal.discardPendingInput?.();
 						release();
-						mode.showStatus("交接未完成，原会话已保留。");
+						mode.showStatus(
+							handoffTyped
+								? "交接未完成，原会话已保留；切换期间的按键未录入，草稿仍在输入区。"
+								: "交接未完成，原会话已保留；草稿仍在输入区。",
+						);
 					};
 				},
 				() => handoffClosed.resolve(),
+				{
+					save: (_target, context) =>
+						drafts.exportHandoff({
+							home,
+							cwd,
+							sourcePreset: host.state.preset?.id ?? "legacy",
+							activeSession: host.session.sessionManager.getSessionId(),
+							requestId: context.requestId,
+						}),
+					finalize: file => drafts.finalizeHandoff(file, handoffTyped),
+					discard: file => drafts.discardHandoff(file),
+				},
 			);
+			// The target is only considered online after attach; keep the bundle
+			// until then so a crash can still be recovered by the rollback child.
+			await draftImport?.commit();
 			const selectionUi = signedIn ? mode.getToolUIContext() : undefined;
 			if (selectionUi) {
 				try {
@@ -372,8 +448,12 @@ async function run(): Promise<void> {
 			unsubscribeResources();
 			process.removeListener("SIGTERM", shutdown);
 			try {
-				if (handoff?.committed) await mode.closeForHandoff();
-				else mode.stop();
+				if (handoff?.committed) {
+					// Keys may arrive between the close message and shutdown; the target
+					// activates only after this process exits, so record them now.
+					await handoff.finalizeDrafts().catch(() => {});
+					await mode.closeForHandoff();
+				} else mode.stop();
 			} catch (error) {
 				closeError = error;
 			}

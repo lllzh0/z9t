@@ -298,7 +298,12 @@ export function productExtension(
 					)
 						throw new Error("会话仍在运行；先停止后再切换授权方式。");
 				});
-			} else if (choice === "MCP 外部工具") await mcpMenu(state, ctx.ui, ctx.signal);
+			} else if (choice === "MCP 外部工具")
+				await mcpMenu(state, ctx.ui, ctx.signal, {
+					mode: ctx.mode,
+					hasUI: ctx.hasUI,
+					supportsEditor: ctx.ui.supportsEditor,
+				});
 			else if (choice === "权限状态") {
 				await show(ctx, "权限", {
 					mode: state.policy.mode,

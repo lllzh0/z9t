@@ -24,6 +24,7 @@ import { traceFromCommand } from "./trace";
 import { presetFromCommand } from "./presets";
 import { toolsFromCommand } from "./tool-access";
 import { skillsFromCommand, temporaryMcpMenu } from "./resource-access";
+import { showProductDocument } from "./product-document";
 
 const commands: SlashCommand[] = [
 	{ name: "help", description: "显示当前产品支持的命令" },
@@ -116,8 +117,16 @@ export function productCommandCatalog(_state: Pick<RunState, "resources">): Slas
 
 export { parseProductCommand } from "../control/input";
 
+/** Read-only command output: starts at the top, pages, and never offers submit or
+ *  external-editor actions. The editable preview stays reserved for /undo (issue 01). */
 export async function showProductData(ctx: ExtensionContext, title: string, data: unknown): Promise<void> {
-	await ctx.ui.editor(title, replaceTabs(typeof data === "string" ? data : JSON.stringify(redact(data), null, 2)));
+	const body = typeof data === "string" ? data : JSON.stringify(redact(data), null, 2);
+	await showProductDocument(ctx.ui, title, body, {
+		mode: ctx.mode,
+		hasUI: ctx.hasUI,
+		supportsEditor: ctx.ui.supportsEditor,
+		signal: ctx.signal,
+	});
 }
 
 export function toggleProductPlan(state: RunState, ctx: ExtensionContext, session?: AgentSession): void {
@@ -473,8 +482,17 @@ export async function handleProductCommand(
 				if (args && args !== "temporary") return usage();
 				if (args === "temporary") {
 					if (!ctx.hasUI || !state.mcpAccess) throw new Error("MCP 临时授权管理需要人工交互终端。");
-					await temporaryMcpMenu(state.mcpAccess, ctx.ui, ctx.signal, ensureIdle);
-				} else await mcpMenu(state, ctx.ui, ctx.signal);
+					await temporaryMcpMenu(state.mcpAccess, ctx.ui, ctx.signal, ensureIdle, {
+						mode: ctx.mode,
+						hasUI: ctx.hasUI,
+						supportsEditor: ctx.ui.supportsEditor,
+					});
+				} else
+					await mcpMenu(state, ctx.ui, ctx.signal, {
+						mode: ctx.mode,
+						hasUI: ctx.hasUI,
+						supportsEditor: ctx.ui.supportsEditor,
+					});
 				break;
 			case "permissions":
 				await selectPermissions(state, ctx, args, ensureIdle);

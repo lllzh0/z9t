@@ -9,7 +9,7 @@ import {
 	type HandoffSession,
 	type PresetTarget,
 } from "../src/presets/handoff-protocol";
-import { superviseHandoffs, type HandoffPeer } from "../src/presets/handoff-supervisor";
+import { superviseHandoffs, validDraftFile, type HandoffPeer } from "../src/presets/handoff-supervisor";
 import { readSessionSnapshot } from "../src/runtime/session-snapshot";
 import { requestPresetTransition } from "../src/tui/preset-transition";
 import type { RunState } from "../src/runtime/state";
@@ -349,3 +349,29 @@ for (const failure of [
 			await fs.rm(home, { recursive: true, force: true });
 		}
 	});
+
+test("draft bundle paths stay inside this home's private handoff directory", () => {
+	const home = path.join(os.tmpdir(), "draft-home");
+	const root = path.join(home, "drafts", "handoff");
+	expect(validDraftFile(home, path.join(root, "request-id-bundle.json"))).toBe(true);
+	expect(validDraftFile(home, path.join(root, "nested", "bundle.json"))).toBe(false);
+	expect(validDraftFile(home, path.join(root, "bundle.txt"))).toBe(false);
+	expect(validDraftFile(home, path.join(home, "sessions", "bundle.json"))).toBe(false);
+	expect(validDraftFile(home, "/etc/passwd.json")).toBe(false);
+	const requestId = Bun.randomUUIDv7();
+	const target: PresetTarget = {
+		preset: "bare",
+		resume: path.join(home, "presets/bare/sessions/s.jsonl"),
+		draftFile: path.join(root, `${requestId}-bundle.json`),
+	};
+	const session: HandoffSession = { ...target, id: Bun.randomUUIDv7(), resume: target.resume! };
+	expect(
+		handoffMessage({ version: 1, token: "t", type: "request", requestId, target, session }, "t"),
+	).toBeDefined();
+	expect(
+		handoffMessage(
+			{ version: 1, token: "t", type: "request", requestId, target: { ...target, draftFile: 7 }, session },
+			"t",
+		),
+	).toBeUndefined();
+});

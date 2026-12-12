@@ -1,6 +1,10 @@
 import { beforeAll, expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { TUI, visibleWidth } from "@oh-my-pi/pi-tui";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent/sdk";
 import { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 import { changePreview } from "../src/changes/preview";
@@ -8,8 +12,10 @@ import type { Request } from "../src/policy/policy";
 import { InkApproval } from "../src/tui/ink-approval";
 import { InkLayout } from "../src/tui/ink-layout";
 import { InkPicker } from "../src/tui/ink-picker";
-import { approvalHint, taskStatus } from "../src/tui/ink-shell";
+import { approvalHint, historyHeader, taskStatus } from "../src/tui/ink-shell";
 import { formatApprovalBody } from "../src/tui/operation-preview";
+import { productCommandCatalog, showProductData } from "../src/tui/commands";
+import { temporaryMcpMenu } from "../src/tui/resource-access";
 import { SessionDrafts } from "../src/tui/session-drafts";
 
 beforeAll(() => initTheme());
@@ -356,4 +362,490 @@ test("an open approval replaces the Esc-stop status and hint", () => {
 	expect(text).toContain("Esc 拒绝本次");
 	expect(text).not.toContain("Esc 停止");
 	expect(text).not.toContain("立即中止");
+});
+
+test("a named-preset F2 A→B→A round trip keeps multiline text, images, links and the caret", async () => {
+	const tui = new TUI(new VirtualTerminal());
+	const editor = new CustomEditor(tui);
+	let session = "a";
+	const preset = "bare";
+	const drafts = new SessionDrafts(
+		() => editor,
+		() => `${preset}:${session}`,
+		tui,
+	);
+	editor.setDraft("第一行草稿\n第二行草稿", [
+		{ type: "image", data: "aW1hZ2U=", mimeType: "image/png" },
+	]);
+	editor.pendingImageLinks = ["file:///tmp/pasted.png"];
+	editor.imageLinks = [...editor.pendingImageLinks];
+	editor.applyHostEdit({ from: 3, to: 3, text: "", cursor: 3, len: editor.getText().length });
+	const caret = editor.getCursor();
+	await drafts.switch(async () => {
+		session = "b";
+		editor.clearDraft();
+	});
+	expect(editor.getText()).toBe("");
+	editor.setDraft("B 的草稿");
+	await drafts.switch(async () => {
+		session = "a";
+		editor.clearDraft();
+	});
+	expect(editor.getExpandedText()).toBe("第一行草稿\n第二行草稿");
+	expect(editor.pendingImages).toHaveLength(1);
+	expect(editor.pendingImages[0]?.data).toBe("aW1hZ2U=");
+	expect(editor.pendingImageLinks).toEqual(["file:///tmp/pasted.png"]);
+	expect(editor.getCursor()).toEqual(caret);
+});
+
+test("cross-preset handoff carries every active and parked draft, scoped by session", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "handoff-draft-"));
+	const cwd = path.join(root, "workspace");
+	await fs.mkdir(cwd);
+	try {
+		const sourceTui = new TUI(new VirtualTerminal());
+		const sourceEditor = new CustomEditor(sourceTui);
+		let sourceSession = "session-a";
+		const source = new SessionDrafts(
+			() => sourceEditor,
+			() => sourceSession,
+			sourceTui,
+		);
+		// Park A behind a new session B, then leave a different active draft in B.
+		sourceEditor.setDraft("PARKED_A_DRAFT\nLINE2", [
+			{ type: "image", data: "cGFya2Vk", mimeType: "image/png" },
+		]);
+		sourceEditor.pendingImageLinks = ["file:///tmp/parked.png"];
+		sourceEditor.imageLinks = [...sourceEditor.pendingImageLinks];
+		await source.switch(async () => {
+			sourceSession = "session-b";
+			sourceEditor.clearDraft();
+		});
+		sourceEditor.setDraft("ACTIVE_B_DRAFT");
+		const file = await source.exportHandoff({
+			home: root,
+			cwd,
+			sourcePreset: "bare",
+			activeSession: "session-b",
+			requestId: Bun.randomUUIDv7(),
+		});
+		expect(await Bun.file(file).exists()).toBe(true);
+		if (process.platform !== "win32") expect((await fs.stat(file)).mode & 0o777).toBe(0o600);
+
+		let targetSession = "target-c";
+		const targetTui = new TUI(new VirtualTerminal());
+		const targetEditor = new CustomEditor(targetTui);
+		const target = new SessionDrafts(
+			() => targetEditor,
+			() => targetSession,
+			targetTui,
+		);
+		const imported = await target.importHandoff({
+			home: root,
+			cwd,
+			file,
+			activeSession: "target-c",
+			takeover: false,
+		});
+		expect(imported).toBeDefined();
+		expect(imported!.restoredActive).toBe(false);
+		expect(imported!.count).toBe(2);
+		// An unrelated target session must not receive the source session's draft.
+		expect(targetEditor.getText()).toBe("");
+		// A second live reader cannot claim the same bundle.
+		expect(
+			await target.importHandoff({ home: root, cwd, file, activeSession: "target-c", takeover: false }),
+		).toBeUndefined();
+		// Resuming A then B in the target process restores each parked draft.
+		await target.switch(async () => {
+			targetSession = "session-a";
+			targetEditor.clearDraft();
+		});
+		expect(targetEditor.getExpandedText()).toBe("PARKED_A_DRAFT\nLINE2");
+		expect(targetEditor.pendingImages[0]?.data).toBe("cGFya2Vk");
+		expect(targetEditor.pendingImageLinks).toEqual(["file:///tmp/parked.png"]);
+		await target.switch(async () => {
+			targetSession = "session-b";
+			targetEditor.clearDraft();
+		});
+		expect(targetEditor.getExpandedText()).toBe("ACTIVE_B_DRAFT");
+		await imported!.commit();
+		expect(await Bun.file(file).exists()).toBe(false);
+		expect(await Bun.file(`${file}.lock`).exists()).toBe(false);
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});
+
+test("a rollback takes over a bundle left by a crashed target and restores the source draft", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "handoff-rollback-"));
+	const cwd = path.join(root, "workspace");
+	await fs.mkdir(cwd);
+	try {
+		const sourceTui = new TUI(new VirtualTerminal());
+		const sourceEditor = new CustomEditor(sourceTui);
+		const source = new SessionDrafts(
+			() => sourceEditor,
+			() => "session-a",
+			sourceTui,
+		);
+		sourceEditor.setDraft("ROLLBACK_TARGET_A");
+		const file = await source.exportHandoff({
+			home: root,
+			cwd,
+			sourcePreset: "bare",
+			activeSession: "session-a",
+			requestId: Bun.randomUUIDv7(),
+		});
+		// The prepared target claims and reads but crashes before online/commit.
+		const crashedTui = new TUI(new VirtualTerminal());
+		const crashedEditor = new CustomEditor(crashedTui);
+		const crashed = new SessionDrafts(
+			() => crashedEditor,
+			() => "target-b",
+			crashedTui,
+		);
+		const crashedImport = await crashed.importHandoff({
+			home: root,
+			cwd,
+			file,
+			activeSession: "target-b",
+			takeover: false,
+		});
+		expect(crashedImport).toBeDefined();
+		expect(await Bun.file(`${file}.lock`).exists()).toBe(true);
+		expect(await Bun.file(file).exists()).toBe(true);
+		// The rollback child has no PREPARE flag and may take over the stale lock.
+		const rollbackTui = new TUI(new VirtualTerminal());
+		const rollbackEditor = new CustomEditor(rollbackTui);
+		const rollback = new SessionDrafts(
+			() => rollbackEditor,
+			() => "session-a",
+			rollbackTui,
+		);
+		const restored = await rollback.importHandoff({
+			home: root,
+			cwd,
+			file,
+			activeSession: "session-a",
+			takeover: true,
+		});
+		expect(restored?.restoredActive).toBe(true);
+		expect(rollbackEditor.getExpandedText()).toBe("ROLLBACK_TARGET_A");
+		await restored!.commit();
+		expect(await Bun.file(file).exists()).toBe(false);
+		expect(await Bun.file(`${file}.lock`).exists()).toBe(false);
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});
+
+test("handoff bundles are unique, TTL-bound, report discarded keys and keep other slots", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "handoff-bundle-"));
+	const cwd = path.join(root, "workspace");
+	await fs.mkdir(cwd);
+	try {
+		const tui = new TUI(new VirtualTerminal());
+		const editor = new CustomEditor(tui);
+		const drafts = new SessionDrafts(
+			() => editor,
+			() => "session-a",
+			tui,
+		);
+		editor.setDraft("FIRST_BUNDLE_DRAFT");
+		const first = await drafts.exportHandoff({
+			home: root,
+			cwd,
+			sourcePreset: "bare",
+			activeSession: "session-a",
+			requestId: Bun.randomUUIDv7(),
+		});
+		editor.clearDraft();
+		const second = await drafts.exportHandoff({
+			home: root,
+			cwd,
+			sourcePreset: "bare",
+			activeSession: "session-a",
+			requestId: Bun.randomUUIDv7(),
+		});
+		expect(first).not.toBe(second);
+		await drafts.finalizeHandoff(second, true);
+		// Discarding one handoff must not delete another slot.
+		await drafts.discardHandoff(first);
+		expect(await Bun.file(first).exists()).toBe(false);
+		expect(await Bun.file(second).exists()).toBe(true);
+
+		let targetSession = "session-a";
+		const targetEditor = new CustomEditor(new TUI(new VirtualTerminal()));
+		const target = new SessionDrafts(
+			() => targetEditor,
+			() => targetSession,
+			new TUI(new VirtualTerminal()),
+		);
+		// A bundle for another workspace is left intact for its own target/TTL.
+		expect(
+			await target.importHandoff({
+				home: root,
+				cwd: "/other-workspace",
+				file: second,
+				activeSession: "session-a",
+				takeover: false,
+			}),
+		).toBeUndefined();
+		expect(await Bun.file(second).exists()).toBe(true);
+		const imported = await target.importHandoff({
+			home: root,
+			cwd,
+			file: second,
+			activeSession: "session-a",
+			takeover: false,
+		});
+		expect(imported?.discarded).toBe(true);
+		expect(imported?.restoredActive).toBe(false);
+		await imported!.commit();
+
+		// Expired bundles are removed instead of resurrecting much later.
+		const stale = await drafts.exportHandoff({
+			home: root,
+			cwd,
+			sourcePreset: "bare",
+			activeSession: "session-a",
+			requestId: Bun.randomUUIDv7(),
+		});
+		const value = JSON.parse(await Bun.file(stale).text()) as { createdAt: number };
+		value.createdAt = Date.now() - 11 * 60_000;
+		await Bun.write(stale, JSON.stringify(value));
+		expect(
+			await target.importHandoff({ home: root, cwd, file: stale, activeSession: "session-a", takeover: false }),
+		).toBeUndefined();
+		expect(await Bun.file(stale).exists()).toBe(false);
+		expect(targetEditor.getExpandedText()).toBe("");
+		// Explicit manual recovery may take over an expired bundle and a stale lock.
+		editor.setDraft("MANUAL_STALE_DRAFT");
+		const manual = await drafts.exportHandoff({
+			home: root,
+			cwd,
+			sourcePreset: "bare",
+			activeSession: "session-a",
+			requestId: Bun.randomUUIDv7(),
+		});
+		const manualValue = JSON.parse(await Bun.file(manual).text()) as { createdAt: number };
+		manualValue.createdAt = Date.now() - 11 * 60_000;
+		await Bun.write(manual, JSON.stringify(manualValue));
+		await Bun.write(`${manual}.lock`, "stale-lock");
+		const manualEditor = new CustomEditor(new TUI(new VirtualTerminal()));
+		const manualTarget = new SessionDrafts(
+			() => manualEditor,
+			() => "session-a",
+			new TUI(new VirtualTerminal()),
+		);
+		const manualImport = await manualTarget.importHandoff({
+			home: root,
+			cwd,
+			file: manual,
+			activeSession: "session-a",
+			takeover: true,
+			allowExpired: true,
+		});
+		expect(manualImport?.restoredActive).toBe(true);
+		expect(manualEditor.getExpandedText()).toBe("MANUAL_STALE_DRAFT");
+		await manualImport!.commit();
+		expect(await Bun.file(manual).exists()).toBe(false);
+		expect(await Bun.file(`${manual}.lock`).exists()).toBe(false);
+		// An empty editor still writes only its own unique slot; cancel keeps the live draft.
+		editor.setDraft("CANCEL_KEEPS_ME");
+		const canceled = await drafts.exportHandoff({
+			home: root,
+			cwd,
+			sourcePreset: "bare",
+			activeSession: "session-a",
+			requestId: Bun.randomUUIDv7(),
+		});
+		await drafts.discardHandoff(canceled);
+		expect(editor.getExpandedText()).toBe("CANCEL_KEEPS_ME");
+		expect(
+			await target.importHandoff({ home: root, cwd, file: canceled, activeSession: "session-a", takeover: false }),
+		).toBeUndefined();
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});
+
+test("a resumed first screen summarizes the loaded history instead of claiming a blank chat", () => {
+	const empty = historyHeader({
+		messages: [],
+		sessionId: "abcd1234",
+		cwd: "/work/project",
+		permission: "手动授权",
+	});
+	expect(empty).toBeUndefined();
+	const text = historyHeader({
+		messages: [
+			{ role: "user", content: [{ type: "text", text: "  修复登录入口\n并补充测试  " }] },
+			{ role: "assistant", content: [{ type: "text", text: "完成" }] },
+			{ role: "user", content: "再检查一遍" },
+		],
+		sessionId: "abcd1234",
+		sessionName: "登录修复",
+		presetId: "bare",
+		cwd: "/work/project",
+		permission: "手动授权",
+	});
+	expect(text).toContain("已载入历史 · 3 条消息 · 2 轮对话");
+	expect(text).toContain("原任务：修复登录入口 并补充测试");
+	expect(text).toContain("会话 登录修复 · 预设 bare · 目录 /work/project");
+	expect(text).toContain("权限 手动授权");
+	expect(text).toContain("/new");
+	expect(text).toContain("/resume");
+});
+
+test("read-only product output opens the paged document at the top instead of the editable editor", async () => {
+	const body =
+		productCommandCatalog({ resources: {} } as never)
+			.map(command => `/${command.name} — ${command.description}`)
+			.join("\n") + "\n\n技能单独使用 $名称 [需求] 调用；输入 $ 查看已启用技能。";
+	let rendered = "";
+	let editorCalls = 0;
+	const ctx = {
+		mode: "tui",
+		hasUI: true,
+		signal: undefined,
+		ui: {
+			supportsEditor: true,
+			async editor() {
+				editorCalls++;
+				return "";
+			},
+			async custom(factory: (...args: unknown[]) => unknown) {
+				const component = factory({ terminal: { rows: 24, columns: 80 } } as never, undefined, undefined, () => {});
+				rendered = (component as { render(width: number): string[] }).render(80).join("\n");
+				(component as { handleInput(data: string): void }).handleInput("\x1b[F");
+				rendered += `\n---\n${(component as { render(width: number): string[] }).render(80).join("\n")}`;
+			},
+		},
+	} as unknown as ExtensionContext;
+	await showProductData(ctx, "命令帮助", body);
+	expect(editorCalls).toBe(0);
+	const [firstPage, lastPage] = rendered.split("\n---\n");
+	const first = Bun.stripANSI(firstPage!);
+	expect(first).toContain("/help — 显示当前产品支持的命令");
+	expect(first.indexOf("/retry")).toBeGreaterThan(first.indexOf("/help —"));
+	expect(first).not.toContain("技能单独使用 $名称");
+	expect(first).not.toMatch(/Ctrl\+G|external editor|提交/);
+	expect(Bun.stripANSI(lastPage!)).toContain("技能单独使用 $名称");
+});
+
+test("an unmaterialized image link serializes as null and one bad optional field keeps every draft", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "handoff-image-"));
+	const cwd = path.join(root, "workspace");
+	await fs.mkdir(cwd);
+	try {
+		const sourceTui = new TUI(new VirtualTerminal());
+		const sourceEditor = new CustomEditor(sourceTui);
+		let sourceSession = "session-a";
+		const source = new SessionDrafts(
+			() => sourceEditor,
+			() => sourceSession,
+			sourceTui,
+		);
+		sourceEditor.setDraft("IMAGE_A_DRAFT", [{ type: "image", data: "aW1n", mimeType: "image/png" }]);
+		sourceEditor.pendingImageLinks = [undefined];
+		sourceEditor.imageLinks = [undefined];
+		await source.switch(async () => {
+			sourceSession = "session-b";
+			sourceEditor.clearDraft();
+		});
+		sourceEditor.setDraft("TEXT_B_DRAFT");
+		const file = await source.exportHandoff({
+			home: root,
+			cwd,
+			sourcePreset: "bare",
+			activeSession: "session-b",
+			requestId: Bun.randomUUIDv7(),
+		});
+		const raw = JSON.parse(await Bun.file(file).text()) as {
+			drafts: Record<string, { links: unknown[]; cursor?: unknown }>;
+		};
+		// undefined becomes null in JSON; write it explicitly so the reader accepts it.
+		expect(raw.drafts["session-a"]!.links).toEqual([null]);
+		// A bad optional cursor on another slot must not discard the whole bundle.
+		raw.drafts["session-b"]!.cursor = "broken";
+		await Bun.write(file, JSON.stringify(raw));
+
+		let targetSession = "target-c";
+		const targetEditor = new CustomEditor(new TUI(new VirtualTerminal()));
+		const target = new SessionDrafts(
+			() => targetEditor,
+			() => targetSession,
+			new TUI(new VirtualTerminal()),
+		);
+		const imported = await target.importHandoff({
+			home: root,
+			cwd,
+			file,
+			activeSession: "target-c",
+			takeover: false,
+		});
+		expect(imported?.count).toBe(2);
+		await target.switch(async () => {
+			targetSession = "session-a";
+			targetEditor.clearDraft();
+		});
+		expect(targetEditor.getExpandedText()).toBe("IMAGE_A_DRAFT");
+		expect(targetEditor.pendingImages[0]?.data).toBe("aW1n");
+		expect(targetEditor.pendingImageLinks).toEqual([undefined]);
+		await target.switch(async () => {
+			targetSession = "session-b";
+			targetEditor.clearDraft();
+		});
+		expect(targetEditor.getExpandedText()).toBe("TEXT_B_DRAFT");
+		await imported!.commit();
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});
+
+test("MCP temporary status uses the paged read-only document instead of the editor", async () => {
+	let editorCalls = 0;
+	let rendered = "";
+	const ui = {
+		select: async () => "查看临时状态",
+		editor: async () => {
+			editorCalls++;
+			return "";
+		},
+		custom: async (factory: (...args: unknown[]) => unknown) => {
+			const component = factory(
+				{ terminal: { rows: 24, columns: 80 } } as never,
+				undefined,
+				undefined,
+				() => {},
+			) as { render(width: number): string[] };
+			rendered = Bun.stripANSI(component.render(80).join("\n"));
+		},
+		notify() {},
+		input: async () => undefined,
+		confirm: async () => true,
+	};
+	await temporaryMcpMenu(
+		{
+			list: () => [
+				{
+					enabled: true,
+					name: "docs-service",
+					connected: true,
+					target: "https://example.test/mcp",
+					tools: [{ name: "search_docs", temporary: false }],
+				},
+			],
+		} as never,
+		ui as never,
+		undefined,
+		() => {},
+		{ mode: "tui", hasUI: true, supportsEditor: true },
+	);
+	expect(editorCalls).toBe(0);
+	expect(rendered).toContain("MCP 临时状态");
+	expect(rendered).toContain("docs-service");
+	expect(rendered).toContain("search_docs");
 });

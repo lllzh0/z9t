@@ -1,6 +1,6 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { afterEach, beforeAll, describe, expect, it, type Mock, vi } from "bun:test";
-import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
+import { formatKeyHint, KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
 import { HookEditorComponent } from "@oh-my-pi/pi-tui/overlays/hook-editor";
 import type { DescribeContext } from "@oh-my-pi/pi-tui/native/node";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
@@ -756,5 +756,26 @@ describe("ExtensionUiController dialog serialization", () => {
 		expect(await result).toBe(false);
 		expect(ctx.hookSelector).toBeUndefined();
 		expect(editorContainer.children).toEqual([editor]);
+	});
+});
+
+describe("external editor hint", () => {
+	it("omits the hint when app.editor.external is unbound", () => {
+		setKeybindings(KeybindingsManager.inMemory({ "app.editor.external": [] }));
+		const component = new HookEditorComponent(createTui(), "Prompt", undefined, vi.fn(), vi.fn(), {
+			externalEditor: async text => text,
+		});
+		const text = renderText(component);
+		expect(text).not.toContain("external editor");
+		expect(text).not.toContain("Ctrl+G");
+	});
+
+	it("names the configured key when the external editor is available", () => {
+		setKeybindings(KeybindingsManager.inMemory({ "app.editor.external": ["ctrl+e"] }));
+		const component = new HookEditorComponent(createTui(), "Prompt", undefined, vi.fn(), vi.fn(), {
+			externalEditor: async text => text,
+		});
+		const text = renderText(component);
+		expect(text).toContain(`${formatKeyHint("ctrl+e")} external editor`);
 	});
 });

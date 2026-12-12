@@ -5,6 +5,8 @@ export interface PresetTarget {
 	resume?: string;
 	light?: boolean;
 	plan?: boolean;
+	/** Private draft bundle copied to the target/rollback child. */
+	draftFile?: string;
 }
 export interface HandoffSession extends PresetTarget {
 	id: string;
@@ -71,8 +73,17 @@ export function handoffMessage(input: unknown, token: string): HandoffMessage | 
 		} catch {
 			return;
 		}
-		if (Object.keys(target).some(name => !["preset", "resume", "light", "plan", "id"].includes(name))) return;
+		if (Object.keys(target).some(name => !["preset", "resume", "light", "plan", "id", "draftFile"].includes(name)))
+			return;
 		if (target.resume !== undefined && (typeof target.resume !== "string" || target.resume.includes("\0"))) return;
+		if (
+			target.draftFile !== undefined &&
+			(typeof target.draftFile !== "string" ||
+				!target.draftFile ||
+				target.draftFile.length > 4096 ||
+				target.draftFile.includes("\0"))
+		)
+			return;
 		if (
 			target.light !== undefined &&
 			(typeof target.light !== "boolean" || (target.light && target.preset !== "legacy"))

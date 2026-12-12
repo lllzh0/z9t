@@ -16,6 +16,7 @@ export const CLI_OPTIONS = {
 	"keep-incompatible-history": { type: "boolean" },
 	prompt: { type: "string" },
 	resume: { type: "string" },
+	"handoff-drafts": { type: "string" },
 	output: { type: "string" },
 	permissions: { type: "string" },
 	ui: { type: "string" },

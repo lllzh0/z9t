@@ -6,15 +6,24 @@ import { parseMcpConfig } from "../mcp/config";
 import { saveConfig } from "../config/config";
 import { record, redact } from "../storage";
 import { temporaryMcpMenu } from "./resource-access";
+import { showProductDocument } from "./product-document";
 
-export type McpMenuUI = Pick<ExtensionContext["ui"], "select" | "input" | "confirm" | "editor" | "notify">;
+export type McpMenuUI = Pick<ExtensionContext["ui"], "select" | "input" | "confirm" | "editor" | "notify"> & {
+	custom?: ExtensionContext["ui"]["custom"];
+};
 export async function mcpMenu(
 	state: Pick<RunState, "home" | "config" | "mcp" | "preset"> & Partial<Pick<RunState, "mcpAccess" | "sessions">>,
 	ui: McpMenuUI,
 	signal?: AbortSignal,
+	context?: { mode?: ExtensionContext["mode"]; hasUI?: boolean; supportsEditor?: boolean },
 ): Promise<void> {
 	const show = async (title: string, value: unknown) => {
-		await ui.editor(title, replaceTabs(JSON.stringify(redact(value), null, 2)));
+		await showProductDocument(ui, title, JSON.stringify(redact(value), null, 2), {
+			mode: context?.mode,
+			hasUI: context?.hasUI,
+			supportsEditor: context?.supportsEditor,
+			signal,
+		});
 	};
 	try {
 		const choice = await ui.select("MCP 外部工具", [
@@ -28,7 +37,7 @@ export async function mcpMenu(
 		signal?.throwIfAborted();
 		if (!choice || choice === "返回") return;
 		if (choice === "临时工具授权" && state.mcpAccess)
-			return temporaryMcpMenu(state.mcpAccess, ui, signal, () => state.sessions?.assertIdle());
+			return temporaryMcpMenu(state.mcpAccess, ui, signal, () => state.sessions?.assertIdle(), context);
 		if (choice === "查看连接状态") {
 			await show("MCP 状态", {
 				current: state.mcp.status(),

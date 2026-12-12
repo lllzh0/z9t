@@ -126,6 +126,7 @@ try {
 							...(session.light ? ["--light"] : ["--preset", session.preset]),
 							"--resume",
 							session.resume,
+							...(session.draftFile ? ["--handoff-drafts", session.draftFile] : []),
 						]),
 					spawn(target: PresetTarget, prepared, receive) {
 						const configRoot =
@@ -141,6 +142,7 @@ try {
 									cwd,
 									...(target.light ? ["--light"] : ["--preset", target.preset]),
 									...(target.resume ? ["--resume", target.resume] : []),
+									...(target.draftFile ? ["--handoff-drafts", target.draftFile] : []),
 									...(values.demo ? ["--demo"] : []),
 									...(values.ui ? ["--ui", String(values.ui)] : []),
 								];

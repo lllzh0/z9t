@@ -7,6 +7,7 @@ import { redact } from "../storage";
 import { formatPreviewText } from "./operation-preview";
 import { chooseToolAccess } from "./tool-access";
 import { InkDocument } from "./ink-document";
+import { showProductDocument, type ProductDocumentContext } from "./product-document";
 import { PREVIEW_LIMITS } from "@oh-my-pi/pi-tui/render/render-utils";
 import { TRUNCATE_LENGTHS } from "@oh-my-pi/pi-tui/render/render-utils";
 import { truncateToWidth } from "@oh-my-pi/pi-tui";
@@ -187,6 +188,7 @@ export async function temporaryMcpMenu(
 	ui: McpMenuUI,
 	signal?: AbortSignal,
 	ensureIdle: () => void = () => {},
+	context?: ProductDocumentContext,
 ): Promise<void> {
 	const guard = () => {
 		signal?.throwIfAborted();
@@ -208,7 +210,8 @@ export async function temporaryMcpMenu(
 	]);
 	if (!choice || choice === "返回") return;
 	if (choice === "查看临时状态") {
-		await ui.editor(
+		await showProductDocument(
+			ui,
 			"MCP 临时状态",
 			formatPreviewText(
 				access
@@ -219,6 +222,7 @@ export async function temporaryMcpMenu(
 					)
 					.join("\n\n"),
 			),
+			{ ...context, signal },
 		);
 		return;
 	}

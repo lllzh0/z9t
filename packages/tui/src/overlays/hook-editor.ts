@@ -166,13 +166,15 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 		if (prefill) {
 			this.#editor.setText(prefill);
 		}
-		// Hint
+		// Hint. Only advertise the external editor when it is actually available:
+		// an unbound `app.editor.external` must not fall back to a dead Ctrl+G.
 		const followUpKeys = boundKeys("app.message.followUp", ["ctrl+q", "ctrl+enter"]);
 		const [primaryFollowUpKey = "ctrl+q"] = followUpKeys;
-		const externalEditorKey = editorKey("app.editor.external") || formatKeyHint("ctrl+g");
+		const externalEditorKey = this.#externalEditor ? editorKey("app.editor.external") : "";
+		const externalHint = externalEditorKey ? `  ${externalEditorKey} external editor` : "";
 		const hint = this.#promptStyle
-			? `${formatKeyHint("enter")} or ${formatKeyHint(primaryFollowUpKey)} submit  ${formatKeyHint("escape")} cancel  ${externalEditorKey} external editor`
-			: `${formatKeyHints(followUpKeys)} submit  ${interruptKey()} cancel  ${externalEditorKey} external editor`;
+			? `${formatKeyHint("enter")} or ${formatKeyHint(primaryFollowUpKey)} submit  ${formatKeyHint("escape")} cancel${externalHint}`
+			: `${formatKeyHints(followUpKeys)} submit  ${interruptKey()} cancel${externalHint}`;
 		this.#field = new FormField(this.#editor, {
 			theme: formTheme,
 			details:
@@ -238,7 +240,7 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 		const cancelKey = this.#promptStyle ? "escape" : (boundKeys("app.interrupt", ["escape"])[0] ?? "escape");
 		const buttons: (NativeNode | null)[] = [];
 		if (this.#externalEditor) {
-			const [externalKey] = boundKeys("app.editor.external", ["ctrl+g"]);
+			const [externalKey] = boundKeys("app.editor.external", []);
 			buttons.push(
 				actionButton("Open in editor", "external", {
 					...(externalKey ? { keys: externalKey } : {}),
