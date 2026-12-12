@@ -2308,7 +2308,7 @@ test(
 			);
 			expect(failed.recovery).toMatchObject({
 				kind: "credential",
-				delivery: "confirmed",
+				delivery: "unconfirmed",
 				retryable: true,
 			});
 			expect(failed.text).toContain("401");
@@ -2379,7 +2379,122 @@ test(
 			expect(result?.result).toBeDefined();
 			expect(result?.running).toBe(false);
 			expect(result?.result?.ok).toBe(false);
+			expect(result?.result?.skipped).toBe(true);
 			expect(result?.result?.message).toBeTruthy();
+		} finally {
+			await client.close();
+			restoreKey();
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
+	"a live write followed by a model failure reports the completed operation in place",
+	async () => {
+		const f = await fixture();
+		const restoreKey = await setFixtureKey();
+		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+		f.callTool("write", { path: "live-write.txt", content: "LIVE_WRITE_OK" });
+		f.failAfterTools(1);
+		f.reviewReply("allow");
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		try {
+			const { runtime: target } = await client.waitReady();
+			const permissions = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "live-recovery-test",
+				type: "permissions.set",
+				target,
+				mode: "auto",
+			});
+			expect(permissions.ok, permissions.message).toBe(true);
+			const submit = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "live-recovery-test",
+				type: "chat.submit",
+				target,
+				text: "WRITE_THEN_FAIL_LIVE",
+			});
+			expect(submit.ok, submit.message).toBe(true);
+			let recovery: TranscriptEntry["recovery"] | undefined;
+			for (let n = 0; n < 500; n++) {
+				const snapshot = await client.snapshot();
+				recovery = snapshot.transcript?.find(entry => entry.recovery)?.recovery;
+				if (recovery) break;
+				await Bun.sleep(20);
+			}
+			expect(recovery).toMatchObject({
+				kind: "credential",
+				completed: [{ name: "write", status: "succeeded" }],
+				unknown: [],
+			});
+			expect(await Bun.file(path.join(f.cwd, "live-write.txt")).text()).toBe("LIVE_WRITE_OK");
+			const requestsAfterFailure = f.requests.length;
+			await Bun.sleep(300);
+			expect(f.requests).toHaveLength(requestsAfterFailure);
+		} finally {
+			await client.close();
+			restoreKey();
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
+	"a live interrupted bash call stays unknown in the in-place recovery block",
+	async () => {
+		const f = await fixture();
+		const restoreKey = await setFixtureKey();
+		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+		f.callTool("bash", { command: "sleep 30" });
+		f.reviewReply("allow");
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		try {
+			const { runtime: target } = await client.waitReady();
+			await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "live-interrupt-test",
+				type: "permissions.set",
+				target,
+				mode: "auto",
+			});
+			const submit = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "live-interrupt-test",
+				type: "chat.submit",
+				target,
+				text: "INTERRUPT_BASH_LIVE",
+			});
+			expect(submit.ok, submit.message).toBe(true);
+			for (let n = 0; n < 300; n++) {
+				const snapshot = await client.snapshot();
+				if (snapshot.runtime?.activity?.kind === "tool") break;
+				await Bun.sleep(20);
+			}
+			const stop = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "live-interrupt-test",
+				type: "chat.stop",
+				target,
+			});
+			expect(stop.ok, stop.message).toBe(true);
+			let recovery: TranscriptEntry["recovery"] | undefined;
+			for (let n = 0; n < 500; n++) {
+				const snapshot = await client.snapshot();
+				recovery = snapshot.transcript?.find(entry => entry.recovery)?.recovery;
+				if (recovery) break;
+				await Bun.sleep(20);
+			}
+			expect(recovery).toMatchObject({ kind: "cancelled", completed: [] });
+			expect(recovery?.unknown.map(item => item.name)).toContain("bash");
 		} finally {
 			await client.close();
 			restoreKey();

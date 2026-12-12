@@ -310,12 +310,12 @@ export function compactCommand(state: WorkbenchState, context: CommandContext): 
 
 export function dismissRecoveryCommand(
 	state: WorkbenchState,
-	entryId: string,
+	recoveryId: string,
 	context: CommandContext,
 ): GuiCommand | undefined {
 	const scope = runtimeScope(state);
-	if (!scope || !entryId) return undefined;
-	return { ...meta(context), type: "chat.recovery.dismiss", target: scope, entryId };
+	if (!scope || !recoveryId) return undefined;
+	return { ...meta(context), type: "chat.recovery.dismiss", target: scope, recoveryId };
 }
 
 export function goalCommand(

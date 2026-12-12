@@ -19,23 +19,23 @@ const SERVER_ERROR = /\b(?:500|502|503)\b|internal server error|bad gateway|serv
 
 /**
  * Classifies a failed model request from its stop reason and provider text.
- * HTTP responses prove the request reached the provider; transport failures
- * only prove it when some response content was already streamed.
+ * Delivery is only reported as confirmed when response content was actually
+ * streamed: an error status or a transport failure alone cannot prove the
+ * provider applied the request, so the browser asks the user to check history.
  */
 export function classifyModelFailure(
 	message: string,
 	options: { aborted?: boolean; hadContent?: boolean } = {},
 ): FailureClassification {
 	const text = message.trim();
-	if (options.aborted) return { kind: "cancelled", delivery: "confirmed" };
-	const confirmed = options.hadContent === true;
-	if (CREDENTIAL.test(text)) return { kind: "credential", delivery: "confirmed" };
-	if (RATE_LIMIT.test(text)) return { kind: "rate-limit", delivery: "confirmed" };
-	if (TIMEOUT.test(text)) return { kind: "timeout", delivery: confirmed ? "confirmed" : "unconfirmed" };
-	if (NETWORK.test(text))
-		return { kind: "network", delivery: confirmed ? "confirmed" : "unconfirmed" };
-	if (CANCELLED.test(text)) return { kind: "cancelled", delivery: "confirmed" };
-	if (CONFIG.test(text)) return { kind: "config", delivery: "confirmed" };
-	if (SERVER_ERROR.test(text)) return { kind: "network", delivery: "confirmed" };
-	return { kind: "unknown", delivery: confirmed ? "confirmed" : "unconfirmed" };
+	const delivery = options.hadContent === true ? "confirmed" : "unconfirmed";
+	if (options.aborted) return { kind: "cancelled", delivery };
+	if (CREDENTIAL.test(text)) return { kind: "credential", delivery };
+	if (RATE_LIMIT.test(text)) return { kind: "rate-limit", delivery };
+	if (TIMEOUT.test(text)) return { kind: "timeout", delivery };
+	if (NETWORK.test(text)) return { kind: "network", delivery };
+	if (CANCELLED.test(text)) return { kind: "cancelled", delivery };
+	if (CONFIG.test(text)) return { kind: "config", delivery };
+	if (SERVER_ERROR.test(text)) return { kind: "network", delivery };
+	return { kind: "unknown", delivery };
 }

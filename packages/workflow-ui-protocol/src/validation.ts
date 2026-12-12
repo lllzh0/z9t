@@ -625,7 +625,7 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 			break;
 		case "chat.recovery.dismiss":
 			requireTarget(input, "runtime");
-			requireString(input, "entryId", "", MAX_ID_CHARS);
+			requireString(input, "recoveryId", "", MAX_ID_CHARS);
 			break;
 		case "interaction.answer":
 			requireTarget(input, "runtime");

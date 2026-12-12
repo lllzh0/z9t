@@ -205,6 +205,14 @@ export interface TranscriptRecovery {
 	retryable: boolean;
 	completed: RecoveryOperation[];
 	unknown: RecoveryUnknownOperation[];
+	/** Full user prompt for edit-and-resend; entry text may be display-clipped. */
+	prompt?: string;
+	/** True when `prompt` itself was capped before crossing the wire. */
+	promptTruncated?: boolean;
+	/** True when completed or unknown operation lists were capped. */
+	truncated?: boolean;
+	/** Stable across live and restored history projections for dismissal. */
+	key?: string;
 }
 
 export interface TranscriptEntry {
@@ -881,7 +889,7 @@ export type GuiCommand = GuiCommandMeta &
 		| { type: "chat.stop"; target: RuntimeScope }
 		| { type: "chat.retry"; target: RuntimeScope }
 		| { type: "chat.compact"; target: RuntimeScope }
-		| { type: "chat.recovery.dismiss"; target: RuntimeScope; entryId: string }
+		| { type: "chat.recovery.dismiss"; target: RuntimeScope; recoveryId: string }
 		| { type: "goal.read"; target: RuntimeScope }
 		| { type: "goal.pause"; target: RuntimeScope }
 		| { type: "goal.resume"; target: RuntimeScope }

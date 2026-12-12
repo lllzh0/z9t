@@ -4,6 +4,7 @@ import type {
 	RuntimeRetrySnapshot,
 	RuntimeStatus,
 } from "@z9t/workflow-ui-protocol";
+import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 
 type ToolActivity = Extract<RuntimeActivity, { kind: "tool" }>;
@@ -19,6 +20,20 @@ export function runtimeStatus(input: {
 	retrying?: boolean;
 }): RuntimeStatus {
 	return input.chatWorkRunning || input.streaming || input.compacting || input.retrying ? "running" : "idle";
+}
+
+/** Distinguishes a user-cancelled and a no-op manual compaction from a failure. */
+export function classifyCompactionFailure(error: unknown): {
+	ok: false;
+	aborted?: true;
+	skipped?: true;
+	message: string;
+} {
+	const message = error instanceof Error ? error.message : String(error);
+	if (error instanceof CompactionCancelledError) return { ok: false, aborted: true, message };
+	if ((error as { name?: unknown } | null)?.name === "ManualCompactionNoOpError")
+		return { ok: false, skipped: true, message };
+	return { ok: false, message };
 }
 
 /**
@@ -42,7 +57,10 @@ export class RuntimeActivityTracker {
 	compactionState(generation: number, active: boolean, now = Date.now()): RuntimeCompactionSnapshot | undefined {
 		if (this.#generation === undefined) this.#generation = generation;
 		if (this.#generation !== generation) return undefined;
-		if (active && !this.#compaction?.running) this.#compaction = { running: true, since: now };
+		// The SDK can report `isCompacting` for a tick after `auto_compaction_end`.
+		// Keep that pass's result instead of recreating a running state without it.
+		if (active && !this.#compaction?.running && !this.#compaction?.result)
+			this.#compaction = { running: true, since: now };
 		else if (!active && this.#compaction?.running && !this.#manualRunning())
 			this.#compaction = { ...this.#compaction, running: false };
 		return this.#compaction;
@@ -64,9 +82,14 @@ export class RuntimeActivityTracker {
 	markManualCompactionStart(now: number, generation?: number): void {
 		if (generation !== undefined) this.#generation = generation;
 		this.#compaction = { running: true, since: now, reason: "manual" };
+		this.#current = { kind: "compacting", since: now, reason: "manual" };
 	}
 
-	markManualCompactionEnd(result: { ok: boolean; message?: string }, now: number, generation?: number): void {
+	markManualCompactionEnd(
+		result: { ok: boolean; aborted?: boolean; skipped?: boolean; message?: string },
+		now: number,
+		generation?: number,
+	): void {
 		if (generation !== undefined) this.#generation = generation;
 		const since = this.#compaction?.since ?? now;
 		this.#compaction = {
@@ -76,9 +99,12 @@ export class RuntimeActivityTracker {
 			result: {
 				at: now,
 				ok: result.ok,
+				...(result.aborted ? { aborted: true } : {}),
+				...(result.skipped ? { skipped: true } : {}),
 				...(result.message ? { message: result.message } : {}),
 			},
 		};
+		if (this.#current?.kind === "compacting") this.#current = { kind: "preparing", since: now };
 	}
 
 	#manualRunning(): boolean {

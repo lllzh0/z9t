@@ -573,7 +573,8 @@ button.primary {
 .run-status button {
 	padding: 0.15rem 0.45rem;
 }
-.run-status:not([hidden]) + .composer {
+.run-status:not([hidden]) + .runtime-strip,
+.runtime-strip + .composer {
 	border-top: 0;
 }
 .runtime-strip {

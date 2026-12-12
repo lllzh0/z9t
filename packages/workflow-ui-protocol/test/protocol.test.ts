@@ -160,19 +160,19 @@ test("file commands accept bounded search and preview ranges but reject stray fi
 	);
 });
 
-test("recovery dismissal needs a runtime scope and a bounded entry id", () => {
-	const dismiss = command({ type: "chat.recovery.dismiss", target: runtime, entryId: "1:error" });
+test("recovery dismissal needs a runtime scope and a bounded recovery id", () => {
+	const dismiss = command({ type: "chat.recovery.dismiss", target: runtime, recoveryId: "1:error" });
 	expect(parseGuiCommand(dismiss)).toMatchObject({
 		type: "chat.recovery.dismiss",
 		target: runtime,
-		entryId: "1:error",
+		recoveryId: "1:error",
 	});
 	expectProtocolError(
-		() => parseGuiCommand(command({ type: "chat.recovery.dismiss", target: workspace, entryId: "1:error" } as never)),
+		() => parseGuiCommand(command({ type: "chat.recovery.dismiss", target: workspace, recoveryId: "1:error" } as never)),
 		"bad_target",
 	);
-	expectProtocolError(() => parseGuiCommand({ ...dismiss, entryId: "" }), "bad_field");
-	expectProtocolError(() => parseGuiCommand({ ...dismiss, entryId: "x".repeat(201) }), "bad_field");
+	expectProtocolError(() => parseGuiCommand({ ...dismiss, recoveryId: "" }), "bad_field");
+	expectProtocolError(() => parseGuiCommand({ ...dismiss, recoveryId: "x".repeat(201) }), "bad_field");
 });
 
 test("paused message resume and discard need a runtime scope and a bounded id", () => {

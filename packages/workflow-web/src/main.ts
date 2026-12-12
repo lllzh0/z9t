@@ -109,6 +109,7 @@ import {
 	promptForRecovery,
 	recoveryDiagnostic,
 	recoveryNeedsConfirmation,
+	recoveryPromptTruncated,
 } from "./failure-recovery";
 import { sessionBadge, skillOptions, tasksForSession } from "./navigation";
 import {
@@ -2099,6 +2100,10 @@ function adoptPausedText(text: string): void {
 /** Put the failed prompt back into the editable composer without sending it. */
 function adoptRecoveryPrompt(entryId: string): void {
 	if (!canSend()) return;
+	const entry = state.transcript.find(item => item.id === entryId);
+	if (!entry?.recovery) return;
+	if (entry.recovery.delivery === "unconfirmed" && !recoveryChecked.has(recoveryStorageKey(recoveryKeyOf(entry))))
+		return;
 	const prompt = promptForRecovery(state.transcript, entryId);
 	if (!prompt) {
 		pushNotice("warning", "找不到这条失败消息对应的原输入，未填充草稿。");
@@ -2115,14 +2120,16 @@ function adoptRecoveryPrompt(entryId: string): void {
 	scheduleDraftSave();
 	render();
 	appRoot.querySelector<HTMLTextAreaElement>("#draft")?.focus({ preventScroll: true });
-	pushNotice("info", "原输入已放回输入框，尚未发送；可修改后决定是否重发。");
+	if (recoveryPromptTruncated(state.transcript, entryId))
+		pushNotice("warning", "原输入超过可恢复上限，只放回了截断内容；请核对后再发送。");
+	else pushNotice("info", "原输入已完整放回输入框，尚未发送；可修改后决定是否重发。");
 }
 
 function requestRecoveryRetry(entryId: string): void {
 	if (!canSend() || isRunning(state) || retryPending) return;
 	const entry = state.transcript.find(item => item.id === entryId);
 	if (!entry?.recovery) return;
-	if (entry.recovery.delivery === "unconfirmed" && !recoveryChecked.has(recoveryStateKey(entryId))) {
+	if (entry.recovery.delivery === "unconfirmed" && !recoveryChecked.has(recoveryStorageKey(recoveryKeyOf(entry)))) {
 		pushNotice("warning", "这次请求可能未送达。请先查看最近消息，确认没有已送达的回合，再决定是否重试。");
 		return;
 	}
@@ -2135,6 +2142,7 @@ function requestRecoveryRetry(entryId: string): void {
 }
 
 async function sendRecoveryRetry(entryId: string): Promise<void> {
+	if (retryPending) return;
 	const command = retryCommand(state, context());
 	if (!command) return;
 	recoveryConfirm = undefined;
@@ -2150,9 +2158,11 @@ async function sendRecoveryRetry(entryId: string): Promise<void> {
 
 async function dismissRecovery(entryId: string): Promise<void> {
 	if (!canSend()) return;
-	const command = dismissRecoveryCommand(state, entryId, context());
+	const entry = state.transcript.find(item => item.id === entryId);
+	const recoveryId = entry ? recoveryKeyOf(entry) : entryId;
+	const command = dismissRecoveryCommand(state, recoveryId, context());
 	if (!command) return;
-	const key = recoveryStateKey(entryId);
+	const key = recoveryStorageKey(recoveryId);
 	dismissedRecoveryLocal.add(key);
 	recoveryConfirm = undefined;
 	render();
@@ -2166,7 +2176,8 @@ async function dismissRecovery(entryId: string): Promise<void> {
 
 function checkRecoveryHistory(entryId: string): void {
 	if (!canSend() || !state.session) return;
-	recoveryChecked.add(recoveryStateKey(entryId));
+	const entry = state.transcript.find(item => item.id === entryId);
+	recoveryChecked.add(recoveryStorageKey(entry ? recoveryKeyOf(entry) : entryId));
 	render();
 	openPreview(state.session);
 }
@@ -3403,12 +3414,17 @@ function renderRuntimeStrip(): string {
 			? "目标进行中：计划模式、运行模式和预设切换暂不可用；暂停或放弃目标后恢复。"
 			: "目标已暂停：计划模式、运行模式和预设切换已恢复；继续会重新启动目标。"
 		: "";
+	const goalResumeTitle = isRunning(state)
+		? "回答正在运行；先停止或等待完成再继续目标"
+		: canSend()
+			? ""
+			: "只读窗口：继续目标需要先接管控制";
 	const goalActions = goal
 		? `<span class="goal-actions">
 			${
 				goalBlocksControls
 					? `<button type="button" data-goal-action="pause" ${canSend() && !goalActionPending ? "" : "disabled"}>${goalActionPending === "pause" ? "暂停中…" : "暂停"}</button>`
-					: `<button type="button" data-goal-action="resume" ${canSend() && !goalActionPending ? "" : "disabled"}>${goalActionPending === "resume" ? "继续中…" : "继续"}</button>`
+					: `<button type="button" data-goal-action="resume" title="${esc(goalResumeTitle)}" ${canSend() && !goalActionPending && !isRunning(state) ? "" : "disabled"}>${goalActionPending === "resume" ? "继续中…" : "继续"}</button>`
 			}
 			<button type="button" data-goal-action="drop" ${canSend() && !goalActionPending ? "" : "disabled"}>${goalActionPending === "drop" ? "放弃中…" : "放弃"}</button>
 		</span>`
@@ -3421,7 +3437,7 @@ function renderRuntimeStrip(): string {
 			<span class="strip-item"><strong>费用</strong> ${esc(costLabel(usage))}</span>
 			<span class="strip-item strip-compaction" role="status">${esc(compactionStatusText())}</span>
 			<button type="button" id="compact-context" title="${esc(compactTitle)}" ${compactDisabled ? "disabled" : ""}>${compactionBusy ? "正在整理…" : "整理上下文"}</button>
-			${failure?.recovery ? `<span class="badge strip-failure" title="工作台连接正常；这是模型请求失败">模型请求失败 · ${esc(failureKindLabel(failure.recovery.kind))}</span>` : ""}
+			${failure?.recovery ? `<span class="badge strip-failure" title="工作台连接正常；这是模型请求状态">${failure.recovery.kind === "cancelled" ? "回答已停止" : "模型请求失败"} · ${esc(failureKindLabel(failure.recovery.kind))}</span>` : ""}
 		</div>
 		${
 			goal
@@ -5197,19 +5213,26 @@ function entryRangeLabel(entry: TranscriptEntry): string {
 	return `第 ${(start + 1).toLocaleString()}–${end.toLocaleString()} 字 / 共 ${total.toLocaleString()} 字`;
 }
 
-function recoveryStateKey(entryId: string): string {
-	return `${state.session?.presetId ?? ""}/${state.session?.sessionId ?? ""}:${entryId}`;
+function recoveryKeyOf(entry: TranscriptEntry): string {
+	return entry.recovery?.key ?? entry.id;
+}
+
+function recoveryStorageKey(recoveryId: string): string {
+	return `${state.session?.presetId ?? ""}/${state.session?.sessionId ?? ""}:${recoveryId}`;
 }
 
 function renderRecoveryBlock(entry: TranscriptEntry): string {
 	const recovery = entry.recovery;
 	if (!recovery || latestRecoveryEntry(state.transcript)?.id !== entry.id) return "";
-	const key = recoveryStateKey(entry.id);
-	if (dismissedRecoveryLocal.has(key) || state.runtime?.dismissedRecovery?.includes(entry.id)) return "";
+	const recoveryId = recoveryKeyOf(entry);
+	const key = recoveryStorageKey(recoveryId);
+	if (dismissedRecoveryLocal.has(key) || state.runtime?.dismissedRecovery?.includes(recoveryId)) return "";
 	const prompt = promptForRecovery(state.transcript, entry.id);
 	const busy = retryPending === entry.id;
 	const unconfirmed = recovery.delivery === "unconfirmed";
 	const checked = recoveryChecked.has(key);
+	const goal = state.runtime?.goal;
+	const goalBlocks = goal?.status === "active" || goal?.status === "budget-limited";
 	const retryDisabled = !canSend() || isRunning(state) || busy || (unconfirmed && !checked);
 	const retryTitle = !canSend()
 		? "只读窗口：恢复操作需要先接管控制"
@@ -5220,6 +5243,26 @@ function renderRecoveryBlock(entry: TranscriptEntry): string {
 				: recovery.unknown.length
 					? "有结果未知的操作；确认后才会重试"
 					: "";
+	const editDisabled = !canSend() || !prompt || busy || (unconfirmed && !checked);
+	const editTitle = !canSend()
+		? "只读窗口：恢复操作需要先接管控制"
+		: unconfirmed && !checked
+			? "请求可能未送达；请先查看最近消息再编辑重发"
+			: !prompt
+				? "找不到这条失败消息对应的原输入"
+				: busy
+					? "正在处理这条失败恢复"
+					: "";
+	const modelTitle = !canSend()
+		? "只读窗口：切换模型需要先接管控制"
+		: goalBlocks
+			? "持续目标进行中：先在下方暂停目标再切换模型"
+			: isRunning(state)
+				? "回答仍在运行；先停止或等待完成"
+				: canChangeModel()
+					? ""
+					: "当前会话忙，暂时不能切换模型";
+	const heading = recovery.kind === "cancelled" ? "回答已停止" : "模型请求失败";
 	const completed = recovery.completed.length
 		? `<div class="recovery-operations"><strong>已完成的操作</strong><ul>${recovery.completed
 				.map(
@@ -5233,6 +5276,9 @@ function renderRecoveryBlock(entry: TranscriptEntry): string {
 				.map(item => `<li>${esc(item.name)}</li>`)
 				.join("")}</ul></div>`
 		: "";
+	const truncated = recovery.truncated
+		? '<p class="recovery-delivery">操作列表过长，这里只显示了一部分；重试前请核对完整会话记录。</p>'
+		: "";
 	const confirmation =
 		recoveryConfirm === entry.id
 			? `<div class="recovery-confirm" role="alert">
@@ -5244,7 +5290,7 @@ function renderRecoveryBlock(entry: TranscriptEntry): string {
 			</div>`
 			: "";
 	return `<div class="entry-recovery" role="group" aria-label="失败恢复">
-		<p class="recovery-summary"><strong>模型请求失败</strong> · ${esc(failureKindLabel(recovery.kind))}</p>
+		<p class="recovery-summary"><strong>${heading}</strong> · ${esc(failureKindLabel(recovery.kind))}</p>
 		<p class="recovery-next">${esc(failureNextSteps(recovery.kind))}</p>
 		${
 			unconfirmed
@@ -5253,11 +5299,12 @@ function renderRecoveryBlock(entry: TranscriptEntry): string {
 		}
 		${completed}
 		${unknown}
+		${truncated}
 		<div class="recovery-actions">
-			<button type="button" data-recovery-model="${esc(entry.id)}" ${canChangeModel() ? "" : 'disabled title="当前会话忙或只读，暂不能切换模型"'}>切换模型</button>
+			<button type="button" data-recovery-model="${esc(entry.id)}" title="${esc(modelTitle)}" ${canChangeModel() ? "" : "disabled"}>切换模型</button>
 			<button type="button" data-recovery-connection="${esc(entry.id)}">检查连接</button>
 			<button type="button" data-recovery-copy="${esc(entry.id)}">复制诊断</button>
-			<button type="button" data-recovery-edit="${esc(entry.id)}" ${canSend() && prompt && !busy ? "" : 'disabled title="没有可恢复的原消息或当前忙碌"'}>编辑并重发</button>
+			<button type="button" data-recovery-edit="${esc(entry.id)}" title="${esc(editTitle)}" ${editDisabled ? "disabled" : ""}>编辑并重发</button>
 			${unconfirmed && !checked ? `<button type="button" data-recovery-history="${esc(entry.id)}" ${canSend() ? "" : "disabled"}>查看最近消息</button>` : ""}
 			<button type="button" data-recovery-retry="${esc(entry.id)}" title="${esc(retryTitle)}" ${retryDisabled ? "disabled" : ""}>${busy ? "处理中…" : recovery.kind === "cancelled" ? "继续" : "重试 / 继续"}</button>
 			<button type="button" data-recovery-dismiss="${esc(entry.id)}" ${canSend() && !busy ? "" : "disabled"}>放弃</button>

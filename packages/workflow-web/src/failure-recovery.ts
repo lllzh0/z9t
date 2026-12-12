@@ -40,11 +40,13 @@ export function latestRecoveryEntry(entries: readonly TranscriptEntry[]): Transc
 
 /** The user prompt that produced this failed/stopped reply, when it is visible. */
 export function promptForRecovery(entries: readonly TranscriptEntry[], entryId: string): string | undefined {
-	const index = entries.findIndex(entry => entry.id === entryId);
+	const entry = entries.find(item => item.id === entryId);
+	if (entry?.recovery?.prompt !== undefined) return entry.recovery.prompt;
+	const index = entries.findIndex(item => item.id === entryId);
 	if (index < 0) return undefined;
 	for (let cursor = index - 1; cursor >= 0; cursor--) {
-		const entry = entries[cursor]!;
-		if (entry.role === "user") return entry.text;
+		const previous = entries[cursor]!;
+		if (previous.role === "user") return previous.text;
 	}
 	return undefined;
 }
@@ -78,4 +80,17 @@ export function recoveryDiagnostic(
 	if (recovery?.unknown.length)
 		lines.push("", "结果未知的操作：", ...recovery.unknown.map(item => `- ${item.name}`));
 	return lines.join("\n");
+}
+
+/** Whether the prompt available for edit-and-resend is only a clipped copy. */
+export function recoveryPromptTruncated(entries: readonly TranscriptEntry[], entryId: string): boolean {
+	const entry = entries.find(item => item.id === entryId);
+	if (entry?.recovery?.prompt !== undefined) return entry.recovery.promptTruncated === true;
+	const index = entries.findIndex(item => item.id === entryId);
+	if (index < 0) return false;
+	for (let cursor = index - 1; cursor >= 0; cursor--) {
+		const previous = entries[cursor]!;
+		if (previous.role === "user") return previous.truncated === true;
+	}
+	return false;
 }

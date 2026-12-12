@@ -391,7 +391,7 @@ export class GuiController {
 				return { ...(await runtime.compact()) };
 			case "chat.recovery.dismiss":
 				if (!runtime.dismissRecovery) fail("unsupported", "当前运行不支持忽略失败恢复");
-				runtime.dismissRecovery(command.entryId);
+				runtime.dismissRecovery(command.recoveryId);
 				return { dismissed: true };
 			case "chat.queue.remove":
 				if (!runtime.removeQueuedMessage) fail("unsupported", "当前运行不支持撤回排队消息");

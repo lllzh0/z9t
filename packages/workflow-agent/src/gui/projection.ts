@@ -1,6 +1,10 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { isTerminalTextAssistantAnswer } from "@oh-my-pi/pi-coding-agent/session/queued-messages";
-import { isUserInterruptAbort, operatorTitleText } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	isUserInterruptAbort,
+	operatorTitleText,
+	USER_INTERRUPT_LABEL,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import type {
 	JobSummary,
@@ -159,13 +163,24 @@ function entry(
 	};
 }
 
-/** Keep recovery lists bounded; the transcript itself already caps the visible turn. */
+/** Keep recovery lists bounded; unknown calls take priority over completed ones. */
 const MAX_RECOVERY_OPERATIONS = 25;
+/** Prompt text is carried for edit-and-resend; this is its wire cap. */
+const MAX_RECOVERY_PROMPT_CHARS = 100_000;
 
 interface TurnOperations {
 	completed: RecoveryOperation[];
 	unknown: RecoveryUnknownOperation[];
+	truncated: boolean;
 }
+
+/**
+ * A restored process-exit/fork result says the side effect was not observed.
+ * An interrupted tool result is also not a completed operation, so both stay
+ * in `unknown` where retry must ask for confirmation.
+ */
+const UNKNOWN_TOOL_OUTCOME =
+	/outcome (?:is )?unknown|结果未知|may still be running|aborted|cancell?ed|interrupted|已(?:中止|取消|中断)/i;
 
 /**
  * Lists the tool work that happened after the last user prompt and before the
@@ -196,21 +211,71 @@ function turnOperations(messages: readonly AgentMessage[], endExclusive: number)
 		const callId = typeof message.toolCallId === "string" ? message.toolCallId : undefined;
 		if (!callId) continue;
 		const text = textOfContent(message.content).trim();
+		if (UNKNOWN_TOOL_OUTCOME.test(text)) continue;
 		results.set(callId, {
 			name: typeof message.toolName === "string" ? message.toolName : (calls.get(callId) ?? "tool"),
 			status: message.isError === true ? "failed" : "succeeded",
 			...(text ? { summary: displayLine(text) } : {}),
 		});
 	}
-	const completed: RecoveryOperation[] = [];
-	const unknown: RecoveryUnknownOperation[] = [];
+	const completedAll: RecoveryOperation[] = [];
+	const unknownAll: RecoveryUnknownOperation[] = [];
 	for (const [callId, name] of calls) {
-		if (completed.length + unknown.length >= MAX_RECOVERY_OPERATIONS) break;
 		const result = results.get(callId);
-		if (result) completed.push(result);
-		else unknown.push({ name });
+		if (result) completedAll.push(result);
+		else unknownAll.push({ name });
 	}
-	return { completed, unknown };
+	// Unknown calls are the risky ones: include them first, then spend the
+	// remaining budget on completed operations. Both orderings stay stable.
+	const unknown = unknownAll.slice(0, MAX_RECOVERY_OPERATIONS);
+	const completed = completedAll.slice(0, Math.max(0, MAX_RECOVERY_OPERATIONS - unknown.length));
+	return {
+		completed,
+		unknown,
+		truncated: completed.length < completedAll.length || unknown.length < unknownAll.length,
+	};
+}
+
+/** The operator-authored prompt for the turn, without harness-only reminders. */
+function promptTextOf(message: ReadableMessage): string | undefined {
+	const text = textOfContent(message.content)
+		.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, "")
+		.trim();
+	return text || undefined;
+}
+
+/** Recovery metadata for a failed or user-stopped assistant reply. */
+function turnRecovery(
+	messages: readonly AgentMessage[],
+	endExclusive: number,
+	classification: { kind: TranscriptRecovery["kind"]; delivery: TranscriptRecovery["delivery"] },
+	errorText: string,
+	messageAt: number,
+): TranscriptRecovery {
+	const operations = turnOperations(messages, endExclusive);
+	let prompt: string | undefined;
+	for (let index = endExclusive - 1; index >= 0; index--) {
+		const previous = readable(messages[index]!);
+		if (previous.role !== "user") continue;
+		prompt = promptTextOf(previous);
+		break;
+	}
+	const promptTruncated = prompt !== undefined && prompt.length > MAX_RECOVERY_PROMPT_CHARS;
+	return {
+		kind: classification.kind,
+		delivery: classification.delivery,
+		retryable: true,
+		completed: operations.completed,
+		unknown: operations.unknown,
+		...(operations.truncated ? { truncated: true } : {}),
+		...(prompt === undefined
+			? {}
+			: {
+					prompt: promptTruncated ? prompt.slice(0, MAX_RECOVERY_PROMPT_CHARS) : prompt,
+					...(promptTruncated ? { promptTruncated: true } : {}),
+				}),
+		key: `${messageAt}:${classification.kind}:${errorText.length}`,
+	};
 }
 
 /** Recovery metadata for a failed or user-stopped assistant reply. */
@@ -227,14 +292,32 @@ export function assistantRecovery(
 		aborted: stopReason === "aborted",
 		hadContent,
 	});
-	const operations = turnOperations(messages, endExclusive);
-	return {
-		kind: classification.kind,
-		delivery: classification.delivery,
-		retryable: true,
-		completed: operations.completed,
-		unknown: operations.unknown,
-	};
+	return turnRecovery(messages, endExclusive, classification, text, at(message));
+}
+
+/**
+ * A stop during tool execution is persisted as an interrupted tool result, not
+ * an aborted assistant message. Surface it as a stopped reply so the user still
+ * gets edit/continue/abandon and sees the interrupted call as unknown.
+ */
+function interruptedToolRecovery(
+	messages: readonly AgentMessage[],
+	message: ReadableMessage,
+	text: string,
+	index: number,
+): TranscriptRecovery | undefined {
+	if (message.isError !== true) return undefined;
+	if (!text.includes(USER_INTERRUPT_LABEL)) return undefined;
+	for (let cursor = index + 1; cursor < messages.length; cursor++) {
+		if (readable(messages[cursor]!).role === "assistant") return undefined;
+	}
+	return turnRecovery(
+		messages,
+		index,
+		classifyModelFailure(text, { aborted: true }),
+		text,
+		at(message),
+	);
 }
 
 /**
@@ -429,6 +512,15 @@ export function transcriptEntriesFromMessages(
 					...(message.isError === true ? { error: true } : {}),
 				}),
 			);
+			if (!searchText) {
+				const stopped = interruptedToolRecovery(messages, message, text, index);
+				if (stopped)
+					entries.push(
+						entry(`${base}:stopped`, "notice", "回答已停止", messageAt, {
+							recovery: stopped,
+						}),
+					);
+			}
 			continue;
 		}
 		// Custom agent messages carry product-specific bookkeeping; show the type only.

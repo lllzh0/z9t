@@ -531,7 +531,7 @@ test("retry, compact, recovery dismissal and goal resume route to the runtime po
 		data: { started: true },
 	});
 	expect(
-		await controller.execute(command({ type: "chat.recovery.dismiss", target: scope, entryId: "2:error" })),
+		await controller.execute(command({ type: "chat.recovery.dismiss", target: scope, recoveryId: "2:error" })),
 	).toEqual({ commandId: "command-1", ok: true, data: { dismissed: true } });
 	expect((await controller.execute(command({ type: "goal.pause", target: scope }))).ok).toBe(true);
 	expect((await controller.execute(command({ type: "goal.resume", target: scope }))).ok).toBe(true);

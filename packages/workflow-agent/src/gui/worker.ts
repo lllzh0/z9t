@@ -16,7 +16,7 @@ import { prompt } from "@oh-my-pi/pi-utils";
 import chatWorkRequest from "../prompts/chat-work-request.md" with { type: "text" };
 import chatWorkDelivery from "../prompts/chat-work-delivery.md" with { type: "text" };
 import { buildSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
-import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { setSessionArchived, setSessionPinned } from "@oh-my-pi/pi-coding-agent/session/session-pins";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -113,7 +113,7 @@ import {
 import { SessionSearch } from "./search";
 import { InteractionBroker, type InteractionRequest } from "./interaction-broker";
 import { jobSummaries, transcriptEntriesFromMessages } from "./projection";
-import { RuntimeActivityTracker, runtimeStatus } from "./runtime-activity";
+import { classifyCompactionFailure, RuntimeActivityTracker, runtimeStatus } from "./runtime-activity";
 import {
 	GUI_WORKER_TOKEN_ENV,
 	parseWorkerMessage,
@@ -564,14 +564,14 @@ class WorkerRuntime implements RuntimePort {
 		return [...(this.#dismissedRecovery.get(pauseScopeKey(this.scope())) ?? [])];
 	}
 
-	dismissRecovery(entryId: string): void {
+	dismissRecovery(recoveryId: string): void {
 		const key = pauseScopeKey(this.scope());
 		let entries = this.#dismissedRecovery.get(key);
 		if (!entries) {
 			entries = new Set();
 			this.#dismissedRecovery.set(key, entries);
 		}
-		entries.add(entryId);
+		entries.add(recoveryId);
 		this.#changed();
 	}
 
@@ -611,9 +611,12 @@ class WorkerRuntime implements RuntimePort {
 					this.#notify("info", "上下文已整理。");
 				},
 				(error: unknown) => {
-					const message = String(redact(error instanceof Error ? error.message : error)).slice(0, 500);
-					this.#activity.markManualCompactionEnd({ ok: false, message }, Date.now(), generation);
-					this.#notify("error", `整理上下文失败：${message}`);
+					const outcome = classifyCompactionFailure(error);
+					const message = String(redact(outcome.message)).slice(0, 500);
+					this.#activity.markManualCompactionEnd({ ...outcome, message }, Date.now(), generation);
+					if (outcome.aborted) this.#notify("info", "整理上下文已中止。");
+					else if (outcome.skipped) this.#notify("info", "没有需要整理的上下文。");
+					else this.#notify("error", `整理上下文失败：${message}`);
 				},
 			)
 			.finally(() => {
@@ -2059,6 +2062,49 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 		if (live.role === "toolResult" && persisted.toolCallId !== live.toolCallId) return undefined;
 		return leaf.id;
 	};
+
+	/**
+	 * A live failed/stopped reply must be projected with the whole turn, not
+	 * just its own message: completed and unknown tool operations live in the
+	 * preceding messages of the same prompt.
+	 */
+	const projectMessage = (message: AgentMessage, key: string): TranscriptEntry[] => {
+		let messages: readonly AgentMessage[] = [message];
+		let prefix: string | undefined;
+		const interruptedToolResult = (() => {
+			if (message.role !== "toolResult" || message.isError !== true) return false;
+			const content: unknown = message.content;
+			const text =
+				typeof content === "string"
+					? content
+					: Array.isArray(content)
+						? content
+								.map(block => {
+									if (typeof block !== "object" || block === null) return "";
+									const typed = block as { type?: unknown; text?: unknown };
+									return typed.type === "text" && typeof typed.text === "string" ? typed.text : "";
+								})
+								.join("\n")
+						: "";
+			return text.includes(USER_INTERRUPT_LABEL);
+		})();
+		if (
+			(message.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted")) ||
+			interruptedToolResult
+		) {
+			const stateMessages = host.session.agent.state.messages;
+			const index = stateMessages.lastIndexOf(message);
+			if (index >= 0) {
+				messages = stateMessages;
+				prefix = `${index}:`;
+			} else {
+				messages = [...stateMessages, message];
+				prefix = `${messages.length - 1}:`;
+			}
+		}
+		const projected = transcriptEntriesFromMessages(messages);
+		return remapEntries(prefix ? projected.filter(entry => entry.id.startsWith(prefix)) : projected, key);
+	};
 	let partial: { generation: number; key: string; entries: TranscriptEntry[] } | undefined;
 	let completedEntries: TranscriptEntry[] = [];
 	let transcriptGeneration = -1;
@@ -2143,7 +2189,7 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 						? partial.key
 						: messageKey(message);
 				if (message.role === "assistant") partial = undefined;
-				const projected = remapEntries(transcriptEntriesFromMessages([message]), key);
+				const projected = projectMessage(message, key);
 				if (!projected.length) break;
 				const sourceId = persistedSourceId(message);
 				const entries = sourceId ? sourcedEntries(projected, sourceId) : projected;
