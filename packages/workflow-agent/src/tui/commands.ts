@@ -52,7 +52,7 @@ const commands: SlashCommand[] = [
 	{ name: "login", description: "登录模型供应商（复用 OMP /login）", argumentHint: "[provider]", allowArgs: true },
 	{ name: "logout", description: "退出已登录的模型供应商", argumentHint: "[provider]", allowArgs: true },
 	{ name: "effort", description: "查看或设置本会话思考强度", argumentHint: "[强度]", allowArgs: true },
-	{ name: "retry", aliases: ["redo"], description: "重试上一轮失败或中断的回答" },
+	{ name: "retry", aliases: ["redo", "continue"], description: "重试或继续上一轮失败、中断的回答" },
 	{ name: "undo", description: "撤销最近一轮未恢复的文件工具修改，保留聊天" },
 	{ name: "diff", description: "查看项目差异及未覆盖文件", argumentHint: "[本地基准]", allowArgs: true },
 	{ name: "review", description: "对项目差异进行有请求上限的只读审查", argumentHint: "[本地基准]", allowArgs: true },
@@ -247,7 +247,7 @@ export async function handleProductCommand(
 			`技能已改用 $ 调用；请输入 $${legacySkill.name}${legacySkill.args ? ` ${legacySkill.args}` : ""}。`,
 			"info",
 		);
-		return { handled: true };
+		return { handled: true, restoreText: text };
 	}
 	const parsed = parseProductCommand(text);
 	if (!parsed) return;

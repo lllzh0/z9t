@@ -61,4 +61,6 @@ export interface RunState {
 	approvalUi?: { pending: number; detail: number };
 	handoff?: PresetHandoff;
 	snapshotWritable?: boolean;
+	/** The next user message continues an interrupted turn; keep the real task. */
+	preserveUserTaskForNextMessage?: boolean;
 }

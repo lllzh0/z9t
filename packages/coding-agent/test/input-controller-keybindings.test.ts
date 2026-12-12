@@ -11,6 +11,7 @@ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/typ
 import type { SessionTreeNode } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { type KeyId, matchesKey } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-tui/chat/messages";
 import manualContinuePrompt from "../src/prompts/system/manual-continue.md" with { type: "text" };
 import { imageAttachmentSource } from "@oh-my-pi/pi-tui/prompt/image-source";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
@@ -106,6 +107,7 @@ async function createContext() {
 	const prompt = vi.fn(async () => {});
 	const retry = vi.fn(async () => true);
 	const abort = vi.fn(async () => {});
+	const getLastAssistantMessage = vi.fn((): unknown => undefined);
 	const session = {
 		isStreaming: false,
 		isCompacting: false,
@@ -113,10 +115,12 @@ async function createContext() {
 		isBashRunning: false,
 		isEvalRunning: false,
 		extensionRunner: undefined,
+		messages: [],
 		prompt,
 		queuedMessageCount: 0,
 		abort,
 		retry,
+		getLastAssistantMessage,
 	};
 	const updatePendingMessagesDisplay = vi.fn();
 	const handleBtwBranchKey = vi.fn(async () => true);
@@ -219,6 +223,16 @@ async function createContext() {
 			}
 		},
 		updatePendingMessagesDisplay,
+		flushPendingBashComponents: vi.fn(),
+		startPendingSubmission(input: { text: string }) {
+			return { ...input, cancelled: false, started: false };
+		},
+		mcpTestEscapeHandlers: new Set(),
+		hasActiveOmfg: () => false,
+		handleOmfgEscape: () => false,
+		hasActiveCleanse: () => false,
+		handleCleanseEscape: () => false,
+		dismissCommandReport: () => false,
 		isBashMode: false,
 		isPythonMode: false,
 		hideToolActivity: false,
@@ -289,6 +303,7 @@ async function createContext() {
 			handleBtwFollowUpKey,
 			showError,
 			isGuidedGoalInterviewActive,
+			getLastAssistantMessage,
 		},
 	};
 }
@@ -702,9 +717,72 @@ describe("InputController keybinding setup", () => {
 		expect(ctx.locallySubmittedUserSignatures.has("queued during stream\u00000")).toBe(false);
 	});
 
-	it("continue shortcuts submit a hidden synthetic developer directive", async () => {
+	it("sends c, C, and . as typed prompts in ordinary Q&A", async () => {
+		for (const input of ["c", "C", ".", "c 是什么意思"]) {
+			const { InputController, ctx, editor, spies } = await createContext();
+			const controller = new InputController(ctx);
+
+			controller.setupEditorSubmitHandler();
+			await editor.onSubmit?.(input);
+
+			expect(spies.prompt, input).toHaveBeenCalledWith(input, {
+				streamingBehavior: "steer",
+				images: undefined,
+			});
+			expect(editor.addToHistory).toHaveBeenCalledWith(input);
+		}
+	});
+
+	it("continues . and c after a same-run user interrupt with a visible prompt", async () => {
 		for (const shortcut of [".", "c"]) {
-			const { InputController, ctx, editor } = await createContext();
+			const { InputController, ctx, editor, spies } = await createContext();
+			const session = ctx.session as unknown as { isStreaming: boolean };
+			spies.getLastAssistantMessage.mockReturnValue({
+				role: "assistant",
+				stopReason: "aborted",
+				errorMessage: USER_INTERRUPT_LABEL,
+			});
+			const onInput = vi.fn();
+			ctx.onInputCallback = onInput;
+			const controller = new InputController(ctx);
+			controller.setupKeyHandlers();
+			controller.setupEditorSubmitHandler();
+
+			// Esc while streaming records a user interrupt in this controller run.
+			session.isStreaming = true;
+			editor.onEscape?.();
+			expect(spies.abort).toHaveBeenCalledWith({ reason: USER_INTERRUPT_LABEL });
+			session.isStreaming = false;
+
+			await editor.onSubmit?.(shortcut);
+
+			expect(onInput).toHaveBeenCalledTimes(1);
+			expect(onInput.mock.calls[0][0]).toMatchObject({
+				text: manualContinuePrompt,
+				cancelled: false,
+				started: false,
+			});
+			expect(onInput.mock.calls[0][0].synthetic).not.toBe(true);
+			expect(onInput.mock.calls[0][0].userInitiated).not.toBe(true);
+			expect(editor.addToHistory).toHaveBeenCalledWith(shortcut);
+		}
+	});
+
+	it("does not continue a resumed session that merely retains an interrupted turn", async () => {
+		for (const shortcut of [".", "c"]) {
+			const { InputController, ctx, editor, spies } = await createContext();
+			// A cold resume keeps the aborted assistant (and interrupted-thinking
+			// continuity) from a previous process, with no same-run marker.
+			spies.getLastAssistantMessage.mockReturnValue({
+				role: "assistant",
+				stopReason: "aborted",
+				errorMessage: USER_INTERRUPT_LABEL,
+			});
+			(ctx.session as unknown as { messages: unknown[] }).messages = [
+				{ role: "user", content: "previous request" },
+				{ role: "assistant", stopReason: "aborted", errorMessage: USER_INTERRUPT_LABEL, content: [] },
+				{ role: "custom", customType: "interrupted-thinking", content: "continuity", display: false },
+			];
 			const onInput = vi.fn();
 			ctx.onInputCallback = onInput;
 			const controller = new InputController(ctx);
@@ -712,14 +790,71 @@ describe("InputController keybinding setup", () => {
 			controller.setupEditorSubmitHandler();
 			await editor.onSubmit?.(shortcut);
 
-			expect(onInput, `shortcut ${shortcut}`).toHaveBeenCalledWith({
-				text: manualContinuePrompt,
-				cancelled: false,
-				started: true,
-				synthetic: true,
-				userInitiated: true,
-			});
+			expect(onInput.mock.calls[0][0], shortcut).toMatchObject({ text: shortcut });
+			expect(onInput.mock.calls[0][0].text).not.toBe(manualContinuePrompt);
 		}
+	});
+
+	it("keeps c and C literal after an abort that was not a user interrupt", async () => {
+		for (const [input, stopReason, errorMessage] of [
+			["c", "aborted", "Request was aborted"],
+			["C", "aborted", USER_INTERRUPT_LABEL],
+			["c", "stop", undefined],
+		] as const) {
+			const { InputController, ctx, editor, spies } = await createContext();
+			spies.getLastAssistantMessage.mockReturnValue({ role: "assistant", stopReason, errorMessage });
+			const onInput = vi.fn();
+			ctx.onInputCallback = onInput;
+			const controller = new InputController(ctx);
+
+			controller.setupEditorSubmitHandler();
+			await editor.onSubmit?.(input);
+
+			expect(onInput.mock.calls[0][0], `${input}/${stopReason}`).toMatchObject({ text: input });
+			expect(onInput.mock.calls[0][0].synthetic).not.toBe(true);
+		}
+	});
+
+	it("keeps c literal when a pending question or an attachment accompanies it", async () => {
+		const pendingQuestion = await createContext();
+		pendingQuestion.spies.isGuidedGoalInterviewActive.mockReturnValue(true);
+		pendingQuestion.spies.getLastAssistantMessage.mockReturnValue({
+			role: "assistant",
+			stopReason: "aborted",
+			errorMessage: USER_INTERRUPT_LABEL,
+		});
+		const questionInput = vi.fn();
+		pendingQuestion.ctx.onInputCallback = questionInput;
+		const questionController = new pendingQuestion.InputController(pendingQuestion.ctx);
+		questionController.setupKeyHandlers();
+		questionController.setupEditorSubmitHandler();
+		const questionSession = pendingQuestion.ctx.session as unknown as { isStreaming: boolean };
+		questionSession.isStreaming = true;
+		pendingQuestion.editor.onEscape?.();
+		questionSession.isStreaming = false;
+		await pendingQuestion.editor.onSubmit?.("c");
+		expect(questionInput.mock.calls[0][0]).toMatchObject({ text: "c" });
+
+		const withImage = await createContext();
+		withImage.spies.getLastAssistantMessage.mockReturnValue({
+			role: "assistant",
+			stopReason: "aborted",
+			errorMessage: USER_INTERRUPT_LABEL,
+		});
+		const imageInput = vi.fn();
+		withImage.ctx.onInputCallback = imageInput;
+		withImage.editor.pendingImages = [{ type: "image", mimeType: "image/png", data: "aGVsbG8=" }];
+		withImage.editor.pendingImageLinks = [undefined];
+		const imageController = new withImage.InputController(withImage.ctx);
+		imageController.setupKeyHandlers();
+		imageController.setupEditorSubmitHandler();
+		const imageSession = withImage.ctx.session as unknown as { isStreaming: boolean };
+		imageSession.isStreaming = true;
+		withImage.editor.onEscape?.();
+		imageSession.isStreaming = false;
+		await withImage.editor.onSubmit?.("c [Image #1]");
+		expect(imageInput.mock.calls[0][0].text).toContain("c");
+		expect(imageInput.mock.calls[0][0].text).not.toBe(manualContinuePrompt);
 	});
 
 	it("sends a bare 'c' as a normal reply during a guided-goal interview", async () => {

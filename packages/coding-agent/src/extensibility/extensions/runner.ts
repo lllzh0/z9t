@@ -1979,6 +1979,7 @@ export class ExtensionRunner {
 		text: string,
 		images: ImageContent[] | undefined,
 		source: "interactive" | "rpc" | "extension",
+		options?: Pick<InputEvent, "continueAction">,
 	): Promise<InputEventResult> {
 		if (!this.hasHandlers("input")) return {};
 		const ctx = this.createContext();
@@ -1987,7 +1988,13 @@ export class ExtensionRunner {
 
 		for (const ext of this.extensions) {
 			for (const handler of ext.handlers.get("input") ?? []) {
-				const event: InputEvent = { type: "input", text: currentText, images: currentImages, source };
+				const event: InputEvent = {
+					type: "input",
+					text: currentText,
+					images: currentImages,
+					source,
+					...(options?.continueAction ? { continueAction: true } : {}),
+				};
 				const result = (await this.#runHandlerWithTimeout(
 					handler,
 					event,

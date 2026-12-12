@@ -191,7 +191,7 @@ export function productExtension(
 					message: `技能已改用 $ 调用；请输入 $${legacySkill.name}${legacySkill.args ? ` ${legacySkill.args}` : ""}。`,
 					level: "info",
 				});
-				return { handled: true };
+				return { handled: true, restoreText: event.text };
 			}
 			const decision = classifyProductInput(
 				{ text: event.text, source: event.source },
@@ -204,11 +204,16 @@ export function productExtension(
 			switch (decision.kind) {
 				case "handled":
 					if (decision.notice) notifySurface(state, ctx, decision.notice);
-					return { handled: true };
+					return decision.restoreDraft
+						? { handled: true, restoreText: event.text }
+						: { handled: true };
 				case "menu":
 					await openAgentMenu(ctx);
 					return { handled: true };
 				case "prompt":
+					// A visible continue turn is not a new task: automatic review must
+					// keep seeing the interrupted request, not the continuation text.
+					if (event.continueAction) state.preserveUserTaskForNextMessage = true;
 					return;
 				case "command":
 					return handleProductCommand(decision.text, state, ctx, api, getSession);
@@ -218,7 +223,7 @@ export function productExtension(
 						const access = state.skillAccess;
 						if (!access) {
 							notifySurface(state, ctx, { message: "当前没有可用的技能授权入口。", level: "error" });
-							return { handled: true };
+							return { handled: true, restoreText: event.text };
 						}
 						try {
 							await access.prepare(
@@ -233,7 +238,9 @@ export function productExtension(
 								message: replaceTabs(sanitizeText(error instanceof Error ? error.message : String(error))),
 								level: "error",
 							});
-							return { handled: true };
+							// The skill was not accepted: keep the original invocation so the
+							// user can fix the name or permission and resend.
+							return { handled: true, restoreText: event.text };
 						}
 					}
 					// Let the native skill dispatcher retain file loading, images and queued delivery.

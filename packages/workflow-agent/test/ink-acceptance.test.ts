@@ -174,6 +174,10 @@ test.skipIf(process.platform === "win32")(
 			);
 			expect(f.requests).toHaveLength(3);
 			expect(await Bun.file(presetFile).text()).toBe(preset);
+			// The denied invocation is restored to the editor. Clear that draft
+			// before submitting /quit, which would otherwise append to it.
+			ui.send("\x03");
+			await ui.wait(() => !ui.screen().includes("DENIED_SKILL_ARGS"), "denied draft cleared");
 			await ui.quit();
 		} finally {
 			await ui.close();

@@ -81,6 +81,47 @@ test("an unknown skill from the model is rejected instead of prompted", () => {
 test("a bare dollar sign explains the skill syntax without sending anything", () => {
 	const decision = classifyProductInput({ text: "$", source: "interactive" }, NO_CAPABILITIES);
 	expect(decision.kind).toBe("handled");
+	if (decision.kind === "handled") expect(decision.restoreDraft).toBe(true);
+});
+
+test("shell variables and currency stay ordinary prompts", () => {
+	for (const text of [
+		"$HOME",
+		"$HOME 的作用",
+		"$HOME/project",
+		"$PATH/bin",
+		"$RANDOM",
+		"$IFS 是什么意思",
+		"$PS1 怎么设置",
+		"$ZSH_VERSION",
+		"$50 是价格",
+	]) {
+		const decision = classifyProductInput({ text, source: "interactive" }, NO_CAPABILITIES);
+		expect(decision.kind, text).toBe("prompt");
+	}
+});
+
+test("a registered skill wins over a shell-variable-looking name", () => {
+	const selected = classifyProductInput(
+		{ text: "$HOME 整理目录", source: "interactive" },
+		{ selectedSkills: ["HOME"] },
+	);
+	expect(selected.kind).toBe("skill");
+	const available = classifyProductInput(
+		{ text: "$HOME 整理目录", source: "interactive" },
+		{ availableSkills: ["HOME"], selectedSkills: [] },
+	);
+	expect(available.kind).toBe("skill");
+	if (available.kind === "skill") expect(available.mode).toBe("temporary");
+});
+
+test("an unknown skill is rejected and asks the editor to restore the draft", () => {
+	const decision = classifyProductInput({ text: "$SKILL_BAD 一段需求", source: "interactive" }, NO_CAPABILITIES);
+	expect(decision.kind).toBe("handled");
+	if (decision.kind === "handled") {
+		expect(decision.notice?.level).toBe("error");
+		expect(decision.restoreDraft).toBe(true);
+	}
 });
 
 test("commands outside the surface whitelist keep the input and never call the model", () => {

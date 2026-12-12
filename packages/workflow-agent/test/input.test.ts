@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
 import * as path from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { RunState } from "../src/runtime/state";
+import { handleProductCommand } from "../src/tui/commands";
 import { fixture, HOST_TEST_TIMEOUT } from "./helpers";
 
 for (const scenario of [
@@ -51,7 +54,7 @@ test(
 			const run = await f.run({ action: "input", command: input });
 			expect(run.code, run.stderr).toBe(0);
 			expect(run.result.actionResult.handled).not.toBe(true);
-			expect(run.result.userTask).toBe(input);
+			// The input event only classifies; userTask is set when the prompt is submitted.
 		} finally {
 			await f.close();
 		}
@@ -67,7 +70,11 @@ test(
 			const commands = ["/ssh:host/path", "/cd:/private/tmp", "/mcp: reload", "/skill:missing/path"];
 			const run = await f.run({ action: "commands", commands });
 			expect(run.code, run.stderr).toBe(0);
-			expect(run.result.actionResult).toEqual(commands.map(() => ({ handled: true })));
+			expect(run.result.actionResult.slice(0, 3)).toEqual(commands.slice(0, 3).map(() => ({ handled: true })));
+			expect(run.result.actionResult[3]).toMatchObject({
+				handled: true,
+				restoreText: "/skill:missing/path",
+			});
 			expect(run.result.userTask).toBe("");
 			expect(f.requests).toHaveLength(0);
 		} finally {
@@ -76,3 +83,16 @@ test(
 	},
 	HOST_TEST_TIMEOUT,
 );
+
+test("legacy skill syntax keeps a draft in the shared command handler", async () => {
+	const notices: string[] = [];
+	const result = await handleProductCommand(
+		"/skill:missing 需求",
+		{} as RunState,
+		{ ui: { notify: (message: string) => notices.push(message) } } as unknown as ExtensionContext,
+		{} as ExtensionAPI,
+		() => undefined,
+	);
+	expect(result).toMatchObject({ handled: true, restoreText: "/skill:missing 需求" });
+	expect(notices[0]).toContain("$missing");
+});

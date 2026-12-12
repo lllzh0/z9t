@@ -66,14 +66,65 @@ export interface InputCapabilities {
 }
 
 export type InputDecision =
-	| { kind: "handled"; text: string; notice?: ProductNotice }
+	| { kind: "handled"; text: string; notice?: ProductNotice; restoreDraft?: boolean }
 	| { kind: "prompt"; text: string; userTask?: string }
 	| { kind: "skill"; text: string; skill: ParsedProductSkill; mode: "registered" | "temporary"; userTask?: string }
 	| { kind: "command"; text: string; command: ParsedProductCommand }
 	| { kind: "menu"; text: string; menu: "agent" };
 
-function handled(text: string, notice: ProductNotice): InputDecision {
-	return { kind: "handled", text, notice };
+function handled(text: string, notice: ProductNotice, restoreDraft = false): InputDecision {
+	return { kind: "handled", text, notice, ...(restoreDraft ? { restoreDraft } : {}) };
+}
+
+/**
+ * Names that shells reserve or common environments export. `$HOME 的作用` is
+ * prose, not a skill typo, so it stays a prompt unless a skill with that exact
+ * name is registered.
+ */
+const SHELL_VARIABLES = new Set([
+	"HOME",
+	"PATH",
+	"PWD",
+	"OLDPWD",
+	"USER",
+	"LOGNAME",
+	"SHELL",
+	"TERM",
+	"LANG",
+	"LC_ALL",
+	"LC_CTYPE",
+	"TMPDIR",
+	"EDITOR",
+	"VISUAL",
+	"HOSTNAME",
+	"XDG_CONFIG_HOME",
+	"XDG_DATA_HOME",
+	"XDG_CACHE_HOME",
+	"XDG_STATE_HOME",
+	// Shell-local variables are rarely exported but still common prose.
+	"RANDOM",
+	"SECONDS",
+	"LINENO",
+	"IFS",
+	"PS1",
+	"PS2",
+	"PS3",
+	"PS4",
+	"BASH_VERSION",
+	"BASH_SOURCE",
+	"FUNCNAME",
+	"PIPESTATUS",
+	"ZSH_VERSION",
+	"ZSH_NAME",
+	"argv",
+	"status",
+]);
+
+/** True for `$HOME`, `$HOME/project`, `$PATH/bin`: a shell reference, not a skill token. */
+function looksLikeShellVariable(name: string): boolean {
+	const head = name.split(/[/.:-]/, 1)[0] ?? "";
+	if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(head)) return false;
+	return Object.hasOwn(process.env, head) || SHELL_VARIABLES.has(head);
 }
 
 /**
@@ -102,12 +153,19 @@ export function classifyProductInput(event: ProductInputEvent, capabilities: Inp
 	if (skill) {
 		const selected = capabilities.selectedSkills?.includes(skill.name) ?? false;
 		const available = capabilities.availableSkills?.includes(skill.name) ?? false;
-		if (selected || !/^\d+(?:\.\d+)?$/.test(skill.name)) {
+		// `$50`, `$HOME` and `$HOME/project` stay ordinary text. A registered
+		// skill still wins: the human can deliberately name a skill `HOME`.
+		const ordinaryDollar = /^\d+(?:\.\d+)?$/.test(skill.name) || looksLikeShellVariable(skill.name);
+		if (selected || available || !ordinaryDollar) {
 			if (!selected && (event.source === "extension" || !available))
-				return handled(text, {
-					message: `技能 ${skill.name} 未找到或未启用；用户可用 /skills 管理，模型请用 request_skill 申请。`,
-					level: "error",
-				});
+				return handled(
+					text,
+					{
+						message: `技能 ${skill.name} 未找到或未启用；用户可用 /skills 管理，模型请用 request_skill 申请。`,
+						level: "error",
+					},
+					true,
+				);
 			return {
 				kind: "skill",
 				text,
@@ -118,10 +176,14 @@ export function classifyProductInput(event: ProductInputEvent, capabilities: Inp
 		}
 	}
 	if (text.trim() === "$")
-		return handled(text, {
-			message: "用法：$技能名称 [需求]；输入 $ 后选择一个已启用技能。",
-			level: "info",
-		});
+		return handled(
+			text,
+			{
+				message: "用法：$技能名称 [需求]；输入 $ 后选择一个已启用技能。",
+				level: "info",
+			},
+			true,
+		);
 
 	if (command) {
 		if (capabilities.commands && !capabilities.commands.has(command.name))
