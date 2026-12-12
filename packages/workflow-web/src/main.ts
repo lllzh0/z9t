@@ -561,6 +561,9 @@ function receive(raw: unknown): void {
 		if (!gainedControl) {
 			previewCommand = undefined;
 			approvalExpanded = undefined;
+			// A confirmation describes the former controller's pending action;
+			// it must not stay clickable and send a doomed permissions.set.
+			permissionConfirm = undefined;
 			appRoot.dataset.readonly = "1";
 			// Keep the local edit for a later takeover, but never treat it as a
 			// formal draft while another window owns the session.
@@ -604,6 +607,7 @@ function receive(raw: unknown): void {
 		if (frame.code === "read_only") {
 			control = false;
 			previewCommand = undefined;
+			permissionConfirm = undefined;
 			submittingAnswers.clear();
 			appRoot.dataset.readonly = "1";
 			if (typeof frame.commandId !== "string")
@@ -717,7 +721,7 @@ async function sendPermissionCommand(mode: "manual" | "auto" | "full", confirmed
 }
 
 function confirmFullAccessSwitch(): void {
-	if (!permissionConfirm || permissionConfirm.busy) return;
+	if (!permissionConfirm || permissionConfirm.busy || !canSend()) return;
 	void sendPermissionCommand("full", true);
 }
 
@@ -1965,6 +1969,9 @@ function jumpToReplyActivity(): void {
 
 function render(): void {
 	if (firstLoginVisible) return;
+	// Losing the lease (takeover, disconnect, expired credential) while the
+	// full-access confirmation is open must remove the doomed confirm action.
+	if (permissionConfirm && !canSend()) permissionConfirm = undefined;
 	// Drop deny-with-reason drafts once their request is settled so a re-used
 	// request id cannot resurrect a stale explanation.
 	if (denyReasonOpen.size || denyReasonDrafts.size) {
@@ -2502,7 +2509,7 @@ function shell(): string {
 	${sidebarOpen || activePanel || previewSession || (searchOpen && !searchSession) ? '<div class="drawer-backdrop" aria-hidden="true"></div>' : ""}
 	${
 		state.projectError
-			? `<div class="project-error">项目文件错误：${esc(state.projectError.message)} <button id="retry-project" ${!canSend() || projectReader ? "disabled" : ""}>重新读取</button></div>`
+			? `<div class="project-error">项目文件错误：${esc(state.projectError.message)} <button id="retry-project" ${!canRead() || projectReader ? "disabled" : ""}>重新读取</button></div>`
 			: ""
 	}
 	${previewSession ? renderPreview() : ""}
@@ -3384,7 +3391,7 @@ function renderRuntimePanel(): string {
 			</select>
 		</label>`
 		}
-		<label class="runtime-row"><input type="checkbox" id="traces-toggle" ${state.resourcesEnabled ? "checked" : ""}/> 记录请求轨迹</label>
+		<label class="runtime-row"><input type="checkbox" id="traces-toggle" ${state.resourcesEnabled ? "checked" : ""} ${canSend() ? "" : 'disabled title="只读窗口：修改轨迹记录需要先接管控制"'}/> 记录请求轨迹</label>
 		<div class="runtime-row">计划模式：${runtime?.plan ? "开" : "关"} · 权限：${runtime ? esc(approvalModeLabel(runtime.permissions)) : "-"}（可在顶栏切换${runtime?.permissions === "full" ? "；完整授权仅本会话" : ""}）</div>
 		<div class="runtime-row">预设：<select id="preset-select" ${canSend() && !switchingSession && !presetSwitchBlocked() ? "" : "disabled"}>${state.presets
 			.map(
@@ -3399,18 +3406,19 @@ function renderRuntimePanel(): string {
 }
 
 function renderTracePanel(): string {
+	const disabled = canSend() ? "" : "disabled";
 	const list =
 		traceList
 			.map(
 				trace =>
 					`<li class="trace-row ${traceDetail?.id === trace.id ? "active" : ""}">
-						<input type="checkbox" data-compare="${esc(trace.id)}" ${compareSelection.includes(trace.id) ? "checked" : ""}/>
-						<button class="trace-open" data-trace="${esc(trace.id)}">${esc(trace.id.slice(0, 12))} · ${esc(trace.status)} · ${new Date(trace.startedAt).toLocaleTimeString()} · ${trace.requestCount} request(s)</button>
+						<input type="checkbox" data-compare="${esc(trace.id)}" ${compareSelection.includes(trace.id) ? "checked" : ""} ${disabled}/>
+						<button class="trace-open" data-trace="${esc(trace.id)}" ${disabled}>${esc(trace.id.slice(0, 12))} · ${esc(trace.status)} · ${new Date(trace.startedAt).toLocaleTimeString()} · ${trace.requestCount} request(s)</button>
 					</li>`,
 			)
 			.join("") ||
 		`<li class="empty">暂无轨迹${state.resourcesEnabled ? "" : "（轨迹未开启，可在运行时面板开启）"}</li>`;
-	return `${!canSend() ? '<p class="task-meta">只读窗口：轨迹读取需要先接管控制。</p>' : ""}<p class="project-summary">仅显示本会话、最新 20 条；列表不含请求体</p>
+	return `${!canSend() ? '<p class="task-meta">只读窗口：轨迹读取需要先接管控制。<button type="button" data-take-control>接管控制</button></p>' : ""}<p class="project-summary">仅显示本会话、最新 20 条；列表不含请求体</p>
 		<div class="task-actions">
 			<button id="load-traces" ${canSend() ? "" : "disabled"}>刷新列表</button>
 			<button id="compare-traces" ${canSend() && compareSelection.length === 2 ? "" : "disabled"}>对比选中两条</button>
@@ -3871,12 +3879,13 @@ function renderInteraction(pending: WorkbenchState["pending"][number]): string {
 			? `<button type="button" data-deny-reason="${esc(pending.requestId)}" ${disabled}>拒绝并说明</button>`
 			: "";
 	const expanded = approvalExpanded === pending.requestId;
-	return `<div class="interaction${filePreview ? " file-approval" : ""}${locked ? " is-locked" : ""}${expanded ? " approval-expanded" : ""}" ${target}>${body}${lockedNote}${pendingNote}<div class="interaction-actions">${decisions
+	const modal = expanded ? ' role="dialog" aria-modal="true" aria-label="审批详情全屏"' : "";
+	return `<div class="interaction${filePreview ? " file-approval" : ""}${locked ? " is-locked" : ""}${expanded ? " approval-expanded" : ""}" ${target}${modal}>${body}${lockedNote}${pendingNote}<div class="interaction-actions">${decisions
 		.map(
 			decision =>
 				`<button type="button" data-decision="${decision.value}" ${request} ${disabled}>${decision.label}</button>`,
 		)
-		.join("")}${denyButton}<button type="button" class="approval-expand" data-approval-expand="${esc(pending.requestId)}" aria-pressed="${expanded}">${expanded ? "退出全屏" : "全屏核对"}</button></div>${denyForm}${
+		.join("")}${denyButton}<button type="button" id="approval-expand-${esc(pending.requestId)}" class="approval-expand" data-approval-expand="${esc(pending.requestId)}" aria-pressed="${expanded}">${expanded ? "退出全屏" : "全屏核对"}</button></div>${denyForm}${
 		pending.kind === "approval"
 			? `<p class="approval-scope">${esc(APPROVAL_DURATION_LABELS.once)} ${esc(APPROVAL_DURATION_LABELS.session)}</p>`
 			: ""
@@ -4996,6 +5005,11 @@ function bind(): void {
 	appRoot.querySelector("#compare-traces")?.addEventListener("click", () => void compareTraces());
 	for (const checkbox of appRoot.querySelectorAll<HTMLInputElement>("[data-compare]")) {
 		checkbox.addEventListener("change", () => {
+			if (!canSend()) {
+				pushNotice("warning", "只读窗口不能选择轨迹；请先接管控制。");
+				render();
+				return;
+			}
 			const id = checkbox.dataset.compare ?? "";
 			compareSelection = checkbox.checked
 				? [...compareSelection.filter(item => item !== id), id].slice(-2)
@@ -5005,13 +5019,25 @@ function bind(): void {
 		});
 	}
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-trace]")) {
-		button.addEventListener("click", () => void openTrace(button.dataset.trace ?? ""));
+		button.addEventListener("click", () => {
+			if (!canSend()) {
+				pushNotice("warning", "轨迹读取需要先接管控制。");
+				render();
+				return;
+			}
+			void openTrace(button.dataset.trace ?? "");
+		});
 	}
 	appRoot.querySelector("#choose-model")?.addEventListener("click", () => openModelPicker("choose-model"));
 	appRoot.querySelector("#thinking-level")?.addEventListener("change", event => {
 		void chooseEffort((event.currentTarget as HTMLSelectElement).value);
 	});
 	appRoot.querySelector("#traces-toggle")?.addEventListener("change", event => {
+		if (!canSend()) {
+			pushNotice("warning", "只读窗口不能修改轨迹记录；请先接管控制。");
+			render();
+			return;
+		}
 		if (!state.runtime) return;
 		const enabled = (event.target as HTMLInputElement).checked;
 		send(
@@ -5614,6 +5640,40 @@ window.addEventListener("keydown", event => {
 			event.preventDefault();
 			appRoot.querySelector<HTMLElement>("#stop")?.click();
 		}
+	}
+	const approvalDialog = approvalExpanded
+		? appRoot.querySelector<HTMLElement>(`#interaction-${CSS.escape(approvalExpanded)}`)
+		: undefined;
+	if (event.key === "Tab" && approvalDialog) {
+		// A full-screen approval is a modal detail view: Tab must not reach the
+		// composer, stop button or another card hidden behind the overlay.
+		const focusable = [
+			...approvalDialog.querySelectorAll<HTMLElement>(
+				"button, [href], input, select, textarea, summary, [tabindex]",
+			),
+		].filter(item => !item.matches(":disabled") && item.tabIndex >= 0 && item.getClientRects().length > 0);
+		const first = focusable[0];
+		const last = focusable.at(-1);
+		if (!first) return;
+		const active = document.activeElement;
+		if (!active || !approvalDialog.contains(active)) {
+			event.preventDefault();
+			(event.shiftKey ? last : first)?.focus({ preventScroll: true });
+			return;
+		}
+		if (first === last) {
+			event.preventDefault();
+			first.focus({ preventScroll: true });
+			return;
+		}
+		if (event.shiftKey && active === first) {
+			event.preventDefault();
+			last?.focus({ preventScroll: true });
+		} else if (!event.shiftKey && active === last) {
+			event.preventDefault();
+			first.focus({ preventScroll: true });
+		}
+		return;
 	}
 	const drawer = activeDrawer();
 	if (event.key !== "Tab" || !drawer) return;

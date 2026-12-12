@@ -1650,11 +1650,17 @@ test("long approvals keep their controls outside a bounded body and expand in pl
 	gui.emit("notice", { level: "info", message: "后台任务继续" });
 	expect(gui.select<HTMLElement & { scrollTop: number }>("#interaction-body-approval-long").scrollTop).toBe(44);
 	gui.select('[data-approval-expand="approval-long"]').click();
-	expect(gui.select("#interaction-approval-long").classList.contains("approval-expanded")).toBe(true);
+	const dialog = gui.select("#interaction-approval-long");
+	expect(dialog.classList.contains("approval-expanded")).toBe(true);
+	expect(dialog.getAttribute("role")).toBe("dialog");
+	expect(dialog.getAttribute("aria-modal")).toBe("true");
 	expect(gui.select('[data-approval-expand="approval-long"]').textContent).toBe("退出全屏");
 	expect(gui.select("#interaction-approval-long .interaction-body")?.getAttribute("tabindex")).toBe("0");
-	gui.select('[data-approval-expand="approval-long"]').click();
+	expect(gui.focused.at(-1)).toBe("approval-expand-approval-long");
+	// Escape exits the modal and returns focus to the same toggle/place.
+	gui.keydown(dialog, { key: "Escape" });
 	expect(gui.select("#interaction-approval-long").classList.contains("approval-expanded")).toBe(false);
+	expect(gui.focused.at(-1)).toBe("approval-expand-approval-long");
 	expect(gui.select<HTMLElement & { scrollTop: number }>("#interaction-body-approval-long").scrollTop).toBe(44);
 });
 
@@ -1710,4 +1716,68 @@ test("a question free answer submits once on Enter, rejects blank and IME Enter,
 	// The card disappears when the server confirms the answer settled.
 	gui.emit("interaction.settled", { requestId: "ask" });
 	expect(gui.document.querySelector('[data-question-form="ask"]')).toBeNull();
+});
+
+test("read-only windows cannot flip the trace toggle, retain project retry, and cannot open trace items", async () => {
+	const idle = { ...snapshot, runtime: { ...snapshot.runtime!, status: "idle" as const } };
+	const gui = await workbench(new Map(), idle);
+	gui.control(true);
+	gui.select("#open-panel-trace").click();
+	const load = gui.commands.findLast(command => command.type === "traces.list")!;
+	gui.reply({
+		commandId: load.commandId,
+		ok: true,
+		data: { traces: [{ id: "trace-1", status: "ok", startedAt: 1, requestCount: 1 }] },
+	});
+	await Bun.sleep(0);
+	expect(gui.select<HTMLButtonElement>("[data-trace]").disabled).toBe(false);
+
+	// Project retry is a read (project.read is whitelisted), so it must stay
+	// enabled after the read fails even though control is held elsewhere.
+	const projectRead = gui.commands.findLast(command => command.type === "project.read")!;
+	gui.control(false);
+	gui.reply({ commandId: projectRead.commandId, ok: false, code: "conflict", message: "项目记录损坏" });
+	await Bun.sleep(0);
+	const retry = gui.select<HTMLButtonElement>("#retry-project");
+	expect(retry.disabled).toBe(false);
+	const readsBefore = gui.commands.filter(command => command.type === "project.read").length;
+	retry.click();
+	expect(gui.commands.filter(command => command.type === "project.read").length).toBe(readsBefore + 1);
+
+	// Trace items and compare selection are runtime mutations: disabled with an
+	// explicit takeover path, and a click must not silently do nothing.
+	expect(gui.select<HTMLButtonElement>("[data-trace]").disabled).toBe(true);
+	expect(gui.select<HTMLInputElement>("[data-compare]").disabled).toBe(true);
+	expect(gui.select(".project-panel .task-meta").textContent).toContain("接管控制");
+	const traceReadsBefore = gui.commands.filter(command => command.type === "traces.read").length;
+	gui.select<HTMLButtonElement>("[data-trace]").click();
+	expect(gui.commands.filter(command => command.type === "traces.read").length).toBe(traceReadsBefore);
+	expect(gui.select(".notices").textContent).toContain("轨迹读取需要先接管控制");
+
+	// The trajectory toggle follows the other runtime controls.
+	gui.select("#open-panel-runtime").click();
+	const toggle = gui.select<HTMLInputElement & { checked: boolean }>("#traces-toggle");
+	expect(toggle.disabled).toBe(true);
+	expect(toggle.getAttribute("title")).toContain("接管控制");
+	toggle.checked = !toggle.checked;
+	gui.dispatch(toggle, "change");
+	expect(gui.commands.some(command => command.type === "traces.setEnabled")).toBe(false);
+	expect(gui.select(".notices").textContent).toContain("只读窗口不能修改轨迹记录");
+});
+
+test("losing control removes an open full-access confirmation instead of leaving a doomed confirm", async () => {
+	const idle = { ...snapshot, runtime: { ...snapshot.runtime!, status: "idle" as const } };
+	const gui = await workbench(new Map(), idle);
+	gui.control(true);
+	const permissions = gui.select<HTMLSelectElement>("#permissions");
+	permissions.querySelector("option[selected]")?.removeAttribute("selected");
+	permissions.querySelector('option[value="full"]')?.setAttribute("selected", "");
+	gui.dispatch(permissions, "change");
+	expect(gui.select("#permission-confirm-yes")).toBeDefined();
+	expect(gui.select(".permission-confirm").textContent).toContain("无沙箱");
+
+	gui.control(false);
+	expect(gui.document.querySelector("#permission-confirm-yes")).toBeNull();
+	expect(gui.document.querySelector(".permission-confirm")).toBeNull();
+	expect(gui.commands.some(command => command.type === "permissions.set")).toBe(false);
 });
