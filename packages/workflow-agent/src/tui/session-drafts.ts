@@ -95,7 +95,6 @@ export class SessionDrafts {
 		home: string;
 		cwd: string;
 		sourcePreset: string;
-		sourceSession: string;
 		activeSession: string;
 		requestId: string;
 	}): Promise<string> {
@@ -105,7 +104,6 @@ export class SessionDrafts {
 		return writeHandoffBundle(input.home, input.requestId, {
 			sourcePreset: input.sourcePreset,
 			cwd: input.cwd,
-			sourceSession: input.sourceSession,
 			activeSession: input.activeSession,
 			discardedDuringSwitch: false,
 			drafts,
@@ -130,8 +128,16 @@ export class SessionDrafts {
 		file: string;
 		activeSession: string;
 		takeover: boolean;
+		/** Explicit rollback/manual recovery may intentionally read an older bundle. */
+		allowExpired?: boolean;
 	}): Promise<HandoffImport | undefined> {
-		const claimed = await claimHandoffBundle(input.home, input.file, input.takeover, input.cwd);
+		const claimed = await claimHandoffBundle(
+			input.home,
+			input.file,
+			input.takeover,
+			input.cwd,
+			input.allowExpired === true,
+		);
 		if (!claimed) return;
 		const { bundle } = claimed;
 		const keys = Object.keys(bundle.drafts);
@@ -149,6 +155,7 @@ export class SessionDrafts {
 			}
 		}
 		return {
+			sourcePreset: bundle.sourcePreset,
 			restoredActive,
 			discarded: bundle.discardedDuringSwitch,
 			count: keys.length,

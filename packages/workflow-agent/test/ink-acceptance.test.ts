@@ -1197,14 +1197,26 @@ test.skipIf(process.platform === "win32")(
 		const f = await fixture();
 		try {
 			await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+			const png = path.join(f.root, "pasted.png");
+			await Bun.write(
+				png,
+				Buffer.from(
+					"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+					"base64",
+				),
+			);
 			const ui = openTerminal(f.home, f.cwd, ["--preset", "bare"]);
 			try {
 				await ui.ready();
 				ui.send("BARE_HISTORY\r");
 				await ui.wait(() => f.requests.length === 1 && ui.idle(), "bare history turn");
 				const aId = f.requestHeaders[0]!.sessionId!;
-				ui.send("PARKED_A_DRAFT");
-				await ui.wait(() => ui.screen().includes("PARKED_A_DRAFT"), "draft typed in A");
+				ui.send("PARKED_A_DRAFT ");
+				ui.send(`\x1b[200~${png}\x1b[201~`);
+				await ui.wait(
+					() => ui.screen().includes("PARKED_A_DRAFT") && ui.screen().includes("🖼 #1"),
+					"image draft typed in A",
+				);
 				// F2 parks A's draft behind a new session B in the same preset.
 				ui.send("\x1bOQ");
 				await ui.wait(() => ui.screen().includes("会话 · 当前工作区"), "session picker");
@@ -1220,9 +1232,10 @@ test.skipIf(process.platform === "win32")(
 				await ui.wait(
 					() =>
 						ui.screen().includes("PARKED_A_DRAFT") &&
+						ui.screen().includes("🖼 #1") &&
 						ui.screen().includes("BARE_HISTORY") &&
 						ui.idle(),
-					"parked draft restored after two handoffs",
+					"parked image draft restored after two handoffs",
 				);
 				expect(f.requests).toHaveLength(1);
 				await ui.capture("cross-preset-parked-draft");

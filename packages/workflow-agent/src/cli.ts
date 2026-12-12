@@ -193,9 +193,10 @@ async function run(): Promise<void> {
 		throw new Error("/goal 和 /btw 需要交互终端；请正常启动后输入命令。");
 	if (!values.print && !process.stdin.isTTY) throw new Error("TUI 需要真实终端；可使用 --print --prompt");
 	await fs.mkdir(home, { recursive: true, mode: 0o700 });
-	await cleanupExpiredHandoffBundles(home).catch(() => {});
 	const handoffDraftFile =
 		typeof values["handoff-drafts"] === "string" && values["handoff-drafts"] ? values["handoff-drafts"] : undefined;
+	// Explicit recovery owns its bundle; only ordinary starts clean stale slots.
+	if (!handoffDraftFile) await cleanupExpiredHandoffBundles(home).catch(() => {});
 	const handoffToken = process.env.MY_AGENT_HANDOFF_TOKEN;
 	const preparing = process.env.MY_AGENT_HANDOFF_PREPARE === "1";
 	const startPlan = process.env.MY_AGENT_HANDOFF_PLAN === "1";
@@ -359,8 +360,10 @@ async function run(): Promise<void> {
 							file: handoffDraftFile,
 							activeSession: host.session.sessionManager.getSessionId(),
 							// The rollback child arrives without PREPARE and may take
-							// over the lock left by a target that crashed.
+							// over the lock left by a target that crashed. Explicit
+							// recovery may also read a bundle past its normal TTL.
 							takeover: !preparing,
+							allowExpired: !preparing,
 						});
 						restoredDraft = draftImport?.restoredActive === true;
 						handoffDiscarded = draftImport?.discarded === true;
@@ -379,8 +382,13 @@ async function run(): Promise<void> {
 				},
 				host.closed,
 				() => {
+					const currentPreset = host.state.preset?.id ?? "legacy";
 					const notices = [
-						restoredDraft ? "已恢复切换预设前的未发送草稿，请确认后再发送" : undefined,
+						restoredDraft
+							? draftImport?.sourcePreset && draftImport.sourcePreset !== currentPreset
+								? `已恢复预设 ${draftImport.sourcePreset} 的未发送草稿，请确认后再发送`
+								: "已恢复切换预设前的未发送草稿，请确认后再发送"
+							: undefined,
 						handoffDiscarded ? "切换期间的按键未录入，请重新输入" : undefined,
 					].filter((notice): notice is string => !!notice);
 					return notices.length ? notices.join("；") : undefined;
@@ -415,7 +423,6 @@ async function run(): Promise<void> {
 							home,
 							cwd,
 							sourcePreset: host.state.preset?.id ?? "legacy",
-							sourceSession: context.sourceSession,
 							activeSession: host.session.sessionManager.getSessionId(),
 							requestId: context.requestId,
 						}),
@@ -441,8 +448,12 @@ async function run(): Promise<void> {
 			unsubscribeResources();
 			process.removeListener("SIGTERM", shutdown);
 			try {
-				if (handoff?.committed) await mode.closeForHandoff();
-				else mode.stop();
+				if (handoff?.committed) {
+					// Keys may arrive between the close message and shutdown; the target
+					// activates only after this process exits, so record them now.
+					await handoff.finalizeDrafts().catch(() => {});
+					await mode.closeForHandoff();
+				} else mode.stop();
 			} catch (error) {
 				closeError = error;
 			}

@@ -17,7 +17,7 @@ export interface PresetHandoff {
 /** The TUI optionally carries every unsent draft across the process swap. */
 export interface HandoffDraftCarrier {
 	/** Persist all drafts and return the unique bundle path. */
-	save(target: PresetTarget, context: { requestId: string; sourceSession: string }): Promise<string | undefined>;
+	save(target: PresetTarget, context: { requestId: string }): Promise<string | undefined>;
 	/** Record keys typed while the source gate was frozen, before commit. */
 	finalize(file: string): Promise<void>;
 	/** Drop the bundle when the switch is canceled or fails before commit. */
@@ -33,6 +33,7 @@ export class HandoffConnection implements PresetHandoff {
 	#freeze?: (cancel: () => void) => () => void;
 	#close?: () => void;
 	#draft?: HandoffDraftCarrier;
+	#draftFile?: string;
 	#requestId?: string;
 	committed = false;
 	busy = false;
@@ -100,10 +101,8 @@ export class HandoffConnection implements PresetHandoff {
 			await saveSessionSnapshot(host.state, host.session);
 			if (cancelled) throw new Error("交接已取消，原会话保留。");
 			// A replaced process cannot keep memory drafts; the target reads the bundle.
-			draftFile = await this.#draft?.save(target, {
-				requestId: id,
-				sourceSession: host.session.sessionManager.getSessionId(),
-			});
+			draftFile = await this.#draft?.save(target, { requestId: id });
+			this.#draftFile = draftFile;
 			if (cancelled) throw new Error("交接已取消，原会话保留。");
 			const session = this.session(host);
 			this.send({
@@ -128,12 +127,18 @@ export class HandoffConnection implements PresetHandoff {
 			deadline.dispose();
 			if (!this.committed) {
 				if (draftFile) await this.#draft?.discard(draftFile).catch(() => {});
+				this.#draftFile = undefined;
 				this.send({ type: "cancel", requestId: id });
 				release();
 				this.busy = false;
 				this.#requestId = undefined;
 			}
 		}
+	}
+	/** Capture keys typed after the close message but before this process exits. */
+	async finalizeDrafts(): Promise<void> {
+		if (!this.committed || !this.#draftFile) return;
+		await this.#draft?.finalize(this.#draftFile).catch(() => {});
 	}
 	finish(error?: unknown): void {
 		if (this.committed || error)

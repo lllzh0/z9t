@@ -17,8 +17,6 @@ export interface HandoffBundle {
 	/** Preset that wrote the bundle. */
 	sourcePreset: string;
 	cwd: string;
-	/** Session that initiated the switch (rollback restores this one). */
-	sourceSession: string;
 	/** Session whose draft was in the focused editor when the switch started. */
 	activeSession: string;
 	createdAt: number;
@@ -28,6 +26,8 @@ export interface HandoffBundle {
 }
 
 export interface HandoffImport {
+	/** Preset that wrote the bundle (for a cross-preset notice). */
+	sourcePreset: string;
 	/** Draft of the bundle's active session was put back into the editor. */
 	restoredActive: boolean;
 	discarded: boolean;
@@ -58,27 +58,31 @@ function validImage(value: unknown): value is ImageContent {
 function parseEntry(value: unknown): HandoffDraftEntry | undefined {
 	if (!value || typeof value !== "object") return;
 	const entry = value as Record<string, unknown>;
+	// Text is the only required field. Optional attachments are normalized
+	// instead of discarding the whole bundle (JSON turns undefined array slots
+	// into null, which is common for an image whose file link is not ready yet).
 	if (typeof entry.text !== "string") return;
-	if (!Array.isArray(entry.images) || !entry.images.every(validImage)) return;
-	const images = entry.images as ImageContent[];
-	if (!Array.isArray(entry.links) || entry.links.length !== images.length) return;
-	if (!entry.links.every(link => link === undefined || typeof link === "string")) return;
+	let images: ImageContent[] = [];
+	if (Array.isArray(entry.images) && entry.images.every(validImage)) images = entry.images as ImageContent[];
+	const rawLinks = Array.isArray(entry.links) ? entry.links : [];
+	const links = images.map((_image, index) => {
+		const link = rawLinks[index];
+		return typeof link === "string" ? link : undefined;
+	});
 	let cursor: HandoffDraftEntry["cursor"];
-	if (entry.cursor !== undefined) {
-		if (!entry.cursor || typeof entry.cursor !== "object") return;
+	if (entry.cursor !== undefined && entry.cursor && typeof entry.cursor === "object") {
 		const value = entry.cursor as Record<string, unknown>;
 		if (
-			typeof value.line !== "number" ||
-			!Number.isInteger(value.line) ||
-			value.line < 0 ||
-			typeof value.col !== "number" ||
-			!Number.isInteger(value.col) ||
-			value.col < 0
+			typeof value.line === "number" &&
+			Number.isInteger(value.line) &&
+			value.line >= 0 &&
+			typeof value.col === "number" &&
+			Number.isInteger(value.col) &&
+			value.col >= 0
 		)
-			return;
-		cursor = { line: value.line, col: value.col };
+			cursor = { line: value.line, col: value.col };
 	}
-	return { text: entry.text, images, links: entry.links as (string | undefined)[], cursor };
+	return { text: entry.text, images, links, cursor };
 }
 
 function parseBundle(value: unknown): HandoffBundle | undefined {
@@ -88,7 +92,6 @@ function parseBundle(value: unknown): HandoffBundle | undefined {
 	if (
 		typeof bundle.sourcePreset !== "string" ||
 		typeof bundle.cwd !== "string" ||
-		typeof bundle.sourceSession !== "string" ||
 		typeof bundle.activeSession !== "string" ||
 		typeof bundle.createdAt !== "number" ||
 		!Number.isFinite(bundle.createdAt) ||
@@ -98,16 +101,15 @@ function parseBundle(value: unknown): HandoffBundle | undefined {
 	if (!bundle.drafts || typeof bundle.drafts !== "object" || Array.isArray(bundle.drafts)) return;
 	const drafts: Record<string, HandoffDraftEntry> = {};
 	for (const [key, entry] of Object.entries(bundle.drafts as Record<string, unknown>)) {
-		if (!key || key.length > 200) return;
+		if (!key || key.length > 200) continue;
 		const parsed = parseEntry(entry);
-		if (!parsed) return;
-		drafts[key] = parsed;
+		// One corrupt draft slot cannot discard every other carried draft.
+		if (parsed) drafts[key] = parsed;
 	}
 	return {
 		version: 2,
 		sourcePreset: bundle.sourcePreset,
 		cwd: bundle.cwd,
-		sourceSession: bundle.sourceSession,
 		activeSession: bundle.activeSession,
 		createdAt: bundle.createdAt,
 		discardedDuringSwitch: bundle.discardedDuringSwitch,
@@ -126,6 +128,25 @@ function validDraftPath(home: string, file: string): boolean {
 	return contained(root, target) && path.dirname(target) === root && target.endsWith(".json");
 }
 
+function serializeBundle(bundle: HandoffBundle): unknown {
+	return {
+		...bundle,
+		drafts: Object.fromEntries(
+			Object.entries(bundle.drafts).map(([key, entry]) => [
+				key,
+				{
+					text: entry.text,
+					images: entry.images,
+					// `undefined` array slots become null in JSON; write null explicitly
+					// so a pending image link is never mistaken for a corrupt bundle.
+					links: entry.images.map((_image, index) => entry.links[index] ?? null),
+					...(entry.cursor ? { cursor: entry.cursor } : {}),
+				},
+			]),
+		),
+	};
+}
+
 /** Write every draft (active and parked) before the handoff request leaves. */
 export async function writeHandoffBundle(
 	home: string,
@@ -133,7 +154,7 @@ export async function writeHandoffBundle(
 	bundle: Omit<HandoffBundle, "version" | "createdAt">,
 ): Promise<string> {
 	const file = newHandoffDraftFile(home, requestId);
-	await atomicJson(file, { ...bundle, version: 2, createdAt: Date.now() } satisfies HandoffBundle);
+	await atomicJson(file, serializeBundle({ ...bundle, version: 2, createdAt: Date.now() }));
 	return file;
 }
 
@@ -147,7 +168,10 @@ export async function finalizeHandoffBundle(file: string, discarded: boolean): P
 	}
 	const bundle = parseBundle(value);
 	if (!bundle) return;
-	await atomicJson(file, { ...bundle, discardedDuringSwitch: bundle.discardedDuringSwitch || discarded });
+	await atomicJson(
+		file,
+		serializeBundle({ ...bundle, discardedDuringSwitch: bundle.discardedDuringSwitch || discarded }),
+	);
 }
 
 export interface ClaimedHandoff {
@@ -165,6 +189,7 @@ export async function claimHandoffBundle(
 	file: string,
 	takeover = false,
 	expectedCwd?: string,
+	allowExpired = false,
 ): Promise<ClaimedHandoff | undefined> {
 	if (!validDraftPath(home, file)) return;
 	const target = path.resolve(file);
@@ -207,7 +232,7 @@ export async function claimHandoffBundle(
 		return;
 	}
 	const age = Date.now() - bundle.createdAt;
-	if (age < -60_000 || age > HANDOFF_DRAFT_TTL_MS) {
+	if (!allowExpired && (age < -60_000 || age > HANDOFF_DRAFT_TTL_MS)) {
 		await releaseLock();
 		await fs.rm(target, { force: true });
 		return;

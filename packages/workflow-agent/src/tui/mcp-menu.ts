@@ -37,7 +37,7 @@ export async function mcpMenu(
 		signal?.throwIfAborted();
 		if (!choice || choice === "返回") return;
 		if (choice === "临时工具授权" && state.mcpAccess)
-			return temporaryMcpMenu(state.mcpAccess, ui, signal, () => state.sessions?.assertIdle());
+			return temporaryMcpMenu(state.mcpAccess, ui, signal, () => state.sessions?.assertIdle(), context);
 		if (choice === "查看连接状态") {
 			await show("MCP 状态", {
 				current: state.mcp.status(),

@@ -482,7 +482,11 @@ export async function handleProductCommand(
 				if (args && args !== "temporary") return usage();
 				if (args === "temporary") {
 					if (!ctx.hasUI || !state.mcpAccess) throw new Error("MCP 临时授权管理需要人工交互终端。");
-					await temporaryMcpMenu(state.mcpAccess, ctx.ui, ctx.signal, ensureIdle);
+					await temporaryMcpMenu(state.mcpAccess, ctx.ui, ctx.signal, ensureIdle, {
+						mode: ctx.mode,
+						hasUI: ctx.hasUI,
+						supportsEditor: ctx.ui.supportsEditor,
+					});
 				} else
 					await mcpMenu(state, ctx.ui, ctx.signal, {
 						mode: ctx.mode,
