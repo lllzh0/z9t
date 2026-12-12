@@ -141,53 +141,59 @@ export async function restoreFromCommand(
 ): Promise<void> {
 	// A menu may hold a selection that was restored by an earlier invocation.
 	// Re-read the journal so a stale list can neither restore twice nor send a
-	// duplicate file-undo notification.
-	const pending = changes.filter(change => state.journal.get(change.id)?.restored !== true);
+	// duplicate file-undo notification. Unknown ids are treated as absent.
+	const pending = changes.filter(change => state.journal.get(change.id)?.restored === false);
 	if (!pending.length) {
 		ctx.ui.notify("没有尚未恢复的文件工具修改。", "info");
 		return;
 	}
 	const preview = describeRestore(pending);
+	const actionLabel = (action: "delete" | "overwrite" | "recreate"): string =>
+		action === "delete"
+			? "删除（本轮创建，恢复后将不存在）"
+			: action === "recreate"
+				? "重建（本轮删除，恢复为原内容）"
+				: "覆盖（恢复为修改前的内容）";
 	try {
 		ensureIdle();
-		// Only the interactive TUI guarantees an Esc-cancellable dialog. Other
-		// modes (print/ACP/RPC) keep their prior direct restore, still gated by
-		// the policy approval below.
-		if (ctx.hasUI && ctx.mode === "tui") {
-			// The preview is a decision surface: Esc (undefined result) must abort
-			// before anything touches the disk, even in auto/full mode.
+		if (ctx.hasUI) {
+			// The preview is a decision surface: in the TUI, Esc (undefined
+			// result) must abort before anything touches the disk, even in
+			// auto/full mode. The per-file list sits last so the editor cursor,
+			// which starts at the end, opens on the affected paths.
 			const closed = await ctx.ui.editor(
 				"恢复预览（Esc 取消，Ctrl+Enter 继续）",
 				replaceTabs(
 					JSON.stringify(
-						{
-							files: preview.files.map(file => ({
-								path: file.path,
-								action:
-									file.action === "delete"
-										? "删除（该文件由本轮创建，恢复后将不存在）"
-										: "覆盖当前内容（恢复为修改前的版本）",
-								changes: file.changes,
-							})),
+						redact({
+							diffs: pending.map(change => state.journal.diff(change.id)),
+							note: "关闭预览不会修改文件。Esc 取消；确认继续后还需单独确认本次恢复。只恢复列出的直接文本修改；聊天保留。命令、Git、MCP 和外部服务不在范围内。恢复按整批校验：任一文件在预览后变化或冲突，整批都不会写入。",
 							deleteCount: preview.deleteCount,
 							overwriteCount: preview.overwriteCount,
-							diffs: pending.map(change => state.journal.diff(change.id)),
-							note: "关闭预览不会修改文件。Esc 取消；确认继续后还需单独确认本次恢复。只恢复列出的直接文本修改；聊天保留。命令、Git、MCP 和外部服务不在范围内。",
-						},
+							recreateCount: preview.recreateCount,
+							files: preview.files.map(file => ({
+								path: file.path,
+								action: actionLabel(file.action),
+								changes: file.changes,
+							})),
+						}),
 						null,
 						2,
 					),
 				),
 			);
-			if (closed === undefined) {
+			if (closed === undefined && ctx.mode === "tui") {
 				ctx.ui.notify("已取消恢复；没有修改任何文件。", "info");
 				return;
 			}
-			const confirmed = await ctx.ui.confirm(
-				"确认恢复这些文件？",
-				`共 ${preview.files.length} 个文件：删除 ${preview.deleteCount} 个（本轮创建），覆盖 ${preview.overwriteCount} 个（恢复修改前内容）。确认后会实际修改工作区；取消不会写入。`,
+			// A cancel-first select keeps Enter on the safe choice and still shows
+			// every path on hosts whose editor cannot render the preview.
+			const lines = preview.files.map(file => `${actionLabel(file.action)}：${file.path}`);
+			const choice = await ctx.ui.select(
+				`确认恢复这些文件？\n共 ${preview.files.length} 个：删除 ${preview.deleteCount}、重建 ${preview.recreateCount}、覆盖 ${preview.overwriteCount}。\n${lines.join("\n")}\n\n确认后会实际修改工作区；任一文件冲突则整批不写入。`,
+				["取消恢复", "确认恢复"],
 			);
-			if (!confirmed) {
+			if (choice !== "确认恢复") {
 				ctx.ui.notify("已取消恢复；没有修改任何文件。", "info");
 				return;
 			}

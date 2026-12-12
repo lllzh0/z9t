@@ -5,19 +5,20 @@ export function latestFileTurn(state: Pick<RunState, "journal">): Change[] {
 	return state.journal.latestTurn();
 }
 
-export type RestoreAction = "delete" | "overwrite";
+export type RestoreAction = "delete" | "overwrite" | "recreate";
 
 export interface RestorePreview {
 	files: { path: string; action: RestoreAction; changes: number }[];
 	deleteCount: number;
 	overwriteCount: number;
+	recreateCount: number;
 }
 
 /**
  * Describe what restoring a set of journal entries would do. A file created by
- * the turn is deleted; every other file is overwritten with its pre-change text.
- * The first recorded change for a path decides the action, so create-then-edit
- * still restores to "not exist".
+ * the turn is deleted, a file deleted by the turn is recreated, and every other
+ * file is overwritten with its pre-change text. The first recorded change for a
+ * path decides the action, so create-then-edit still restores to "not exist".
  */
 export function describeRestore(changes: Change[]): RestorePreview {
 	const byPath = new Map<string, { path: string; action: RestoreAction; changes: number }>();
@@ -29,7 +30,7 @@ export function describeRestore(changes: Change[]): RestorePreview {
 		}
 		byPath.set(change.path, {
 			path: change.path,
-			action: change.before === null ? "delete" : "overwrite",
+			action: change.before === null ? "delete" : change.after === null ? "recreate" : "overwrite",
 			changes: 1,
 		});
 	}
@@ -38,6 +39,7 @@ export function describeRestore(changes: Change[]): RestorePreview {
 		files,
 		deleteCount: files.filter(file => file.action === "delete").length,
 		overwriteCount: files.filter(file => file.action === "overwrite").length,
+		recreateCount: files.filter(file => file.action === "recreate").length,
 	};
 }
 

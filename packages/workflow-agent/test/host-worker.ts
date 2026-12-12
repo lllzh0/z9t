@@ -54,7 +54,8 @@ const options = JSON.parse(process.argv[2]) as {
 		| "pending-job"
 		| "late-plan"
 		| "slow-ui"
-		| "preview-cancel";
+		| "preview-cancel"
+		| "preview-decline";
 };
 try {
 	if (options.action === "failed-open-stays") {
@@ -136,6 +137,7 @@ try {
 		let actionResult: unknown;
 		let undoExpectedMode: number | undefined;
 		let undoConfirmations = 0;
+		let undoConfirmationText = "";
 		const resumeChecks: string[] = [];
 		let closedChanges: Change[] | undefined;
 		for (const text of options.promptsBefore ?? []) await host.session.prompt(text);
@@ -409,13 +411,13 @@ try {
 					await Bun.sleep(dialogWaitMs);
 					return text ?? "";
 				};
-				interactiveUI.confirm = async () => {
+				interactiveUI.select = async (title: string) => {
 					await Bun.sleep(dialogWaitMs);
-					undoConfirmations++;
-					return true;
-				};
-				interactiveUI.select = async () => {
-					await Bun.sleep(dialogWaitMs);
+					if (title.includes("确认恢复这些文件")) {
+						undoConfirmations++;
+						undoConfirmationText = title;
+						return "确认恢复";
+					}
 					return "仅本次允许";
 				};
 				await initializeExtensions(host.session, {
@@ -438,9 +440,38 @@ try {
 					displays.push({ title, text: text ?? "" });
 					return undefined;
 				};
-				interactiveUI.confirm = async () => {
-					undoConfirmations++;
-					return true;
+				interactiveUI.select = async (title: string) => {
+					if (title.includes("确认恢复这些文件")) {
+						undoConfirmations++;
+						undoConfirmationText = title;
+					}
+					return "确认恢复";
+				};
+				await initializeExtensions(host.session, {
+					uiContext: interactiveUI,
+					mode: "tui",
+					reportSendError: (_action, error) => {
+						throw error;
+					},
+					reportRuntimeError: error => {
+						notifications.push(error.error);
+					},
+				});
+			}
+			if (options.undoScenario === "preview-decline") {
+				host.state.policy.setApprovalMode("full");
+				const interactiveUI: ExtensionUIContext = Object.create(ui);
+				interactiveUI.editor = async (title, text) => {
+					displays.push({ title, text: text ?? "" });
+					return text ?? "";
+				};
+				interactiveUI.select = async (title: string) => {
+					if (title.includes("确认恢复这些文件")) {
+						undoConfirmations++;
+						undoConfirmationText = title;
+						return "取消恢复";
+					}
+					return "仅本次允许";
 				};
 				await initializeExtensions(host.session, {
 					uiContext: interactiveUI,
@@ -676,6 +707,7 @@ try {
 				actionResult,
 				undoExpectedMode,
 				undoConfirmations,
+				undoConfirmationText,
 				displays,
 				notifications,
 				thinking: host.session.configuredThinkingLevel(),

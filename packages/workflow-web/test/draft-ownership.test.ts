@@ -5,6 +5,7 @@ import {
 	parseStoredDraft,
 	sameDraftKey,
 	serializeStoredDraft,
+	syncDraftWithServer,
 	type CompositionOwner,
 	type StoredDraft,
 } from "../src/draft-ownership";
@@ -92,4 +93,54 @@ test("composition belongs to the key captured at composition start", () => {
 test("draft keys compare preset, session and channel", () => {
 	expect(sameDraftKey(key, { ...key })).toBe(true);
 	expect(sameDraftKey(key, { ...key, channelId: "side" })).toBe(false);
+});
+
+test("a takeover race with a newer server draft blocks the local save", () => {
+	// B is read-only, starts from an empty server draft and types "B old".
+	const before = { text: "B old", baseText: "", baseRevision: 1, dirty: true };
+	// A saves "A new" before/around B taking control. The delayed ui event must
+	// turn into a conflict, not be ignored because B is dirty.
+	const result = syncDraftWithServer({ draft: before, serverText: "A new", serverRevision: 5 });
+	expect(result.kind).toBe("conflict");
+	if (result.kind !== "conflict") throw new Error("expected conflict");
+	expect(result.local.text).toBe("B old");
+	expect(result.serverText).toBe("A new");
+	// The transitioned state now points at the server draft, so a later save can
+	// only write the version the user explicitly chooses.
+	expect(result.state).toEqual({ text: "A new", baseText: "A new", baseRevision: 5, dirty: false });
+});
+
+test("a delayed own-save event advances the base instead of conflicting", () => {
+	// The user typed "newer" while "sent" was in flight. The server event for
+	// "sent" arrives first: it is the new base for the still-dirty text.
+	const result = syncDraftWithServer({
+		draft: { text: "newer", baseText: "old base", baseRevision: 2, dirty: true },
+		serverText: "sent",
+		serverRevision: 6,
+		savingText: "sent",
+	});
+	expect(result.kind).toBe("saved");
+	expect(result.state).toEqual({ text: "newer", baseText: "sent", baseRevision: 6, dirty: true });
+	// Saving the newer text is now safe because the server still matches base.
+	expect(
+		syncDraftWithServer({ draft: result.state, serverText: "sent", serverRevision: 6 }),
+	).toEqual({ kind: "unchanged", state: result.state });
+});
+
+test("an unrelated server revision with the edit's base text is still saveable", () => {
+	const draft = { text: "local edit", baseText: "server base", baseRevision: 3, dirty: true };
+	const result = syncDraftWithServer({ draft, serverText: "server base", serverRevision: 99 });
+	expect(result).toEqual({ kind: "unchanged", state: draft });
+});
+
+test("a local draft equal to the server is adopted as saved", () => {
+	const result = syncDraftWithServer({
+		draft: { text: "same", baseText: "old", baseRevision: 1, dirty: true },
+		serverText: "same",
+		serverRevision: 4,
+	});
+	expect(result.kind).toBe("saved");
+	if (result.kind !== "saved") throw new Error("expected saved");
+	expect(result.state.dirty).toBe(false);
+	expect(result.state.baseText).toBe("same");
 });

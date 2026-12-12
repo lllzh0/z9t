@@ -99,6 +99,74 @@ export interface CompositionOwner {
 	baseRevision: number;
 }
 
+/** The editable draft plus the server version its current text was based on. */
+export interface DraftCheckpoint {
+	text: string;
+	baseText: string;
+	baseRevision: number;
+	dirty: boolean;
+}
+
+export type DraftSyncResult =
+	| { kind: "unchanged"; state: DraftCheckpoint }
+	/** The server already holds this text (own delayed save or same text elsewhere). */
+	| { kind: "saved"; state: DraftCheckpoint }
+	/** Local text had no edit beyond its base, so the server text wins. */
+	| { kind: "adopted"; state: DraftCheckpoint }
+	| {
+			kind: "conflict";
+			state: DraftCheckpoint;
+			local: StoredDraft;
+			serverText: string;
+			serverRevision: number;
+	  };
+
+/**
+ * Reconciles the edit checkpoint with the server draft on every `ui` event and
+ * right before a save. The critical invariant: if the server draft no longer
+ * matches the text the local edit started from, the save must not proceed.
+ * `savingText` identifies this tab's own in-flight save so its delayed event
+ * advances the base instead of raising a false conflict.
+ */
+export function syncDraftWithServer(input: {
+	draft: DraftCheckpoint;
+	serverText: string;
+	serverRevision: number;
+	savingText?: string;
+}): DraftSyncResult {
+	const { draft, serverText, serverRevision, savingText } = input;
+	const conflictState: DraftCheckpoint = {
+		text: serverText,
+		baseText: serverText,
+		baseRevision: serverRevision,
+		dirty: false,
+	};
+	if (serverText === draft.baseText) return { kind: "unchanged", state: draft };
+	if (serverText === savingText || serverText === draft.text)
+		return {
+			kind: "saved",
+			state: {
+				...draft,
+				baseText: serverText,
+				baseRevision: serverRevision,
+				dirty: draft.text !== serverText,
+			},
+		};
+	if (draft.text === draft.baseText) return { kind: "adopted", state: conflictState };
+	return {
+		kind: "conflict",
+		state: conflictState,
+		local: {
+			text: draft.text,
+			baseText: draft.baseText,
+			baseRevision: draft.baseRevision,
+			updatedAt: 0,
+		},
+		serverText,
+		serverRevision,
+	};
+}
+
 /**
  * Where a late `compositionend` belongs. The owner is captured at composition
  * start, so a session or project switch while the IME is open must save the

@@ -43,4 +43,9 @@ export class ProjectScopedForm<T> {
 	canSubmit(projectId: string | undefined): boolean {
 		return !!this.#active && !!projectId && this.#active.projectId === projectId;
 	}
+
+	/** Gate a submit: the visible form must still belong to the active project. */
+	claimSubmit(projectId: string | undefined, form: T): boolean {
+		return this.canSubmit(projectId) && form === this.#active?.form;
+	}
 }
