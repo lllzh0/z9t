@@ -1,16 +1,43 @@
 import { escapeHtml as esc } from "./markdown";
 
+export interface WorkspaceFileListingView {
+	path: string;
+	entries: { path: string; name: string; kind: "directory" | "file" }[];
+	truncated: boolean;
+	total?: number;
+	offset?: number;
+	query?: string;
+	nextOffset?: number;
+}
+
+export interface WorkspaceFilePreviewView {
+	path: string;
+	size: number;
+	content?: string;
+	truncated: boolean;
+	offset?: number;
+	endOffset?: number;
+	nextOffset?: number;
+	reason?: "binary" | "encoding";
+	modifiedAt?: number;
+	/** Wall-clock time this page requested the current bytes. */
+	loadedAt?: number;
+	stale?: boolean;
+	staleReason?: string;
+}
+
 export interface WorkspaceFilesView {
-	listing?: {
-		path: string;
-		entries: { path: string; name: string; kind: "directory" | "file" }[];
-		truncated: boolean;
-	};
-	preview?: { path: string; size: number; content?: string; truncated: boolean };
+	listing?: WorkspaceFileListingView;
+	preview?: WorkspaceFilePreviewView;
 	loading?: boolean;
 	error?: string;
 	opened?: boolean;
+	/** Input drafts survive panel re-renders until the user submits them. */
+	searchDraft?: string;
+	jumpDraft?: string;
 }
+
+const PAGE_SIZE = 200;
 
 function breadcrumbs(path: string, disabled: string): string {
 	const parts = path ? ["", ...path.split("/")] : [""];
@@ -26,8 +53,50 @@ function breadcrumbs(path: string, disabled: string): string {
 		.join("")}</ol></nav>`;
 }
 
+function formatTime(value: number | undefined): string {
+	if (!value || !Number.isFinite(value)) return "";
+	return new Date(value).toLocaleString("zh-CN", { hour12: false });
+}
+
+function renderPreview(preview: WorkspaceFilePreviewView, disabled: string, openDisabled: string): string {
+	const loaded = formatTime(preview.loadedAt);
+	const modified = formatTime(preview.modifiedAt);
+	const path = preview.path;
+	const offset = preview.offset ?? 0;
+	const endOffset = preview.endOffset ?? offset + preview.size;
+	const startByte = endOffset > offset ? offset + 1 : offset;
+	const range =
+		preview.content !== undefined
+			? `<p class="files-note">已读取第 ${startByte.toLocaleString("zh-CN")}–${endOffset.toLocaleString("zh-CN")} 字节，共 ${preview.size.toLocaleString("zh-CN")} 字节${loaded ? ` · 预览读取于 ${esc(loaded)}` : ""}${modified ? ` · 文件修改于 ${esc(modified)}` : ""}</p>`
+			: `<p class="files-note">${preview.size.toLocaleString("zh-CN")} 字节${modified ? ` · 文件修改于 ${esc(modified)}` : ""}</p>`;
+	const unavailable =
+		preview.content === undefined
+			? `<p class="empty">${
+					preview.reason === "binary"
+						? "这是二进制文件（含空字节），无法作为文本预览。"
+						: preview.reason === "encoding"
+							? "文件不是有效的 UTF-8 文本，无法预览。"
+							: "仅支持预览 UTF-8 文本文件。"
+				}</p>`
+			: preview.content
+				? `<pre tabindex="0" aria-label="文件内容"><code>${esc(preview.content)}</code></pre>`
+				: '<p class="empty">文件为空。</p>';
+	const more =
+		preview.content !== undefined && preview.truncated && preview.nextOffset !== undefined
+			? `<button type="button" data-preview-more="${esc(path)}" data-preview-offset="${preview.nextOffset}" ${disabled}>继续读取</button>`
+			: "";
+	return `<section class="files-preview" aria-label="只读文件预览">
+		<div class="files-preview-head"><div><h2 dir="auto">${esc(path)}</h2>${range}</div>
+			<button type="button" data-files-open="${esc(path)}" ${disabled || openDisabled} title="${openDisabled ? "在编辑器中打开文件需要接管控制" : "在编辑器中打开"}">在编辑器中打开</button></div>
+		${preview.stale ? `<p class="files-warning" role="status">${esc(preview.staleReason ?? "文件可能已被删除或移走。")} 下面保留上次读取的内容。</p>` : ""}
+		${unavailable}
+		${preview.content !== undefined && preview.truncated ? `<p class="files-note">预览一次最多读取 64 KiB。${preview.nextOffset !== undefined ? "可以继续读取后面的内容。" : ""}</p>` : ""}
+		${more ? `<div class="files-actions">${more}</div>` : ""}
+	</section>`;
+}
+
 export function renderWorkspaceFiles(
-	{ listing, preview, loading, error, opened }: WorkspaceFilesView,
+	{ listing, preview, loading, error, opened, searchDraft, jumpDraft }: WorkspaceFilesView,
 	options: { openDisabled?: boolean } = {},
 ): string {
 	const disabled = loading ? "disabled" : "";
@@ -42,28 +111,49 @@ export function renderWorkspaceFiles(
 		</button></li>`;
 		})
 		.join("");
+	const total = listing?.total;
+	const offset = listing?.offset ?? 0;
+	const count = listing?.entries.length ?? 0;
+	const query = listing?.query?.trim() ?? "";
+	const rangeNote = listing
+		? listing.entries.length
+			? `显示第 ${(offset + 1).toLocaleString("zh-CN")}–${(offset + count).toLocaleString("zh-CN")} 个${total === undefined ? "" : `，共 ${total.toLocaleString("zh-CN")} 个`}${query ? "匹配项" : ""}。`
+			: ""
+		: "";
+	const pageButtons =
+		listing && (offset > 0 || listing.nextOffset !== undefined)
+			? `<div class="files-pages">
+				${offset > 0 ? `<button type="button" data-files-page="${Math.max(0, offset - PAGE_SIZE)}" ${disabled}>上一页</button>` : ""}
+				${listing.nextOffset !== undefined ? `<button type="button" data-files-page="${listing.nextOffset}" ${disabled}>下一页</button>` : ""}
+			</div>`
+			: "";
+	const empty =
+		listing && !listing.entries.length
+			? query
+				? '<p class="empty">没有匹配的文件名。</p>'
+				: '<p class="empty">此文件夹没有可浏览的文件。</p>'
+			: "";
 	return `<section class="workspace-files" aria-label="工作区文件" aria-busy="${!!loading}">
 		<div class="files-toolbar">${breadcrumbs(listing?.path ?? "", disabled)}
 			<button type="button" id="files-refresh" ${disabled}>刷新</button>
 		</div>
-		${rows ? `<ul class="files-entries" aria-label="文件和文件夹">${rows}</ul>` : listing ? '<p class="empty">此文件夹没有可浏览的文件。</p>' : ""}
-		${listing?.truncated ? '<p class="files-note">此文件夹只显示部分条目。</p>' : ""}
+		<form class="files-filter" id="files-search-form" role="search">
+			<label for="files-search">文件名查找</label>
+			<input id="files-search" type="search" value="${esc(searchDraft ?? query)}" placeholder="输入名称的一部分" ${disabled}>
+			<button type="submit" ${disabled}>查找</button>
+			${query ? `<button type="button" id="files-search-clear" ${disabled}>清除</button>` : ""}
+		</form>
+		<form class="files-filter" id="files-jump-form">
+			<label for="files-jump">相对路径</label>
+			<input id="files-jump" value="${esc(jumpDraft ?? "")}" placeholder="例如 docs/报告.md" ${disabled}>
+			<button type="submit" ${disabled}>打开</button>
+		</form>
+		${rows ? `<ul class="files-entries" aria-label="文件和文件夹">${rows}</ul>` : ""}
+		${empty}
+		${rangeNote ? `<p class="files-note">${esc(rangeNote)}</p>` : ""}
+		${listing?.truncated && listing.nextOffset === undefined ? '<p class="files-note">目录条目过多，只扫描了前 2,000 项；请用文件名查找或打开子目录。</p>' : ""}
+		${pageButtons}
 		${error || loading || opened ? `<p class="files-feedback" role="status">${error ? esc(error) : loading ? "正在处理文件操作…" : "已请求本机编辑器打开文件。"}</p>` : ""}
-		${
-			preview
-				? `<section class="files-preview" aria-label="只读文件预览">
-			<div class="files-preview-head"><div><h2 dir="auto">${esc(preview.path)}</h2><p class="files-note">${preview.size.toLocaleString("zh-CN")} 字节</p></div>
-				<button type="button" data-files-open="${esc(preview.path)}" ${disabled || openDisabled} title="${options.openDisabled ? "在编辑器中打开文件需要接管控制" : "在编辑器中打开"}">在编辑器中打开</button></div>
-			${
-				preview.content === undefined
-					? '<p class="empty">仅支持预览 UTF-8 文本文件。</p>'
-					: preview.content
-						? `<pre tabindex="0" aria-label="文件内容"><code>${esc(preview.content)}</code></pre>`
-						: '<p class="empty">文件为空。</p>'
-			}
-			${preview.truncated && preview.content !== undefined ? '<p class="files-note">预览仅显示文件开头的 64 KiB。</p>' : ""}
-		</section>`
-				: ""
-		}
+		${preview ? renderPreview(preview, disabled, openDisabled) : ""}
 	</section>`;
 }

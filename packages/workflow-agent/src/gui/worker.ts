@@ -61,7 +61,13 @@ import { ProjectStore } from "../project/store";
 import { UiStateStore } from "../project/ui-state";
 import type { ProjectCommand, ProjectSnapshot, UiStateUpdate, WorkspaceUiState } from "../project/types";
 import { SideChatService, type SideChatSession } from "./sidechat";
-import { chatReceipt, sameChatScope, type ChatWorkInput, type ChatWorkOutcome } from "./chat-work";
+import {
+	CHAT_WORK_MESSAGE_TYPE,
+	chatReceipt,
+	sameChatScope,
+	type ChatWorkInput,
+	type ChatWorkOutcome,
+} from "./chat-work";
 import { runChatPersona } from "./chat-persona";
 import { savePersonalMemory } from "./personal-memory";
 import { authorizedPersonalMemory, personalMemoryView, setPersonalMemoryAccess } from "./personal-memory-access";
@@ -574,7 +580,7 @@ class WorkerRuntime implements RuntimePort {
 		}
 	}
 
-	async runChatWork({ scope, channelId, task, original, onStarted }: ChatWorkInput): Promise<ChatWorkOutcome> {
+	async runChatWork({ id, scope, channelId, task, original, onStarted }: ChatWorkInput): Promise<ChatWorkOutcome> {
 		const { state, session } = this.#host;
 		const current = () =>
 			sameChatScope(scope, this.scope()) && !state.sessions?.closed && !state.sessions?.busy && !state.handoff?.busy;
@@ -608,10 +614,13 @@ class WorkerRuntime implements RuntimePort {
 			const accepted = await chatWorkOrigin.run(channelId, () =>
 				session.promptCustomMessage(
 					{
-						customType: "my-agent.chat-work",
+						customType: CHAT_WORK_MESSAGE_TYPE,
 						content: prompt.render(chatWorkRequest, { task }),
 						display: true,
 						attribution: "user",
+						// The dispatch id gives the transcript a stable execution boundary;
+						// without it the browser can only merge every dispatch into "本轮".
+						details: { chatWork: { id, channelId } },
 					},
 					{
 						onPromptDispatched: () => {

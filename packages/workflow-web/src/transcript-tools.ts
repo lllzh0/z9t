@@ -144,7 +144,12 @@ function filePreviewPath(change: FileChange, controls: TranscriptControls): stri
 	return normalize(path) === `${root}/${normalize(relativePath)}` ? relativePath : undefined;
 }
 
-function renderTurnChanges(changes: Map<string, FileChange>, id: string, controls: TranscriptControls): string {
+function renderTurnChanges(
+	changes: Map<string, FileChange>,
+	id: string,
+	controls: TranscriptControls,
+	execution?: { kind: "main" | "chat-work"; label: string; ordinal: number },
+): string {
 	const items = [...changes.values()].map(change => {
 		const path = esc(change.relativePath || change.path);
 		const previewPath = filePreviewPath(change, controls);
@@ -163,8 +168,8 @@ function renderTurnChanges(changes: Map<string, FileChange>, id: string, control
 			${preview}
 		</div>${diff}</li>`;
 	});
-	return `<details class="turn-changes" data-tool-disclosure="changes:${esc(id)}">
-		<summary>本轮文件变更 · ${changes.size} 个</summary>
+	return `<details class="turn-changes" data-tool-disclosure="changes:${esc(id)}"${execution ? ` data-execution-kind="${execution.kind}"` : ""}>
+		<summary>${execution ? `执行 ${execution.ordinal} · ${esc(execution.label)} · 文件变更 · ${changes.size} 个` : `本轮文件变更 · ${changes.size} 个`}</summary>
 		<ul>${items.join("")}</ul>
 	</details>`;
 }
@@ -178,8 +183,10 @@ export function renderTranscript(
 	let tools: TranscriptEntry[] = [];
 	const changes = new Map<string, FileChange>();
 	let firstChangeId: string | undefined;
+	let execution: { kind: "main" | "chat-work"; label: string; ordinal: number } | undefined;
+	let executionOrdinal = 0;
 	function flushChanges(): void {
-		if (firstChangeId !== undefined) rows.push(renderTurnChanges(changes, firstChangeId, controls));
+		if (firstChangeId !== undefined) rows.push(renderTurnChanges(changes, firstChangeId, controls, execution));
 		changes.clear();
 		firstChangeId = undefined;
 	}
@@ -217,7 +224,17 @@ export function renderTranscript(
 			}
 		} else {
 			if (tools.length) flushTools();
-			if (entry.role === "user") flushChanges();
+			if (entry.execution) {
+				// A new task source starts a new change card. Projection marks both
+				// typed main prompts and chat-window dispatches with their own boundary.
+				flushChanges();
+				execution = { ...entry.execution, ordinal: ++executionOrdinal };
+			} else if (entry.role === "user" && entry.steering !== true) {
+				// Older transcripts predate explicit execution metadata; each typed
+				// prompt still ends the previous card without inventing a label.
+				flushChanges();
+				execution = undefined;
+			}
 			rows.push(renderMessage(entry));
 		}
 	}

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { renderTranscript } from "../../workflow-web/src/transcript-tools";
 import { transcriptEntriesFromMessages } from "../src/gui/projection";
 import { HOST_TEST_TIMEOUT } from "./helpers";
 import { toolFixture } from "./tool-fixture";
@@ -47,4 +48,64 @@ test("file change projection suppresses failed claims and removes credentials fr
 	expect(fileChange("write", { content: [], details, isError: true })).toBeUndefined();
 	expect(fileChange("bash", { content: [], details })).toBeUndefined();
 	expect(fileChange("write", { content: [], details })?.diff).toBe("+[REDACTED]");
+});
+
+function writeResult(callId: string, path: string, timestamp: number): AgentMessage {
+	return {
+		role: "toolResult",
+		toolName: "write",
+		toolCallId: callId,
+		content: [{ type: "text", text: `Wrote ${path}` }],
+		isError: false,
+		timestamp,
+		details: {
+			path,
+			resolvedPath: path,
+			fileChange: { kind: "added", path, relativePath: path.replace("/work/", "") },
+		},
+	} as unknown as AgentMessage;
+}
+
+test("real messages group changes per main task and chat dispatch without merging or double counting", () => {
+	const entries = transcriptEntriesFromMessages(
+		[
+			{ role: "user", content: "主任务", attribution: "user", timestamp: 1 },
+			writeResult("a", "/work/a.txt", 2),
+			{ role: "user", content: "中途引导", steering: true, timestamp: 3 },
+			writeResult("a2", "/work/a.txt", 4),
+			{
+				role: "custom",
+				customType: "my-agent.chat-work",
+				display: true,
+				attribution: "user",
+				content: "来自聊天窗的后台任务",
+				details: { chatWork: { id: "0190-1111-2222-3333", channelId: "main" } },
+				timestamp: 5,
+			},
+			writeResult("b", "/work/b.txt", 6),
+			{
+				role: "custom",
+				customType: "my-agent.chat-work",
+				display: true,
+				attribution: "user",
+				content: "来自聊天窗的后台任务",
+				details: { chatWork: { id: "0190-4444-5555-6666", channelId: "main" } },
+				timestamp: 7,
+			},
+			writeResult("c", "/work/c.txt", 8),
+		] as unknown as AgentMessage[],
+	);
+	const rendered = renderTranscript(entries, entry => entry.text, {
+		fileActions: true,
+		workspacePath: "/work",
+	});
+	const summaries = rendered.match(/<summary>执行 [^<]+<\/summary>/g) ?? [];
+	expect(summaries).toEqual([
+		"<summary>执行 1 · 主任务 · 文件变更 · 1 个</summary>",
+		"<summary>执行 2 · 聊天窗派单 #01901111 · 文件变更 · 1 个</summary>",
+		"<summary>执行 3 · 聊天窗派单 #01904444 · 文件变更 · 1 个</summary>",
+	]);
+	for (const path of ["a.txt", "b.txt", "c.txt"])
+		expect(rendered.match(new RegExp(`<code>${path}</code>`, "g"))).toHaveLength(1);
+	expect(rendered).not.toContain("本轮文件变更");
 });

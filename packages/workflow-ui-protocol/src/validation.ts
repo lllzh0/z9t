@@ -439,9 +439,27 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 		case "files.preview":
 		case "files.open":
 			requireTarget(input, "workspace");
-			requireOnlyKeys(input, ["v", "type", "commandId", "controllerId", "target", "path"], "");
+			requireOnlyKeys(
+				input,
+				[
+					"v",
+					"type",
+					"commandId",
+					"controllerId",
+					"target",
+					"path",
+					...(type === "files.list" ? ["query", "offset"] : []),
+					...(type === "files.preview" ? ["offset"] : []),
+				],
+				"",
+			);
 			if (type !== "files.list" || input.path !== undefined)
 				requireString(input, "path", "", MAX_WORKSPACE_PATH_CHARS);
+			if (type === "files.list" && input.query !== undefined) requireString(input, "query", "", 200);
+			if (type !== "files.open" && input.offset !== undefined) {
+				if (typeof input.offset !== "number" || !Number.isSafeInteger(input.offset) || input.offset < 0)
+					fail("bad_field", "offset", "offset 必须是非负整数");
+			}
 			break;
 		case "sessions.fork":
 			requireTarget(input, "workspace");
