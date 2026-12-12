@@ -4,6 +4,8 @@ import { AuthStorage, SqliteAuthCredentialStore, type AuthApiKeyOptions } from "
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel, isGeneratedProvider } from "@oh-my-pi/pi-catalog/models";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
+import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
+import type { ModelAccessWire, ModelLogoutResultWire } from "@z9t/workflow-ui-protocol";
 import { ModelLoginRequiredError } from "./login-required";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { modelKind, type ModelKind } from "@oh-my-pi/pi-catalog/types";
@@ -439,7 +441,7 @@ export class ProductModels {
 				return credential;
 			if (context.error === undefined)
 				throw new Error(
-					`模型 ${model.provider}/${model.id} 当前没有可用凭据。请用 /login 重新登录、用 /model 切换模型，或在终端运行 z9t login 后重启。`,
+					`模型 ${model.provider}/${model.id} 当前没有可用凭据。请在「设置 → 模型/账号」登录供应商、用 /model 切换模型，或在终端运行 z9t login 后重启。`,
 				);
 			return undefined;
 		};
@@ -484,6 +486,170 @@ export class ProductModels {
 	}
 	rootBinding(): ModelBinding {
 		return this.#active;
+	}
+
+	/** Credential origin rank used for display; mirrors AuthStorage's cascade. */
+	#authSourceOf(kind: "runtime" | "config" | "oauth" | "api_key" | "env" | undefined): ModelAccessWire["authSource"] {
+		return kind ?? "none";
+	}
+
+	#sourceLabel(source: ModelAccessWire["authSource"], envVar: string | undefined): string {
+		switch (source) {
+			case "oauth":
+				return "OAuth 订阅账号";
+			case "api_key":
+				return "已保存的 API key";
+			case "env":
+				return envVar ? `环境变量 ${envVar}` : "环境变量";
+			case "config":
+				return "models.yml 中的 API key";
+			case "runtime":
+				return "本次启动的 --api-key";
+			case "demo":
+				return "离线演示（模拟模型，不调用真实服务）";
+			case "none":
+				return "没有可用凭据";
+		}
+	}
+
+	/**
+	 * Current model's auth source and non-secret account identity. Native mode
+	 * reads the same credential cascade the request path uses; explicit
+	 * connections and the demo deliberately report their mode instead of
+	 * pretending to be an account login.
+	 */
+	access(): ModelAccessWire {
+		const choice = this.current();
+		const common = { key: choice.key, provider: choice.provider, modelId: choice.id, label: choice.label };
+		if (this.#mode === "demo")
+			return {
+				...common,
+				mode: "demo",
+				authSource: "demo",
+				authLabel: this.#sourceLabel("demo", undefined),
+				currentAvailable: true,
+				canSignOut: false,
+				signOutReason: "离线演示使用模拟模型，不连接真实供应商账号。退出演示（不带 --demo 重启）后可新增供应商。",
+			};
+		if (this.#mode === "connections")
+			return {
+				...common,
+				mode: "connections",
+				authSource: "config",
+				authLabel: "config.json 显式模型连接",
+				currentAvailable: true,
+				canSignOut: false,
+				signOutReason:
+					"当前使用 config.json 的显式模型连接。请编辑 config.json 的 apiKeyEnv，或改用终端 z9t login 后重启。",
+			};
+		const auth = this.#native!.authStorage;
+		const provider = choice.provider;
+		const sessionId = this.#state.sessionId;
+		const source = auth.keys.source(provider);
+		const stored = auth.keys.source(provider, { env: "none" });
+		const identity = auth.oauth.identity(provider, sessionId);
+		const account =
+			[identity?.email, identity?.orgName].filter((value): value is string => !!value).join(" · ") ||
+			identity?.accountId ||
+			identity?.projectId;
+		const authSource = this.#authSourceOf(source?.kind);
+		const broker = auth.sourceLabel?.startsWith("broker ") === true;
+		const storedRows = auth.credentials.list(getOAuthCredentialProvider(provider));
+		const removable = !!stored && (stored.kind === "oauth" || stored.kind === "api_key") && storedRows.length > 0;
+		const canSignOut = !broker && removable;
+		let signOutReason: string | undefined;
+		if (broker) signOutReason = "登录凭据由认证代理管理；请在终端运行 z9t login 或对应代理命令退出。";
+		else if (!removable)
+			signOutReason =
+				stored?.kind === "env"
+					? `当前凭据来自环境变量 ${stored.envVar ?? ""}；退出工作台不会修改环境变量。请在终端取消该变量后重启。`
+					: stored?.kind === "config"
+						? "当前凭据来自 models.yml 的 provider apiKey；请修改该配置，或运行终端 /logout 后重启。"
+						: stored?.kind === "runtime"
+							? "当前凭据来自本次启动的 --api-key；重启时去掉该参数即可。"
+							: "当前模型没有保存的登录凭据，无法在工作台退出账号。";
+		return {
+			...common,
+			mode: "native",
+			authSource,
+			authLabel: this.#sourceLabel(authSource, source?.kind === "env" ? source.envVar : undefined),
+			...(account ? { account } : {}),
+			...(source?.kind === "env" && source.envVar ? { envVar: source.envVar } : {}),
+			currentAvailable: this.list().some(candidate => candidate.key === choice.key),
+			canSignOut,
+			...(signOutReason ? { signOutReason } : {}),
+		};
+	}
+
+	/**
+	 * Re-read credentials written by another process (the GUI login server) and
+	 * rebuild this worker's model list. The worker is long-lived, so it cannot
+	 * rely on the startup snapshot of the auth database.
+	 */
+	async refreshCredentials(provider?: string): Promise<void> {
+		if (this.#mode !== "native")
+			throw new Error("当前模型使用显式连接或离线演示；账号变更请在配置中完成，然后重新启动。");
+		const native = this.#native!;
+		await native.authStorage.credentials.reload();
+		// The login server already refreshed this provider's online catalog; the
+		// worker only needs to pick up the stored credential and cached models.
+		if (provider) await native.registry.refreshProvider(getOAuthCredentialProvider(provider), "online-if-uncached");
+		else await native.registry.refresh("offline");
+	}
+
+	/**
+	 * Remove every stored credential row for `provider` from this product's
+	 * database. When the active model belongs to that provider and another
+	 * authenticated model exists, switch to it first so the session is not left
+	 * pointing at a request that can no longer be authorized. Any failure before
+	 * removal leaves the previous connection and credentials untouched.
+	 */
+	async logoutProvider(provider: string): Promise<ModelLogoutResultWire> {
+		if (this.#mode !== "native")
+			throw new Error("当前模型使用 config.json 的显式连接或离线演示；工作台不能退出这种账号。");
+		const native = this.#native!;
+		const auth = native.authStorage;
+		if (auth.sourceLabel?.startsWith("broker "))
+			throw new Error("登录凭据由认证代理管理；请在终端运行 z9t login 或对应代理命令退出。");
+		const storedProvider = getOAuthCredentialProvider(provider);
+		await auth.credentials.reload();
+		const rows = auth.credentials.list(storedProvider);
+		if (!rows.length) {
+			const source = auth.keys.source(storedProvider);
+			throw new Error(
+				source?.kind === "env"
+					? `没有保存的 ${provider} 登录；当前凭据来自环境变量 ${source.envVar ?? ""}，请在终端取消该变量。`
+					: `没有找到 ${provider} 的已保存登录；可能已经在其他窗口退出。`,
+			);
+		}
+		const active = this.current().provider.toLowerCase() === storedProvider.toLowerCase();
+		let switchedTo: string | undefined;
+		if (active && this.#session) {
+			this.#assertIdle();
+			const alternatives = this.#nativeChoices().filter(
+				choice => choice.key !== this.current().key && getOAuthCredentialProvider(choice.provider) !== storedProvider,
+			);
+			if (alternatives[0]) {
+				await this.select(alternatives[0].key);
+				switchedTo = alternatives[0].key;
+			}
+		}
+		let removed = 0;
+		for (const row of rows) {
+			if (await auth.credentials.removeById(storedProvider, row.id)) removed++;
+		}
+		await native.registry.refreshProvider(storedProvider, "offline");
+		const remainingSource = auth.keys.describe(storedProvider, this.#state.sessionId);
+		const currentAvailable = this.list().some(choice => choice.key === this.current().key);
+		if (removed === 0)
+			throw new Error(`没有删除任何 ${provider} 凭据；可能已经被其他窗口退出，请重新读取账号状态。`);
+		return {
+			provider,
+			removed,
+			...(switchedTo ? { switchedTo } : {}),
+			currentAvailable,
+			...(remainingSource ? { remainingSource } : {}),
+		};
 	}
 	bind(selection?: ModelSelection): ModelBinding {
 		if (this.#closed) throw new Error("模型连接已关闭");

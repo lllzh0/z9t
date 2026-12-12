@@ -92,15 +92,20 @@ try {
 		env: "disable",
 	});
 	const webAssets = new Map(outputs.map(file => [path.normalize(file.path), file]));
-	let modelLogin: Parameters<typeof startGuiServer>[0]["modelLogin"];
-	if (!worker) {
-		const { loginProviders, loginModel } = await import("../models/login");
-		modelLogin = {
-			providers: loginProviders(),
-			signIn: (provider, flow) => loginModel(home, provider, flow),
-			startWorker,
-		};
-	}
+	const { loginModel } = await import("../models/login");
+	const { providerCatalogWithStatus } = await import("../models/providers");
+	let providers = await providerCatalogWithStatus(home);
+	const modelLogin: Parameters<typeof startGuiServer>[0]["modelLogin"] = {
+		get providers() {
+			return providers;
+		},
+		signIn: (provider, flow) => loginModel(home, provider, flow),
+		startWorker,
+		async reloadProviders() {
+			providers = await providerCatalogWithStatus(home);
+			return providers;
+		},
+	};
 	server = await startGuiServer({ worker, modelLogin, port, title: "z9t — 本地工作台", webAssets });
 	await rememberWorkspace(home, cwd).catch(() => {});
 	process.stdout.write(`${server.url}\n`);

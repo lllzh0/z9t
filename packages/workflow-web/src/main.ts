@@ -34,6 +34,8 @@ import type {
 	GuiCommand,
 	GuiInteractionAnswer,
 	JobSummary,
+	ModelAccessWire,
+	ModelLoginView,
 	ModelSelection,
 	ModelSummaryWire,
 	PausedMessage,
@@ -142,6 +144,7 @@ import {
 import { ProjectScopedForm } from "./project-scoped-form";
 import { escapeHtml as esc, renderMarkdown, renderStreamingMarkdown } from "./markdown";
 import { showFirstLogin } from "./first-login";
+import { ModelLoginPanel } from "./model-login-panel";
 import { ModelPicker, modelSelectionKey, shortModelName, thinkingLabel } from "./model-picker";
 import {
 	folderName,
@@ -262,6 +265,8 @@ const denyReasonOpen = new Set<string>();
 
 let state: WorkbenchState = initialState();
 let socket: WebSocket | undefined;
+/** Session credential used by the account-management HTTP endpoint. */
+let sessionToken = "";
 let draft = "";
 let showArchivedSessions = false;
 let sessionMenu: SessionKey | undefined;
@@ -292,6 +297,10 @@ let settingsBusy = false;
 let settingsFeedback: { text: string; error?: boolean } | undefined;
 /** Capability preview selected from the preset dropdown but not yet switched. */
 let presetPreview: string | undefined;
+let accountConfirm: { busy: boolean } | undefined;
+let accountFeedback: { text: string; error?: boolean } | undefined;
+let providerLoginDialog: HTMLDialogElement | undefined;
+let providerLoginPanel: ModelLoginPanel | undefined;
 let filesView: WorkspaceFilesView = {};
 let fileRequest = 0;
 let changesPanel: ChangesPanelState = {};
@@ -576,6 +585,7 @@ async function connect(): Promise<void> {
 		if (!response.ok) throw new Error(`无法建立本地连接（HTTP ${response.status}）`);
 		const bootstrap = (await response.json()) as { token: string; modelLoginRequired?: boolean };
 		token = bootstrap.token;
+		sessionToken = token;
 		if (bootstrap.modelLoginRequired) {
 			firstLoginVisible = true;
 			showFirstLogin(appRoot, token, () => {
@@ -3203,6 +3213,94 @@ async function readOrSaveSettings(values?: WorkbenchSettingsValues): Promise<voi
 	render();
 }
 
+async function modelAccountRequest(body: Record<string, unknown>): Promise<ModelLoginView | { error: string }> {
+	const response = await fetch("/api/model-login", {
+		method: "POST",
+		headers: { "content-type": "application/json", authorization: `Bearer ${sessionToken}` },
+		body: JSON.stringify(body),
+	});
+	return (await response.json()) as ModelLoginView | { error: string };
+}
+
+function configuredAlternatives(access: ModelAccessWire | undefined): ModelSummaryWire[] {
+	return state.models.filter(model => model.configured && model.key !== access?.key);
+}
+
+function openProviderLoginDialog(): void {
+	if (!sessionToken) {
+		pushNotice("warning", "连接尚未就绪，无法打开供应商登录。");
+		return;
+	}
+	if (providerLoginDialog) {
+		providerLoginDialog.focus();
+		return;
+	}
+	accountFeedback = undefined;
+	const dialog = document.createElement("dialog");
+	dialog.className = "model-login-dialog";
+	dialog.setAttribute("aria-label", "新增供应商/登录");
+	dialog.innerHTML = `<header><h2>新增供应商/登录</h2><button type="button" data-close-provider-login>关闭</button></header><div data-provider-login-host></div>`;
+	const host = dialog.querySelector<HTMLElement>("[data-provider-login-host]")!;
+	let completed = false;
+	const panel = new ModelLoginPanel(host, {
+		token: sessionToken,
+		manage: true,
+		onReady: () => {},
+		onCompleted: () => {
+			completed = true;
+			accountFeedback = { text: "已保存登录，模型列表已刷新；可以继续切换模型或关闭此窗口。" };
+			dialog.close();
+		},
+		cancelOnPageHide: false,
+	});
+	providerLoginDialog = dialog;
+	providerLoginPanel = panel;
+	dialog.querySelector("[data-close-provider-login]")?.addEventListener("click", () => dialog.close());
+	dialog.addEventListener("close", () => {
+		panel.dispose();
+		dialog.remove();
+		if (providerLoginDialog === dialog) providerLoginDialog = undefined;
+		if (providerLoginPanel === panel) providerLoginPanel = undefined;
+		if (!completed) accountFeedback = { text: "已关闭供应商登录，当前账号未改变。" };
+		render();
+	});
+	document.body.append(dialog);
+	panel.start();
+	dialog.showModal();
+}
+
+async function performProviderLogout(): Promise<void> {
+	if (!canSend()) {
+		accountConfirm = undefined;
+		accountFeedback = { text: "只读窗口不能退出供应商账号；请先接管控制。", error: true };
+		render();
+		return;
+	}
+	const access = state.modelAccess;
+	const provider = access?.provider;
+	if (!provider || !access?.canSignOut) {
+		accountConfirm = undefined;
+		accountFeedback = { text: access?.signOutReason ?? "当前没有可以退出的供应商账号。", error: true };
+		render();
+		return;
+	}
+	accountConfirm = { busy: true };
+	accountFeedback = undefined;
+	render();
+	try {
+		const data = await modelAccountRequest({ action: "logout", provider });
+		accountConfirm = undefined;
+		accountFeedback =
+			"error" in data
+				? { text: data.error, error: true }
+				: { text: data.message ?? `已退出 ${provider} 的账号。` };
+	} catch {
+		accountConfirm = undefined;
+		accountFeedback = { text: "无法提交退出请求，账号状态未改变。", error: true };
+	}
+	render();
+}
+
 async function fileAction(
 	type: "files.list" | "files.preview" | "files.open",
 	path?: string,
@@ -5296,6 +5394,73 @@ function renderComposerImages(): string {
 	</div>`;
 }
 
+function renderModelAccountSection(): string {
+	const access = state.modelAccess;
+	const currentKey = access?.key ?? modelSelectionKey(state.runtime?.model);
+	const catalog = state.models.find(model => model.key === currentKey);
+	const title = catalog ? shortModelName(catalog) : (state.runtime?.model?.id ?? "未选择模型");
+	const alternatives = configuredAlternatives(access);
+	const confirm = accountConfirm;
+	const currentWarning =
+		access && !access.currentAvailable
+			? '<p class="task-meta">当前模型没有可用凭据；下一次请求会失败。请登录供应商或切换到其他已配置模型。</p>'
+			: "";
+	const signOutDisabled = !access?.canSignOut || !!confirm || !canSend();
+	const canAddProvider = canSend() && !!sessionToken && (!access || access.mode === "native");
+	const reason = access?.signOutReason
+		? `<p class="hint">${esc(access.signOutReason)}</p>`
+		: "";
+	return `<div class="model-account-current">
+		<p><strong>当前模型</strong>：${esc(title)} <small>${esc(currentKey ?? "未知")}</small></p>
+		<p><strong>供应商</strong>：${esc(access?.provider ?? "未知")}</p>
+		<p><strong>连接/认证</strong>：${esc(access?.authLabel ?? "正在读取认证来源…")}${access?.account ? ` · ${esc(access.account)}` : ""}</p>
+		${access?.envVar ? `<p><strong>环境变量</strong>：<code>${esc(access.envVar)}</code></p>` : ""}
+		${currentWarning}
+		${reason}
+	</div>
+	<div class="task-actions">
+		<button type="button" id="settings-model" aria-haspopup="dialog" ${canChangeModel() ? "" : "disabled"}>切换模型</button>
+		<button type="button" id="settings-add-provider" ${canAddProvider ? "" : "disabled"}>新增供应商/登录</button>
+		<button type="button" id="settings-logout-provider" ${signOutDisabled ? "disabled" : ""}>退出当前供应商账号</button>
+	</div>
+	<div class="model-account-alternatives">
+		<strong>其他已配置模型</strong>
+		${
+			alternatives.length
+				? `<ul class="resource-list">${alternatives
+						.map(
+							model =>
+								`<li><span>${esc(shortModelName(model))}</span> <small>${esc(model.key)}</small> <button type="button" data-account-model="${esc(model.key)}" ${canChangeModel() ? "" : "disabled"}>切换</button></li>`,
+						)
+						.join("")}</ul>`
+				: '<p class="hint">没有其他已配置模型。新增供应商并登录后，可在模型选择器中切换。</p>'
+		}
+	</div>
+	${
+		confirm
+			? `<section class="trace-consent" role="alertdialog" aria-label="确认退出供应商账号">
+				<strong>退出 ${esc(access?.provider ?? "当前供应商")} 的账号？</strong>
+				<p>会删除本机保存的该供应商凭据；不会删除会话、项目记录、预设或当前草稿。</p>
+				<ul>
+					<li>当前模型：${esc(title)}${access?.currentAvailable === false ? "（已不可用）" : ""}；${alternatives.length ? `如果仍有其他可用模型，工作台会先切换到 ${esc(shortModelName(alternatives[0]!))}。` : "如果没有其他可用模型，退出后当前模型将不可用，需要重新登录。"}</li>
+					<li>预设：各预设保留原来的默认模型，不会改成其他供应商。</li>
+					<li>会话与草稿：会话历史保留；正在编辑的草稿会保留。其他会话仍显示原来的模型，直到你切换。</li>
+				</ul>
+				<div class="task-actions">
+					<button type="button" id="account-logout-confirm" class="primary" ${confirm.busy || !canSend() ? "disabled" : ""}>${confirm.busy ? "正在退出…" : "确认退出"}</button>
+					<button type="button" id="account-logout-cancel" ${confirm.busy ? "disabled" : ""}>取消</button>
+				</div>
+			</section>`
+			: ""
+	}
+	${accountFeedback ? `<p role="${accountFeedback.error ? "alert" : "status"}">${esc(accountFeedback.text)}</p>` : ""}
+	${
+		access && !access.canSignOut
+			? `<p class="hint">需要在终端完成的步骤：运行 <code>z9t login</code> 新增或切换账号；在终端会话中输入 <code>/logout</code> 退出供应商；环境变量凭据可用 <code>unset ${esc(access.envVar ?? "变量名")}</code>。回到工作台后打开「设置 → 模型/账号」或刷新页面，核对「连接/认证」和模型列表是否更新。</p>`
+			: ""
+	}`;
+}
+
 function renderRuntimePanel(): string {
 	const runtime = state.runtime;
 	const resources =
@@ -5319,10 +5484,9 @@ function renderRuntimePanel(): string {
 			${settingsBusy ? '<p role="status">正在处理设置…</p>' : ""}
 			${settingsFeedback ? `<p role="${settingsFeedback.error ? "alert" : "status"}">${esc(settingsFeedback.text)}</p>` : ""}
 		</section>
-		<section class="settings-section" aria-label="模型">
-			<h3>模型</h3>
-			<button type="button" id="settings-model" aria-haspopup="dialog" ${canChangeModel() ? "" : "disabled"}>切换模型</button>
-			<p class="hint">切换的模型会作为当前预设下次启动时的默认模型。已有会话可在终端输入 <code>/login</code> 添加供应商。</p>
+		<section class="settings-section" aria-label="模型/账号">
+			<h3>模型/账号</h3>
+			${renderModelAccountSection()}
 		</section>
 		<h3>当前运行</h3>
 		${
@@ -7889,6 +8053,26 @@ function bind(): void {
 		else void switchWorkspace(path);
 	});
 	appRoot.querySelector("#settings-model")?.addEventListener("click", () => openModelPicker("settings-model"));
+	appRoot.querySelector("#settings-add-provider")?.addEventListener("click", openProviderLoginDialog);
+	appRoot.querySelector("#settings-logout-provider")?.addEventListener("click", () => {
+		if (!state.modelAccess?.canSignOut) return;
+		accountConfirm = { busy: false };
+		accountFeedback = undefined;
+		render();
+	});
+	appRoot.querySelector("#account-logout-confirm")?.addEventListener("click", () => void performProviderLogout());
+	appRoot.querySelector("#account-logout-cancel")?.addEventListener("click", () => {
+		accountConfirm = undefined;
+		accountFeedback = undefined;
+		render();
+	});
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-account-model]")) {
+		button.addEventListener("click", () => {
+			const key = button.dataset.accountModel;
+			const model = state.models.find(candidate => candidate.key === key);
+			if (model) void chooseModel(model);
+		});
+	}
 	appRoot.querySelector("#reload-settings")?.addEventListener("click", () => void readOrSaveSettings());
 	appRoot.querySelector("#settings-approval")?.addEventListener("change", event => {
 		if (settingsDraft)

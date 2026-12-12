@@ -8,6 +8,7 @@ import {
 	type GuiEvent,
 	type GuiInteractionAnswer,
 	type GuiSnapshot,
+	type ModelLogoutResultWire,
 	type RuntimeScope,
 } from "@z9t/workflow-ui-protocol";
 import {
@@ -306,6 +307,19 @@ export class GuiWorkerClient {
 		const reply = await this.#request({ type: "command", command });
 		if (reply.type !== "result") throw new Error("GUI worker 返回了错误的消息类型");
 		return reply.result;
+	}
+
+	async refreshModels(provider?: string): Promise<void> {
+		const reply = await this.#request({ type: "models.refresh", ...(provider ? { provider } : {}) });
+		if (reply.type !== "result") throw new Error("GUI worker 返回了错误的消息类型");
+		if (!reply.result.ok) throw new Error(reply.result.message ?? "模型列表刷新失败。");
+	}
+
+	async logoutProvider(provider: string): Promise<ModelLogoutResultWire> {
+		const reply = await this.#request({ type: "models.logout", provider });
+		if (reply.type !== "result") throw new Error("GUI worker 返回了错误的消息类型");
+		if (!reply.result.ok) throw new Error(reply.result.message ?? "退出供应商账号失败。");
+		return reply.result.data as unknown as ModelLogoutResultWire;
 	}
 
 	answerInteraction(requestId: string, scope: RuntimeScope, answer: GuiInteractionAnswer): void {

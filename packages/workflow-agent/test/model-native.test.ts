@@ -79,7 +79,7 @@ async function nativeOwner(options: NativeOwnerOptions = {}) {
 	} as unknown as RunState;
 	try {
 		const models = new ProductModels(state, settings, { native: { authStorage, registry, ownsAuth: false } });
-		return { models, authStorage };
+		return { models, authStorage, agentDir };
 	} catch (error) {
 		authStorage.close();
 		throw error;
@@ -160,9 +160,115 @@ test("logging out stops an active model from using a key exported for another to
 		expect(await resolveApiKeyOnce(resolver)).toBe("stored-deepseek-key");
 		const [credential] = authStorage.credentials.list("deepseek");
 		await authStorage.credentials.removeById("deepseek", credential.id);
-		await expect(resolveApiKeyOnce(resolver)).rejects.toThrow("/login");
+		await expect(resolveApiKeyOnce(resolver)).rejects.toThrow("模型/账号");
 		expect(await authStorage.keys.peek("deepseek")).toBeUndefined();
 		expect(models.list()).toEqual([]);
+	} finally {
+		await models.dispose();
+		authStorage.close();
+	}
+});
+
+async function storeKey(agentDir: string, provider: string, key: string): Promise<void> {
+	const store = await SqliteAuthCredentialStore.open(path.join(agentDir, "agent.db"));
+	try {
+		await store.upsertAuthCredential(provider, { type: "api_key", key, source: "login" });
+	} finally {
+		store.close();
+	}
+}
+
+test("model access reports the auth source and account without exposing the key", async () => {
+	const secret = "stored-deepseek-secret";
+	const { models, authStorage } = await nativeOwner({ stored: { provider: "deepseek", key: secret } });
+	try {
+		const access = models.access();
+		expect(access.mode).toBe("native");
+		expect(access.authSource).toBe("api_key");
+		expect(access.authLabel).toContain("API key");
+		expect(access.currentAvailable).toBe(true);
+		expect(access.canSignOut).toBe(true);
+		expect(JSON.stringify(access)).not.toContain(secret);
+	} finally {
+		await models.dispose();
+		authStorage.close();
+	}
+});
+
+test("a long-lived worker refreshes its model list after another process stores a second provider", async () => {
+	const { models, authStorage, agentDir } = await nativeOwner({
+		stored: { provider: "deepseek", key: "stored-deepseek-key" },
+	});
+	try {
+		expect(models.list().every(choice => choice.provider === "deepseek")).toBe(true);
+		await storeKey(agentDir, "openrouter", "stored-openrouter-key");
+		await models.refreshCredentials("openrouter");
+		const providers = new Set(models.list().map(choice => choice.provider));
+		expect(providers.has("deepseek")).toBe(true);
+		expect(providers.has("openrouter")).toBe(true);
+	} finally {
+		await models.dispose();
+		authStorage.close();
+	}
+});
+
+test("logging out removes the provider credentials and a failed logout leaves the list untouched", async () => {
+	const { models, authStorage } = await nativeOwner({
+		stored: { provider: "deepseek", key: "stored-deepseek-key" },
+	});
+	try {
+		const before = models.list().map(choice => choice.key);
+		await expect(models.logoutProvider("openrouter")).rejects.toThrow("没有找到");
+		expect(models.list().map(choice => choice.key)).toEqual(before);
+		const result = await models.logoutProvider("deepseek");
+		expect(result.removed).toBe(1);
+		expect(result.currentAvailable).toBe(false);
+		expect(models.list()).toEqual([]);
+		expect(authStorage.credentials.list("deepseek")).toEqual([]);
+		const access = models.access();
+		expect(access.currentAvailable).toBe(false);
+		expect(access.canSignOut).toBe(false);
+	} finally {
+		await models.dispose();
+		authStorage.close();
+	}
+});
+
+test("logging out the active provider switches to a configured alternative instead of leaving a dead model", async () => {
+	const { models, authStorage, agentDir } = await nativeOwner({
+		stored: { provider: "deepseek", key: "stored-deepseek-key" },
+	});
+	try {
+		await storeKey(agentDir, "openrouter", "stored-openrouter-key");
+		await models.refreshCredentials("openrouter");
+		const session = {
+			model: models.activeModel(),
+			configuredThinkingLevel: () => undefined,
+			subscribe: () => () => {},
+			async setModelTemporary(model: unknown) {
+				session.model = model as ReturnType<typeof models.activeModel>;
+			},
+			hasActiveEphemeralTurns: false,
+			hasAdmittedSubmission: false,
+			isStreaming: false,
+			isCompacting: false,
+			isRetrying: false,
+			hasPostPromptWork: false,
+			queuedMessageCount: 0,
+			hasPendingAsyncWork: () => false,
+			isSessionTransitioning: false,
+			getGoalModeState: () => undefined,
+		};
+		models.attach(session as unknown as Parameters<typeof models.attach>[0], () => ({}) as never);
+		expect(models.current().provider).toBe("deepseek");
+		const result = await models.logoutProvider("deepseek");
+		expect(result.removed).toBe(1);
+		expect(result.switchedTo?.startsWith("openrouter/")).toBe(true);
+		expect(result.currentAvailable).toBe(true);
+		expect(models.current().provider).toBe("openrouter");
+		expect(session.model.provider).toBe("openrouter");
+		expect(models.list().some(choice => choice.provider === "deepseek")).toBe(false);
+		expect(models.list().some(choice => choice.provider === "openrouter")).toBe(true);
 	} finally {
 		await models.dispose();
 		authStorage.close();

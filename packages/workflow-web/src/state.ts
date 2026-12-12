@@ -8,6 +8,7 @@ import type {
 	GuiSnapshot,
 	JobSummary,
 	ModelSelection,
+	ModelAccessWire,
 	ModelSummaryWire,
 	PresetSummary,
 	PresetSwitchProgressWire,
@@ -71,6 +72,7 @@ export interface WorkbenchState {
 	resourceNotice?: string;
 	resourcesEnabled: boolean;
 	models: ModelSummaryWire[];
+	modelAccess?: ModelAccessWire;
 	projectRules?: ProjectRulesSnapshot;
 	/** The worker is running the local simulated model (`--demo`). */
 	demo?: boolean;
@@ -254,6 +256,7 @@ function fromSnapshot(previous: WorkbenchState, snapshot: GuiSnapshot): Workbenc
 		resourceNotice: snapshot.workspace.resourceNotice,
 		resourcesEnabled: snapshot.workspace.tracesEnabled,
 		models: snapshot.workspace.models ?? [],
+		modelAccess: snapshot.workspace.modelAccess,
 		projectRules: snapshot.workspace.projectRules,
 		demo: snapshot.workspace.demo,
 		runtime,
@@ -342,6 +345,7 @@ export function applyEvent(state: WorkbenchState, event: GuiEvent): WorkbenchSta
 				...next,
 				runtime: event.payload,
 				session: event.payload.session,
+				...(event.payload.modelAccess ? { modelAccess: event.payload.modelAccess } : {}),
 				...(changed ? { transcript: [] } : {}),
 			};
 		}

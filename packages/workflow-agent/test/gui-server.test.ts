@@ -8,6 +8,7 @@ import type {
 	GuiEvent,
 	GuiInteractionAnswer,
 	GuiSnapshot,
+	ModelLogoutResultWire,
 	RuntimeScope,
 } from "@z9t/workflow-ui-protocol";
 import { startGuiServer, type GuiServer, type GuiWorkerHandle } from "../src/gui/server";
@@ -40,6 +41,17 @@ class FakeWorker implements GuiWorkerHandle {
 	/** Lets tests keep a snapshot in flight long enough to overlap concurrent clients. */
 	snapshotDelayMs = 0;
 	snapshotHook?: () => void;
+	refreshCalls: (string | undefined)[] = [];
+	logoutCalls: string[] = [];
+
+	async refreshModels(provider?: string): Promise<void> {
+		this.refreshCalls.push(provider);
+	}
+
+	async logoutProvider(provider: string): Promise<ModelLogoutResultWire> {
+		this.logoutCalls.push(provider);
+		return { provider, removed: 1, currentAvailable: false };
+	}
 
 	async snapshot(): Promise<GuiSnapshot> {
 		this.snapshotHook?.();
@@ -963,7 +975,16 @@ test("first login is available before the worker and resumes the same workbench 
 	let startups = 0;
 	const server = await startGuiServer({
 		modelLogin: {
-			providers: [{ id: "fixture", name: "Fixture Subscription" }],
+			providers: [
+				{
+					id: "fixture",
+					name: "Fixture Subscription",
+					group: "subscription",
+					description: "测试订阅",
+					credential: "测试账号",
+					enables: "测试模型",
+				},
+			],
 			async signIn(provider, flow) {
 				authorizations++;
 				expect(provider).toBe("fixture");
@@ -1017,6 +1038,141 @@ test("first login is available before the worker and resumes the same workbench 
 		expect(startups).toBe(2);
 		const client = await connect(`ws://127.0.0.1:${server.port}/ws`, ["gui.v1", connected.token]);
 		client.close();
+	} finally {
+		await server.stop();
+	}
+});
+
+test("a running workbench adds a provider, logs out with confirmation and keeps state after a cancel", async () => {
+	const worker = new FakeWorker();
+	const providers = [
+		{
+			id: "fixture-a",
+			name: "Fixture 订阅",
+			group: "subscription" as const,
+			description: "测试订阅",
+			credential: "测试账号",
+			enables: "测试模型",
+			connected: true,
+			account: "fixture@example.test",
+		},
+		{
+			id: "fixture-b",
+			name: "Fixture API",
+			group: "api-key" as const,
+			description: "测试 API",
+			credential: "测试密钥",
+			enables: "测试模型",
+		},
+	];
+	let signIns = 0;
+	let blockLogin = false;
+	let failNext = false;
+	const server = await startGuiServer({
+		worker,
+		modelLogin: {
+			providers,
+			async signIn(provider, flow) {
+				signIns++;
+				expect(provider).toBe("fixture-b");
+				if (failNext) {
+					failNext = false;
+					throw new Error("fixture provider rejected the authorization");
+				}
+				if (blockLogin) await flow.onPrompt({ message: "Fixture code", secret: true });
+				flow.onStored?.();
+			},
+			async startWorker() {
+				throw new Error("the worker is already running");
+			},
+			async reloadProviders() {
+				return providers;
+			},
+		},
+	});
+	const signIn = async () => {
+		const response = await fetch(new URL("api/session", server.url), {
+			method: "POST",
+			headers: { "content-type": "application/json", origin: originOf(server) },
+			body: JSON.stringify({ mode: "local" }),
+		});
+		return (await response.json()) as { token: string; modelLoginRequired?: boolean };
+	};
+	const request = (token: string, body: object) =>
+		fetch(new URL("api/model-login", server.url), {
+			method: "POST",
+			headers: { "content-type": "application/json", origin: originOf(server), authorization: `Bearer ${token}` },
+			body: JSON.stringify(body),
+		});
+	try {
+		const { token } = await signIn();
+		const choose = await request(token, { action: "read", manage: true });
+		const chooseBody = (await choose.json()) as {
+			status: string;
+			providers: { id: string; group: string; account?: string; description: string; credential: string }[];
+		};
+		expect(chooseBody.status).toBe("choose");
+		expect(chooseBody.providers.map(provider => provider.group)).toEqual(["subscription", "api-key"]);
+		expect(chooseBody.providers[0]?.description).toContain("测试");
+		expect(chooseBody.providers[0]?.credential).toContain("测试");
+		expect(JSON.stringify(chooseBody)).not.toContain("token");
+		expect(JSON.stringify(chooseBody)).not.toContain("secret");
+
+		// A failed login keeps the chosen provider visible and can be retried.
+		failNext = true;
+		expect((await request(token, { action: "start", provider: "fixture-b", manage: true })).status).toBe(200);
+		await Bun.sleep(20);
+		const failed = (await (await request(token, { action: "read", manage: true })).json()) as {
+			status: string;
+			provider?: string;
+			message?: string;
+		};
+		expect(failed.status).toBe("choose");
+		expect(failed.provider).toBe("fixture-b");
+		expect(failed.message).toContain("fixture provider rejected");
+
+		// Add a second provider: the running worker refreshes instead of restarting.
+		const started = (await (await request(token, { action: "start", provider: "fixture-b", manage: true })).json()) as {
+			completed?: boolean;
+		};
+		const completed = started.completed
+			? started
+			: ((await (await request(token, { action: "read", manage: true })).json()) as {
+					completed?: boolean;
+					status: string;
+				});
+		expect(completed.completed).toBe(true);
+		expect(worker.refreshCalls).toEqual([undefined]);
+		expect(signIns).toBe(2);
+
+		// Log out the current provider after confirmation.
+		const logout = (await (await request(token, { action: "logout", provider: "fixture-b" })).json()) as {
+			message: string;
+		};
+		expect(logout.message).toContain("已退出");
+		expect(worker.logoutCalls).toEqual(["fixture-b"]);
+		// Account changes never issue draft, preset or session mutations.
+		expect(worker.commands).toEqual([]);
+
+		// Cancelling a login leaves the previous account state intact.
+		blockLogin = true;
+		const cancelStart = (
+			await (await request(token, { action: "start", provider: "fixture-b", manage: true })).json()
+		) as {
+			status: string;
+			prompt: { id: string };
+		};
+		expect(cancelStart.status).toBe("waiting");
+		expect(cancelStart.prompt.id.length).toBeGreaterThan(0);
+		expect((await request(token, { action: "cancel" })).status).toBe(200);
+		await Bun.sleep(20);
+		const afterCancel = (await (await request(token, { action: "read", manage: true })).json()) as {
+			completed?: boolean;
+			status: string;
+		};
+		expect(afterCancel.completed).toBeUndefined();
+		expect(afterCancel.status).toBe("choose");
+		expect(worker.refreshCalls).toEqual([undefined]);
 	} finally {
 		await server.stop();
 	}

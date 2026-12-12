@@ -6,6 +6,7 @@ import type {
 	GuiEvent,
 	GuiInteractionAnswer,
 	GuiSnapshot,
+	ModelLogoutResultWire,
 	RuntimeScope,
 } from "@z9t/workflow-ui-protocol";
 import { parseGuiAnswerFrame, parseGuiCommand } from "@z9t/workflow-ui-protocol";
@@ -19,6 +20,10 @@ import { isReadOnlyCommand } from "./read-policy";
 export interface GuiWorkerHandle {
 	snapshot(): Promise<GuiSnapshot>;
 	execute(command: GuiCommand): Promise<CommandResult>;
+	/** Re-read externally written credentials and rebuild the model list. */
+	refreshModels?(provider?: string): Promise<void>;
+	/** Remove stored credentials for one provider, switching away when needed. */
+	logoutProvider?(provider: string): Promise<ModelLogoutResultWire>;
 	answerInteraction(requestId: string, scope: RuntimeScope, answer: GuiInteractionAnswer): void;
 	cancelInteraction(requestId: string): void;
 	onEvent(listener: (event: GuiEvent) => void): () => void;
@@ -172,14 +177,40 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 	const loginOptions = options.modelLogin;
 	const modelLogin =
 		loginOptions &&
-		new GuiModelLogin(loginOptions, async () => {
-			const next = await loginOptions.startWorker();
-			if (stopping) {
-				await next.close();
-				throw new Error("工作台正在关闭。");
-			}
-			attachWorker(next);
-		});
+		new GuiModelLogin(
+			{
+				get providers() {
+					return loginOptions.providers;
+				},
+				signIn: (provider, flow) => loginOptions.signIn(provider, flow),
+				...(loginOptions.reloadProviders
+					? { reloadProviders: () => loginOptions.reloadProviders!() }
+					: {}),
+				running: () => worker !== undefined,
+				async signOut(provider) {
+					if (!worker?.logoutProvider)
+						throw new Error("当前工作进程不支持在工作台退出账号；请在终端运行 /logout，然后重启工作台。");
+					const result = await worker.logoutProvider(provider);
+					await resnapshot();
+					return result;
+				},
+			},
+			async () => {
+				if (worker) {
+					if (!worker.refreshModels)
+						throw new Error("当前工作进程不支持刷新模型列表；请重启工作台后再试。");
+					await worker.refreshModels();
+					await resnapshot();
+					return;
+				}
+				const next = await loginOptions.startWorker();
+				if (stopping) {
+					await next.close();
+					throw new Error("工作台正在关闭。");
+				}
+				attachWorker(next);
+			},
+		);
 	const json = (body: unknown, status = 200): Response =>
 		Response.json(body, { status, headers: { "cache-control": "no-store", ...SECURITY_HEADERS } });
 
@@ -296,6 +327,10 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 			snapshotSockets.delete(socket);
 		}
 	};
+	/** Re-send snapshots after an account change so every open page sees the new model list. */
+	const resnapshot = async (): Promise<void> => {
+		await Promise.all([...sockets].map(socket => sendSnapshot(socket).catch(() => {})));
+	};
 	function sendFrame(socket: ServerWebSocket<SocketData>, frame: string): boolean {
 		if (socket.send(frame) !== 0 && (socket.getBufferedAmount?.() ?? 0) <= 4_000_000) return true;
 		socket.close(1013, "客户端处理过慢");
@@ -345,7 +380,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 		} catch {
 			return json({ error: "无效的登录请求。" }, 400);
 		}
-		const result = modelLogin.request(token, body);
+		const result = await modelLogin.request(token, body);
 		return json(result.body, result.status);
 	};
 	if (options.worker) attachWorker(options.worker);

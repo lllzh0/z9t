@@ -25,6 +25,8 @@ export interface WorkerScopeInfo {
 export type WorkerMessage =
 	| { v: 1; token: string; type: "command"; id: number; command: GuiCommand }
 	| { v: 1; token: string; type: "snapshot"; id: number }
+	| { v: 1; token: string; type: "models.refresh"; id: number; provider?: string }
+	| { v: 1; token: string; type: "models.logout"; id: number; provider: string }
 	| {
 			v: 1;
 			token: string;
@@ -130,6 +132,16 @@ export function parseWorkerMessage(value: unknown, token: string): WorkerMessage
 			return { v: 1, token, type: "command", id: positiveId(record.id), command: parseCommand(record.command) };
 		case "snapshot":
 			return { v: 1, token, type: "snapshot", id: positiveId(record.id) };
+		case "models.refresh": {
+			const provider = record.provider === undefined ? undefined : record.provider;
+			if (provider !== undefined && (typeof provider !== "string" || !provider.trim()))
+				fail("bad_message", "models.refresh 的 provider 非法");
+			return { v: 1, token, type: "models.refresh", id: positiveId(record.id), ...(provider ? { provider } : {}) };
+		}
+		case "models.logout":
+			if (typeof record.provider !== "string" || !record.provider.trim())
+				fail("bad_message", "models.logout 缺少 provider");
+			return { v: 1, token, type: "models.logout", id: positiveId(record.id), provider: record.provider };
 		case "interaction.answer": {
 			if (typeof record.requestId !== "string" || !record.requestId) fail("bad_message", "缺少交互请求 ID");
 			try {

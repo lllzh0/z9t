@@ -415,8 +415,61 @@ const ui: WorkspaceUiStateWire = {
 	updatedAt: 5,
 };
 
-test("project and ui events carry workspace records with their own revisions", () => {
+test("a model-account snapshot keeps presets, session ui and drafts", () => {
+	const state = open({
+		...snapshot,
+		ui,
+		workspace: {
+			...snapshot.workspace,
+			modelAccess: {
+				key: "opencode-go/deepseek",
+				provider: "opencode-go",
+				modelId: "deepseek",
+				label: "DeepSeek",
+				mode: "native",
+				authSource: "oauth",
+				authLabel: "OAuth 订阅账号",
+				account: "user@example.test",
+				currentAvailable: true,
+				canSignOut: true,
+			},
+		},
+	});
+	expect(state.modelAccess).toMatchObject({ authSource: "oauth", canSignOut: true });
+	expect(state.presets).toEqual(snapshot.workspace.presets);
+	expect(state.ui?.revision).toBe(3);
+	expect(draftFor(state, mainDraftKey(session))).toBe("草稿");
+});
+
+test("a runtime model change refreshes the displayed auth source without touching drafts", () => {
 	const state = applyEvent(
+		open({ ...snapshot, ui }),
+		event({
+			type: "runtime",
+			seq: 5,
+			payload: {
+				...snapshot.runtime!,
+				model: { provider: "openrouter", id: "fast", key: "openrouter/fast" },
+				modelAccess: {
+					key: "openrouter/fast",
+					provider: "openrouter",
+					modelId: "fast",
+					label: "Fast",
+					mode: "native",
+					authSource: "api_key",
+					authLabel: "已保存的 API key",
+					currentAvailable: true,
+					canSignOut: true,
+				},
+			},
+		}),
+	);
+	expect(state.modelAccess).toMatchObject({ provider: "openrouter", authSource: "api_key" });
+	expect(state.runtime?.model?.key).toBe("openrouter/fast");
+	expect(draftFor(state, mainDraftKey(session))).toBe("草稿");
+});
+
+test("project and ui events carry workspace records with their own revisions", () => {	const state = applyEvent(
 		applyEvent(open(), event({ type: "project", seq: 5, payload: project })),
 		event({ type: "ui", seq: 6, payload: ui }),
 	);

@@ -483,6 +483,8 @@ export interface WorkspaceSnapshot {
 	recentWorkspaces?: WorkspaceFolderWire[];
 	/** Configured model connections; selecting one is still a runtime command. */
 	models?: ModelSummaryWire[];
+	/** Current model's auth source and account, without any credential material. */
+	modelAccess?: ModelAccessWire;
 	projectRules?: ProjectRulesSnapshot;
 	/** Correct next step when this surface cannot toggle or import a resource. */
 	resourceNotice?: string;
@@ -628,6 +630,8 @@ export interface RuntimeSnapshot {
 	queuedMessages?: QueuedMessage[];
 	/** Stopped but undelivered messages; they never run until explicitly resumed. */
 	pausedMessages?: PausedMessage[];
+	/** Current model's auth source/account; refreshed with every model change. */
+	modelAccess?: ModelAccessWire;
 	/** The last stop could not confirm the main turn stopped; cleared by a new run. */
 	stopUnconfirmed?: boolean;
 	goal?: GoalSnapshot;
@@ -1183,17 +1187,82 @@ export interface GuiBootstrap {
 	serverEpoch: string;
 }
 
+/**
+ * Purpose/auth shape of one provider entry, shared by the terminal and browser
+ * first-login pickers. Search services never add chat models, and local
+ * endpoints do not need a cloud account.
+ */
+export type ModelProviderGroup = "subscription" | "api-key" | "local" | "search";
+
+/** One provider choice with the information a new user needs before signing in. */
+export interface ModelProviderWire {
+	id: string;
+	name: string;
+	group: ModelProviderGroup;
+	/** What this provider is for, in plain language. */
+	description: string;
+	/** Which account, subscription or key the user must hold. */
+	credential: string;
+	/** What becomes available after a successful authorization. */
+	enables: string;
+	/** True when this product already stores a credential for the provider. */
+	connected?: boolean;
+	/** Non-secret account label (email/org) for display only. */
+	account?: string;
+}
+
 export interface ModelLoginView {
-	providers: readonly { id: string; name: string }[];
+	providers: readonly ModelProviderWire[];
 	status: "choose" | "waiting" | "starting" | "ready";
 	message?: string;
 	canRetry?: boolean;
+	/** Provider of the current attempt or failure, so the UI keeps the choice visible. */
+	provider?: string;
+	/** One-shot marker that a management login/logout finished; cleared after delivery. */
+	completed?: boolean;
 	url?: string;
 	instructions?: string;
 	prompt?: { id: string; message: string; placeholder?: string; secret?: boolean; allowEmpty?: boolean };
 }
 
 export type ModelLoginRequest =
-	| { action: "read" | "cancel" | "retry" }
-	| { action: "start"; provider: string }
+	| { action: "read" | "cancel" | "retry"; manage?: boolean }
+	| { action: "start"; provider: string; manage?: boolean }
+	| { action: "logout"; provider: string }
 	| { action: "answer"; id: string; value: string };
+
+/** Current model account state, derived from the worker's credential store. */
+export interface ModelAccessWire {
+	key: string;
+	provider: string;
+	modelId: string;
+	label: string;
+	mode: "native" | "connections" | "demo";
+	/** Structured origin of the credential; `none` when the current model has no usable auth. */
+	authSource: "oauth" | "api_key" | "env" | "config" | "runtime" | "demo" | "none";
+	/** Human-readable Chinese label for the source above. */
+	authLabel: string;
+	/** Non-secret account identity for OAuth logins (email/org/project). */
+	account?: string;
+	/** Environment variable name when the source is `env`. */
+	envVar?: string;
+	/** True when the current model still has a credential usable by the next request. */
+	currentAvailable: boolean;
+	/** True when the workbench can remove this provider's stored credential. */
+	canSignOut: boolean;
+	/** Why sign-out is unavailable, or what remains after a partial sign-out. */
+	signOutReason?: string;
+}
+
+/** Result of removing a provider's stored credentials from the workbench. */
+export interface ModelLogoutResultWire {
+	provider: string;
+	/** Number of stored credential rows removed. */
+	removed: number;
+	/** Model key the active session switched to after losing the previous credential. */
+	switchedTo?: string;
+	/** True when the active model still has a usable credential. */
+	currentAvailable: boolean;
+	/** Auth source that still supplies a key after the stored rows were removed. */
+	remainingSource?: string;
+}

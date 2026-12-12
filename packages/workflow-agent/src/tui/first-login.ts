@@ -3,21 +3,56 @@ import { LoginDialogComponent } from "@oh-my-pi/pi-tui/overlays/login-dialog";
 import { ensureTheme } from "@oh-my-pi/pi-tui/theme";
 import { openPath } from "@oh-my-pi/pi-coding-agent/utils/open";
 import { PASTE_CODE_LOGIN_PROVIDERS } from "@oh-my-pi/pi-ai";
-import { loginModel, loginProviders } from "../models/login";
+import type { ModelProviderGroup } from "@z9t/workflow-ui-protocol";
+import { loginModel } from "../models/login";
 import { ModelLoginBrokerError } from "../models/login-required";
-import { InkPicker } from "./ink-picker";
+import { modelProviderGroupLabel, providerCatalog } from "../models/providers";
+import { InkPicker, type InkChoice } from "./ink-picker";
+
+const OFFLINE_HINT = "离线体验：退出后在终端运行 z9t --demo（本地模拟回答，不调用真实服务）。";
+
+function shortCredential(group: ModelProviderGroup): string {
+	switch (group) {
+		case "subscription":
+			return "订阅账号";
+		case "api-key":
+			return "API key";
+		case "local":
+			return "本机服务";
+		case "search":
+			return "搜索服务";
+	}
+}
+
+export function firstLoginChoices(): InkChoice[] {
+	return providerCatalog().map(provider => {
+		const group = modelProviderGroupLabel(provider.group);
+		return {
+			value: provider.id,
+			label: provider.name,
+			group,
+			description: shortCredential(provider.group),
+			detail: `${provider.description}\n需要：${provider.credential} 作用：${provider.enables}`,
+		};
+	});
+}
 
 export async function firstTerminalLogin(home: string, initialNotice?: string): Promise<boolean> {
 	await ensureTheme();
 	const terminal = new ProcessTerminal();
 	const ui = new TUI(terminal);
-	const providers = loginProviders().map(({ id, name }) => ({ value: id, label: name }));
+	const catalog = providerCatalog();
+	const choices = firstLoginChoices();
 	let notice = initialNotice;
+	let failedProvider: string | undefined;
 	ui.start();
 	try {
 		while (true) {
 			const pick = Promise.withResolvers<string | undefined>();
-			const picker = new InkPicker("z9t · 登录模型供应商", providers, pick.resolve, () => terminal.rows - 2);
+			const picker = new InkPicker("z9t · 登录模型供应商", choices, pick.resolve, () => terminal.rows - 2, {
+				initialValue: failedProvider,
+				notice: OFFLINE_HINT,
+			});
 			ui.clear();
 			if (notice) ui.addChild(new Text(notice, 1, 1));
 			ui.addChild(picker);
@@ -25,6 +60,7 @@ export async function firstTerminalLogin(home: string, initialNotice?: string): 
 			ui.requestRender(true);
 			const provider = await pick.promise;
 			if (!provider) return false;
+			const name = catalog.find(choice => choice.id === provider)?.name ?? provider;
 			const dialog = new LoginDialogComponent(ui, provider, () => {}, openPath);
 			ui.clear();
 			ui.addChild(dialog);
@@ -43,12 +79,13 @@ export async function firstTerminalLogin(home: string, initialNotice?: string): 
 				});
 				return true;
 			} catch (error) {
+				failedProvider = provider;
 				notice =
 					error instanceof ModelLoginBrokerError
-						? error.message
+						? `${name}：${error.message}（可重试同一个供应商，或选择其他供应商）`
 						: dialog.signal.aborted
-							? "登录已取消。"
-							: "登录未完成，请重试或选择其他供应商。";
+							? `${name}：登录已取消。可重试同一个供应商，或按 Esc 退出后运行 z9t --demo。`
+							: `${name}：登录未完成${error instanceof Error && error.message ? `（${error.message}）` : ""}。可重试同一个供应商，或选择其他供应商。`;
 			}
 		}
 	} finally {

@@ -5,20 +5,36 @@ import { sanitizeText } from "@oh-my-pi/pi-utils";
 export interface InkChoice {
 	value: string;
 	label: string;
+	/** Optional section heading; consecutive choices with the same group render once. */
+	group?: string;
 	description?: string;
+	/** Longer explanation shown for the highlighted choice only. */
+	detail?: string;
+}
+
+export interface InkPickerOptions {
+	/** Always-visible footer note (for example the offline demo entry). */
+	notice?: string;
+	/** Choice value highlighted on open, used to keep a failed choice in place. */
+	initialValue?: string;
 }
 
 /** A keyboard-only overlay: its draft is separate from the conversation editor. */
 export class InkPicker implements Component, Focusable {
 	readonly #input = new Input();
+	readonly #options: InkPickerOptions;
 	#selected = 0;
 	constructor(
 		readonly title: string,
 		readonly choices: readonly InkChoice[],
 		readonly done: (value: string | undefined) => void,
 		readonly height: () => number,
+		options: InkPickerOptions = {},
 	) {
 		this.#input.prompt = "搜索 › ";
+		this.#options = options;
+		const initial = options.initialValue ? choices.findIndex(choice => choice.value === options.initialValue) : -1;
+		this.#selected = initial >= 0 ? initial : 0;
 	}
 	get focused(): boolean {
 		return this.#input.focused;
@@ -33,7 +49,9 @@ export class InkPicker implements Component, Focusable {
 		const words = this.#input.getValue().trim().toLocaleLowerCase().split(/\s+/);
 		return this.choices.filter(item =>
 			words.every(word =>
-				`${item.label} ${item.description ?? ""} ${item.value}`.toLocaleLowerCase().includes(word),
+				`${item.label} ${item.group ?? ""} ${item.description ?? ""} ${item.detail ?? ""} ${item.value}`
+					.toLocaleLowerCase()
+					.includes(word),
 			),
 		);
 	}
@@ -57,26 +75,50 @@ export class InkPicker implements Component, Focusable {
 	render(width: number): string[] {
 		const clean = (value: string) => truncateToWidth(sanitizeText(value).replace(/\s+/g, " "), Math.max(1, width));
 		const matches = this.#matches();
-		const count = Math.max(1, this.height() - 7);
-		const start = Math.max(0, this.#selected - count + 1);
+		const selected = Math.min(this.#selected, Math.max(0, matches.length - 1));
+		// Group headings consume list lines too; build real rows first so the
+		// selection window never hides the highlighted choice.
+		const rows: { text: string; choice?: number }[] = [];
+		let selectedRow = 0;
+		let previousGroup: string | undefined;
+		for (const [index, item] of matches.entries()) {
+			if (item.group && item.group !== previousGroup) rows.push({ text: item.group });
+			previousGroup = item.group;
+			if (index === selected) selectedRow = rows.length;
+			rows.push({
+				text: `${index === selected ? "›" : " "} ${item.label}${item.description ? `  · ${item.description}` : ""}`,
+				choice: index,
+			});
+		}
+		const detail = matches[selected]?.detail;
+		const detailLines = detail ? detail.split("\n").slice(0, 3) : [];
+		const notice = this.#options.notice;
+		const count = Math.max(1, this.height() - 7 - detailLines.length - (notice ? 1 : 0));
+		const start = Math.max(0, Math.min(Math.max(0, rows.length - count), selectedRow - count + 1));
+		const visible = rows.slice(start, start + count).map((row, offset) => {
+			const label = clean(row.text);
+			if (row.choice === undefined) return theme.fg("dim", label);
+			return start + offset === selectedRow ? theme.fg("accent", label) : label;
+		});
 		return [
 			theme.fg("accent", clean(` ${this.title}`)),
 			theme.fg("dim", "─".repeat(Math.max(1, width))),
 			...this.#input.render(Math.max(1, width)),
 			"",
-			...(matches.length
-				? matches.slice(start, start + count).map((item, i) => {
-						const label = clean(
-							`${start + i === this.#selected ? "›" : " "} ${item.label}${item.description ? `  · ${item.description}` : ""}`,
-						);
-						return start + i === this.#selected ? theme.fg("accent", label) : label;
-					})
-				: [theme.fg("dim", clean("无匹配项"))]),
+			...(visible.length ? visible : [theme.fg("dim", clean("无匹配项"))]),
 			"",
+			...(detailLines.length
+				? detailLines.map((line, index) =>
+						theme.fg("dim", clean(`${index === 0 ? "说明 › " : "      "}${line}`)),
+					)
+				: []),
 			theme.fg(
 				"dim",
-				clean(`↑↓ 选择 · Enter 确认 · Esc 返回  ${matches.length ? this.#selected + 1 : 0}/${matches.length}`),
+				clean(
+					`↑↓ 选择 · Enter 确认 · Esc 返回  ${matches.length ? selected + 1 : 0}/${matches.length}`,
+				),
 			),
+			...(notice ? [theme.fg("dim", clean(notice))] : []),
 		];
 	}
 }

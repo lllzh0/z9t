@@ -2331,3 +2331,87 @@ button.primary {
 	padding: 4px 10px;
 	border-radius: 6px;
 }
+
+/* Shared provider picker for first login and the in-workbench add dialog. */
+.model-login-panel {
+	margin: 3rem auto;
+	max-width: 56rem;
+	padding: 1.5rem;
+}
+.model-login-panel h1 {
+	font-size: 1.2rem;
+	margin: 0 0 0.4rem;
+}
+.model-login-offline {
+	margin-top: 1rem;
+	padding: 0.5rem 0.7rem;
+	border: 1px dashed var(--border);
+	border-radius: 0.4rem;
+	color: var(--muted);
+	font-size: 0.85rem;
+}
+.provider-groups {
+	display: grid;
+	gap: 0.8rem;
+	width: 100%;
+	max-height: min(48vh, 26rem);
+	overflow-y: auto;
+	padding-right: 0.3rem;
+}
+.provider-group h2 {
+	font-size: 0.85rem;
+	margin: 0 0 0.35rem;
+	color: var(--muted);
+	font-weight: 600;
+}
+.provider-options {
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr));
+	gap: 0.4rem;
+}
+.provider-option {
+	display: grid;
+	gap: 0.15rem;
+	text-align: left;
+	padding: 0.45rem 0.6rem;
+	border: 1px solid var(--border);
+	border-radius: 0.4rem;
+	background: transparent;
+	cursor: pointer;
+}
+.provider-option[aria-pressed="true"] {
+	border-color: var(--accent, #3b6ef5);
+	box-shadow: inset 0 0 0 1px var(--accent, #3b6ef5);
+}
+.provider-option small {
+	color: var(--muted);
+	font-size: 0.75rem;
+	overflow-wrap: anywhere;
+}
+.provider-connected {
+	color: var(--accent, #3b6ef5);
+	font-size: 0.72rem;
+}
+.provider-detail {
+	border-top: 1px solid var(--border);
+	padding-top: 0.6rem;
+	width: 100%;
+}
+.provider-detail h3 {
+	font-size: 1rem;
+	margin: 0 0 0.3rem;
+}
+.provider-detail p {
+	margin: 0.2rem 0;
+}
+.model-login-dialog {
+	width: min(64rem, 94vw);
+	max-height: 90vh;
+	overflow-y: auto;
+}
+.model-login-dialog header {
+	display: flex;
+	justify-content: space-between;
+	align-items: center;
+	gap: 1rem;
+}

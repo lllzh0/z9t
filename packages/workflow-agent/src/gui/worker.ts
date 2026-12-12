@@ -43,6 +43,8 @@ import type {
 	GoalSnapshot,
 	GuiEvent,
 	GuiInteractionAnswer,
+	ModelAccessWire,
+	ModelLogoutResultWire,
 	ModelSelection,
 	ModelSummaryWire,
 	PausedMessage,
@@ -1655,6 +1657,23 @@ class WorkerWorkspace implements WorkspacePort {
 		);
 	}
 
+	modelAccess(): ModelAccessWire | undefined {
+		return this.#host.state.models?.access();
+	}
+
+	async refreshModels(provider?: string): Promise<void> {
+		const models = this.#host.state.models;
+		if (!models) throw new Error("当前运行没有模型控制器。");
+		await models.refreshCredentials(provider);
+		this.#changed();
+	}
+
+	async logoutModel(provider: string): Promise<ModelLogoutResultWire> {
+		const models = this.#host.state.models;
+		if (!models) throw new Error("当前运行没有模型控制器。");
+		return models.logoutProvider(provider);
+	}
+
 	traces(): Promise<TraceSummaryWire[]> {
 		return this.#traceService.list();
 	}
@@ -2128,6 +2147,7 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 		const usage = runtime.usage();
 		const compaction = runtime.compactionState();
 		const retry = runtime.retryState();
+		const modelAccess = workspace.modelAccess();
 		return {
 			scope: workspace.scope(),
 			session: { presetId: presetId(), sessionId: host.state.sessionId },
@@ -2146,6 +2166,7 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 			queuedMessages: runtime.queuedMessages(),
 			pausedMessages: runtime.pausedMessages(),
 			stopUnconfirmed: runtime.stopUnconfirmed(),
+			...(modelAccess ? { modelAccess } : {}),
 			...(runtime.goal() ? { goal: runtime.goal() } : {}),
 			...(usage ? { usage } : {}),
 			...(compaction ? { compaction } : {}),
@@ -2439,19 +2460,20 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 			case "command": {
 				const result: CommandResult = await controller.execute(message.command);
 				channel.send({ type: "result", id: message.id, result });
-					if (
-						message.command.type === "permissions.set" ||
-						message.command.type === "mode.setPlan" ||
-						message.command.type === "chat.stop" ||
-						message.command.type === "chat.submit" ||
-						message.command.type === "chat.retry" ||
-						message.command.type === "chat.compact" ||
-						message.command.type === "chat.recovery.dismiss" ||
-						message.command.type === "goal.pause" ||
-						message.command.type === "goal.resume" ||
-						message.command.type === "goal.drop"
-					)
-						emitRuntime();
+				if (
+					message.command.type === "permissions.set" ||
+					message.command.type === "mode.setPlan" ||
+					message.command.type === "model.select" ||
+					message.command.type === "chat.stop" ||
+					message.command.type === "chat.submit" ||
+					message.command.type === "chat.retry" ||
+					message.command.type === "chat.compact" ||
+					message.command.type === "chat.recovery.dismiss" ||
+					message.command.type === "goal.pause" ||
+					message.command.type === "goal.resume" ||
+					message.command.type === "goal.drop"
+				)
+					emitRuntime();
 				if (
 					message.command.type === "sessions.new" ||
 					message.command.type === "sessions.activate" ||
@@ -2496,6 +2518,49 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 				});
 				break;
 			}
+			case "models.refresh":
+				try {
+					await workspace.refreshModels(message.provider);
+					channel.send({
+						type: "result",
+						id: message.id,
+						result: { commandId: `models-refresh-${message.id}`, ok: true },
+					});
+				} catch (error) {
+					channel.send({
+						type: "result",
+						id: message.id,
+						result: {
+							commandId: `models-refresh-${message.id}`,
+							ok: false,
+							code: "internal",
+							message: error instanceof Error ? error.message : String(error),
+						},
+					});
+				}
+				break;
+			case "models.logout":
+				try {
+					const data = await workspace.logoutModel(message.provider);
+					channel.send({
+						type: "result",
+						id: message.id,
+						result: { commandId: `models-logout-${message.id}`, ok: true, data: { ...data } },
+					});
+					emitRuntime();
+				} catch (error) {
+					channel.send({
+						type: "result",
+						id: message.id,
+						result: {
+							commandId: `models-logout-${message.id}`,
+							ok: false,
+							code: "refused",
+							message: error instanceof Error ? error.message : String(error),
+						},
+					});
+				}
+				break;
 			case "interaction.answer":
 				try {
 					await workspace.answer(message.requestId, message.scope, message.answer);

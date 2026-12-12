@@ -12,6 +12,7 @@ import type {
 	GuiSnapshot,
 	JobSummary,
 	ModelSelection,
+	ModelAccessWire,
 	ModelSummaryWire,
 	PendingInteraction,
 	AttachmentImageWire,
@@ -92,6 +93,7 @@ export interface WorkspacePort {
 	ui(): Promise<WorkspaceUiStateWire>;
 	saveUi(update: UiStateUpdateWire, expectedRevision: number): Promise<WorkspaceUiStateWire>;
 	models(): ModelSummaryWire[];
+	modelAccess?(): ModelAccessWire | undefined;
 	traces(): Promise<TraceSummaryWire[]>;
 	traceRead(id: string): Promise<TraceDetailWire>;
 	traceCompare(left: string, right: string): Promise<TraceCompareWire>;
@@ -217,6 +219,7 @@ export class GuiController {
 	async snapshot(): Promise<GuiSnapshot> {
 		const workspace = this.#deps.workspace;
 		const runtime = this.#deps.runtime();
+		const modelAccess = workspace.modelAccess?.();
 		return {
 			v: 1,
 			serverEpoch: this.#deps.serverEpoch(),
@@ -230,6 +233,7 @@ export class GuiController {
 				tracesEnabled: workspace.tracesEnabled(),
 				models: workspace.models(),
 				...(workspace.demo?.() ? { demo: true } : {}),
+				...(modelAccess ? { modelAccess } : {}),
 			},
 			...(runtime
 				? {

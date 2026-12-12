@@ -10,6 +10,7 @@ import type {
 	ApprovalMode,
 	ApprovalSummary,
 	AuthorizationSnapshot,
+	ModelProviderGroup,
 	PresetCapabilities,
 	ProjectRulesSnapshot,
 	ResourceState,
@@ -21,6 +22,21 @@ export const APPROVAL_MODE_LABELS: Record<ApprovalMode, string> = {
 	auto: "自动授权",
 	full: "完整授权（无沙箱）",
 };
+
+/** Purpose headings for the shared provider catalog; the two pickers must agree. */
+export const MODEL_PROVIDER_GROUP_LABELS: Record<ModelProviderGroup, string> = {
+	subscription: "订阅账号（浏览器授权）",
+	"api-key": "API key（按量或套餐密钥）",
+	local: "本地/自建模型",
+	search: "搜索服务（不是对话模型）",
+};
+
+export function modelProviderGroupLabel(group: ModelProviderGroup): string {
+	return MODEL_PROVIDER_GROUP_LABELS[group];
+}
+
+/** The offline demo is not a provider; it stays visible as a separate entry. */
+export const OFFLINE_DEMO_ENTRY = "z9t --demo 离线演示（本地模拟回答，不调用真实服务，不需要账号）";
 
 export function approvalModeLabel(mode: ApprovalMode): string {
 	return APPROVAL_MODE_LABELS[mode];

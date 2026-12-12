@@ -4,6 +4,7 @@ import type {
 	GuiEvent,
 	GuiInteractionAnswer,
 	GuiSnapshot,
+	ModelLogoutResultWire,
 	PresetSwitchProgressWire,
 	RuntimeScope,
 } from "@z9t/workflow-ui-protocol";
@@ -31,6 +32,8 @@ export interface SupervisedWorkerClient {
 	waitReady(): Promise<WorkerScopeInfo>;
 	snapshot(): Promise<GuiSnapshot>;
 	execute(command: GuiCommand): Promise<CommandResult>;
+	refreshModels?(provider?: string): Promise<void>;
+	logoutProvider?(provider: string): Promise<ModelLogoutResultWire>;
 	answerInteraction(requestId: string, scope: RuntimeScope, answer: GuiInteractionAnswer): void;
 	cancelInteraction(requestId: string): void;
 	onEvent(listener: (event: GuiEvent) => void): () => void;
@@ -125,6 +128,16 @@ export class GuiWorkerSupervisor implements GuiWorkerHandle {
 	async snapshot(): Promise<GuiSnapshot> {
 		const [snapshot, recent] = await Promise.all([this.#client.snapshot(), recentWorkspaces(this.#spawn.home)]);
 		return { ...snapshot, workspace: { ...snapshot.workspace, recentWorkspaces: recent } };
+	}
+
+	async refreshModels(provider?: string): Promise<void> {
+		if (!this.#client.refreshModels) throw new Error("当前工作进程不支持刷新模型列表。");
+		await this.#client.refreshModels(provider);
+	}
+
+	async logoutProvider(provider: string): Promise<ModelLogoutResultWire> {
+		if (!this.#client.logoutProvider) throw new Error("当前工作进程不支持退出供应商账号。");
+		return this.#client.logoutProvider(provider);
 	}
 
 	async execute(command: GuiCommand): Promise<CommandResult> {
