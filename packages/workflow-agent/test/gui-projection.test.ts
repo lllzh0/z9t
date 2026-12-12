@@ -286,3 +286,122 @@ test("skill prompts show and search the authored command without exposing the ex
 		expect(JSON.stringify(result)).not.toContain("PRIVATE_");
 	}
 });
+
+test("a 401 reply is classified as a credential failure with next-step recovery metadata", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{ role: "user", content: "DEPLOY_APP", timestamp: 1 },
+			{
+				role: "assistant",
+				content: [],
+				stopReason: "error",
+				errorMessage: "401 Unauthorized: invalid API key",
+				timestamp: 2,
+			},
+		]),
+	);
+	expect(entries[1]).toMatchObject({
+		role: "notice",
+		error: true,
+		recovery: {
+			kind: "credential",
+			delivery: "confirmed",
+			retryable: true,
+			completed: [],
+			unknown: [],
+		},
+	});
+});
+
+test("a rate-limited reply keeps its provider text and exposes retry", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{ role: "user", content: "LONG_TASK", timestamp: 1 },
+			{
+				role: "assistant",
+				content: [],
+				stopReason: "error",
+				errorMessage: "429 Too Many Requests: rate limit exceeded, retry later",
+				timestamp: 2,
+			},
+		]),
+	);
+	expect(entries[1]?.recovery?.kind).toBe("rate-limit");
+	expect(entries[1]?.recovery?.delivery).toBe("confirmed");
+	expect(entries[1]?.text).toContain("429");
+});
+
+test("a stream disconnect after a completed write lists the side effect and marks delivery unconfirmed", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{ role: "user", content: "WRITE_THEN_FAIL", timestamp: 1 },
+			{
+				role: "assistant",
+				content: [{ type: "toolCall", id: "call-write", name: "write", arguments: { path: "out.txt" } }],
+				stopReason: "toolUse",
+				timestamp: 2,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "call-write",
+				toolName: "write",
+				content: [{ type: "text", text: "wrote 12 bytes" }],
+				timestamp: 3,
+			},
+			{
+				role: "assistant",
+				content: [],
+				stopReason: "error",
+				errorMessage: "fetch failed: socket hang up",
+				timestamp: 4,
+			},
+		]),
+	);
+	expect(entries.at(-1)?.recovery).toMatchObject({
+		kind: "network",
+		delivery: "unconfirmed",
+		completed: [{ name: "write", status: "succeeded" }],
+		unknown: [],
+	});
+});
+
+test("an interrupted tool call stays unknown so a retry cannot silently replay it", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{ role: "user", content: "RUN_IT", timestamp: 1 },
+			{
+				role: "assistant",
+				content: [{ type: "toolCall", id: "call-bash", name: "bash", arguments: { command: "rm data.txt" } }],
+				stopReason: "toolUse",
+				timestamp: 2,
+			},
+			{
+				role: "assistant",
+				content: [],
+				stopReason: "aborted",
+				errorMessage: "Interrupted by user",
+				timestamp: 3,
+			},
+		]),
+	);
+	expect(entries.at(-1)).toMatchObject({
+		text: "回答已停止",
+		recovery: {
+			kind: "cancelled",
+			delivery: "confirmed",
+			completed: [],
+			unknown: [{ name: "bash" }],
+		},
+	});
+});
+
+test("an error without a provider message still becomes a recoverable notice", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{ role: "user", content: "NO_MESSAGE", timestamp: 1 },
+			{ role: "assistant", content: [], stopReason: "error", timestamp: 2 },
+		]),
+	);
+	expect(entries[1]).toMatchObject({ role: "notice", error: true, text: "模型请求失败（未返回原因）" });
+	expect(entries[1]?.recovery?.retryable).toBe(true);
+});

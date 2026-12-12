@@ -43,6 +43,10 @@ interface Calls {
 	presets: string[];
 	projectApplies: { command: unknown; expectedRevision: number }[];
 	uiSaves: { update: unknown; expectedRevision: number }[];
+	goalActions: string[];
+	retries: number;
+	compactions: number;
+	dismissedRecovery: string[];
 }
 
 function fixture(overrides: { allows?: boolean; goal?: boolean; withRuntime?: boolean; conflict?: boolean } = {}) {
@@ -60,6 +64,10 @@ function fixture(overrides: { allows?: boolean; goal?: boolean; withRuntime?: bo
 		presets: [],
 		projectApplies: [],
 		uiSaves: [],
+		goalActions: [],
+		retries: 0,
+		compactions: 0,
+		dismissedRecovery: [],
 	};
 	const sessions: SessionSummary[] = [
 		{ key: { presetId: "default", sessionId: "session-1" }, title: "当前", updatedAt: 1, active: true },
@@ -154,6 +162,30 @@ function fixture(overrides: { allows?: boolean; goal?: boolean; withRuntime?: bo
 		plan: () => false,
 		permissions: () => "manual",
 		goal: () => (overrides.goal ? { objective: "ship GUI", status: "active", tokensUsed: 1 } : undefined),
+		usage: () => ({
+			context: { tokens: 1_024, contextWindow: 8_192, percent: 12.5, estimated: true },
+			inputTokens: 900,
+			outputTokens: 124,
+			cacheReadTokens: 0,
+			cacheWriteTokens: 0,
+			totalTokens: 1_024,
+			costUsd: 0.012,
+			pricing: "fixed",
+		}),
+		compaction: () => ({ running: false, since: 1, result: { at: 2, ok: true } }),
+		retryState: () => ({ since: 3, attempt: 1, maxAttempts: 3, retryAt: 4 }),
+		dismissedRecovery: () => ["1:error"],
+		retry: async () => {
+			calls.retries++;
+			return { started: true };
+		},
+		compact: async () => {
+			calls.compactions++;
+			return { started: true };
+		},
+		dismissRecovery: entryId => {
+			calls.dismissedRecovery.push(entryId);
+		},
 		submit: async text => {
 			if (text === "refused") return { admitted: false, error: "会话忙" };
 			calls.submitted.push(text);
@@ -178,8 +210,15 @@ function fixture(overrides: { allows?: boolean; goal?: boolean; withRuntime?: bo
 		stop: async () => {
 			calls.stopped++;
 		},
-		pauseGoal: async () => undefined,
-		dropGoal: async () => undefined,
+		pauseGoal: async () => {
+			calls.goalActions.push("pause");
+		},
+		resumeGoal: async () => {
+			calls.goalActions.push("resume");
+		},
+		dropGoal: async () => {
+			calls.goalActions.push("drop");
+		},
 		setPlan: plan => calls.plan.push(plan),
 		setPermissions: async (mode, options) => {
 			calls.permissions.push(mode);
@@ -223,6 +262,10 @@ test("snapshot merges workspace, runtime, goal and pending state", async () => {
 	expect(snapshot.workspace.sessions).toEqual(sessions);
 	expect(snapshot.runtime?.status).toBe("idle");
 	expect(snapshot.runtime?.goal?.objective).toBe("ship GUI");
+	expect(snapshot.runtime?.usage).toMatchObject({ inputTokens: 900, pricing: "fixed", costUsd: 0.012 });
+	expect(snapshot.runtime?.compaction).toMatchObject({ running: false, result: { ok: true } });
+	expect(snapshot.runtime?.retry).toMatchObject({ attempt: 1, maxAttempts: 3 });
+	expect(snapshot.runtime?.dismissedRecovery).toEqual(["1:error"]);
 	expect(snapshot.pending).toEqual([]);
 });
 
@@ -474,4 +517,27 @@ test("unimplemented methods fail explicitly instead of pretending to work", asyn
 			}),
 		),
 	).toBe("unsupported");
+});
+
+test("retry, compact, recovery dismissal and goal resume route to the runtime ports", async () => {
+	const { controller, calls } = fixture();
+	expect(await controller.execute(command({ type: "chat.retry", target: scope }))).toEqual({
+		commandId: "command-1",
+		ok: true,
+		data: { started: true },
+	});
+	expect(await controller.execute(command({ type: "chat.compact", target: scope }))).toMatchObject({
+		ok: true,
+		data: { started: true },
+	});
+	expect(
+		await controller.execute(command({ type: "chat.recovery.dismiss", target: scope, entryId: "2:error" })),
+	).toEqual({ commandId: "command-1", ok: true, data: { dismissed: true } });
+	expect((await controller.execute(command({ type: "goal.pause", target: scope }))).ok).toBe(true);
+	expect((await controller.execute(command({ type: "goal.resume", target: scope }))).ok).toBe(true);
+	expect((await controller.execute(command({ type: "goal.drop", target: scope }))).ok).toBe(true);
+	expect(calls.retries).toBe(1);
+	expect(calls.compactions).toBe(1);
+	expect(calls.dismissedRecovery).toEqual(["2:error"]);
+	expect(calls.goalActions).toEqual(["pause", "resume", "drop"]);
 });

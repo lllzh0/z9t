@@ -576,6 +576,104 @@ button.primary {
 .run-status:not([hidden]) + .composer {
 	border-top: 0;
 }
+.runtime-strip {
+	display: flex;
+	flex-direction: column;
+	gap: 0.3rem;
+	padding: 0.4rem 1.25rem;
+	border-top: 1px solid var(--border);
+	background: var(--panel);
+	color: var(--muted);
+	font-size: 0.8rem;
+}
+.runtime-strip-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.25rem 0.85rem;
+}
+.strip-item strong {
+	color: var(--text);
+	font-weight: 600;
+}
+.strip-item.strip-compaction:empty {
+	display: none;
+}
+.strip-failure {
+	color: var(--danger);
+	border-color: color-mix(in srgb, var(--danger) 50%, var(--border));
+}
+.runtime-goal {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.35rem 0.75rem;
+	padding-top: 0.3rem;
+	border-top: 1px dashed var(--border);
+	color: var(--text);
+}
+.goal-objective {
+	max-width: min(48rem, 100%);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.goal-usage,
+.runtime-goal .hint {
+	color: var(--muted);
+}
+.goal-status[data-status="active"] {
+	color: var(--ok);
+	border-color: color-mix(in srgb, var(--ok) 50%, var(--border));
+}
+.goal-status[data-status="paused"],
+.goal-status[data-status="budget-limited"] {
+	color: var(--warning, var(--muted));
+}
+.goal-actions {
+	display: inline-flex;
+	gap: 0.3rem;
+}
+.entry-recovery {
+	margin-top: 0.5rem;
+	padding: 0.5rem 0.65rem;
+	border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--border));
+	border-radius: 8px;
+	background: color-mix(in srgb, var(--danger) 5%, var(--panel));
+	display: flex;
+	flex-direction: column;
+	gap: 0.35rem;
+}
+.recovery-summary {
+	margin: 0;
+}
+.recovery-next,
+.recovery-delivery,
+.recovery-confirm p {
+	margin: 0;
+	color: var(--muted);
+}
+.recovery-operations ul {
+	margin: 0.2rem 0 0;
+	padding-left: 1.2rem;
+}
+.recovery-operations li .hint {
+	margin-left: 0.4rem;
+}
+.recovery-unknown {
+	color: var(--danger);
+}
+.recovery-actions,
+.recovery-confirm {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.35rem;
+	align-items: center;
+}
+.recovery-actions button,
+.recovery-confirm button {
+	padding: 0.2rem 0.55rem;
+}
 #toggle-sidebar,
 #close-sidebar,
 .drawer-backdrop {
@@ -1781,6 +1879,7 @@ button.primary {
 	.chat > .transcript,
 	.composer,
 	.run-status,
+	.runtime-strip,
 	.interactions {
 		padding-inline: 0.65rem;
 	}

@@ -131,7 +131,15 @@ test("covers every payload-free command type", () => {
 		"jobs.list",
 	] as const;
 	for (const type of workspaceTypes) parseGuiCommand(command({ type, target: workspace }));
-	const runtimeTypes = ["chat.stop", "goal.read", "goal.pause", "goal.drop"] as const;
+	const runtimeTypes = [
+		"chat.stop",
+		"chat.retry",
+		"chat.compact",
+		"goal.read",
+		"goal.pause",
+		"goal.resume",
+		"goal.drop",
+	] as const;
 	for (const type of runtimeTypes) parseGuiCommand(command({ type, target: runtime }));
 	expect(workspaceTypes).toHaveLength(6);
 });
@@ -150,6 +158,21 @@ test("file commands accept bounded search and preview ranges but reject stray fi
 		() => parseGuiCommand(command({ type: "files.open", target: workspace, path: "a", offset: 1 } as never)),
 		"bad_field",
 	);
+});
+
+test("recovery dismissal needs a runtime scope and a bounded entry id", () => {
+	const dismiss = command({ type: "chat.recovery.dismiss", target: runtime, entryId: "1:error" });
+	expect(parseGuiCommand(dismiss)).toMatchObject({
+		type: "chat.recovery.dismiss",
+		target: runtime,
+		entryId: "1:error",
+	});
+	expectProtocolError(
+		() => parseGuiCommand(command({ type: "chat.recovery.dismiss", target: workspace, entryId: "1:error" } as never)),
+		"bad_target",
+	);
+	expectProtocolError(() => parseGuiCommand({ ...dismiss, entryId: "" }), "bad_field");
+	expectProtocolError(() => parseGuiCommand({ ...dismiss, entryId: "x".repeat(201) }), "bad_field");
 });
 
 test("paused message resume and discard need a runtime scope and a bounded id", () => {

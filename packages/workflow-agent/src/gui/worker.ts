@@ -22,6 +22,7 @@ import { setSessionArchived, setSessionPinned } from "@oh-my-pi/pi-coding-agent/
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { MAX_INTERACTION_DETAIL_CHARS, steeringAuthorizationNotice } from "@z9t/workflow-ui-protocol";
+import { getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { MODEL_LOGIN_REQUIRED_EXIT, ModelLoginRequiredError } from "../models/login-required";
 import type {
 	ApprovalSummary,
@@ -43,6 +44,7 @@ import type {
 	ResourceSummary,
 	RuntimeScope,
 	RuntimeSnapshot,
+	RuntimeUsageSnapshot,
 	CodeMode,
 	RuntimeStatus,
 	SessionKey,
@@ -111,7 +113,7 @@ import {
 import { SessionSearch } from "./search";
 import { InteractionBroker, type InteractionRequest } from "./interaction-broker";
 import { jobSummaries, transcriptEntriesFromMessages } from "./projection";
-import { RuntimeActivityTracker } from "./runtime-activity";
+import { RuntimeActivityTracker, runtimeStatus } from "./runtime-activity";
 import {
 	GUI_WORKER_TOKEN_ENV,
 	parseWorkerMessage,
@@ -388,13 +390,25 @@ class WorkerRuntime implements RuntimePort {
 	#steeringRun?: { signal: AbortSignal; user?: AgentMessage; id: string };
 	#chatWorkRunning = false;
 	readonly #sidechat: SideChatService;
+	readonly #activity: RuntimeActivityTracker;
+	#manualCompaction?: { since: number };
+	#usageCache?: { key: string; value: RuntimeUsageSnapshot };
+	/** Recovery actions the user gave up on, keyed by runtime session scope. */
+	readonly #dismissedRecovery = new Map<string, Set<string>>();
 	#changed: () => void = () => {};
 
-	constructor(host: Host, scope: () => RuntimeScope, actions: ProductActions, sidechat: SideChatService) {
+	constructor(
+		host: Host,
+		scope: () => RuntimeScope,
+		actions: ProductActions,
+		sidechat: SideChatService,
+		activity: RuntimeActivityTracker,
+	) {
 		this.#host = host;
 		this.#scope = scope;
 		this.#actions = actions;
 		this.#sidechat = sidechat;
+		this.#activity = activity;
 	}
 
 	/** Lets the worker owner refresh runtime/workspace projections after mutations. */
@@ -407,7 +421,14 @@ class WorkerRuntime implements RuntimePort {
 	}
 
 	status(): RuntimeStatus {
-		return this.#chatWorkRunning || this.#host.session.isStreaming ? "running" : "idle";
+		// Compaction and the auto-retry wait own the session: reporting idle
+		// would re-enable send/switch while the runtime still refuses them.
+		return runtimeStatus({
+			chatWorkRunning: this.#chatWorkRunning,
+			streaming: this.#host.session.isStreaming,
+			compacting: this.#host.session.isCompacting || this.#manualCompaction !== undefined,
+			retrying: this.#host.session.isRetrying,
+		});
 	}
 
 	steeringRunId(): string | undefined {
@@ -463,16 +484,143 @@ class WorkerRuntime implements RuntimePort {
 
 	goal(): GoalSnapshot | undefined {
 		const state = this.#host.session.getGoalModeState();
-		if (!state?.enabled || !state.goal) return undefined;
+		if (!state?.goal) return undefined;
 		const raw = String(state.goal.status);
 		const status: GoalSnapshot["status"] =
-			raw === "complete" ? "completed" : raw === "paused" ? "paused" : raw === "dropped" ? "dropped" : "active";
+			raw === "complete"
+				? "completed"
+				: raw === "paused"
+					? "paused"
+					: raw === "dropped"
+						? "dropped"
+						: raw === "budget-limited"
+							? "budget-limited"
+							: "active";
+		// Completed/dropped goals stay in the session record but no longer govern
+		// any controls; paused goals must remain visible so they can be resumed.
+		if (status === "completed" || status === "dropped") return undefined;
 		return {
 			objective: state.goal.objective,
 			status,
 			tokensUsed: state.goal.tokensUsed,
 			...(state.goal.tokenBudget === undefined ? {} : { tokenBudget: state.goal.tokenBudget }),
 		};
+	}
+
+	/**
+	 * Session usage for the lightweight strip. Context numbers are local
+	 * estimates; cost is omitted when the catalog has no usable pricing so a
+	 * recorded 0 cannot be presented as free.
+	 */
+	usage(): RuntimeUsageSnapshot | undefined {
+		const session = this.#host.session;
+		const model = this.#host.state.models?.activeModel();
+		const key = `${this.scope().sessionId}:${session.agent.state.messages.length}:${session.contextUsageRevision}:${model?.provider ?? ""}/${model?.id ?? ""}`;
+		if (this.#usageCache?.key === key) return this.#usageCache.value;
+		let value: RuntimeUsageSnapshot;
+		try {
+			const stats = session.getSessionStats();
+			const context = session.getContextUsage();
+			const pricing = model ? getModelPricingStatus(model) : "unknown";
+			const costKnown = pricing === "fixed" || pricing === "free" || pricing === "included";
+			value = {
+				...(context
+					? {
+							context: {
+								tokens: context.tokens,
+								contextWindow: context.contextWindow,
+								percent: context.percent,
+								estimated: true as const,
+							},
+						}
+					: {}),
+				inputTokens: stats.tokens.input,
+				outputTokens: stats.tokens.output,
+				cacheReadTokens: stats.tokens.cacheRead,
+				cacheWriteTokens: stats.tokens.cacheWrite,
+				totalTokens: stats.tokens.total,
+				...(costKnown ? { costUsd: stats.cost } : {}),
+				pricing,
+			};
+		} catch {
+			return undefined;
+		}
+		this.#usageCache = { key, value };
+		return value;
+	}
+
+	compactionState() {
+		return this.#activity.compactionState(
+			this.scope().generation,
+			this.#host.session.isCompacting || this.#manualCompaction !== undefined,
+		);
+	}
+
+	retryState() {
+		return this.#activity.retryState(this.scope().generation);
+	}
+
+	dismissedRecovery(): string[] {
+		return [...(this.#dismissedRecovery.get(pauseScopeKey(this.scope())) ?? [])];
+	}
+
+	dismissRecovery(entryId: string): void {
+		const key = pauseScopeKey(this.scope());
+		let entries = this.#dismissedRecovery.get(key);
+		if (!entries) {
+			entries = new Set();
+			this.#dismissedRecovery.set(key, entries);
+		}
+		entries.add(entryId);
+		this.#changed();
+	}
+
+	/** Retry/continue the last failed or interrupted reply after an explicit click. */
+	async retry(): Promise<{ started: true }> {
+		if (this.#manualCompaction) throw new Error("正在整理上下文；请等待完成后再重试。");
+		if (this.status() !== "idle")
+			throw new Error("回答仍在运行或正在自动重试；先停止或等待完成后再重试。");
+		const started = await this.#host.session.retry({ skipCustomTypes: ["file-undo"] });
+		if (!started) throw new Error("没有可重试的失败或中断回答。");
+		this.#clearStopUnconfirmed();
+		this.#changed();
+		return { started: true };
+	}
+
+	/** Manually compact the session; a second request while running is refused. */
+	async compact(): Promise<{ started: true }> {
+		if (this.#manualCompaction || this.#host.session.isCompacting)
+			throw new Error("正在整理上下文；完成前不会重复执行。");
+		if (this.status() !== "idle") throw new Error("回答仍在运行；先停止或等待完成再整理上下文。");
+		if (
+			this.#host.session.hasAdmittedSubmission ||
+			this.#host.session.hasPostPromptWork ||
+			this.#host.session.queuedMessageCount
+		)
+			throw new Error("还有排队或未完成的消息；先处理后再整理上下文。");
+		const since = Date.now();
+		const generation = this.scope().generation;
+		this.#manualCompaction = { since };
+		this.#activity.markManualCompactionStart(since, generation);
+		this.#changed();
+		void this.#host.session
+			.compact()
+			.then(
+				() => {
+					this.#activity.markManualCompactionEnd({ ok: true }, Date.now(), generation);
+					this.#notify("info", "上下文已整理。");
+				},
+				(error: unknown) => {
+					const message = String(redact(error instanceof Error ? error.message : error)).slice(0, 500);
+					this.#activity.markManualCompactionEnd({ ok: false, message }, Date.now(), generation);
+					this.#notify("error", `整理上下文失败：${message}`);
+				},
+			)
+			.finally(() => {
+				if (this.#manualCompaction?.since === since) this.#manualCompaction = undefined;
+				this.#changed();
+			});
+		return { started: true };
 	}
 
 	async submit(text: string, steeringRunId?: string): Promise<{ admitted: boolean; error?: string }> {
@@ -830,10 +978,19 @@ class WorkerRuntime implements RuntimePort {
 
 	async pauseGoal(): Promise<void> {
 		await this.#host.session.goalRuntime.pauseGoal();
+		this.#changed();
+	}
+
+	async resumeGoal(): Promise<void> {
+		if (this.status() !== "idle")
+			throw new Error("回答仍在运行或正在整理上下文；先停止或等待完成后再继续目标。");
+		await this.#host.session.goalRuntime.resumeGoal();
+		this.#changed();
 	}
 
 	async dropGoal(): Promise<void> {
 		await this.#host.session.goalRuntime.dropGoal();
+		this.#changed();
 	}
 
 	setPlan(plan: boolean): void {
@@ -1792,30 +1949,42 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 			).replyText;
 		},
 	});
-	const runtime = new WorkerRuntime(host, () => workspace.scope(), actions, sidechat);
+	const activity = new RuntimeActivityTracker();
+	const runtime = new WorkerRuntime(host, () => workspace.scope(), actions, sidechat, activity);
 	workspace.pausedMessagesPending = key => runtime.pausedMessagesPending(key);
 	workspace.onSessionActivated = () => runtime.sessionActivated();
-	const activity = new RuntimeActivityTracker();
-	const runtimeSnapshot = (): RuntimeSnapshot => ({
-		scope: workspace.scope(),
-		session: { presetId: presetId(), sessionId: host.state.sessionId },
-		status: runtime.status(),
-		steeringRunId: runtime.steeringRunId(),
-		chatWorkRunning: runtime.chatWorkRunning(),
-		activity: activity.get(workspace.generation),
-		outcome: runtime.outcome(),
-		...(runtime.model() ? { model: runtime.model() } : {}),
-		thinkingLevels: runtime.thinkingLevels(),
-		plan: runtime.plan(),
-		codeMode: runtime.codeMode(),
-		permissions: runtime.permissions(),
-		authorization: authorizationSnapshot(host.state, host.session),
-		jobs: workspace.jobs(),
-		queuedMessages: runtime.queuedMessages(),
-		pausedMessages: runtime.pausedMessages(),
-		stopUnconfirmed: runtime.stopUnconfirmed(),
-		...(runtime.goal() ? { goal: runtime.goal() } : {}),
-	});
+	const runtimeSnapshot = (): RuntimeSnapshot => {
+		const usage = runtime.usage();
+		const compaction = runtime.compactionState();
+		const retry = runtime.retryState();
+		return {
+			scope: workspace.scope(),
+			session: { presetId: presetId(), sessionId: host.state.sessionId },
+			status: runtime.status(),
+			steeringRunId: runtime.steeringRunId(),
+			chatWorkRunning: runtime.chatWorkRunning(),
+			activity: activity.get(workspace.generation),
+			outcome: runtime.outcome(),
+			...(runtime.model() ? { model: runtime.model() } : {}),
+			thinkingLevels: runtime.thinkingLevels(),
+			plan: runtime.plan(),
+			codeMode: runtime.codeMode(),
+			permissions: runtime.permissions(),
+			authorization: authorizationSnapshot(host.state, host.session),
+			jobs: workspace.jobs(),
+			queuedMessages: runtime.queuedMessages(),
+			pausedMessages: runtime.pausedMessages(),
+			stopUnconfirmed: runtime.stopUnconfirmed(),
+			...(runtime.goal() ? { goal: runtime.goal() } : {}),
+			...(usage ? { usage } : {}),
+			...(compaction ? { compaction } : {}),
+			...(retry ? { retry } : {}),
+			...(() => {
+				const dismissed = runtime.dismissedRecovery();
+				return dismissed.length ? { dismissedRecovery: dismissed } : {};
+			})(),
+		};
+	};
 	emitRuntime = () => channel.event(workspace.scope(), "runtime", runtimeSnapshot());
 	emitSessions = async () =>
 		channel.event(workspace.workspaceScope(), "sessions", { sessions: await workspace.sessions() });
@@ -1933,7 +2102,10 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 			activityChanged ||
 			event.type === "agent_start" ||
 			event.type === "agent_end" ||
-			event.type === "tool_execution_end"
+			event.type === "tool_execution_end" ||
+			event.type === "goal_updated" ||
+			event.type === "auto_compaction_end" ||
+			event.type === "auto_retry_end"
 		)
 			emitRuntime();
 		switch (event.type) {
@@ -2032,13 +2204,19 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 			case "command": {
 				const result: CommandResult = await controller.execute(message.command);
 				channel.send({ type: "result", id: message.id, result });
-				if (
-					message.command.type === "permissions.set" ||
-					message.command.type === "mode.setPlan" ||
-					message.command.type === "chat.stop" ||
-					message.command.type === "chat.submit"
-				)
-					emitRuntime();
+					if (
+						message.command.type === "permissions.set" ||
+						message.command.type === "mode.setPlan" ||
+						message.command.type === "chat.stop" ||
+						message.command.type === "chat.submit" ||
+						message.command.type === "chat.retry" ||
+						message.command.type === "chat.compact" ||
+						message.command.type === "chat.recovery.dismiss" ||
+						message.command.type === "goal.pause" ||
+						message.command.type === "goal.resume" ||
+						message.command.type === "goal.drop"
+					)
+						emitRuntime();
 				if (
 					message.command.type === "sessions.new" ||
 					message.command.type === "sessions.activate" ||

@@ -294,6 +294,40 @@ export function stopCommand(state: WorkbenchState, context: CommandContext): Gui
 	return { ...meta(context), type: "chat.stop", target: scope };
 }
 
+/** Retry/continue the last failed or stopped turn; only sent after an explicit click. */
+export function retryCommand(state: WorkbenchState, context: CommandContext): GuiCommand | undefined {
+	const scope = runtimeScope(state);
+	if (!scope) return undefined;
+	return { ...meta(context), type: "chat.retry", target: scope };
+}
+
+/** Manually compact the active session through the existing session API. */
+export function compactCommand(state: WorkbenchState, context: CommandContext): GuiCommand | undefined {
+	const scope = runtimeScope(state);
+	if (!scope) return undefined;
+	return { ...meta(context), type: "chat.compact", target: scope };
+}
+
+export function dismissRecoveryCommand(
+	state: WorkbenchState,
+	entryId: string,
+	context: CommandContext,
+): GuiCommand | undefined {
+	const scope = runtimeScope(state);
+	if (!scope || !entryId) return undefined;
+	return { ...meta(context), type: "chat.recovery.dismiss", target: scope, entryId };
+}
+
+export function goalCommand(
+	state: WorkbenchState,
+	action: "pause" | "resume" | "drop",
+	context: CommandContext,
+): GuiCommand | undefined {
+	const scope = runtimeScope(state);
+	if (!scope) return undefined;
+	return { ...meta(context), type: `goal.${action}` as "goal.pause" | "goal.resume" | "goal.drop", target: scope };
+}
+
 export function newSessionCommand(state: WorkbenchState, context: CommandContext): GuiCommand | undefined {
 	if (!state.projectId) return undefined;
 	return { ...meta(context), type: "sessions.new", target: { kind: "workspace", projectId: state.projectId } };

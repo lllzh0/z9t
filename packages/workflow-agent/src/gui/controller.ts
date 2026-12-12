@@ -18,9 +18,12 @@ import type {
 	PersonalMemoryView,
 	ProjectSnapshotWire,
 	ResourceSummary,
+	RuntimeCompactionSnapshot,
+	RuntimeRetrySnapshot,
 	RuntimeScope,
 	RuntimeSnapshot,
 	RuntimeStatus,
+	RuntimeUsageSnapshot,
 	SessionKey,
 	SessionOrganizationAction,
 	SessionOutcome,
@@ -92,7 +95,20 @@ export interface RuntimePort {
 	codeMode?(): CodeMode | undefined;
 	permissions(): ApprovalMode;
 	goal(): GoalSnapshot | undefined;
+	/** Token/context/cost estimate for the usage strip. */
+	usage?(): RuntimeUsageSnapshot | undefined;
+	/** Live compaction state, including the last completion/failure. */
+	compaction?(): RuntimeCompactionSnapshot | undefined;
+	/** Auto-retry countdown, if one is running. */
+	retryState?(): RuntimeRetrySnapshot | undefined;
+	/** Error/stopped entries whose recovery actions were dismissed. */
+	dismissedRecovery?(): string[];
 	submit(text: string, steeringRunId?: string): Promise<{ admitted: boolean; error?: string }>;
+	/** Retry/continue the last failed reply only after an explicit user action. */
+	retry?(): Promise<{ started: boolean }>;
+	/** Manually compact the session, refusing a duplicate while one runs. */
+	compact?(): Promise<{ started: boolean }>;
+	dismissRecovery?(entryId: string): void;
 	queuedMessages?(): NonNullable<RuntimeSnapshot["queuedMessages"]>;
 	removeQueuedMessage?(id: string): boolean;
 	pausedMessages?(): NonNullable<RuntimeSnapshot["pausedMessages"]>;
@@ -107,6 +123,7 @@ export interface RuntimePort {
 	/** Stop the turn that `scope` was validated for; a session switch makes it stale. */
 	stop(scope?: RuntimeScope): Promise<void>;
 	pauseGoal(): Promise<void>;
+	resumeGoal?(): Promise<void>;
 	dropGoal(): Promise<void>;
 	setPlan(plan: boolean): void;
 	setCodeMode?(mode: CodeMode): void;
@@ -204,6 +221,22 @@ export class GuiController {
 							})(),
 							...(runtime.stopUnconfirmed?.() ? { stopUnconfirmed: true } : {}),
 							...(runtime.goal() ? { goal: runtime.goal() } : {}),
+							...(() => {
+								const usage = runtime.usage?.();
+								return usage ? { usage } : {};
+							})(),
+							...(() => {
+								const compaction = runtime.compaction?.();
+								return compaction ? { compaction } : {};
+							})(),
+							...(() => {
+								const retry = runtime.retryState?.();
+								return retry ? { retry } : {};
+							})(),
+							...(() => {
+								const dismissed = runtime.dismissedRecovery?.() ?? [];
+								return dismissed.length ? { dismissedRecovery: dismissed } : {};
+							})(),
 						},
 					}
 				: {}),
@@ -350,6 +383,16 @@ export class GuiController {
 			case "chat.stop":
 				await runtime.stop(command.target);
 				return undefined;
+			case "chat.retry":
+				if (!runtime.retry) fail("unsupported", "当前运行不支持重试失败回答");
+				return { ...(await runtime.retry()) };
+			case "chat.compact":
+				if (!runtime.compact) fail("unsupported", "当前运行不支持手动整理上下文");
+				return { ...(await runtime.compact()) };
+			case "chat.recovery.dismiss":
+				if (!runtime.dismissRecovery) fail("unsupported", "当前运行不支持忽略失败恢复");
+				runtime.dismissRecovery(command.entryId);
+				return { dismissed: true };
 			case "chat.queue.remove":
 				if (!runtime.removeQueuedMessage) fail("unsupported", "当前运行不支持撤回排队消息");
 				if (!runtime.removeQueuedMessage(command.queueId)) fail("refused", "这条消息已开始发送或已撤回。");
@@ -372,6 +415,10 @@ export class GuiController {
 			}
 			case "goal.pause":
 				await runtime.pauseGoal();
+				return undefined;
+			case "goal.resume":
+				if (!runtime.resumeGoal) fail("unsupported", "当前运行不支持继续目标");
+				await runtime.resumeGoal();
 				return undefined;
 			case "goal.drop":
 				await runtime.dropGoal();

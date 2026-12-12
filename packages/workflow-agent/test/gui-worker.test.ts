@@ -14,6 +14,7 @@ import {
 	type SessionOrganizationAction,
 	type SideChatReplyWire,
 	type SideChatWorkWire,
+	type RuntimeCompactionSnapshot,
 	type TranscriptEntry,
 	type TranscriptEntryText,
 } from "@z9t/workflow-ui-protocol";
@@ -1894,6 +1895,15 @@ function resourceGrantFixture() {
 	};
 }
 
+async function setFixtureKey(): Promise<() => void> {
+	const previous = process.env.PRODUCT_TEST_KEY;
+	process.env.PRODUCT_TEST_KEY = "local-fixture-key";
+	return () => {
+		if (previous === undefined) delete process.env.PRODUCT_TEST_KEY;
+		else process.env.PRODUCT_TEST_KEY = previous;
+	};
+}
+
 test(
 	"temporary MCP grants publish resource rows and revoke them without a snapshot or reconnect",
 	async () => {
@@ -2260,6 +2270,119 @@ test(
 			await client.close();
 			if (keyBefore === undefined) delete process.env.PRODUCT_TEST_KEY;
 			else process.env.PRODUCT_TEST_KEY = keyBefore;
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
+	"a credential failure stays in place and chat.retry is the only replay path",
+	async () => {
+		const f = await fixture();
+		const restoreKey = await setFixtureKey();
+		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+		f.failModel(401, "401 Unauthorized: invalid API key");
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		const waitFor = async <T>(read: () => Promise<T | undefined>, message: string): Promise<T> => {
+			for (let n = 0; n < 500; n++) {
+				const value = await read();
+				if (value !== undefined) return value;
+				await Bun.sleep(20);
+			}
+			throw new Error(message);
+		};
+		try {
+			const { runtime: target } = await client.waitReady();
+			const submit = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "recovery-test",
+				type: "chat.submit",
+				target,
+				text: "DEPLOY_FAILED_APP",
+			});
+			expect(submit.ok, submit.message).toBe(true);
+			const failed = await waitFor(
+				async () => (await client.snapshot()).transcript?.find(entry => entry.recovery),
+				"失败消息没有出现在会话记录",
+			);
+			expect(failed.recovery).toMatchObject({
+				kind: "credential",
+				delivery: "confirmed",
+				retryable: true,
+			});
+			expect(failed.text).toContain("401");
+			// The failed request alone is not replayed, not even by snapshot reads.
+			await Bun.sleep(300);
+			expect(f.requests).toHaveLength(1);
+			expect((await client.snapshot()).runtime?.status).toBe("idle");
+			expect((await client.snapshot()).runtime?.retry).toBeUndefined();
+
+			f.recoverModel();
+			const retry = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "recovery-test",
+				type: "chat.retry",
+				target,
+			});
+			expect(retry.ok, retry.message).toBe(true);
+			expect(retry.data).toEqual({ started: true });
+			for (let n = 0; n < 300 && f.requests.length < 2; n++) await Bun.sleep(20);
+			expect(f.requests).toHaveLength(2);
+			await waitFor(
+				async () =>
+					(await client.snapshot()).transcript?.some(
+						entry => entry.role === "assistant" && entry.text.includes("LOCAL_PRODUCT_OK"),
+					) || undefined,
+				"重试后没有成功回复",
+			);
+		} finally {
+			await client.close();
+			restoreKey();
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
+	"manual compaction returns immediately, records a result, and does not report idle while it runs",
+	async () => {
+		const f = await fixture();
+		const restoreKey = await setFixtureKey();
+		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		try {
+			const { runtime: target } = await client.waitReady();
+			const compact = () =>
+				client.execute({
+					v: GUI_PROTOCOL_VERSION,
+					commandId: Bun.randomUUIDv7(),
+					controllerId: "compact-test",
+					type: "chat.compact",
+					target,
+				});
+			const started = await compact();
+			expect(started.ok, started.message).toBe(true);
+			expect(started.data).toEqual({ started: true });
+			let result: RuntimeCompactionSnapshot | undefined;
+			for (let n = 0; n < 300; n++) {
+				const snapshot = await client.snapshot();
+				if (snapshot.runtime?.compaction?.result) {
+					result = snapshot.runtime.compaction;
+					break;
+				}
+				if (snapshot.runtime?.compaction?.running) expect(snapshot.runtime.status).toBe("running");
+				await Bun.sleep(20);
+			}
+			expect(result?.result).toBeDefined();
+			expect(result?.running).toBe(false);
+			expect(result?.result?.ok).toBe(false);
+			expect(result?.result?.message).toBeTruthy();
+		} finally {
+			await client.close();
+			restoreKey();
 			await f.close();
 		}
 	},
