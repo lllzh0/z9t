@@ -36,6 +36,8 @@ import {
 	loadProject,
 	loadProjectMemory,
 	orderProjectTasks,
+	projectPlainText,
+	projectStartBlockedHint,
 	projectTaskLabel,
 } from "./project";
 
@@ -148,6 +150,15 @@ export async function showProductData(ctx: ExtensionContext, title: string, data
 	});
 }
 
+/** Project/workflow records can copy prompts or tokens into titles and evidence. */
+function redactedText(text: string): string {
+	return redact(text) as string;
+}
+
+function showProjectData(ctx: ExtensionContext, title: string, text: string): Promise<void> {
+	return showProductData(ctx, redactedText(title), redactedText(text));
+}
+
 export function toggleProductPlan(state: RunState, ctx: ExtensionContext, session?: AgentSession): void {
 	if (session?.getGoalModeState()?.enabled) throw new Error("目标仍在执行；先用 /goal pause 暂停，再切换计划模式。");
 	state.policy.mode = state.policy.mode === "plan" ? "execute" : "plan";
@@ -175,14 +186,15 @@ async function projectFromCommand(
 	const presetId = state.preset?.id ?? "legacy";
 	const current = { presetId, sessionId: state.sessionId };
 	const tokens = args.trim().split(/\s+/).filter(Boolean);
+	const queryFor = (from: number) => tokens.slice(from).join(" ");
 	const verb = tokens[0]?.toLowerCase();
 	if (!verb || verb === "list") {
-		await showProductData(ctx, "项目任务 · 列表", formatProjectOverview(await loadProject(state)));
+		await showProjectData(ctx, "项目任务 · 列表", formatProjectOverview(await loadProject(state)));
 		return;
 	}
 	if (verb === "memory") {
 		const memory = await loadProjectMemory(state, session.getActiveToolNames(), PROJECT_MEMORY_TOOL);
-		await showProductData(
+		await showProjectData(
 			ctx,
 			"项目记忆 · 能力与来源",
 			formatProjectMemory(memory, { presetId, memoryTool: PROJECT_MEMORY_TOOL }),
@@ -191,74 +203,93 @@ async function projectFromCommand(
 	}
 	const project = await loadProject(state);
 	if (project.error || !project.snapshot) {
-		await showProductData(ctx, "项目任务 · 列表", formatProjectOverview(project));
+		await showProjectData(ctx, "项目任务 · 列表", formatProjectOverview(project));
 		return;
 	}
 	const tasks = project.snapshot.tasks;
 	if (verb === "find" || verb === "search") {
-		const query = tokens.slice(1).join(" ");
-		if (!query) throw new Error("用法：/project find <编号或标题片段>");
-		await showProductData(ctx, "项目任务 · 查找", formatProjectMatches(tasks, query));
+		const query = queryFor(1);
+		if (!query) throw new Error("用法：/project find <编号、会话 ID 或标题片段>");
+		await showProjectData(ctx, "项目任务 · 查找", formatProjectMatches(tasks, query));
 		return;
 	}
 	if (verb === "resume" || verb === "continue") {
-		const query = tokens.slice(1).join(" ");
-		if (!query) throw new Error("用法：/project resume <T#或标题>");
+		const query = queryFor(1);
+		if (!query) throw new Error("用法：/project resume <T#、会话 ID 或标题>");
 		const matches = orderProjectTasks(findProjectTasks(tasks, query));
 		if (matches.length !== 1) {
-			await showProductData(ctx, "项目任务 · 查找", formatProjectMatches(tasks, query));
+			await showProjectData(ctx, "项目任务 · 查找", formatProjectMatches(tasks, query));
 			return;
 		}
 		const task = matches[0]!;
-		await showProductData(
+		await showProjectData(
 			ctx,
 			`项目任务 · ${projectTaskLabel(task)}`,
 			formatProjectTaskDetail(task, { ...current, handoffEnabled: !!state.handoff }),
 		);
-		if (task.stage === "done") {
-			ctx.ui.notify("该任务已完成验收，不提供继续；如需返工请在浏览器工作台处理。", "info");
+		const blocked = projectStartBlockedHint(task);
+		if (blocked) {
+			ctx.ui.notify(redactedText(blocked), "info");
 			return;
 		}
-		const linked = task.sessions.at(-1);
+		const linked = task.sessions.filter(link => link && typeof link === "object").at(-1);
 		if (!linked) {
-			ctx.ui.notify("该任务没有关联会话；请在浏览器工作台「项目」面板开始或继续任务。", "info");
-			return;
-		}
-		if (linked.sessionId === state.sessionId && linked.presetId === presetId) {
-			ctx.ui.notify("该任务的关联会话就是当前会话；直接输入新的要求即可。", "info");
-			return;
-		}
-		if (linked.presetId !== presetId && !state.handoff) {
 			ctx.ui.notify(
-				`该会话属于预设 ${linked.presetId}；当前终端未启用预设交接，请在浏览器工作台继续，或退出后用 --preset ${linked.presetId} 启动再 /resume ${linked.sessionId}。`,
+				"该任务还没有关联会话；请在浏览器工作台「项目」面板点击“开始任务”。终端不会创建会话或派发任务。",
 				"info",
 			);
 			return;
 		}
-		ctx.ui.notify(`正在恢复项目任务 ${projectTaskLabel(task)} 的关联会话；不会自动发送任务提示。`, "info");
+		const linkedPreset = projectPlainText(linked.presetId);
+		const linkedSession = projectPlainText(linked.sessionId);
+		if (!linkedPreset || !linkedSession) {
+			ctx.ui.notify("该任务的关联会话记录不完整；请在浏览器工作台「项目」面板核对后继续。", "info");
+			return;
+		}
+		if (linkedSession === state.sessionId && linkedPreset === presetId) {
+			ctx.ui.notify("该任务的关联会话就是当前会话；直接输入新的要求即可。", "info");
+			return;
+		}
+		if (linkedPreset !== presetId && !state.handoff) {
+			ctx.ui.notify(
+				redactedText(
+					`该会话属于预设 ${linkedPreset}；当前终端未启用预设交接，请在浏览器工作台继续，或退出后用 --preset ${linkedPreset} 启动再 /resume ${linkedSession}。`,
+				),
+				"info",
+			);
+			return;
+		}
+		ctx.ui.notify(
+			redactedText(`正在恢复项目任务 ${projectTaskLabel(task)} 的关联会话；不会自动发送任务提示。`),
+			"info",
+		);
 		try {
 			// The existing /resume path owns idle checks, in-process switching and
 			// preset handoff. It never sends a prompt on its own.
-			await resumeFromCommand(state, ctx, linked.sessionId, ensureIdle);
+			await resumeFromCommand(state, ctx, linkedSession, ensureIdle);
 		} catch (error) {
 			ctx.ui.notify(
-				`未能从终端恢复关联会话：${replaceTabs(error instanceof Error ? error.message : String(error))}。请按上面的继续说明使用 /resume 或浏览器工作台。`,
+				redactedText(
+					`未能从终端恢复关联会话：${replaceTabs(error instanceof Error ? error.message : String(error))}。请按上面的继续说明使用 /resume 或浏览器工作台。`,
+				),
 				"warning",
 			);
 		}
 		return;
 	}
-	const query = args.trim();
+	// A bare query is a lookup, not a task start: one match opens the read-only
+	// detail, several matches list them, none reports a miss.
+	const query = queryFor(0);
 	const matches = orderProjectTasks(findProjectTasks(tasks, query));
 	if (matches.length === 1) {
-		await showProductData(
+		await showProjectData(
 			ctx,
 			`项目任务 · ${projectTaskLabel(matches[0]!)}`,
 			formatProjectTaskDetail(matches[0]!, { ...current, handoffEnabled: !!state.handoff }),
 		);
 		return;
 	}
-	await showProductData(
+	await showProjectData(
 		ctx,
 		matches.length ? "项目任务 · 多个匹配" : "项目任务 · 未找到",
 		formatProjectMatches(tasks, query),
@@ -604,7 +635,7 @@ export async function handleProductCommand(
 				// The agent's task_list and the workbench project board are different
 				// records; label both instead of presenting one as the other.
 				const project = await loadProject(state);
-				await showProductData(ctx, "任务与项目进度", formatTodo({ workflow: state.workflow.tasks, project }));
+				await showProjectData(ctx, "任务与项目进度", formatTodo({ workflow: state.workflow.tasks, project }));
 				break;
 			}
 			case "project":

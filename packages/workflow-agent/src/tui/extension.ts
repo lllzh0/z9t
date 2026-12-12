@@ -260,7 +260,7 @@ export function productExtension(
 				"研究来源",
 				"后台任务",
 				"文件修改与恢复",
-				"任务进度",
+				"本轮步骤与项目任务",
 				"配置位置与迁移范围",
 				"临时工具授权",
 				"临时技能授权",
@@ -347,7 +347,8 @@ export function productExtension(
 							throw new Error("会话仍在运行；先按 Esc 停止并等待完成。");
 					},
 				);
-			} else if (choice === "任务进度") await show(ctx, "任务进度", state.workflow.tasks);
+			} else if (choice === "本轮步骤与项目任务")
+				await handleProductCommand("/todo", state, ctx, api, getSession);
 			else if (choice === "配置位置与迁移范围")
 				await show(ctx, "产品配置", {
 					config: path.join(state.home, "config.json"),

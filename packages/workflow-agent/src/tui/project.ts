@@ -14,9 +14,15 @@ function singleLine(value: unknown): string {
 		.trim();
 }
 
+export function projectPlainText(value: unknown): string {
+	return singleLine(value);
+}
+
 function when(at: unknown): string {
 	const date = new Date(typeof at === "number" ? at : Number.NaN);
-	return Number.isNaN(date.getTime()) ? "时间未知" : date.toISOString().slice(0, 16).replace("T", " ");
+	if (Number.isNaN(date.getTime())) return "时间未知";
+	const pad = (value: number) => String(value).padStart(2, "0");
+	return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 export function projectTaskLabel(task: Pick<ProjectTask, "number" | "id" | "title">): string {
@@ -83,14 +89,26 @@ export function orderProjectTasks(tasks: readonly ProjectTask[]): ProjectTask[] 
 	});
 }
 
-/** Number, `T#`, id or title substring; number beats a title that contains digits. */
+/** Number, `T#`, task id, linked session id or title substring; number wins. */
 export function findProjectTasks(tasks: readonly ProjectTask[], query: string): ProjectTask[] {
 	const raw = query.trim().replace(/^#/, "");
 	if (!raw) return [];
 	const number = /^[Tt]?(\d+)$/.exec(raw);
 	if (number) return tasks.filter(task => task.number === Number(number[1]));
 	const lower = raw.toLowerCase();
-	return tasks.filter(task => task.id === raw || singleLine(task.title).toLowerCase().includes(lower));
+	return tasks.filter(task => {
+		if (task.id === raw || singleLine(task.title).toLowerCase().includes(lower)) return true;
+		return task.sessions.some(link => {
+			if (!link || typeof link !== "object") return false;
+			const session = singleLine(link.sessionId);
+			const preset = singleLine(link.presetId);
+			return (
+				session === raw ||
+				`${preset}/${session}` === raw ||
+				(raw.length >= 4 && session.startsWith(raw))
+			);
+		});
+	});
 }
 
 function evidenceSummary(evidence: ProjectEvidence): string {
@@ -235,6 +253,22 @@ export function formatProjectOverview(project: ProjectLoad): string {
 	return lines.join("\n").trimEnd();
 }
 
+/**
+ * What the workbench actually offers for a task that cannot be started:
+ * done tasks have no reopen entry, and waiting/review tasks hide "开始任务".
+ */
+export function projectStartBlockedHint(task: ProjectTask): string | undefined {
+	if (task.stage === "done")
+		return "任务已完成验收；工作台没有重新打开已完成任务的入口。如需继续这项工作，请在浏览器工作台新建任务；终端不会重开或派发。";
+	if (task.sessions.some(link => link && typeof link === "object")) return undefined;
+	const blocked = [
+		task.waiting ? `正在等待（${waitingLabel(task.waiting.kind)} · ${singleLine(task.waiting.reason)}）` : undefined,
+		task.stage === "review" ? "处于待评审" : undefined,
+	].filter((value): value is string => !!value);
+	if (!blocked.length) return undefined;
+	return `任务${blocked.join("，")}；工作台不会显示“开始任务”。请先在浏览器工作台「项目」面板${task.waiting ? "结束等待" : ""}${task.waiting && task.stage === "review" ? "并" : ""}${task.stage === "review" ? "退回修改" : ""}，再开始任务；终端不会创建会话或派发任务。`;
+}
+
 function sessionDetail(task: ProjectTask, current: { presetId: string; sessionId: string }): string[] {
 	const links = task.sessions.filter(link => link && typeof link === "object");
 	if (!links.length) return ["关联会话：未关联会话。"];
@@ -256,8 +290,8 @@ function continueLines(
 	current: { presetId: string; sessionId: string },
 	handoffEnabled: boolean,
 ): string[] {
-	if (task.stage === "done")
-		return ["继续：任务已完成验收，不提供继续。如需返工，请在浏览器工作台新建或重新打开任务；终端不会重开或派发。"];
+	const blocked = projectStartBlockedHint(task);
+	if (blocked) return [`继续：${blocked}`];
 	const linked = task.sessions.filter(link => link && typeof link === "object").at(-1);
 	if (!linked)
 		return [
@@ -345,6 +379,10 @@ export function formatWorkflowSteps(tasks: readonly WorkflowTask[]): string {
 		return lines.join("\n");
 	}
 	for (const [index, task] of tasks.entries()) {
+		if (!task || typeof task !== "object") {
+			lines.push(`  步骤 ${index + 1} · [未知状态] （记录无效）`);
+			continue;
+		}
 		const evidence =
 			typeof task.evidence === "string" && task.evidence.trim() ? ` · 证据：${singleLine(task.evidence)}` : "";
 		const status = (workflowStatusLabels as Record<string, string>)[task.status] ?? "未知状态";

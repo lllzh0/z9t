@@ -67,22 +67,36 @@ test("project and workflow tasks with the same title stay in separate labelled s
 	expect(text.slice(projectAt)).toContain("会话：legacy/linked-sessi");
 });
 
-test("lookup accepts T#, a bare number, a session id or a title fragment", () => {
+test("lookup accepts T#, a bare number, a linked session id or a title fragment", () => {
 	const tasks: ProjectTask[] = [
 		baseTask,
-		{ ...baseTask, number: 2, id: "task-project-2", title: "登录页检查", stage: "queued" },
+		{
+			...baseTask,
+			number: 2,
+			id: "task-project-2",
+			title: "登录页检查",
+			stage: "queued",
+			sessions: [{ presetId: "legacy", sessionId: "linked-session-abcdef", linkedAt: 2 }],
+		},
 		{ ...baseTask, number: 3, id: "task-project-3", title: "部署文档", stage: "done" },
 	];
 	expect(findProjectTasks(tasks, "T2").map(task => task.number)).toEqual([2]);
 	expect(findProjectTasks(tasks, "t3").map(task => task.number)).toEqual([3]);
 	expect(findProjectTasks(tasks, "#1").map(task => task.number)).toEqual([1]);
 	expect(findProjectTasks(tasks, "task-project-3").map(task => task.number)).toEqual([3]);
+	expect(findProjectTasks(tasks, "linked-session-abcdef").map(task => task.number)).toEqual([2]);
+	expect(findProjectTasks(tasks, "legacy/linked-session-abcdef").map(task => task.number)).toEqual([2]);
+	expect(findProjectTasks(tasks, "linked-session").map(task => task.number)).toEqual([2]);
 	expect(findProjectTasks(tasks, "检查").map(task => task.number)).toEqual([2]);
 	expect(findProjectTasks(tasks, "登录").map(task => task.number)).toEqual([1, 2]);
 	expect(findProjectTasks(tasks, "不存在")).toEqual([]);
 });
 
 test("task detail shows stage, next step, waiting, sessions, acceptance, evidence and an explicit continue path", () => {
+	const evidenceAt = 1_700_000_000_000;
+	const evidenceDate = new Date(evidenceAt);
+	const pad = (value: number) => String(value).padStart(2, "0");
+	const evidenceTime = `${evidenceDate.getFullYear()}-${pad(evidenceDate.getMonth() + 1)}-${pad(evidenceDate.getDate())} ${pad(evidenceDate.getHours())}:${pad(evidenceDate.getMinutes())}`;
 	const task: ProjectTask = {
 		...baseTask,
 		waiting: { kind: "approval", reason: "等待发布审批" },
@@ -90,7 +104,7 @@ test("task detail shows stage, next step, waiting, sessions, acceptance, evidenc
 			{ presetId: "legacy", sessionId: "session-current", linkedAt: 2 },
 			{ presetId: "research", sessionId: "session-cross", linkedAt: 3 },
 		],
-		evidence: [{ kind: "user", summary: "通过旧版验收", at: 1_700_000_000_000 }],
+		evidence: [{ kind: "user", summary: "通过旧版验收", at: evidenceAt }],
 	};
 	const text = formatProjectTaskDetail(task, {
 		presetId: "legacy",
@@ -104,7 +118,7 @@ test("task detail shows stage, next step, waiting, sessions, acceptance, evidenc
 	expect(text).toContain("验收条件（2）：");
 	expect(text).toContain("1. 登录成功");
 	expect(text).toContain("2. 错误提示明确");
-	expect(text).toContain("用户验收 · 2023-11-14 22:13 · 通过旧版验收");
+	expect(text).toContain(`用户验收 · ${evidenceTime} · 通过旧版验收`);
 	expect(text).toContain("预设 legacy · 会话 session-current · 当前会话");
 	expect(text).toContain("预设 research · 会话 session-cross");
 	expect(text).toContain("当前终端未启用预设交接");
@@ -129,11 +143,27 @@ test("task detail shows stage, next step, waiting, sessions, acceptance, evidenc
 	expect(noSessions).toContain("还没有关联会话");
 	expect(noSessions).toContain("浏览器工作台「项目」面板");
 
+	const waitingNoLink = formatProjectTaskDetail(
+		{ ...baseTask, waiting: { kind: "user", reason: "等文案" }, sessions: [] },
+		{ presetId: "legacy", sessionId: "current", handoffEnabled: false },
+	);
+	expect(waitingNoLink).toContain("工作台不会显示“开始任务”");
+	expect(waitingNoLink).toContain("结束等待");
+
+	const reviewNoLink = formatProjectTaskDetail(
+		{ ...baseTask, stage: "review", sessions: [] },
+		{ presetId: "legacy", sessionId: "current", handoffEnabled: false },
+	);
+	expect(reviewNoLink).toContain("处于待评审");
+	expect(reviewNoLink).toContain("退回修改");
+	expect(reviewNoLink).not.toContain("点击“开始任务”");
+
 	const done = formatProjectTaskDetail(
 		{ ...baseTask, stage: "done", focus: false, evidence: [{ kind: "user", summary: "验收通过", at: 1 }] },
 		{ presetId: "legacy", sessionId: "current", handoffEnabled: false },
 	);
-	expect(done).toContain("任务已完成验收，不提供继续");
+	expect(done).toContain("工作台没有重新打开已完成任务的入口");
+	expect(done).toContain("新建任务");
 });
 
 test("empty project file, empty board and missing steps are described differently", () => {
@@ -209,15 +239,19 @@ test(
 				{
 					type: "create",
 					title: "登录页修复",
-					nextStep: "补测试",
-					acceptance: ["登录成功", "错误提示明确"],
+					nextStep: "补测试 sk-proj123456",
+					acceptance: ["登录成功 sk-accept123", "错误提示明确"],
 				},
 				snapshot.revision,
 			);
 			const first = snapshot.tasks[0]!.id;
 			snapshot = await store.apply({ type: "stage", taskId: first, stage: "active" }, snapshot.revision);
 			snapshot = await store.apply(
-				{ type: "waiting", taskId: first, waiting: { kind: "user", reason: "请确认文案" } },
+				{
+					type: "waiting",
+					taskId: first,
+					waiting: { kind: "user", reason: "请确认 Bearer proj-token-123" },
+				},
 				snapshot.revision,
 			);
 			snapshot = await store.apply(
@@ -241,7 +275,13 @@ test(
 			await Bun.write(
 				path.join(stateDir, "workflow.json"),
 				JSON.stringify([
-					{ title: "登录页修复", status: "in_progress", evidence: "手动测试通过" },
+					{
+						title: "登录页修复 sk-flow123456",
+						status: "in_progress",
+						evidence: "手动测试通过 Bearer flow-token-123",
+					},
+					// A null entry in a hand-edited workflow file must not break /todo.
+					null,
 					{ title: "补测试", status: "pending" },
 				]),
 			);
@@ -255,6 +295,7 @@ test(
 					"/project T1",
 					"/project T2",
 					"/project find 登录",
+					"/project find linked-session-1234567890",
 					"/project 3",
 					"/project 登录页修复",
 					"/project resume T1",
@@ -263,11 +304,15 @@ test(
 			expect(run.code, run.stderr).toBe(0);
 			expect(f.requests).toHaveLength(0);
 			const display = (title: string) =>
-				run.result.displays.find((item: { title: string }) => item.title === title)?.text ?? "";
+				(run.result.displays as { title: string; text: string }[])
+					.filter(item => item.title === title)
+					.map(item => item.text)
+					.join("\n---\n");
 
 			const todo = display("任务与项目进度");
 			expect(todo).toContain("本轮步骤（Agent 在当前会话拆出的 task_list；不是项目任务）");
 			expect(todo).toContain("步骤 1 · [进行中] 登录页修复");
+			expect(todo).toContain("步骤 2 · [未知状态] （记录无效）");
 			expect(todo).toContain("项目任务（浏览器工作台「项目」面板；不是本轮步骤）");
 			expect(todo).toContain("T1 · 登录页修复 · 进行中");
 			expect(todo).toContain("T2 · 登录页修复（已完成） · 已完成");
@@ -276,7 +321,7 @@ test(
 			expect(list).toContain("进度：已完成 1/2");
 			expect(list).toContain("T1 · 登录页修复 · 进行中");
 			expect(list).toContain("下一步：补测试");
-			expect(list).toContain("等待：待你决定 · 请确认文案");
+			expect(list).toContain("等待：待你决定 · 请确认");
 			expect(list).toContain("会话：legacy/linked-sessi");
 			expect(list).toContain("验收条件 2 条");
 			expect(list).toContain("最近依据（用户验收）：用户确认通过");
@@ -291,11 +336,12 @@ test(
 			const doneDetail = display("项目任务 · T2");
 			expect(doneDetail).toContain("已完成");
 			expect(doneDetail).toContain("关联会话：未关联会话。");
-			expect(doneDetail).toContain("任务已完成验收，不提供继续");
+			expect(doneDetail).toContain("工作台没有重新打开已完成任务的入口");
 
 			const found = display("项目任务 · 查找");
 			expect(found).toContain("T1 · 登录页修复");
 			expect(found).toContain("T2 · 登录页修复（已完成）");
+			expect(found).toContain("匹配“linked-session-1234567890”的项目任务 1 个");
 			expect(display("项目任务 · 未找到")).toContain("没有找到匹配“3”");
 			expect(display("项目任务 · 多个匹配")).toContain("输入 /project <T#或标题> 查看详情");
 			// An explicit resume of a missing linked session reports the existing
@@ -307,10 +353,51 @@ test(
 			).toBe(true);
 			expect(run.result.notifications.some((message: string) => message.includes("已恢复"))).toBe(false);
 
+			// Tokens copied into task titles, next steps, waiting reasons and evidence
+			// are redacted before anything reaches the terminal document.
+			for (const text of [todo, list, firstDetail, doneDetail]) {
+				expect(text).not.toMatch(/(?:Bearer\s+|sk-)[\w.-]+/);
+				expect(text).not.toContain("proj-token-123");
+				expect(text).not.toContain("flow-token-123");
+			}
+			expect(todo).toContain("[REDACTED]");
+			expect(list).toContain("[REDACTED]");
+			expect(firstDetail).toContain("[REDACTED]");
+
 			// No command may read or leak unrelated files outside the workspace.
 			for (const item of run.result.displays as { text: string }[])
 				expect(item.text).not.toContain("OUTSIDE_SECRET_DO_NOT_READ");
 			expect(await fs.readdir(f.cwd)).toEqual([]);
+		} finally {
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
+	"the /agent menu opens the same two-section task view instead of raw workflow entries",
+	async () => {
+		const f = await fixture();
+		try {
+			const store = await ProjectStore.open(f.home, await fs.realpath(f.cwd));
+			const snapshot = await store.apply(
+				{ type: "create", title: "菜单里的项目任务" },
+				(await store.read()).revision,
+			);
+			expect(snapshot.tasks).toHaveLength(1);
+			const run = await f.run({
+				action: "input",
+				command: "/agent",
+				agentMenuSelection: "本轮步骤与项目任务",
+			});
+			expect(run.code, run.stderr).toBe(0);
+			const text =
+				run.result.displays.find((item: { title: string }) => item.title === "任务与项目进度")?.text ?? "";
+			expect(text).toContain("本轮步骤（Agent 在当前会话拆出的 task_list；不是项目任务）");
+			expect(text).toContain("项目任务（浏览器工作台「项目」面板；不是本轮步骤）");
+			expect(text).toContain("菜单里的项目任务");
+			expect(f.requests).toHaveLength(0);
 		} finally {
 			await f.close();
 		}

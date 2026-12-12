@@ -290,6 +290,7 @@ export async function fixture(homeInsideWorkspace = false) {
 				promptAfterCommands?: string;
 				promptsBefore?: string[];
 				resumeSelection?: string;
+				agentMenuSelection?: string;
 				resumeScenario?:
 					| "busy"
 					| "switch-failure"
