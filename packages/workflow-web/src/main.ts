@@ -574,6 +574,8 @@ function receive(raw: unknown): void {
 		if (!gainedControl) {
 			previewCommand = undefined;
 			approvalExpanded = undefined;
+			// A privacy decision belongs to the controller that opened it.
+			traceConsent = false;
 			// A confirmation describes the former controller's pending action;
 			// it must not stay clickable and send a doomed permissions.set.
 			permissionConfirm = undefined;
@@ -621,6 +623,7 @@ function receive(raw: unknown): void {
 			control = false;
 			previewCommand = undefined;
 			permissionConfirm = undefined;
+			traceConsent = false;
 			submittingAnswers.clear();
 			appRoot.dataset.readonly = "1";
 			if (typeof frame.commandId !== "string")
@@ -3533,7 +3536,7 @@ function renderTracePanel(): string {
 	const compareClipped =
 		traceCompareResult !== undefined && traceCompareResult.diff.length > TRACE_DETAIL_CHAR_LIMIT;
 	return `${!canSend() ? '<p class="task-meta">只读窗口：轨迹读取需要先接管控制。<button type="button" data-take-control>接管控制</button></p>' : ""}
-		<p class="project-summary">仅显示本会话、当前运行实例的最新 20 条；列表不含请求体。切换项目、预设或会话会清空轨迹详情和对比。</p>
+		<p class="project-summary">仅显示当前会话的最新 20 条；列表不含请求体。切换项目、预设或会话会清空已展开的详情和对比。</p>
 		<div class="task-actions">
 			<button id="load-traces" ${canSend() ? "" : "disabled"}>${traceListLoading ? "刷新中…" : "刷新列表"}</button>
 			<button id="compare-traces" ${canSend() && compareSelection.length === 2 ? "" : "disabled"}>对比选中两条</button>
@@ -4320,6 +4323,13 @@ async function loadTraces(): Promise<void> {
 	const token = traceScopeToken;
 	const request = ++traceListRequest;
 	const projectId = state.projectId;
+	// A list refresh describes the new list; showing an old detail/compare from
+	// a record that may no longer exist would misattribute request bodies.
+	traceDetail = undefined;
+	traceCompareResult = undefined;
+	compareSelection = [];
+	traceDetailRequest++;
+	traceCompareRequest++;
 	traceListLoading = true;
 	render();
 	const result = await awaitCommand(
@@ -4344,8 +4354,14 @@ async function openTrace(id: string): Promise<void> {
 		),
 	);
 	if (token !== traceScopeToken || request !== traceDetailRequest) return;
-	if (result?.ok) traceDetail = (result.data as { trace?: TraceDetailWire }).trace;
-	else if (result) pushNotice("error", result.message ?? "轨迹读取失败");
+	if (result?.ok) {
+		traceDetail = (result.data as { trace?: TraceDetailWire }).trace;
+	} else {
+		// Never leave A's body visible after a failed attempt to open B.
+		traceDetail = undefined;
+		if (result) pushNotice("error", result.message ?? "轨迹读取失败");
+		else pushNotice("warning", "轨迹读取结果未确认；已清空旧详情。");
+	}
 	render();
 }
 
@@ -5233,7 +5249,10 @@ function bind(): void {
 			compareSelection = checkbox.checked
 				? [...compareSelection.filter(item => item !== id), id].slice(-2)
 				: compareSelection.filter(item => item !== id);
-			if (compareSelection.length < 2) traceCompareResult = undefined;
+			// Any change to the pair makes the old comparison stale, including
+			// adding a third row that replaces the oldest selection.
+			traceCompareResult = undefined;
+			traceCompareRequest++;
 			render();
 		});
 	}
@@ -5271,6 +5290,7 @@ function bind(): void {
 		traceConsent = true;
 		render();
 		appRoot.querySelector<HTMLElement>("#trace-enable-confirm")?.focus({ preventScroll: true });
+		appRoot.querySelector<HTMLElement>(".trace-consent")?.scrollIntoView?.({ block: "nearest" });
 	});
 	appRoot.querySelector("#trace-enable-confirm")?.addEventListener("click", () => void setTraceToggle(true));
 	appRoot.querySelector("#trace-enable-cancel")?.addEventListener("click", () => {

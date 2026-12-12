@@ -57,3 +57,36 @@ test("trace retention prunes only owned records and restarts with recording disa
 	expect(await Bun.file(sentinel).text()).toBe("KEEP");
 	await reopened.close();
 });
+
+test("discarding a deleted session fences a late trace write from recreating its state directory", async () => {
+	using directory = TempDir.createSync("@my-agent-trace-discard-");
+	const traces = new ModelTraces(() => ({ sessionId: "fenced", stateDir: directory.path() }));
+	const model = getBundledModel("openai", "gpt-4o-mini")!;
+	const started = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const stream = traces.decorate(async (requestModel, _context, options) => {
+		await options?.onPayload?.({ messages: ["FENCED_LATE_BODY"] }, requestModel);
+		started.resolve();
+		await release.promise;
+		const output = createAssistantMessageEventStream();
+		output.end();
+		return output;
+	}, "main");
+	try {
+		traces.setEnabled(true);
+		const pending = stream(model, { messages: [] });
+		await started.promise;
+		// The initial record is queued/draining; the session is deleted now.
+		await traces.discardSession("fenced");
+		const traceDirectory = path.join(directory.path(), "model-traces");
+		await fs.rm(traceDirectory, { recursive: true, force: true });
+		release.resolve();
+		await (await pending).result().catch(() => {});
+		await traces.flush();
+		await expect(fs.stat(traceDirectory)).rejects.toMatchObject({ code: "ENOENT" });
+		expect(await traces.list()).toEqual([]);
+	} finally {
+		release.resolve();
+		await traces.close();
+	}
+});

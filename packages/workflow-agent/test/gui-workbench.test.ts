@@ -1815,6 +1815,14 @@ test("the trace toggle explains privacy scope, waits for the worker ack and reve
 	gui.emit("resources", { resources: [], tracesEnabled: false });
 	expect(toggle().hasAttribute("checked")).toBe(false);
 	expect(gui.document.querySelector("#trace-recording-badge")).toBeNull();
+
+	// A privacy confirmation belongs to the window that opened it: losing
+	// control dismisses it instead of leaving a takeover-less accept button.
+	toggle().checked = true;
+	gui.dispatch(toggle(), "change");
+	expect(gui.document.querySelector(".trace-consent")).toBeTruthy();
+	gui.control(false);
+	expect(gui.document.querySelector(".trace-consent")).toBeNull();
 });
 
 test("trace list, detail, compare and late replies never cross into the next session", async () => {
@@ -1894,7 +1902,7 @@ test("trace list, detail, compare and late replies never cross into the next ses
 	const panel = gui.select(".project-panel").textContent;
 	expect(panel).toContain("trace-b1");
 	expect(panel).not.toContain("trace-a1");
-	expect(panel).toContain("仅显示本会话");
+	expect(panel).toContain("仅显示当前会话");
 
 	gui.select('[data-trace="trace-b1"]').click();
 	const readB = gui.commands.findLast(command => command.type === "traces.read")!;
@@ -1936,6 +1944,128 @@ test("trace list, detail, compare and late replies never cross into the next ses
 	expect(gui.document.querySelector(".trace-detail")).toBeNull();
 	expect(gui.document.body.textContent).not.toContain("BBBBBBBBBB");
 	expect(gui.commands.findLast(command => command.type === "traces.list")).toBeTruthy();
+});
+
+test("trace refresh, failed detail and a third compare selection clear stale results", async () => {
+	const idle = { ...snapshot, runtime: { ...snapshot.runtime!, status: "idle" as const } };
+	const gui = await workbench(new Map(), idle);
+	gui.control(true);
+	gui.select("#open-panel-trace").click();
+	const list = (commandId: string, ids: string[]) =>
+		gui.reply({
+			commandId,
+			ok: true,
+			data: {
+				traces: ids.map((id, index) => ({ id, status: "ok", startedAt: ids.length - index, requestCount: 1 })),
+			},
+		});
+	const selectPair = (left: string, right: string) => {
+		for (const id of [left, right]) {
+			const checkbox = gui.select<HTMLInputElement & { checked: boolean }>(`[data-compare="${id}"]`);
+			checkbox.checked = true;
+			gui.dispatch(checkbox, "change");
+		}
+	};
+	const load = gui.commands.findLast(command => command.type === "traces.list")!;
+	list(load.commandId, ["trace-1", "trace-2", "trace-3"]);
+	await Bun.sleep(0);
+
+	// A compare result appears, then a detail; a refresh must clear both.
+	selectPair("trace-1", "trace-2");
+	gui.select("#compare-traces").click();
+	const compare = gui.commands.findLast(command => command.type === "traces.compare")!;
+	gui.reply({
+		commandId: compare.commandId,
+		ok: true,
+		data: { comparison: { left: "trace-1", right: "trace-2", diff: "COMPARE_RESULT_MARKER", truncated: false } },
+	});
+	await Bun.sleep(0);
+	gui.select('[data-trace="trace-1"]').click();
+	const read = gui.commands.findLast(command => command.type === "traces.read")!;
+	gui.reply({
+		commandId: read.commandId,
+		ok: true,
+		data: {
+			trace: {
+				id: "trace-1",
+				requests: [{ body: { marker: "DETAIL_MARKER" }, truncated: false }],
+				notes: [],
+				truncated: false,
+			},
+		},
+	});
+	await Bun.sleep(0);
+	expect(gui.select(".project-panel").textContent).toContain("COMPARE_RESULT_MARKER");
+	expect(gui.select(".project-panel").textContent).toContain("DETAIL_MARKER");
+
+	// Refresh drops the old detail/compare/selection and invalidates in-flight
+	// replies; the late detail must not repopulate the refreshed list.
+	gui.select('[data-trace="trace-2"]').click();
+	const lateRead = gui.commands.findLast(command => command.type === "traces.read")!;
+	gui.select("#load-traces").click();
+	expect(gui.document.querySelector(".trace-detail")).toBeNull();
+	expect(gui.document.querySelector("[data-compare]:checked")).toBeNull();
+	gui.reply({
+		commandId: lateRead.commandId,
+		ok: true,
+		data: {
+			trace: {
+				id: "trace-2",
+				requests: [{ body: { marker: "LATE_DETAIL_MUST_NOT_APPEAR" }, truncated: false }],
+				notes: [],
+				truncated: false,
+			},
+		},
+	});
+	await Bun.sleep(0);
+	expect(gui.document.querySelector(".trace-detail")).toBeNull();
+	expect(gui.document.body.textContent).not.toContain("LATE_DETAIL_MUST_NOT_APPEAR");
+	const refreshed = gui.commands.findLast(command => command.type === "traces.list")!;
+	list(refreshed.commandId, ["trace-1", "trace-2", "trace-3"]);
+	await Bun.sleep(0);
+
+	// Adding a third row replaces the oldest selection, so the old pair's
+	// comparison is no longer what the two checked rows describe.
+	selectPair("trace-1", "trace-2");
+	gui.select("#compare-traces").click();
+	const compareAgain = gui.commands.findLast(command => command.type === "traces.compare")!;
+	gui.reply({
+		commandId: compareAgain.commandId,
+		ok: true,
+		data: { comparison: { left: "trace-1", right: "trace-2", diff: "COMPARE_THIRD_MARKER", truncated: false } },
+	});
+	await Bun.sleep(0);
+	expect(gui.select(".project-panel").textContent).toContain("COMPARE_THIRD_MARKER");
+	const third = gui.select<HTMLInputElement & { checked: boolean }>('[data-compare="trace-3"]');
+	third.checked = true;
+	gui.dispatch(third, "change");
+	expect(gui.select(".project-panel").textContent).not.toContain("COMPARE_THIRD_MARKER");
+	expect(gui.document.querySelectorAll("[data-compare]:checked")).toHaveLength(2);
+
+	// A failed detail read must clear whatever detail was visible.
+	gui.select('[data-trace="trace-1"]').click();
+	const beforeFailure = gui.commands.findLast(command => command.type === "traces.read")!;
+	gui.reply({
+		commandId: beforeFailure.commandId,
+		ok: true,
+		data: {
+			trace: {
+				id: "trace-1",
+				requests: [{ body: { marker: "DETAIL_BEFORE_FAILURE" }, truncated: false }],
+				notes: [],
+				truncated: false,
+			},
+		},
+	});
+	await Bun.sleep(0);
+	expect(gui.select(".project-panel").textContent).toContain("DETAIL_BEFORE_FAILURE");
+	gui.select('[data-trace="trace-2"]').click();
+	const failed = gui.commands.findLast(command => command.type === "traces.read")!;
+	gui.reply({ commandId: failed.commandId, ok: false, code: "invalid", message: "TRACE_READ_FAILED" });
+	await Bun.sleep(0);
+	expect(gui.document.querySelector(".trace-detail")).toBeNull();
+	expect(gui.document.body.textContent).not.toContain("DETAIL_BEFORE_FAILURE");
+	expect(gui.select(".notices").textContent).toContain("TRACE_READ_FAILED");
 });
 
 test("the permanent delete confirmation lists deleted and retained copies", async () => {

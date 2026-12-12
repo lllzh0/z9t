@@ -106,9 +106,19 @@ export class ChatWorkQueue {
 		if (!sameChatScope(scope, this.#scope())) throw new Error("聊天来源已变化，任务未派发。");
 		if (this.#active.size >= 8) throw new Error("后台排队已满，请等前面的任务完成。");
 		const initial: SideChatWorkWire = { id: Bun.randomUUIDv7(), status: "queued", channelId, at: Date.now() };
-		const file = path.join(this.#channelDir(scope, channelId), `${initial.id}.json`);
+		const directory = this.#channelDir(scope, channelId);
+		const file = path.join(directory, `${initial.id}.json`);
 		this.#active.add(initial.id);
 		try {
+			// The directory name is an opaque digest. This sidecar lets a permanent
+			// delete attribute custom channels that never produced a chat record.
+			await atomicJson(path.join(directory, "meta.json"), {
+				version: 1,
+				projectId: scope.projectId,
+				presetId: scope.presetId,
+				sessionId: scope.sessionId,
+				channelId,
+			});
 			await atomicJson(file, initial);
 		} catch (error) {
 			this.#active.delete(initial.id);

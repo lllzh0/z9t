@@ -18,6 +18,7 @@ import { guiWorkerEnvironment, GuiWorkerClient } from "../src/gui/worker-client"
 import { GuiWorkerSupervisor } from "../src/gui/worker-supervisor";
 import { chatGroupKey } from "../src/gui/chat-work";
 import { workspaceSessionRoot } from "../src/gui/history";
+import { removeSessionStateDirectory } from "../src/gui/worker";
 import { ProjectStore } from "../src/project/store";
 import { sessionStateDirectory } from "../src/runtime/session-state";
 import { fixture, HOST_TEST_TIMEOUT } from "./helpers";
@@ -1340,6 +1341,13 @@ test(
 			const groupA = chatGroupKey(scope.runtime, "main");
 
 			await saveDrafts(source, "DRAFT_A");
+			const sourceSessionDir = workspaceSessionRoot(f.home, f.cwd, presetId).sessionDir;
+			const sourceFile = (await fs.readdir(sourceSessionDir)).find(name =>
+				name.endsWith(`${source.sessionId}.jsonl`),
+			)!;
+			const sourceArtifacts = `${path.join(sourceSessionDir, sourceFile).slice(0, -6)}`;
+			await fs.mkdir(sourceArtifacts, { recursive: true });
+			await Bun.write(path.join(sourceArtifacts, "image.bin"), "ATTACHMENT_A");
 			await fs.mkdir(sessionStateDirectory(f.home, source.sessionId), { recursive: true });
 			await Bun.write(path.join(sessionStateDirectory(f.home, source.sessionId), "DELETE_ME_A"), "STATE_A_SECRET");
 			await fs.mkdir(path.join(projectDir, "chat-souls"), { recursive: true });
@@ -1430,6 +1438,7 @@ test(
 			expect(await Bun.file(path.join(projectDir, "chat-souls", `${groupA}.json`)).exists()).toBe(false);
 			expect(await Bun.file(path.join(projectDir, "chat-souls", `${groupB}.json`)).exists()).toBe(true);
 			expect(await Bun.file(path.join(projectDir, "chat-work", groupA, "marker.json")).exists()).toBe(false);
+			expect(await Bun.file(path.join(sourceArtifacts, "image.bin")).exists()).toBe(false);
 			const sessionDir = workspaceSessionRoot(f.home, f.cwd, presetId).sessionDir;
 			const sessionFiles = (await fs.readdir(sessionDir)).filter(name => name.startsWith(source.sessionId));
 			expect(sessionFiles).toEqual([]);
@@ -1455,3 +1464,121 @@ test(
 	},
 	HOST_TEST_TIMEOUT * 3,
 );
+
+test(
+	"a failed artifact removal still purges drafts, side chats and state and reports the residue",
+	async () => {
+		const f = await fixture();
+		const keyBefore = process.env.PRODUCT_TEST_KEY;
+		process.env.PRODUCT_TEST_KEY = "local-fixture-key";
+		await fs.mkdir(f.home, { recursive: true });
+		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		let artifacts: string | undefined;
+		try {
+			const scope = await client.waitReady();
+			const projectId = scope.workspace.projectId;
+			const presetId = scope.runtime.presetId;
+			const source = { presetId, sessionId: scope.runtime.sessionId };
+			const base = { v: GUI_PROTOCOL_VERSION, controllerId: "delete-artifacts", target: scope.workspace } as const;
+			const command = async (body: Record<string, unknown>) =>
+				client.execute({ ...base, commandId: Bun.randomUUIDv7(), ...body } as GuiCommand);
+			const read = (await command({ type: "ui.read" })).data as { ui: { revision: number } };
+			const saved = await command({
+				type: "ui.save",
+				expectedRevision: read.ui.revision,
+				update: { drafts: [{ key: { ...source, channelId: "main" }, text: "DRAFT_ARTIFACT_FAIL" }] },
+			});
+			expect(saved.ok, saved.message).toBe(true);
+			await fs.mkdir(sessionStateDirectory(f.home, source.sessionId), { recursive: true });
+			const stateMarker = path.join(sessionStateDirectory(f.home, source.sessionId), "STATE_SECRET");
+			await Bun.write(stateMarker, "STATE_SECRET");
+			const projectDir = (await ProjectStore.open(f.home, f.cwd)).dir;
+			const sidechatFile = path.join(projectDir, "sidechats.json");
+			await Bun.write(
+				sidechatFile,
+				JSON.stringify({
+					schemaVersion: 1,
+					records: [
+						{
+							channelId: "main",
+							scope: { kind: "runtime", projectId, presetId, sessionId: source.sessionId, generation: 1 },
+							prompt: "SIDECHAT_ARTIFACT_FAIL",
+							replyText: "reply",
+							at: 1,
+						},
+					],
+				}),
+			);
+
+			const created = await command({ type: "sessions.new" });
+			expect(created.ok, created.message).toBe(true);
+			const sourceSessionDir = workspaceSessionRoot(f.home, f.cwd, presetId).sessionDir;
+			const sourceFile = (await fs.readdir(sourceSessionDir)).find(name =>
+				name.endsWith(`${source.sessionId}.jsonl`),
+			)!;
+			artifacts = `${path.join(sourceSessionDir, sourceFile).slice(0, -6)}`;
+			const staleBackup = path.join(sourceSessionDir, `${sourceFile}.123456.bak`);
+			await Bun.write(staleBackup, "STALE_SESSION_BACKUP");
+			await fs.mkdir(artifacts, { recursive: true });
+			await Bun.write(path.join(artifacts, "image.bin"), "ATTACHMENT_SECRET");
+			await fs.chmod(artifacts, 0o500);
+
+			const deleted = await command({
+				type: "sessions.organize",
+				session: source,
+				action: { kind: "delete", confirmed: true },
+			});
+			// The .jsonl is already unlinked but the artifacts directory remains:
+			// the command must report partial cleanup, not stop after the throw.
+			expect(deleted.ok).toBe(false);
+			expect(deleted.message).toContain("会话删除未完成");
+			expect(deleted.message).toContain(artifacts);
+			expect(await Bun.file(path.join(artifacts, "image.bin")).exists()).toBe(true);
+
+			const ui = await command({ type: "ui.read" });
+			const drafts = (ui.data as { ui: { drafts: { key: SessionKey }[] } }).ui.drafts;
+			expect(drafts.some(entry => entry.key.sessionId === source.sessionId)).toBe(false);
+			expect(await Bun.file(sidechatFile).text()).not.toContain("SIDECHAT_ARTIFACT_FAIL");
+			expect(await Bun.file(stateMarker).exists()).toBe(false);
+			// The storage helper threw before its best-effort .bak cleanup; the
+			// worker cleanup must still remove the stale backup copy.
+			expect(await Bun.file(staleBackup).exists()).toBe(false);
+		} finally {
+			if (artifacts) {
+				await fs.chmod(artifacts, 0o700).catch(() => {});
+				await fs.rm(artifacts, { recursive: true, force: true }).catch(() => {});
+			}
+			await client.close();
+			if (keyBefore === undefined) delete process.env.PRODUCT_TEST_KEY;
+			else process.env.PRODUCT_TEST_KEY = keyBefore;
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT * 2,
+);
+
+test("state directory removal refuses a foreign manifest and leaves its files intact", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gui-state-foreign-"));
+	try {
+		const home = path.join(root, "home");
+		const key = { presetId: "legacy", sessionId: "session-x" };
+		const directory = sessionStateDirectory(home, key.sessionId);
+		const marker = path.join(directory, "FOREIGN_STATE_SECRET");
+		await Bun.write(marker, "FOREIGN_STATE_SECRET");
+		await Bun.write(
+			path.join(directory, "manifest.json"),
+			JSON.stringify({ sessionId: "another-session", cwd: root }),
+		);
+		await expect(removeSessionStateDirectory(home, key)).rejects.toThrow("其他会话");
+		expect(await Bun.file(marker).exists()).toBe(true);
+		await Bun.write(
+			path.join(directory, "manifest.json"),
+			JSON.stringify({ sessionId: key.sessionId, preset: { id: key.presetId }, cwd: root }),
+		);
+		await removeSessionStateDirectory(home, key);
+		expect(await Bun.file(marker).exists()).toBe(false);
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});

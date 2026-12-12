@@ -63,6 +63,8 @@ export class ModelTraces {
 	#updates = new Map<string, { directory: string; record: ModelTraceRecord }>();
 	#writer?: Promise<void>;
 	#warning?: string;
+	/** Sessions whose state directory was deleted; queued writes are dropped. */
+	#discarded = new Set<string>();
 	constructor(current: () => { sessionId: string; stateDir: string }) {
 		this.#current = current;
 	}
@@ -71,6 +73,12 @@ export class ModelTraces {
 	}
 	get warning(): string | undefined {
 		return this.#warning;
+	}
+	/** Reports the warning once so a toggle ack does not repeat stale errors. */
+	consumeWarning(): string | undefined {
+		const warning = this.#warning;
+		this.#warning = undefined;
+		return warning;
 	}
 	setEnabled(enabled: boolean): void {
 		if (this.#closed) throw new Error("轨迹记录已关闭。");
@@ -87,7 +95,12 @@ export class ModelTraces {
 		}
 	}
 	#live(pending: PendingTrace): boolean {
-		return this.#enabled && pending.epoch === this.#epoch && this.#active.has(pending.record.id);
+		return (
+			this.#enabled &&
+			!this.#discarded.has(pending.record.sessionId) &&
+			pending.epoch === this.#epoch &&
+			this.#active.has(pending.record.id)
+		);
 	}
 	decorate: ModelStreamDecorator = (stream, source) => async (model, context, options) => {
 		if (!this.#enabled || this.#closed) return stream(model, context, options);
@@ -228,6 +241,7 @@ export class ModelTraces {
 	};
 	#enqueue(pending: PendingTrace): void {
 		try {
+			if (this.#discarded.has(pending.record.sessionId)) return;
 			const file = path.join(pending.directory, `${pending.record.id}.json`);
 			if (!this.#updates.has(file) && this.#updates.size >= MAX_PENDING) {
 				this.#warning = "轨迹写入队列达到上限，部分更新未保存。";
@@ -267,8 +281,12 @@ export class ModelTraces {
 		while (this.#updates.size) {
 			const [file, update] = this.#updates.entries().next().value!;
 			this.#updates.delete(file);
+			if (this.#discarded.has(update.record.sessionId)) continue;
 			try {
 				await this.#directory(update.directory, true);
+				// The session may have been discarded while the directory check ran;
+				// never recreate a deleted state directory with a late record.
+				if (this.#discarded.has(update.record.sessionId)) continue;
 				await atomicJson(file, update.record);
 				const names = (await fs.readdir(update.directory)).filter(name => TRACE_FILE.test(name)).sort();
 				for (const name of names.slice(0, Math.max(0, names.length - MAX_RECORDS)))
@@ -280,6 +298,22 @@ export class ModelTraces {
 	}
 	async flush(): Promise<void> {
 		while (this.#writer) await this.#writer;
+	}
+	/**
+	 * Fences a session whose state directory is being permanently deleted.
+	 * Queued and in-flight writes are completed or dropped before this resolves,
+	 * and any later enqueue for the same session is ignored.
+	 */
+	async discardSession(sessionId: string): Promise<void> {
+		this.#discarded.add(sessionId);
+		for (const [id, pending] of this.#active) {
+			if (pending.record.sessionId !== sessionId) continue;
+			pending.epoch = -1;
+			this.#active.delete(id);
+		}
+		for (const [file, update] of this.#updates)
+			if (update.record.sessionId === sessionId) this.#updates.delete(file);
+		await this.flush();
 	}
 	async close(): Promise<void> {
 		this.setEnabled(false);

@@ -227,23 +227,25 @@ function uiUpdateOf(update: UiStateUpdateWire): UiStateUpdate {
  * data, journal members, etc.) after its session file was deleted. A manifest
  * that names another preset/session is treated as foreign and left alone.
  */
-async function removeSessionStateDirectory(home: string, key: SessionKey): Promise<void> {
+export async function removeSessionStateDirectory(home: string, key: SessionKey): Promise<void> {
 	const directory = sessionStateDirectory(home, key.sessionId);
 	let manifest: unknown;
 	try {
 		manifest = await readJson(path.join(directory, "manifest.json"));
 	} catch (error) {
-		throw new Error(`会话状态清单不可读，未删除：${error instanceof Error ? error.message : String(error)}`);
+		throw new Error(
+			`会话状态清单不可读，未删除 ${directory}：${error instanceof Error ? error.message : String(error)}`,
+		);
 	}
 	if (manifest !== undefined) {
 		if (typeof manifest !== "object" || manifest === null)
-			throw new Error("会话状态清单结构无效，未删除");
+			throw new Error(`会话状态清单结构无效，未删除 ${directory}`);
 		const record = manifest as Record<string, unknown>;
 		if (record.sessionId !== undefined && record.sessionId !== key.sessionId)
-			throw new Error("会话状态清单属于其他会话，未删除");
+			throw new Error(`会话状态清单属于其他会话，未删除 ${directory}`);
 		const preset = record.preset;
 		if (preset && typeof preset === "object" && (preset as { id?: unknown }).id !== key.presetId)
-			throw new Error("会话状态清单属于其他预设，未删除");
+			throw new Error(`会话状态清单属于其他预设，未删除 ${directory}`);
 	}
 	await fs.rm(directory, { recursive: true, force: true });
 }
@@ -852,7 +854,7 @@ class WorkerRuntime implements RuntimePort {
 		// event publishes the same value to every open window.
 		if (traces.enabled !== enabled) throw new Error("轨迹记录状态未能切换；开关保持原值。");
 		this.#changed();
-		const warning = traces.warning;
+		const warning = traces.consumeWarning();
 		return { enabled: traces.enabled, ...(warning ? { warning } : {}) };
 	}
 
@@ -1181,27 +1183,33 @@ class WorkerWorkspace implements WorkspacePort {
 			const storage = new FileSessionStorage(configRoot);
 			const release = storage.claimSession(key.sessionId, file);
 			if (!release) throw new Error("会话正在其他窗口中使用，或已经变化。关闭该会话后可重试。");
+			let storageFailure: string | undefined;
 			try {
 				// Re-check after the lock/claim awaits: a stop landing during them may
 				// have just paused messages in the session we are about to delete.
 				this.#assertNoPausedMessages(key);
 				await storage.deleteSessionWithArtifacts(file);
+			} catch (error) {
+				// deleteSessionWithArtifacts unlinks the session file before removing
+				// the artifacts directory. A failure here can therefore leave the
+				// session already gone while drafts/side chats/state still exist;
+				// those copies must be attempted anyway and the residue reported.
+				storageFailure = `会话文件或附件：${error instanceof Error ? error.message : String(error)}`;
 			} finally {
 				release();
 			}
-			// The session file is gone; now remove the copies the UI can surface
-			// later (drafts, side-chat records, state/artifacts). Every failure is
-			// collected and reported because the visible list no longer proves
-			// those copies are gone.
-			const failures = await this.#cleanupDeletedSessionCopies(key);
+			// Remove the copies the UI can surface later (drafts, side-chat
+			// records, state/artifacts) even when the storage step partially failed.
+			const failures = await this.#cleanupDeletedSessionCopies(key, file);
 			this.#changed();
-			if (failures.length)
-				throw new Error(`会话文件已删除，但本地副本未完全清理：${failures.join("；")}`);
+			const all = [...(storageFailure ? [storageFailure] : []), ...failures];
+			if (all.length)
+				throw new Error(`会话删除未完成，以下本地副本可能仍在：${all.join("；")}`);
 		});
 	}
 
-	/** Purges UI drafts, side-chat copies and the session state directory. */
-	async #cleanupDeletedSessionCopies(key: SessionKey): Promise<string[]> {
+	/** Purges UI drafts, side-chat copies, state and leftover session backups. */
+	async #cleanupDeletedSessionCopies(key: SessionKey, file: string): Promise<string[]> {
 		const failures: string[] = [];
 		try {
 			const { ui } = await this.#stores();
@@ -1221,9 +1229,29 @@ class WorkerWorkspace implements WorkspacePort {
 			failures.push(`聊天窗记录：${error instanceof Error ? error.message : String(error)}`);
 		}
 		try {
+			// A trace writer that started for this session must not recreate the
+			// state directory after it is removed.
+			await this.#host.state.traces?.discardSession(key.sessionId);
+		} catch (error) {
+			failures.push(`轨迹写入：${error instanceof Error ? error.message : String(error)}`);
+		}
+		try {
 			await removeSessionStateDirectory(this.#host.state.home, key);
 		} catch (error) {
 			failures.push(`会话状态目录：${error instanceof Error ? error.message : String(error)}`);
+		}
+		try {
+			// deleteSessionWithArtifacts already tries to remove these, but a
+			// failed artifacts cleanup can leave a stale session backup behind.
+			const directory = path.dirname(file);
+			const base = path.basename(file);
+			const names = await fs.readdir(directory).catch(() => [] as string[]);
+			for (const name of names) {
+				if (!name.startsWith(`${base}.`) || !name.endsWith(".bak")) continue;
+				await fs.unlink(path.join(directory, name));
+			}
+		} catch (error) {
+			failures.push(`会话备份文件：${error instanceof Error ? error.message : String(error)}`);
 		}
 		return failures;
 	}
