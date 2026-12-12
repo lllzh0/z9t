@@ -24,8 +24,20 @@ export interface ReviewResult {
 	reason: string;
 }
 export type Reviewer = (request: Request, signal: AbortSignal) => Promise<ReviewResult>;
-export type Approval = "once" | "session" | "deny";
+export type ApprovalDecision = "once" | "session" | "deny";
+export type Approval = ApprovalDecision | { decision: "deny"; reason: string };
 export type Approver = (request: Request, signal?: AbortSignal) => Promise<Approval>;
+
+/** Collapses the answer shape once so every call site agrees on the decision. */
+export function approvalDecision(answer: Approval | "allow"): ApprovalDecision | "allow" {
+	return typeof answer === "string" ? answer : answer.decision;
+}
+
+/** The denial text returned to the model; a reason is context, not a new task. */
+export function approvalDenialMessage(answer: Approval | "allow"): string {
+	const reason = typeof answer === "string" ? "" : answer.reason.trim();
+	return reason ? `操作被拒绝：${reason}` : "操作被拒绝；未获得本次请求的授权";
+}
 
 export async function canonicalPath(path: string): Promise<string> {
 	if (process.platform === "win32") {
@@ -81,6 +93,7 @@ export class Policy {
 		kind: string;
 		target: unknown;
 		decision: string;
+		denialReason?: string;
 		mode: ApprovalMode;
 		review?: ReviewResult;
 	}[] = [];
@@ -208,17 +221,19 @@ export class Policy {
 		signal?.throwIfAborted();
 		this.checkMode(request);
 		this.assertCurrent(revision);
+		const outcome = approvalDecision(decision);
 		this.audit.push({
 			at: new Date().toISOString(),
 			tool: request.tool,
 			kind: request.kind,
 			target: redact(request.target),
-			decision,
+			decision: outcome,
+			...(typeof decision === "object" ? { denialReason: String(redact(decision.reason)) } : {}),
 			mode: this.#approvalMode,
 			...(review ? { review: redact(review) as ReviewResult } : {}),
 		});
 		if (this.audit.length > 200) this.audit.shift();
-		if (decision === "deny") throw new Error("操作被拒绝；未获得本次请求的授权");
-		if (decision === "session") this.#grants.add(key);
+		if (outcome === "deny") throw new Error(approvalDenialMessage(decision));
+		if (outcome === "session") this.#grants.add(key);
 	}
 }

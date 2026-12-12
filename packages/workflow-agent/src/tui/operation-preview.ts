@@ -3,6 +3,7 @@ import { replaceTabs } from "@oh-my-pi/pi-tui";
 import { PREVIEW_LIMITS } from "@oh-my-pi/pi-tui/render/render-utils";
 import { truncateHead } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { APPROVAL_KIND_LABELS, APPROVAL_RISK_LABELS } from "@z9t/workflow-ui-protocol";
 import type { Request, Approval } from "../policy/policy";
 import { redact } from "../storage";
 
@@ -52,8 +53,11 @@ export function formatApproval(request: Request, compact = false): string {
 	} else if (["write", "write_report"].includes(value.tool) && typeof fields.preview === "string") {
 		body = `写入内容预览（不代表完整文件差异）\n${fields.preview}${fields.previewTruncated ? "\n…写入内容已截断" : ""}`;
 	} else body = JSON.stringify(fields, null, 2);
+	const why = value.review
+		? `自动审核 · 风险${APPROVAL_RISK_LABELS[value.review.risk]}：${value.review.reason}`
+		: "手动授权：没有运行自动审核，所以需要你确认。";
 	return formatPreviewText(
-		`批准 ${value.tool}\n${value.target}\n${value.review?.reason ? `${value.review.reason}\n` : ""}\n${body}`,
+		`批准 ${value.tool} · ${APPROVAL_KIND_LABELS[value.kind]}\n${value.target}\n${why}\n\n${body}`,
 		compact ? PREVIEW_LIMITS.EXPANDED_LINES : MAX_PREVIEW_LINES,
 	);
 }
@@ -67,8 +71,8 @@ export async function chooseApproval(
 	const body = formatApproval(request);
 	while (true) {
 		const choice = await select(formatApproval(request, true), [
-			"仅本次允许",
-			"允许本会话完全相同的请求",
+			"仅本次允许（本次操作完成后失效）",
+			"本会话允许完全相同的请求（下一条消息前有效）",
 			"拒绝",
 			"查看修改详情（只读）",
 		]);
@@ -76,6 +80,10 @@ export async function chooseApproval(
 			await inspect(body);
 			continue;
 		}
-		return choice === "仅本次允许" ? "once" : choice === "允许本会话完全相同的请求" ? "session" : "deny";
+		return choice === "仅本次允许（本次操作完成后失效）"
+			? "once"
+			: choice === "本会话允许完全相同的请求（下一条消息前有效）"
+				? "session"
+				: "deny";
 	}
 }

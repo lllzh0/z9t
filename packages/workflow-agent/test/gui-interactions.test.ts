@@ -70,6 +70,46 @@ test("an already-aborted signal never opens a prompt", async () => {
 	expect(broker.pending()).toEqual([]);
 });
 
+test("approval denial reasons are validated and settle the prompt with the reason", async () => {
+	const broker = new InteractionBroker(scope);
+	const outcome = broker.request({ kind: "approval", title: "运行命令？" });
+	const requestId = broker.pending()[0]!.requestId;
+	expect(() =>
+		broker.answer(requestId, scope, { kind: "approval", decision: "once", reason: "不许执行" }),
+	).toThrow("只有拒绝");
+	expect(() => broker.answer(requestId, scope, { kind: "approval", decision: "deny", reason: "   " })).toThrow(
+		"不能为空",
+	);
+	expect(broker.pending()).toHaveLength(1);
+	broker.answer(requestId, scope, { kind: "approval", decision: "deny", reason: "改用项目依赖" });
+	expect(await outcome).toEqual({
+		status: "answered",
+		answer: { kind: "approval", decision: "deny", reason: "改用项目依赖" },
+	});
+});
+
+test("a pending approval keeps the structured summary it was opened with", async () => {
+	const broker = new InteractionBroker(scope);
+	const summary = {
+		tool: "bash",
+		kind: "execute" as const,
+		target: "bun add left-pad",
+		cwd: "/work",
+		parameters: { timeoutMs: 120_000 },
+		sandboxed: true,
+		networkAllowed: false,
+		timeoutMs: 120_000,
+		review: { risk: "high" as const, reason: "安装全局依赖", manual: false },
+	};
+	const outcome = broker.request({ kind: "approval", title: "运行命令？", approvalSummary: summary });
+	const pending = broker.pending()[0]!;
+	expect(pending.approvalSummary).toEqual(summary);
+	pending.approvalSummary!.target = "tampered";
+	expect(broker.pending()[0]!.approvalSummary).toEqual(summary);
+	broker.answer(pending.requestId, scope, { kind: "approval", decision: "deny" });
+	await outcome;
+});
+
 test("closing cancels every pending prompt and rejects late answers", async () => {
 	const broker = new InteractionBroker(scope);
 	const first = broker.request({ kind: "approval", title: "A" });

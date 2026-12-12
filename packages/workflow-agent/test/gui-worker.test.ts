@@ -60,6 +60,40 @@ test(
 			expect(changed.data?.approvalModeNotice).toContain("自动授权已启用");
 			expect(repeated.ok, repeated.message).toBe(true);
 			expect(repeated.data?.approvalModeNotice).toBeUndefined();
+
+			const setFull = (confirmed?: boolean) =>
+				client.execute({
+					v: GUI_PROTOCOL_VERSION,
+					commandId: Bun.randomUUIDv7(),
+					controllerId: "workbench",
+					type: "permissions.set",
+					target,
+					mode: "full",
+					...(confirmed === undefined ? {} : { confirmed }),
+				});
+			// A programmatic switch without the pre-decision confirmation is refused
+			// and leaves the displayed/runtime permission untouched.
+			const refused = await setFull();
+			expect(refused.ok).toBe(false);
+			expect(refused.message).toContain("确认");
+			expect((await client.snapshot()).runtime?.permissions).toBe("auto");
+
+			const full = await setFull(true);
+			expect(full.ok, full.message).toBe(true);
+			expect(full.data?.approvalModeNotice).toContain("完整授权（无沙箱）");
+			expect((await client.snapshot()).runtime?.permissions).toBe("full");
+
+			// Downgrading must not repeat the confirmation.
+			const downgrade = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "workbench",
+				type: "permissions.set",
+				target,
+				mode: "manual",
+			});
+			expect(downgrade.ok, downgrade.message).toBe(true);
+			expect((await client.snapshot()).runtime?.permissions).toBe("manual");
 		} finally {
 			off();
 			await client.close();

@@ -418,7 +418,7 @@ try {
 						undoConfirmationText = title;
 						return "确认恢复";
 					}
-					return "仅本次允许";
+					return "仅本次允许（本次操作完成后失效）";
 				};
 				await initializeExtensions(host.session, {
 					uiContext: interactiveUI,
@@ -471,7 +471,7 @@ try {
 						undoConfirmationText = title;
 						return "取消恢复";
 					}
-					return "仅本次允许";
+					return "仅本次允许（本次操作完成后失效）";
 				};
 				await initializeExtensions(host.session, {
 					uiContext: interactiveUI,

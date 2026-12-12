@@ -2,11 +2,17 @@ import { expect, test } from "bun:test";
 import {
 	GUI_PROTOCOL_VERSION,
 	GuiProtocolError,
+	MAX_APPROVAL_REASON_CHARS,
+	RUN_INPUT_EFFECTS,
+	approvalModeLabel,
+	fullAccessConfirmation,
 	isGuiEventPayload,
 	parseGuiCommand,
+	parseGuiInteractionAnswer,
 	parseGuiTicket,
 	parseProjectApplyCommand,
 	parseUiStateUpdate,
+	runInputHint,
 	type GuiCommand,
 	type WorkspaceScope,
 	type RuntimeScope,
@@ -373,4 +379,77 @@ test("starting a task validates its target and exact preset-qualified session", 
 	expect(() => parseProjectApplyCommand({ ...command, taskId: "" })).toThrow(GuiProtocolError);
 	expect(() => parseProjectApplyCommand({ ...command, session: { sessionId: "s" } })).toThrow(GuiProtocolError);
 	expect(() => parseProjectApplyCommand({ ...command, stage: "done" })).toThrow(GuiProtocolError);
+});
+
+test("the same authorization names are shared by both surfaces", () => {
+	expect(approvalModeLabel("manual")).toBe("手动授权");
+	expect(approvalModeLabel("auto")).toBe("自动授权");
+	expect(approvalModeLabel("full")).toBe("完整授权（无沙箱）");
+});
+
+test("the pre-decision full-access explanation names scope, isolation, connections and lifetime", () => {
+	const details = fullAccessConfirmation({ cwd: "/work/项目", connections: ["remote-a", "remote-b"] });
+	expect(details.title).toBe("切换到完整授权（无沙箱）？");
+	for (const text of [
+		"工作区之外",
+		"访问网络",
+		"命令不再使用沙箱隔离",
+		"当前工作目录：/work/项目",
+		"remote-a、remote-b",
+		"会在切换时断开",
+		"仅对本次会话生效",
+		"重启",
+		"不需要输入确认词",
+	]) {
+		expect(details.body).toContain(text);
+	}
+});
+
+test("the run-input hint names all three effects and says steering is not an abort", () => {
+	const hint = runInputHint({ stop: "Esc", steer: "Enter", queue: "Ctrl+Q" });
+	expect(hint).toContain(`Esc ${RUN_INPUT_EFFECTS.stop}`);
+	expect(hint).toContain(`Enter ${RUN_INPUT_EFFECTS.steer}`);
+	expect(hint).toContain(`Ctrl+Q ${RUN_INPUT_EFFECTS.queue}`);
+	expect(hint).toContain("下一次可接收步骤");
+	expect(hint).toContain("当前任务结束后");
+	expect(hint).toContain("立即中止");
+	expect(hint).toContain("不会立即中止当前步骤");
+});
+
+test("permissions.set accepts an explicit confirmation flag only for the full switch", () => {
+	const request = command({ type: "permissions.set", target: runtime, mode: "full" });
+	expect(parseGuiCommand({ ...request, confirmed: true })).toMatchObject({ mode: "full", confirmed: true });
+	expect(parseGuiCommand(request)).toMatchObject({ mode: "full" });
+	expectProtocolError(() => parseGuiCommand({ ...request, confirmed: "yes" }), "bad_field");
+});
+
+test("approval answers accept a bounded reason only with a denial", () => {
+	expect(parseGuiInteractionAnswer({ kind: "approval", decision: "deny" })).toEqual({
+		kind: "approval",
+		decision: "deny",
+	});
+	expect(
+		parseGuiInteractionAnswer({ kind: "approval", decision: "deny", reason: "改用项目已有依赖" }),
+	).toMatchObject({ decision: "deny", reason: "改用项目已有依赖" });
+	expectProtocolError(
+		() => parseGuiInteractionAnswer({ kind: "approval", decision: "once", reason: "not a denial" }),
+		"bad_field",
+	);
+	expectProtocolError(
+		() => parseGuiInteractionAnswer({ kind: "approval", decision: "deny", reason: "  " }),
+		"bad_field",
+	);
+	expectProtocolError(
+		() =>
+			parseGuiInteractionAnswer({
+				kind: "approval",
+				decision: "deny",
+				reason: "长".repeat(MAX_APPROVAL_REASON_CHARS + 1),
+			}),
+		"bad_field",
+	);
+	expectProtocolError(
+		() => parseGuiInteractionAnswer({ kind: "approval", decision: "deny", reason: 42 }),
+		"bad_field",
+	);
 });

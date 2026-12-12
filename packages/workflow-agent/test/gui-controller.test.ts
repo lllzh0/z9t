@@ -36,6 +36,7 @@ interface Calls {
 	submitted: string[];
 	plan: boolean[];
 	permissions: string[];
+	permissionConfirmations: boolean[];
 	presets: string[];
 	projectApplies: { command: unknown; expectedRevision: number }[];
 	uiSaves: { update: unknown; expectedRevision: number }[];
@@ -50,6 +51,7 @@ function fixture(overrides: { allows?: boolean; goal?: boolean; withRuntime?: bo
 		submitted: [],
 		plan: [],
 		permissions: [],
+		permissionConfirmations: [],
 		presets: [],
 		projectApplies: [],
 		uiSaves: [],
@@ -144,8 +146,9 @@ function fixture(overrides: { allows?: boolean; goal?: boolean; withRuntime?: bo
 		pauseGoal: async () => undefined,
 		dropGoal: async () => undefined,
 		setPlan: plan => calls.plan.push(plan),
-		setPermissions: async mode => {
+		setPermissions: async (mode, options) => {
 			calls.permissions.push(mode);
+			calls.permissionConfirmations.push(options?.confirmed === true);
 			return undefined;
 		},
 		selectModel: async () => undefined,
@@ -271,7 +274,12 @@ test("mode and permission commands are validated and applied", async () => {
 	expect((await controller.execute(command({ type: "mode.setPlan", target: scope, plan: true }))).ok).toBe(true);
 	expect(calls.plan).toEqual([true]);
 	expect((await controller.execute(command({ type: "permissions.set", target: scope, mode: "auto" }))).ok).toBe(true);
-	expect(calls.permissions).toEqual(["auto"]);
+	expect(
+		(await controller.execute(command({ type: "permissions.set", target: scope, mode: "full", confirmed: true })))
+			.ok,
+	).toBe(true);
+	expect(calls.permissions).toEqual(["auto", "full"]);
+	expect(calls.permissionConfirmations).toEqual([false, true]);
 });
 
 test("project and UI commands map to the workspace ports", async () => {

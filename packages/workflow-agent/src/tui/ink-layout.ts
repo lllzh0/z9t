@@ -14,6 +14,10 @@ export interface InkSnapshot {
 	skills: readonly string[];
 	tools: number;
 	queued: number;
+	/** Present only while a task is running; explains stop/steer/queue effects. */
+	runHint?: string;
+	/** Marks the authorization rail so full access stays visibly different. */
+	fullAccess?: boolean;
 }
 
 /** No runtime work or I/O while painting: the owner supplies a current snapshot. */
@@ -36,7 +40,9 @@ export class InkLayout implements ComposerFrameDecoration {
 							viewport.columns,
 						),
 					),
-					theme.fg("dim", "─".repeat(Math.max(1, viewport.columns))),
+					state.runHint
+						? theme.fg("accent", clean(` ${state.runHint}`, viewport.columns))
+						: theme.fg("dim", "─".repeat(Math.max(1, viewport.columns))),
 				]
 			: [];
 		const rail = [
@@ -58,12 +64,20 @@ export class InkLayout implements ComposerFrameDecoration {
 			"Ctrl+O  执行记录",
 			"",
 			state.permission,
+			...(state.runHint ? ["", "运行中补充", state.runHint] : []),
 			`Trace ${state.trace ? "开启 · 本地记录" : "关闭"}`,
 		];
+		const permissionIndex = rail.lastIndexOf(state.permission);
 		const lines = Array.from({ length: Math.max(0, viewport.rows - insets.top) }, (_, index) => {
 			if (!insets.left) return content[index] ?? "";
 			const label = clean(rail[index] ?? "", insets.left - 3);
-			return `${theme.fg(index === 3 || index === 4 ? "accent" : "dim", ` ${label}${" ".repeat(Math.max(0, insets.left - 3 - visibleWidth(label)))}`)}${theme.fg("dim", "│ ")}${content[index] ?? ""}`;
+			const tone =
+				index === permissionIndex && state.fullAccess
+					? "warning"
+					: index === 3 || index === 4
+						? "accent"
+						: "dim";
+			return `${theme.fg(tone, ` ${label}${" ".repeat(Math.max(0, insets.left - 3 - visibleWidth(label)))}`)}${theme.fg("dim", "│ ")}${content[index] ?? ""}`;
 		});
 		return [...header, ...lines];
 	}

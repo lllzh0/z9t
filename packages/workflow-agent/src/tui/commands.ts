@@ -97,7 +97,7 @@ const commands: SlashCommand[] = [
 	{ name: "mcp", description: "管理 MCP 连接与指定工具的临时授权", argumentHint: "[temporary]", allowArgs: true },
 	{
 		name: "permissions",
-		description: "切换手动、自动或完整授权",
+		description: "切换手动授权、自动授权或完整授权（无沙箱）",
 		argumentHint: "[manual|auto|full]",
 		allowArgs: true,
 	},

@@ -75,6 +75,25 @@ test("a failed isolation backend never runs an unwrapped command", async () => {
 	}
 });
 
+test("a denial with a reason never starts the command and returns the reason to the model", async () => {
+	const home = await mkdtemp(join(tmpdir(), "agent-deny-reason-"));
+	const marker = join(home, "must-not-exist.txt");
+	const policy = new Policy(home, { readRoots: [], writeRoots: [], allowNetwork: false });
+	policy.setApprover(async () => ({ decision: "deny", reason: "不要写入这个位置" }));
+	const jobs = new Supervisor(home, home, policy, {
+		wrap: async command => command,
+		close: async () => {},
+	});
+	try {
+		await assert.rejects(jobs.start(writeMarkerCommand(marker)), /操作被拒绝：不要写入这个位置/);
+		assert.equal(jobs.list().length, 0);
+		assert.equal(await Bun.file(marker).exists(), false);
+	} finally {
+		await jobs.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
 test("full access actually bypasses the isolation backend while retaining managed completion", async () => {
 	const home = await mkdtemp(join(tmpdir(), "agent-full-job-"));
 	const policy = new Policy(home, { readRoots: [], writeRoots: [], allowNetwork: false });

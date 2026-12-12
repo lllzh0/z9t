@@ -57,6 +57,10 @@ for (const control of ["escape", "palette"] as const)
 				await wait(() => screen().includes("排队 1"), "queued");
 				send("UNSENT_DRAFT");
 				await wait(() => screen().includes("› UNSENT_DRAFT"), "draft");
+				// The run effect hint must stay visible after text replaces the placeholder.
+				expect(screen()).toContain("引导（下一次可接收步骤）");
+				expect(screen()).toContain("排队（当前任务结束后）");
+				expect(screen()).toContain("停止（立即中止）");
 				if (control === "palette") {
 					send("\x10");
 					await wait(() => screen().includes("操作面板"), "palette");

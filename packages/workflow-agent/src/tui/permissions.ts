@@ -1,10 +1,11 @@
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent/sdk";
+import { approvalModeLabel } from "@z9t/workflow-ui-protocol";
 import type { RunState } from "../runtime/state";
 import type { ApprovalMode } from "../policy/policy";
 import { applyApprovalMode } from "../control/permissions";
 
 export function permissionLabel(mode: ApprovalMode): string {
-	return mode === "full" ? "完整授权 · 无沙箱" : mode === "auto" ? "自动授权" : "手动授权";
+	return approvalModeLabel(mode);
 }
 
 export function updateProductStatus(state: RunState, ctx: Pick<ExtensionContext, "ui">): void {
@@ -30,9 +31,9 @@ export async function selectPermissions(
 	} else {
 		if (!ctx.hasUI) throw new Error("请明确输入 /permissions manual、auto 或 full");
 		const labels = [
-			"手动授权：逐项确认副作用",
-			"自动授权：普通操作自动批准，高风险再询问",
-			"完整授权：无需批准，可访问整台机器和网络，不使用命令沙箱",
+			`${permissionLabel("manual")}：逐项确认副作用`,
+			`${permissionLabel("auto")}：普通操作自动批准，高风险再询问`,
+			`${permissionLabel("full")}：无需批准，可访问整台机器和网络，不使用命令沙箱`,
 		];
 		const choice = await ctx.ui.select(`授权方式（当前：${permissionLabel(state.policy.approvalMode)}）`, labels);
 		if (!choice) return;
@@ -42,6 +43,17 @@ export async function selectPermissions(
 	await applyApprovalMode(state, mode, {
 		ensureIdle,
 		notify: message => ctx.ui.notify(message, "info"),
+		// Cancelling here must not change the policy or disconnect anything. The
+		// cursor starts on "No" so an accidental Enter keeps the current mode.
+		...(ctx.hasUI
+			? {
+					confirmFullAccess: details =>
+						ctx.ui.confirm(details.title, details.body, {
+							signal: ctx.signal,
+							initialIndex: 1,
+						}),
+				}
+			: { fullAccessConfirmed: true }),
 	});
 	updateProductStatus(state, ctx);
 }

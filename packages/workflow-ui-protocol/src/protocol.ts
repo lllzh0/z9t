@@ -183,12 +183,46 @@ export interface InteractionOption {
 	description?: string;
 }
 
+/** A denial reason is diagnostic context for the model, not new instructions. */
+export const MAX_APPROVAL_REASON_CHARS = 2_000;
+
+/**
+ * Why a human is looking at this request. `manual` is true when no reviewer ran
+ * at all; its risk is then unknown and must not be presented as a judgement.
+ */
+export interface ApprovalReviewWire {
+	risk: "low" | "medium" | "high" | "unknown";
+	reason: string;
+	manual: boolean;
+}
+
+/**
+ * Structured approval context carried beside the frozen request. The GUI uses
+ * it to explain the action, its isolation, and why escalation happened; the
+ * full parameter object stays available for an expanded detail view.
+ */
+export interface ApprovalSummary {
+	tool: string;
+	kind: "read" | "write" | "execute" | "network" | "external" | "unknown";
+	/** Exact target; for commands this is the complete command, never a summary. */
+	target: string;
+	cwd: string;
+	parameters?: Record<string, unknown>;
+	/** True while the command sandbox is active. */
+	sandboxed: boolean;
+	networkAllowed: boolean;
+	timeoutMs?: number;
+	review: ApprovalReviewWire;
+}
+
 /**
  * Browser-side answer. Only the request id and a whitelisted choice cross the
  * wire; the server re-validates against its frozen request before executing.
+ * A reason is only meaningful with a denial and is returned to the model as
+ * the tool error, so a denial is never interpreted as a stop.
  */
 export type GuiInteractionAnswer =
-	| { kind: "approval"; decision: "once" | "session" | "deny" }
+	| { kind: "approval"; decision: "once" | "session" | "deny"; reason?: string }
 	| { kind: "tool-access"; decision: "once" | "run" | "deny" }
 	| { kind: "resource-access"; decision: "once" | "run" | "deny" }
 	| { kind: "question"; status: "answered"; value: string }
@@ -214,6 +248,8 @@ export interface PendingInteraction {
 	sideChannelId?: string;
 	detail?: string;
 	filePreview?: FileApprovalPreview;
+	/** Structured context for approvals; older producers may omit it. */
+	approvalSummary?: ApprovalSummary;
 	options?: InteractionOption[];
 	createdAt: number;
 }
@@ -490,7 +526,7 @@ export type GuiCommand = GuiCommandMeta &
 		| { type: "model.select"; target: RuntimeScope; model: ModelSelection }
 		| { type: "mode.setPlan"; target: RuntimeScope; plan: boolean }
 		| { type: "mode.setCode"; target: RuntimeScope; mode: CodeMode }
-		| { type: "permissions.set"; target: RuntimeScope; mode: ApprovalMode }
+		| { type: "permissions.set"; target: RuntimeScope; mode: ApprovalMode; confirmed?: boolean }
 		| { type: "traces.setEnabled"; target: RuntimeScope; enabled: boolean }
 		| { type: "sidechat.submit"; target: RuntimeScope; channelId: string; prompt: string }
 		| { type: "sidechat.stop"; target: RuntimeScope; channelId: string }

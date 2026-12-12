@@ -649,6 +649,71 @@ button.primary {
 	border: 1px solid var(--border);
 	box-shadow: 0 2px 12px #0002;
 }
+.full-access-badge {
+	background: var(--danger);
+	border-color: var(--danger);
+	color: #fff;
+	font-weight: 700;
+}
+.permission-confirm {
+	margin: 0.75rem 1.25rem 0;
+	padding: 0.7rem 0.9rem;
+	border: 2px solid var(--danger);
+	border-radius: 10px;
+	background: color-mix(in srgb, var(--danger) 8%, var(--panel));
+}
+.permission-confirm h2 {
+	margin: 0 0 0.4rem;
+	font-size: 1rem;
+}
+.permission-confirm pre {
+	margin: 0 0 0.6rem;
+	white-space: pre-wrap;
+	word-break: break-word;
+	color: var(--text);
+	font: inherit;
+	font-size: 0.85rem;
+}
+.run-input-hint {
+	margin: 0;
+	padding: 0.4rem 1.25rem;
+	border-top: 1px dashed var(--border);
+	background: var(--panel-2);
+	color: var(--text);
+	font-size: 0.8rem;
+}
+.approval-action,
+.approval-meta,
+.approval-reason {
+	margin: 0 0 0.35rem;
+}
+.approval-command {
+	max-height: 10rem;
+	overflow: auto;
+}
+.approval-meta {
+	color: var(--muted);
+	font-size: 0.82rem;
+	overflow-wrap: anywhere;
+}
+.approval-reason {
+	border-left: 3px solid var(--accent);
+	padding-left: 0.5rem;
+}
+.deny-reason {
+	display: grid;
+	gap: 0.35rem;
+	margin-top: 0.5rem;
+	padding-top: 0.5rem;
+	border-top: 1px solid var(--border);
+}
+.deny-reason label {
+	color: var(--muted);
+	font-size: 0.82rem;
+}
+.deny-reason textarea {
+	resize: vertical;
+}
 .message-queue {
 	flex-shrink: 0;
 	max-height: 25vh;

@@ -1,6 +1,7 @@
 import {
 	GUI_FORBIDDEN_PAYLOAD_KEYS,
 	GUI_PROTOCOL_VERSION,
+	MAX_APPROVAL_REASON_CHARS,
 	MAX_SESSION_TITLE_CHARS,
 	MAX_TASK_NEXT_STEP_CHARS,
 	type ApprovalMode,
@@ -121,8 +122,21 @@ function requireAnswer(value: Record<string, unknown>, path: string): void {
 	if (typeof kind !== "string") fail("bad_field", `${path}.answer.kind`, "answer.kind 缺失");
 	switch (kind) {
 		case "approval":
-			requireOnlyKeys(raw, ["kind", "decision"], `${path}.answer`);
+			requireOnlyKeys(raw, ["kind", "decision", "reason"], `${path}.answer`);
 			requireEnum(raw, "decision", `${path}.answer`, APPROVAL_DECISIONS);
+			if (raw.reason !== undefined) {
+				// A reason only narrows a denial; attaching it to an approval would
+				// let the browser send instructions the card never displayed.
+				if (raw.decision !== "deny")
+					fail("bad_field", `${path}.answer.reason`, "只有拒绝答复可以携带理由");
+				if (typeof raw.reason !== "string")
+					fail("bad_field", `${path}.answer.reason`, "拒绝理由必须是字符串");
+				const reason = raw.reason.trim();
+				if (!reason) fail("bad_field", `${path}.answer.reason`, "拒绝理由不能为空；不说明时请直接拒绝");
+				if (raw.reason.length > MAX_APPROVAL_REASON_CHARS)
+					fail("bad_field", `${path}.answer.reason`, "拒绝理由超出长度上限");
+				if (raw.reason.includes("\0")) fail("bad_field", `${path}.answer.reason`, "拒绝理由包含无效字符");
+			}
 			break;
 		case "tool-access":
 		case "resource-access":
@@ -404,6 +418,9 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 		case "permissions.set":
 			requireTarget(input, "runtime");
 			requireEnum(input, "mode", "", ["manual", "auto", "full"] satisfies ApprovalMode[]);
+			// Raising to full access must follow an informed confirmation on the
+			// surface; the flag is re-checked by the worker.
+			if (input.confirmed !== undefined) requireBoolean(input, "confirmed", "");
 			break;
 		case "traces.setEnabled":
 			requireTarget(input, "runtime");
