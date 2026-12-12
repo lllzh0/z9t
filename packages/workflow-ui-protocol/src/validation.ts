@@ -489,11 +489,29 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 			if (input.match !== undefined) {
 				if (input.cursor !== undefined || !isObject(input.match))
 					fail("bad_field", "match", "历史定位与分页只能使用一种");
-				requireOnlyKeys(input.match, ["entryId", "revision", "query"], "match");
+				requireOnlyKeys(input.match, ["entryId", "revision", "query", "occurrence"], "match");
 				optionalString(input.match, "entryId", "match", MAX_ID_CHARS);
 				requireString(input.match, "revision", "match", MAX_ID_CHARS);
 				requireString(input.match, "query", "match", 200);
+				const occurrence = input.match.occurrence;
+				if (
+					occurrence !== undefined &&
+					(typeof occurrence !== "number" || !Number.isSafeInteger(occurrence) || occurrence < 1)
+				)
+					fail("bad_field", "match.occurrence", "occurrence 必须是正整数");
 			}
+			break;
+		case "sessions.entry":
+			requireTarget(input, "workspace");
+			requireOnlyKeys(
+				input,
+				["v", "type", "commandId", "controllerId", "target", "session", "entryId", "sourceId", "offset"],
+				"",
+			);
+			requireSession(input, "");
+			requireString(input, "entryId", "", MAX_ID_CHARS);
+			if (input.sourceId !== undefined) requireString(input, "sourceId", "", MAX_ID_CHARS);
+			optionalNonNegativeInteger(input, "offset", "");
 			break;
 		case "sessions.search":
 			requireTarget(input, "workspace");

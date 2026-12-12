@@ -48,6 +48,7 @@ import type {
 	TraceDetailWire,
 	TraceSummaryWire,
 	TranscriptEntry,
+	TranscriptEntryText,
 	TranscriptPage,
 	WorkbenchSettingsValues,
 	WorkbenchSettingsWire,
@@ -298,6 +299,28 @@ let searchLoading = false;
 let searchVersion = 0;
 let searchTimer: Timer | undefined;
 let searchRequest: { id: string; more: boolean } | undefined;
+/** Zero-based index among loaded hits; -1 means the query has not been located yet. */
+let searchIndex = -1;
+/** Live-transcript reading position that closing search should restore. */
+let searchOrigin: TranscriptScrollOrigin | undefined;
+let pendingTranscriptRestore: TranscriptScrollOrigin | undefined;
+let searchMoreJump = false;
+/** Highlight angle for an in-place hit in the live transcript. */
+let liveSearchFocus: { entryId: string; start: number; end: number } | undefined;
+interface TranscriptScrollOrigin {
+	session: SessionKey;
+	scrollTop: number;
+	atBottom: boolean;
+}
+interface ExpandedEntryState {
+	offset: number;
+	text: string;
+	totalLength: number;
+	complete: boolean;
+	loading?: boolean;
+}
+/** Full text loaded on demand for one entry, keyed by session and entry id. */
+const expandedEntries = new Map<string, ExpandedEntryState>();
 let skillIndex = 0;
 let skillCursor = 0;
 let skillHidden = false;
@@ -759,6 +782,7 @@ function handleResult(result: CommandResult): void {
 		permissionNoticeTimer = window.setTimeout(clearPermissionNotice, 6_000);
 	}
 	if (result.commandId.startsWith("memory-") || result.commandId.startsWith("personal-")) return;
+	if (result.commandId.startsWith("entry-")) return;
 	if (/^(?:workspaces|settings|files|fork)-/.test(result.commandId)) return;
 	if (projectReader && result.commandId === projectReader) {
 		projectReader = undefined;
@@ -794,9 +818,24 @@ function handleResult(result: CommandResult): void {
 		searchRequest = undefined;
 		searchLoading = false;
 		const page = result.ok ? (result.data as { search?: SessionSearchPage } | undefined)?.search : undefined;
-		if (page) searchResult = { ...page, hits: more ? [...(searchResult?.hits ?? []), ...page.hits] : page.hits };
-		else searchError = result.message ?? "搜索失败，请重试";
-		render();
+		if (page) {
+			const previous = more ? (searchResult?.hits ?? []) : [];
+			const hits = more ? [...previous, ...page.hits] : page.hits;
+			searchResult = { ...page, hits };
+			if (!more) searchIndex = -1;
+			if (searchIndex >= hits.length) searchIndex = -1;
+			if (more && searchMoreJump && page.hits.length) {
+				searchMoreJump = false;
+				activateSearchHit(previous.length);
+			} else {
+				searchMoreJump = false;
+				render();
+			}
+		} else {
+			searchMoreJump = false;
+			searchError = result.message ?? "搜索失败，请重试";
+			render();
+		}
 		return;
 	}
 	if (readerCommand && result.commandId === readerCommand) {
@@ -836,7 +875,8 @@ function handleResult(result: CommandResult): void {
 				fragmentFeedback = undefined;
 				taskReadingPosition = returnToTask;
 				if (returnToTask) activePanel = undefined;
-				closeSearch();
+				// Keep the search panel and query alive behind the preview so closing
+				// it returns to the same result list and reading position.
 			}
 			render();
 			const scroller = appRoot.querySelector(".preview-transcript");
@@ -844,7 +884,7 @@ function handleResult(result: CommandResult): void {
 			if (page.focus)
 				appRoot
 					.querySelector(".preview-transcript mark, .preview-transcript .entry-focused")
-					?.scrollIntoView({ block: "center" });
+					?.scrollIntoView?.({ block: "center" });
 			if (!direction) appRoot.querySelector<HTMLButtonElement>("#close-preview")?.focus({ preventScroll: true });
 		} else {
 			if (returnToTask) fragmentFeedback = { text: result.message ?? "找不到片段原文", error: true };
@@ -1804,13 +1844,17 @@ function restoreToolReadingPosition(transcript: HTMLElement, position: ToolReadi
 
 function liveTranscriptContent(): string {
 	return (
-		renderTranscript(state.transcript, renderEntry, {
-			jobs: state.runtime?.jobs,
-			canOpenLogs: canSend(),
-			showTrailingChanges: !isRunning(state),
-			fileActions: canSend(),
-			workspacePath: state.cwd,
-		}) || '<p class="empty">发送第一条消息开始。</p>'
+		renderTranscript(
+			state.transcript.map(entry => displayEntry(state.session, entry)),
+			entry => renderEntry(entry, undefined, false, state.session),
+			{
+				jobs: state.runtime?.jobs,
+				canOpenLogs: canSend(),
+				showTrailingChanges: !isRunning(state),
+				fileActions: canSend(),
+				workspacePath: state.cwd,
+			},
+		) || '<p class="empty">发送第一条消息开始。</p>'
 	);
 }
 
@@ -1841,13 +1885,14 @@ function renderLiveEntries(updates: TranscriptEntry[]): boolean {
 		transcript.querySelector(":scope > .empty")?.remove();
 		for (const entry of state.transcript) {
 			if (!changedIds.has(entry.id)) continue;
+			const displayed = displayEntry(state.session, entry);
 			const selector = `[data-entry-id="${CSS.escape(entry.id)}"]`;
 			const current = transcript.querySelector(selector);
 			if (current) {
 				const focused = current === document.activeElement;
-				current.outerHTML = renderEntry(entry);
+				current.outerHTML = renderEntry(displayed, undefined, false, state.session);
 				if (focused) transcript.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true });
-			} else transcript.insertAdjacentHTML("beforeend", renderEntry(entry));
+			} else transcript.insertAdjacentHTML("beforeend", renderEntry(displayed, undefined, false, state.session));
 		}
 	}
 	if (follow) transcript.scrollTop = transcript.scrollHeight;
@@ -2064,6 +2109,12 @@ function render(): void {
 	const transcriptAfter = appRoot.querySelector<HTMLElement>(".transcript");
 	if (transcriptAfter) {
 		transcriptAfter.scrollTop = wasAtBottom ? transcriptAfter.scrollHeight : scrollTop;
+		if (pendingTranscriptRestore) {
+			const restore = pendingTranscriptRestore;
+			pendingTranscriptRestore = undefined;
+			if (sameSession(restore.session, state.session))
+				transcriptAfter.scrollTop = restore.atBottom ? transcriptAfter.scrollHeight : restore.scrollTop;
+		}
 	}
 	const projectPanel = appRoot.querySelector(".project-panel");
 	if (projectPanel && panelTop !== undefined) projectPanel.scrollTop = panelTop;
@@ -2706,11 +2757,20 @@ function renderPreview(): string {
 	const displayedSources = new Set<string>();
 	const entries =
 		renderTranscript(
-			previewPage?.entries ?? [],
+			(previewPage?.entries ?? []).map(entry => displayEntry(previewSession, entry)),
 			entry => {
 				const firstPart = entry.sourceId !== undefined && !displayedSources.has(entry.sourceId);
 				if (entry.sourceId !== undefined) displayedSources.add(entry.sourceId);
-				return renderEntry(entry, previewPage?.focus, firstPart);
+				let focus = previewPage?.focus;
+				if (focus && previewSession) {
+					const expanded = expandedEntries.get(entryKey(previewSession, entry.id));
+					const original = previewPage?.entries.find(item => item.id === entry.id);
+					if (expanded && original && focus.entryId === entry.id) {
+						const delta = (original.shownOffset ?? 0) - expanded.offset;
+						focus = { ...focus, start: focus.start + delta, end: focus.end + delta };
+					}
+				}
+				return renderEntry(entry, focus, firstPart, previewSession);
 			},
 			{ showTrailingChanges: !previewPage?.newerCursor },
 		) || '<p class="empty">这个会话还没有可显示的记录。</p>';
@@ -2762,6 +2822,23 @@ function highlighted(text: string, start: number, end: number): string {
 function renderSearch(): string {
 	const hits = searchResult?.hits ?? [];
 	const scoped = searchSession !== undefined;
+	const matchCount = searchResult?.matchCount ?? hits.length;
+	const messageCount = searchResult?.messageCount ?? hits.length;
+	const position =
+		searchIndex >= 0 && searchIndex < hits.length
+			? `当前第 ${(searchIndex + 1).toLocaleString()} 处`
+			: "尚未定位";
+	const navigation = scoped
+		? `<div class="search-nav">
+			<button id="search-prev" type="button" ${hits.length && !searchLoading ? "" : "disabled"}>上一处</button>
+			<span id="search-position" role="status">${searchLoading ? "搜索中…" : hits.length ? position : ""}</span>
+			<button id="search-next" type="button" ${(hits.length || searchResult?.cursor) && !searchLoading ? "" : "disabled"}>下一处</button>
+		</div>`
+		: "";
+	const counts =
+		searchQuery.trim() && !searchError && (searchLoading || hits.length || matchCount)
+			? `<p class="search-counts" id="search-counts">${searchLoading ? "搜索中…" : `匹配 ${messageCount.toLocaleString()} 条消息 · 共 ${matchCount.toLocaleString()} 处${hits.length < matchCount ? ` · 已载入 ${hits.length.toLocaleString()} 处` : ""}`}${searchResult?.truncated ? " · 匹配过多，仅显示部分" : ""}</p>`
+			: "";
 	return `<section class="session-search-panel${scoped ? " conversation-search-panel" : ""}" aria-label="${scoped ? "查找当前会话" : "会话搜索结果"}">
 		<header>${
 			scoped
@@ -2769,13 +2846,15 @@ function renderSearch(): string {
 				: "<strong>会话搜索</strong>"
 		}<button id="close-search">关闭</button></header>
 		${searchLoading ? '<p role="status">搜索中…</p>' : ""}
+		${counts}
+		${navigation}
 		${searchError ? `<p role="alert">${esc(searchError)}</p>` : ""}
 		${searchResult?.unreadable ? `<p>${searchResult.unreadable} 个会话暂时无法读取</p>` : ""}
-		${searchQuery.trim() && !searchLoading && !searchError && !hits.length ? `<p>${scoped ? "没有匹配的正文" : "没有匹配的会话"}</p>` : ""}
+		${searchQuery.trim() && !searchLoading && !searchError && !hits.length && !matchCount ? `<p>${scoped ? "没有匹配的正文" : "没有匹配的会话"}</p>` : ""}
 		<ul>${hits
 			.map(
-				(hit, index) => `<li><button data-search-hit="${index}">
-			${scoped ? "" : `<strong>${esc(hit.title)}</strong>`}<small>${hit.role === "user" ? "你" : hit.role === "assistant" ? "助手" : "标题"}${scoped ? "" : ` · ${esc(hit.session.presetId)}`}</small>
+				(hit, index) => `<li><button data-search-hit="${index}" ${index === searchIndex ? 'aria-current="true" class="active"' : ""}>
+			${scoped ? "" : `<strong>${esc(hit.title)}</strong>`}<small>${hit.role === "user" ? "你" : hit.role === "assistant" ? "助手" : "标题"}${scoped ? ` · 第 ${(index + 1).toLocaleString()} 处${hit.occurrences && hit.occurrences > 1 ? `（本条第 ${hit.occurrence}/${hit.occurrences} 处）` : ""}` : ` · ${esc(hit.session.presetId)}`}</small>
 			<span>${highlighted(hit.snippet, hit.matchStart, hit.matchEnd)}</span>
 		</button></li>`,
 			)
@@ -3774,26 +3853,90 @@ function submitTaskForm(form: TaskForm): void {
 	}
 }
 
-function renderEntry(entry: TranscriptEntry, focus?: TranscriptPage["focus"], offerFragment = false): string {
+const TRUNCATION_MARKER = "\n…（已截断）";
+
+/** Live rows prefix the history index with `history:`; search ids do not. */
+function normalizedEntryId(id: string): string {
+	return id.startsWith("history:") ? id.slice("history:".length) : id;
+}
+
+function entryKey(session: SessionKey, entryId: string): string {
+	return `${session.presetId}\u0000${session.sessionId}\u0000${entryId}`;
+}
+
+/** Applies text loaded on demand over the bounded projection row. */
+function displayEntry(session: SessionKey | undefined, entry: TranscriptEntry): TranscriptEntry {
+	if (!session) return entry;
+	const expanded = expandedEntries.get(entryKey(session, entry.id));
+	if (!expanded) return entry;
+	return {
+		...entry,
+		text: expanded.text,
+		truncated: expanded.offset > 0 || !expanded.complete,
+		totalLength: expanded.totalLength,
+		shownOffset: expanded.offset,
+		shownLength: expanded.text.length,
+	};
+}
+
+function entryRangeLabel(entry: TranscriptEntry): string {
+	const total = entry.totalLength;
+	if (total === undefined) return "";
+	const start = entry.shownOffset ?? 0;
+	const shown = entry.shownLength ?? entry.text.length;
+	const end = start + shown;
+	return `第 ${(start + 1).toLocaleString()}–${end.toLocaleString()} 字 / 共 ${total.toLocaleString()} 字`;
+}
+
+function renderEntry(
+	entry: TranscriptEntry,
+	focus?: TranscriptPage["focus"],
+	offerFragment = false,
+	session?: SessionKey,
+): string {
 	const focused = focus?.entryId === entry.id;
+	const liveFocus =
+		session && sameSession(session, state.session) && liveSearchFocus?.entryId === entry.id
+			? liveSearchFocus
+			: undefined;
+	const highlight = focused && focus && focus.start < focus.end ? focus : liveFocus;
 	const fragmentFocused = focus?.sourceId !== undefined && focus.sourceId === entry.sourceId;
 	const attach =
-		offerFragment && control && entry.sourceId && state.project?.tasks.length
+		offerFragment &&
+		control &&
+		(entry.role === "user" || entry.role === "assistant") &&
+		entry.sourceId &&
+		state.project?.tasks.length
 			? `<button class="fragment-attach" data-attach-fragment="${esc(entry.sourceId)}" ${fragmentBusy ? "disabled" : ""}>添加到任务</button>`
 			: "";
 	const fork =
 		offerFragment && entry.forkable && entry.sourceId && canSend()
 			? `<button type="button" data-fork-source="${esc(entry.sourceId)}" ${switchingSession || presetSwitchBlocked() ? "disabled" : ""}>从此回复分支</button>`
 			: "";
-	const truncated = entry.truncated ? `<span class="badge">已截断</span>` : "";
-	const matched = focus && focused && focus.start < focus.end;
-	const plain = `<pre class="entry-text">${matched ? highlighted(entry.text, focus.start, focus.end) : esc(entry.text)}</pre>`;
+	const range = entry.truncated ? entryRangeLabel(entry) : "";
+	const truncated = entry.truncated
+		? `<span class="badge">已截断</span>${range ? `<span class="entry-range">已显示 ${esc(range)}</span>` : ""}`
+		: "";
+	const expanded = session ? expandedEntries.get(entryKey(session, entry.id)) : undefined;
+	const shownEnd = (entry.shownOffset ?? 0) + (entry.shownLength ?? entry.text.length);
+	const hasMoreAfter = entry.truncated && (entry.totalLength === undefined || shownEnd < entry.totalLength);
+	const actions =
+		session && entry.truncated && !entry.streaming && (entry.role === "user" || entry.role === "assistant")
+			? `<span class="entry-actions">
+				${(entry.shownOffset ?? 0) > 0 ? `<button type="button" data-entry-action="all" ${expanded?.loading ? "disabled" : ""}>从头加载</button>` : ""}
+				${hasMoreAfter ? `<button type="button" data-entry-action="more" ${expanded?.loading ? "disabled" : ""}>${expanded?.loading ? "加载中…" : "加载后续内容"}</button>` : ""}
+				<button type="button" data-entry-action="copy">复制全文</button>
+				<button type="button" data-entry-action="export">导出全文</button>
+			</span>`
+			: "";
+	const matched = !!highlight && highlight.start < highlight.end && highlight.start < entry.text.length;
+	const plain = `<pre class="entry-text">${matched ? highlighted(entry.text, highlight.start, Math.min(highlight.end, entry.text.length)) : esc(entry.text)}</pre>`;
 	let body = plain;
 	if (entry.role === "assistant" && !entry.streaming && !matched)
 		body = `<div class="entry-text markdown">${renderMarkdown(entry.text)}</div>`;
-	return `<article data-entry-id="${esc(entry.id)}" tabindex="-1" class="entry role-${entry.role}${entry.error ? " is-error" : ""}${fragmentFocused ? " entry-focused" : ""}">
+	return `<article data-entry-id="${esc(entry.id)}" tabindex="-1" class="entry role-${entry.role}${entry.error ? " is-error" : ""}${fragmentFocused ? " entry-focused" : ""}"${entry.truncated ? ' data-entry-truncated="true"' : ""}>
 		<div class="entry-head"><span class="role">${roleLabel(entry.role)}</span>${truncated}<time>${new Date(entry.at || Date.now()).toLocaleTimeString()}</time>${attach}${fork}</div>
-		${body}
+		${body}${actions}
 	</article>`;
 }
 
@@ -4569,19 +4712,42 @@ function insertSideChatReply(): void {
 	textarea?.setSelectionRange?.(start + insert.length, start + insert.length);
 }
 
+function transcriptOrigin(): TranscriptScrollOrigin | undefined {
+	if (!state.session) return undefined;
+	const transcript = appRoot.querySelector<HTMLElement>(".transcript");
+	return {
+		session: state.session,
+		scrollTop: transcript?.scrollTop ?? 0,
+		atBottom: transcript ? atTranscriptEnd(transcript) : true,
+	};
+}
+
 function closeSearch(): void {
 	searchOpen = false;
-	if (searchSession) searchQuery = "";
 	searchSession = undefined;
 	searchVersion++;
 	searchRequest = undefined;
 	searchLoading = false;
+	searchIndex = -1;
+	searchMoreJump = false;
+	if (searchOrigin) pendingTranscriptRestore = searchOrigin;
+	searchOrigin = undefined;
+	liveSearchFocus = undefined;
 	if (searchTimer) clearTimeout(searchTimer);
 }
 
 function findInSession(): void {
 	if (!state.session || !canRead() || previewSession || activePanel || activeDrawer()) return;
-	if (!sameSession(searchSession, state.session)) updateSearch("", state.session);
+	if (!sameSession(searchSession, state.session)) {
+		searchSession = state.session;
+		searchResult = undefined;
+		searchError = undefined;
+		searchIndex = -1;
+	}
+	searchOrigin ??= transcriptOrigin();
+	searchOpen = true;
+	if (searchQuery.trim() && !searchResult && !searchLoading) requestSearch();
+	render();
 	appRoot.querySelector<HTMLInputElement>("#conversation-search")?.focus();
 }
 
@@ -4611,13 +4777,20 @@ function requestSearch(cursor?: string): void {
 
 function updateSearch(value: string, session?: SessionKey): void {
 	navigationVersion++;
-	closeSearch();
+	searchVersion++;
+	searchRequest = undefined;
+	searchLoading = false;
+	searchIndex = -1;
+	searchMoreJump = false;
+	liveSearchFocus = undefined;
+	if (searchTimer) clearTimeout(searchTimer);
 	searchQuery = value;
 	searchSession = session;
 	previewCommand = undefined;
 	searchResult = undefined;
 	searchError = undefined;
 	searchOpen = session !== undefined;
+	if (session) searchOrigin ??= transcriptOrigin();
 	if (value.trim()) {
 		searchOpen = true;
 		searchLoading = true;
@@ -4884,11 +5057,222 @@ async function openTaskSession(task: ProjectTaskWire): Promise<void> {
 	}
 }
 
-function openHit(hit: SessionSearchHit): void {
+function openSearchHitPreview(hit: SessionSearchHit): void {
 	openPreview(hit.session, {
 		title: hit.title,
-		match: { entryId: hit.entryId, revision: hit.revision, query: searchQuery.trim() },
+		match: {
+			entryId: hit.entryId,
+			revision: hit.revision,
+			query: searchQuery.trim(),
+			...(hit.occurrence ? { occurrence: hit.occurrence } : {}),
+		},
 	});
+}
+
+/**
+ * Moves to one loaded hit. A match still visible in the current transcript is
+ * highlighted in place (keeping the draft and reading position); anything else
+ * opens the read-only preview, which centers the requested occurrence even
+ * when it lies beyond the first 8,000 characters.
+ */
+function activateSearchHit(index: number): void {
+	const hit = searchResult?.hits[index];
+	if (!hit) return;
+	searchIndex = index;
+	const live = sameSession(hit.session, state.session) && sameSession(searchSession, state.session);
+	const wanted = hit.entryId ? normalizedEntryId(hit.entryId) : undefined;
+	const stored =
+		live && wanted ? state.transcript.find(item => normalizedEntryId(item.id) === wanted) : undefined;
+	const entry = stored ? displayEntry(state.session, stored) : undefined;
+	const start = hit.entryOffset;
+	const length = hit.matchEnd - hit.matchStart;
+	const shown = entry ? (entry.shownLength ?? entry.text.length) : 0;
+	const matchedText = hit.snippet.slice(hit.matchStart, hit.matchEnd);
+	const visibleMatch =
+		entry && start !== undefined && start + length <= shown && entry.text.slice(start, start + length) === matchedText;
+	if (entry && entry.role !== "tool" && start !== undefined && length > 0 && visibleMatch) {
+		closePreview();
+		liveSearchFocus = { entryId: entry.id, start, end: start + length };
+		render();
+		const article = appRoot.querySelector<HTMLElement>(`.transcript [data-entry-id="${CSS.escape(entry.id)}"]`);
+		article?.scrollIntoView?.({ block: "center" });
+		article?.focus?.({ preventScroll: true });
+		return;
+	}
+	liveSearchFocus = undefined;
+	openSearchHitPreview(hit);
+	render();
+}
+
+function navigateSearch(delta: number): void {
+	if (!searchSession || searchLoading) return;
+	const hits = searchResult?.hits ?? [];
+	if (!hits.length) {
+		if (searchResult?.cursor) requestSearch(searchResult.cursor);
+		return;
+	}
+	if (searchIndex < 0) {
+		activateSearchHit(delta >= 0 ? 0 : hits.length - 1);
+		return;
+	}
+	if (delta > 0 && searchIndex >= hits.length - 1 && searchResult?.cursor) {
+		searchMoreJump = true;
+		requestSearch(searchResult.cursor);
+		return;
+	}
+	activateSearchHit((searchIndex + delta + hits.length) % hits.length);
+}
+
+function openHit(hit: SessionSearchHit): void {
+	const index = searchResult?.hits.indexOf(hit) ?? -1;
+	if (index >= 0) activateSearchHit(index);
+	else openSearchHitPreview(hit);
+}
+
+function findEntryForActions(session: SessionKey, entryId: string): TranscriptEntry | undefined {
+	if (sameSession(session, previewSession)) return previewPage?.entries.find(entry => entry.id === entryId);
+	if (sameSession(session, state.session)) return state.transcript.find(entry => entry.id === entryId);
+	return undefined;
+}
+
+async function requestEntrySlice(
+	session: SessionKey,
+	entry: TranscriptEntry,
+	offset: number,
+): Promise<TranscriptEntryText | undefined> {
+	if (!state.projectId) return undefined;
+	const result = await awaitCommand(
+		manualCommand(
+			{
+				type: "sessions.entry",
+				target: { kind: "workspace", projectId: state.projectId },
+				session,
+				entryId: entry.id,
+				...(entry.sourceId ? { sourceId: entry.sourceId } : {}),
+				offset,
+			},
+			"entry-",
+		),
+		120_000,
+	);
+	const slice = result?.ok ? (result.data as { entry?: TranscriptEntryText } | undefined)?.entry : undefined;
+	if (!slice) pushNotice("error", result?.message ?? "读取完整消息失败，请重试");
+	return slice;
+}
+
+/** Fetches consecutive bounded slices until the requested range is complete. */
+async function fetchEntryText(
+	session: SessionKey,
+	entry: TranscriptEntry,
+	start: number,
+): Promise<{ offset: number; text: string; totalLength: number } | undefined> {
+	let offset = start;
+	let text = "";
+	let totalLength = entry.totalLength ?? start;
+	for (let chunks = 0; ; chunks++) {
+		const slice = await requestEntrySlice(session, entry, offset);
+		if (!slice) return undefined;
+		if (slice.offset !== offset) {
+			pushNotice("error", "消息内容已变化，请刷新后重试");
+			return undefined;
+		}
+		text += slice.text;
+		totalLength = slice.length;
+		if (slice.nextOffset === undefined) return { offset: start, text, totalLength };
+		if (slice.nextOffset <= offset || chunks >= 512) {
+			pushNotice("error", "消息过长，未能加载完整内容");
+			return undefined;
+		}
+		offset = slice.nextOffset;
+	}
+}
+
+async function entryTextAction(
+	action: "all" | "more" | "copy" | "export",
+	session: SessionKey,
+	entryId: string,
+): Promise<void> {
+	const entry = findEntryForActions(session, entryId);
+	if (!entry) return;
+	const key = entryKey(session, entry.id);
+	const expanded = expandedEntries.get(key);
+	if (expanded?.loading) return;
+	if (action === "copy" || action === "export") {
+		const fetched = await fetchEntryText(session, entry, 0);
+		if (!fetched) return;
+		if (action === "copy") {
+			const copied = await copyText(fetched.text);
+			pushNotice(
+				copied ? "success" : "warning",
+				copied ? "已复制完整消息。" : "浏览器未允许自动复制，请加载全文后手动选择。",
+			);
+		} else exportText(entry, fetched.text);
+		return;
+	}
+	const start =
+		action === "all"
+			? 0
+			: expanded
+				? expanded.offset + expanded.text.length
+				: (entry.shownOffset ?? 0) + (entry.shownLength ?? entry.text.length);
+	const initialText =
+		action === "all"
+			? ""
+			: expanded
+				? expanded.text
+				: entry.text.endsWith(TRUNCATION_MARKER)
+					? entry.text.slice(0, -TRUNCATION_MARKER.length)
+					: entry.text;
+	const initialOffset = action === "all" ? 0 : expanded ? expanded.offset : (entry.shownOffset ?? 0);
+	expandedEntries.set(key, {
+		offset: initialOffset,
+		text: initialText,
+		totalLength: expanded?.totalLength ?? entry.totalLength ?? start + initialText.length,
+		complete: false,
+		loading: true,
+	});
+	render();
+	const fetched = await fetchEntryText(session, entry, start);
+	if (!fetched) {
+		expandedEntries.set(key, {
+			offset: initialOffset,
+			text: initialText,
+			totalLength: expanded?.totalLength ?? entry.totalLength ?? start,
+			complete: false,
+		});
+		render();
+		return;
+	}
+	expandedEntries.set(key, {
+		offset: initialOffset,
+		text: initialText + fetched.text,
+		totalLength: fetched.totalLength,
+		complete: true,
+	});
+	render();
+}
+
+async function copyText(text: string): Promise<boolean> {
+	if (!navigator.clipboard?.writeText) return false;
+	try {
+		await navigator.clipboard.writeText(text);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function exportText(entry: TranscriptEntry, text: string): void {
+	if (typeof URL.createObjectURL !== "function") {
+		pushNotice("warning", "当前环境不支持导出，请使用复制全文。");
+		return;
+	}
+	const url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
+	const anchor = document.createElement("a");
+	anchor.href = url;
+	anchor.download = `message-${entry.id.replace(/[^\w.-]+/g, "-")}.txt`;
+	anchor.click();
+	if (typeof URL.revokeObjectURL === "function") setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
 function selectSkill(index: number): void {
@@ -5113,7 +5497,10 @@ function bind(): void {
 			update();
 		});
 		search.addEventListener("keydown", event => {
-			if (event.isComposing || composing || event.keyCode === 229 || event.key !== "Enter") return;
+			// IME candidate confirmation also emits Enter with keyCode 229 (or
+			// isComposing); it must never start a navigation or a new search.
+			if (event.isComposing || composing || event.keyCode === 229) return;
+			if (event.key !== "Enter") return;
 			event.preventDefault();
 			if (!searchQuery.trim()) return;
 			if (searchTimer) clearTimeout(searchTimer);
@@ -5122,6 +5509,8 @@ function bind(): void {
 			requestSearch();
 		});
 	}
+	appRoot.querySelector("#search-prev")?.addEventListener("click", () => navigateSearch(-1));
+	appRoot.querySelector("#search-next")?.addEventListener("click", () => navigateSearch(1));
 	appRoot.querySelector("#close-search")?.addEventListener("click", () => {
 		const restore = searchSession ? "#draft" : "#session-search";
 		closeSearch();
@@ -5953,9 +6342,28 @@ appRoot.addEventListener("click", event => {
 		appRoot.querySelector<HTMLElement>("#close-panel")?.focus({ preventScroll: true });
 		return;
 	}
+	const entryAction = target.closest<HTMLButtonElement>("[data-entry-action]");
+	if (entryAction) {
+		const article = entryAction.closest<HTMLElement>("[data-entry-id]");
+		const session = entryAction.closest(".preview-transcript") ? previewSession : state.session;
+		const action = entryAction.dataset.entryAction;
+		if (
+			article?.dataset.entryId &&
+			session &&
+			(action === "more" || action === "all" || action === "copy" || action === "export")
+		)
+			void entryTextAction(action, session, article.dataset.entryId);
+		return;
+	}
 	const button = target.closest<HTMLButtonElement>("[data-copy-code]");
 	const code = button?.closest(".code-block")?.querySelector("code");
 	if (button && code) {
+		// A clipped entry only rendered its first 8,000 characters; copying the
+		// code block would silently drop the tail.
+		if (button.closest("[data-entry-truncated]")) {
+			button.textContent = "内容已截断，请用全文复制";
+			return;
+		}
 		if (!navigator.clipboard) {
 			button.textContent = "请选中代码复制";
 			return;

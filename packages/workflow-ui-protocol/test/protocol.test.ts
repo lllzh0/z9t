@@ -61,6 +61,47 @@ test("accepts workspace and runtime commands after validation", () => {
 	expect(submit.target.kind).toBe("runtime");
 });
 
+test("single-entry reads and occurrence matches are bounded and scoped", () => {
+	const session = { presetId: "default", sessionId: "s1" };
+	const entry = parseGuiCommand(
+		command({ type: "sessions.entry", target: workspace, session, entryId: "12:text:0", sourceId: "src-1", offset: 8_000 }),
+	);
+	expect(entry).toMatchObject({ type: "sessions.entry", entryId: "12:text:0", offset: 8_000 });
+	expectProtocolError(
+		() => parseGuiCommand(command({ type: "sessions.entry", target: workspace, session, entryId: "" })),
+		"bad_field",
+	);
+	expectProtocolError(
+		() => parseGuiCommand(command({ type: "sessions.entry", target: workspace, session, entryId: "e", offset: -1 })),
+		"bad_field",
+	);
+	expectProtocolError(
+		() => parseGuiCommand(command({ type: "sessions.entry", target: workspace, session, entryId: "e", extra: 1 } as never)),
+		"bad_field",
+	);
+	const match = parseGuiCommand(
+		command({
+			type: "sessions.read",
+			target: workspace,
+			session,
+			match: { entryId: "e", revision: "rev", query: "词", occurrence: 3 },
+		}),
+	);
+	expect(match).toMatchObject({ match: { occurrence: 3 } });
+	expectProtocolError(
+		() =>
+			parseGuiCommand(
+				command({
+					type: "sessions.read",
+					target: workspace,
+					session,
+					match: { entryId: "e", revision: "rev", query: "词", occurrence: 0 },
+				}),
+			),
+		"bad_field",
+	);
+});
+
 test("guidance identifies the active run while ordinary sends need no run id", () => {
 	const submit = command({ type: "chat.submit", target: runtime, text: "先检查配置" });
 	expect(parseGuiCommand({ ...submit, delivery: "steer", steeringRunId: "run-1" })).toMatchObject({

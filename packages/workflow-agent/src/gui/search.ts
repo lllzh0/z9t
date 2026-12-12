@@ -3,6 +3,8 @@ import { digest, redact } from "../storage";
 import { listSessionFiles, readSearchEntries, sessionFileRevision, type SessionRoot } from "./history";
 
 const PAGE_SIZE = 50;
+/** Bound one pathological entry's occurrence list while still reporting a cap. */
+const MAX_ENTRY_OCCURRENCES = 500;
 
 interface SearchRoot {
 	root: SessionRoot;
@@ -27,7 +29,7 @@ export class SessionSearch {
 	): Promise<SessionSearchPage> {
 		const query = rawQuery.trim();
 		if (!query || query.length > 200) throw new Error("请输入 1 到 200 字的搜索词");
-		const pattern = new RegExp(RegExp.escape(query), "iu");
+		const pattern = new RegExp(RegExp.escape(query), "giu");
 		const files = (
 			await Promise.all(
 				roots
@@ -44,7 +46,12 @@ export class SessionSearch {
 		if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("搜索游标格式无效");
 		const hits: SessionSearchHit[] = [];
 		const versions: string[] = [];
+		// Scoped results count occurrences, cross-session results count messages.
+		// Both report total message and occurrence counts separately.
 		let count = 0;
+		let messageCount = 0;
+		let matchCount = 0;
+		let truncated = false;
 		let unreadable = 0;
 		for (const { summary, file } of files) {
 			try {
@@ -52,10 +59,17 @@ export class SessionSearch {
 				const title = String(redact(summary.title));
 				const entries = await this.#read(file, revision);
 				versions.push(revision);
-				const add = (text: string, match: RegExpExecArray, entry?: TranscriptEntry): void => {
-					if (count++ < offset || hits.length > PAGE_SIZE) return;
+				const add = (
+					text: string,
+					match: { index: number; length: number },
+					position: number,
+					occurrence: number,
+					occurrences: number,
+					entry?: TranscriptEntry,
+				): void => {
+					if (position < offset || hits.length > PAGE_SIZE) return;
 					const start = Math.max(0, match.index - 55);
-					const end = match.index + match[0].length;
+					const end = match.index + match.length;
 					hits.push({
 						session: summary.key,
 						title,
@@ -65,17 +79,47 @@ export class SessionSearch {
 						snippet: text.slice(start, end + 90),
 						matchStart: match.index - start,
 						matchEnd: end - start,
+						...(entry ? { entryOffset: match.index, entryEnd: end } : {}),
+						occurrence,
+						occurrences,
 					});
 				};
 				const before = count;
 				for (let index = entries.length - 1; index >= 0; index--) {
 					const entry = entries[index]!;
-					const match = pattern.exec(entry.text);
-					if (match) add(entry.text, match, entry);
+					const text = entry.text;
+					const matches: { index: number; length: number }[] = [];
+					pattern.lastIndex = 0;
+					let run: RegExpExecArray | null;
+					while ((run = pattern.exec(text))) {
+						matches.push({ index: run.index, length: run[0].length });
+						if (matches.length >= MAX_ENTRY_OCCURRENCES) {
+							// Peek for one more without keeping the unbounded list.
+							if (pattern.exec(text)) truncated = true;
+							break;
+						}
+					}
+					if (!matches.length) continue;
+					messageCount++;
+					matchCount += matches.length;
+					if (session) {
+						for (const [matchIndex, match] of matches.entries()) {
+							const position = count++;
+							add(text, match, position, matchIndex + 1, matches.length, entry);
+						}
+					} else {
+						const position = count++;
+						add(text, matches[0]!, position, 1, matches.length, entry);
+					}
 				}
 				if (!session && before === count) {
+					pattern.lastIndex = 0;
 					const match = pattern.exec(title);
-					if (match) add(title, match);
+					if (match) {
+						messageCount++;
+						matchCount++;
+						add(title, { index: match.index, length: match[0].length }, count++, 1, 1);
+					}
 				}
 			} catch {
 				unreadable++;
@@ -88,6 +132,9 @@ export class SessionSearch {
 			hits: hits.slice(0, PAGE_SIZE),
 			cursor: hits.length > PAGE_SIZE ? `${version}|${offset + PAGE_SIZE}` : undefined,
 			unreadable,
+			messageCount,
+			matchCount,
+			...(truncated ? { truncated: true } : {}),
 		};
 	}
 

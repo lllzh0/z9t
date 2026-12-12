@@ -96,6 +96,15 @@ function fixture(overrides: { allows?: boolean; goal?: boolean; withRuntime?: bo
 			cursor: null,
 			entries: [{ id: "e1", role: "user", text: `cursor:${cursor ?? "newest"}`, at: 1 }],
 		}),
+		readEntry: async (key, entryId, _sourceId, offset) => ({
+			v: 1,
+			session: key,
+			entryId,
+			revision: "revision",
+			length: 1,
+			offset: offset ?? 0,
+			text: "entry",
+		}),
 		selectPreset: async () => {
 			throw Object.assign(new Error("预设切换需要终端交接"), { code: "restart_required" });
 		},
@@ -231,6 +240,20 @@ test("workspace reads return server projections, never browser-supplied paths", 
 	);
 	expect(read.ok).toBe(true);
 	expect((read.data as { page: { entries: { text: string }[] } }).page.entries[0]?.text).toBe("cursor:cursor-1");
+	const entry = await controller.execute(
+		command({
+			type: "sessions.entry",
+			target: workspaceScope,
+			session: { presetId: "default", sessionId: "session-1" },
+			entryId: "12:text:0",
+			offset: 8_000,
+		}),
+	);
+	expect(entry.ok).toBe(true);
+	expect((entry.data as { entry: { text: string; offset: number } }).entry).toMatchObject({
+		text: "entry",
+		offset: 8_000,
+	});
 });
 
 test("a command for another project is refused with stale_scope", async () => {

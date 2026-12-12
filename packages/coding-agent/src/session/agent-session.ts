@@ -6713,7 +6713,10 @@ export class AgentSession implements SettingsScope {
 	 * `agent.replaceMessages` or a provider.
 	 */
 	buildTranscriptSessionContext(
-		options?: Pick<BuildSessionContextOptions, "collapseCompactedHistory" | "keepDanglingToolCalls">,
+		options?: Pick<
+			BuildSessionContextOptions,
+			"collapseCompactedHistory" | "keepDanglingToolCalls" | "onTranscriptSource"
+		>,
 	): SessionContext {
 		return this.#providerBoundary.buildTranscriptSessionContext(options);
 	}

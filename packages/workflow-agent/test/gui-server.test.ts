@@ -679,6 +679,15 @@ test("only the whitelisted workspace reads pass the lease without changing the t
 				session: { presetId: "default", sessionId: "session-1" },
 			},
 			{ v: 1, commandId: "r-3", controllerId: "c", type: "sessions.search", target, query: "fixture" },
+			{
+				v: 1,
+				commandId: "r-3b",
+				controllerId: "c",
+				type: "sessions.entry",
+				target,
+				session: { presetId: "default", sessionId: "session-1" },
+				entryId: "12:text:0",
+			},
 			{ v: 1, commandId: "r-4", controllerId: "c", type: "resources.read", target },
 			{ v: 1, commandId: "r-5", controllerId: "c", type: "project.read", target },
 			{ v: 1, commandId: "r-6", controllerId: "c", type: "memory.read", target },
@@ -716,7 +725,7 @@ test("only the whitelisted workspace reads pass the lease without changing the t
 				commandId: "r-other-project",
 				ok: true,
 			});
-			expect(worker.commands).toHaveLength(10);
+			expect(worker.commands).toHaveLength(11);
 			expect(worker.commands.at(-1)?.target).toEqual({ kind: "workspace", projectId: "other-project" });
 		} finally {
 			controller.close();

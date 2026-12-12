@@ -144,13 +144,14 @@ export class SessionProviderBoundary {
 
 	/** Builds the full display-only transcript context. */
 	buildTranscriptSessionContext(
-		options?: Pick<BuildSessionContextOptions, "collapseCompactedHistory" | "keepDanglingToolCalls">,
+		options?: Pick<BuildSessionContextOptions, "collapseCompactedHistory" | "keepDanglingToolCalls" | "onTranscriptSource">,
 	): SessionContext {
 		return deobfuscateSessionContext(
 			this.#host.sessionManager.buildSessionContext({
 				transcript: true,
 				collapseCompactedHistory: options?.collapseCompactedHistory,
 				keepDanglingToolCalls: options?.keepDanglingToolCalls,
+				onTranscriptSource: options?.onTranscriptSource,
 			}),
 			this.#host.obfuscator(),
 		);

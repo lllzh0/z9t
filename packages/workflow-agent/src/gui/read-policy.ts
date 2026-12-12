@@ -17,6 +17,7 @@ import type { GuiCommand } from "@z9t/workflow-ui-protocol";
 export const READ_ONLY_WORKSPACE_COMMANDS = [
 	"sessions.list",
 	"sessions.read",
+	"sessions.entry",
 	"sessions.search",
 	"resources.read",
 	"project.read",

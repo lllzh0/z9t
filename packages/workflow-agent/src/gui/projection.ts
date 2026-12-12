@@ -53,9 +53,9 @@ function textOfContent(content: unknown): string {
 	return parts.join("\n");
 }
 
-function clip(text: string): { text: string; truncated: boolean } {
-	if (text.length <= MAX_ENTRY_CHARS) return { text, truncated: false };
-	return { text: `${text.slice(0, MAX_ENTRY_CHARS)}\n…（已截断）`, truncated: true };
+function clip(text: string): { text: string; truncated: boolean; totalLength: number } {
+	if (text.length <= MAX_ENTRY_CHARS) return { text, truncated: false, totalLength: text.length };
+	return { text: `${text.slice(0, MAX_ENTRY_CHARS)}\n…（已截断）`, truncated: true, totalLength: text.length };
 }
 
 function displayLine(text: string, maxChars = 160): string {
@@ -104,7 +104,21 @@ function entry(
 	extra: Partial<Omit<TranscriptEntry, "id" | "role" | "text" | "at">> = {},
 ): TranscriptEntry {
 	const clipped = clip(text);
-	return { id, role, text: clipped.text, at: atMs, ...(clipped.truncated ? { truncated: true } : {}), ...extra };
+	return {
+		id,
+		role,
+		text: clipped.text,
+		at: atMs,
+		...(clipped.truncated
+			? {
+					truncated: true,
+					totalLength: clipped.totalLength,
+					shownOffset: 0,
+					shownLength: MAX_ENTRY_CHARS,
+				}
+			: {}),
+		...extra,
+	};
 }
 
 /**
@@ -270,7 +284,9 @@ export function transcriptEntriesFromMessages(
 	}
 	if (sources) {
 		for (const entry of entries) {
-			if (entry.role !== "user" && entry.role !== "assistant") continue;
+			// Notices and custom markers are synthesized rows without their own
+			// persisted message, so a source id would point at another entry.
+			if (entry.role === "notice" || entry.role === "custom") continue;
 			const index = Number(entry.id.split(":", 1)[0]);
 			const source = sources.get(index);
 			if (source === undefined) continue;

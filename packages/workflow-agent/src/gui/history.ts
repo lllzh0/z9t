@@ -9,6 +9,8 @@ import {
 	type ProjectFragmentWire,
 	type SessionKey,
 	type SessionSummary,
+	type TranscriptEntry,
+	type TranscriptEntryText,
 	type TranscriptMatch,
 	type TranscriptPage,
 } from "@z9t/workflow-ui-protocol";
@@ -53,6 +55,89 @@ export interface TranscriptRequest {
 	limit?: number;
 	match?: TranscriptMatch;
 	sourceId?: string;
+}
+
+export interface TranscriptEntryRequest {
+	root: SessionRoot;
+	key: SessionKey;
+	entryId: string;
+	sourceId?: string;
+	offset?: number;
+}
+
+function matchOccurrence(text: string, query: string, occurrence = 1): RegExpExecArray | null {
+	const escaped = RegExp.escape(query.trim());
+	if (occurrence <= 1) return new RegExp(escaped, "iu").exec(text);
+	const pattern = new RegExp(escaped, "giu");
+	let seen = 0;
+	let match: RegExpExecArray | null;
+	while ((match = pattern.exec(text))) {
+		if (++seen === occurrence) return match;
+	}
+	return null;
+}
+
+function normalizeEntryId(entryId: string): string {
+	return entryId.startsWith("history:") ? entryId.slice("history:".length) : entryId;
+}
+
+function entryIdSuffix(entryId: string): string {
+	const normalized = normalizeEntryId(entryId);
+	const index = normalized.indexOf(":");
+	return index < 0 ? "" : normalized.slice(index);
+}
+
+/**
+ * Resolves one entry in the full (unclipped) transcript projection. Live rows
+ * carry a transient runtime id, so `sourceId` plus the stable block suffix is
+ * the portable key; pages and search hits also match by their exact id.
+ */
+function findFullEntry(
+	entries: readonly TranscriptEntry[],
+	entryId: string,
+	sourceId: string | undefined,
+): TranscriptEntry | undefined {
+	const normalized = normalizeEntryId(entryId);
+	// Live rows come from the collapsed transcript; their numeric prefix is not
+	// the full-history index, so only the persisted source id can resolve them.
+	if (entryId.startsWith("history:") && !sourceId) return undefined;
+	const candidates = sourceId ? entries.filter(entry => entry.sourceId === sourceId) : entries;
+	const exact = candidates.find(entry => entry.id === normalized);
+	if (exact) return exact;
+	// Without a persisted message id a suffix is ambiguous; refuse instead of
+	// returning a different message's text.
+	if (!sourceId) return undefined;
+	const suffix = entryIdSuffix(entryId);
+	if (!suffix) return undefined;
+	return candidates.find(entry => entryIdSuffix(entry.id) === suffix);
+}
+
+/**
+ * Returns one bounded slice of an entry's complete text. The browser keeps the
+ * first screen clipped and follows `nextOffset` only when the operator asks to
+ * read or copy the rest.
+ */
+export async function readTranscriptEntry(request: TranscriptEntryRequest): Promise<TranscriptEntryText> {
+	const file = await resolveSessionFile(request.root, request.key.sessionId);
+	const revision = await sessionFileRevision(file);
+	const entries = await readSearchEntries(file, revision);
+	const entry = findFullEntry(entries, request.entryId, request.sourceId);
+	if (!entry) throw new Error("找不到完整消息，请刷新后重试");
+	const offset = request.offset ?? 0;
+	if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("消息位置无效");
+	if (offset > entry.text.length) throw new Error("消息位置已超出全文范围");
+	const text = entry.text.slice(offset, offset + MAX_ENTRY_CHARS);
+	const end = offset + text.length;
+	return {
+		v: 1,
+		session: request.key,
+		entryId: request.entryId,
+		revision,
+		length: entry.text.length,
+		offset,
+		text,
+		...(end < entry.text.length ? { nextOffset: end } : {}),
+	};
 }
 
 interface ParsedCursor {
@@ -228,8 +313,7 @@ export async function readTranscriptPage(request: TranscriptRequest): Promise<Tr
 			? entries.findIndex(entry => entry.id === match.entryId)
 			: -1;
 	if (request.sourceId && found < 0) throw new Error("找不到片段原文，消息可能已删除或不在当前分支");
-	const hit =
-		match && found >= 0 ? new RegExp(RegExp.escape(match.query.trim()), "iu").exec(entries[found]!.text) : null;
+	const hit = match && found >= 0 ? matchOccurrence(entries[found]!.text, match.query, match.occurrence) : null;
 	if (match?.entryId && !hit) throw new Error("命中消息已变化，请重新搜索");
 
 	const forward = parsed?.mode.endsWith("newer");
@@ -261,7 +345,15 @@ export async function readTranscriptPage(request: TranscriptRequest): Promise<Tr
 		entries: entries.slice(start, end).map((entry, index) => {
 			if (!full || entry.text.length <= MAX_ENTRY_CHARS) return entry;
 			const offset = start + index === found ? focusStart : 0;
-			return { ...entry, text: entry.text.slice(offset, offset + MAX_ENTRY_CHARS), truncated: true };
+			const text = entry.text.slice(offset, offset + MAX_ENTRY_CHARS);
+			return {
+				...entry,
+				text,
+				truncated: true,
+				totalLength: entry.text.length,
+				shownOffset: offset,
+				shownLength: text.length,
+			};
 		}),
 	};
 }
