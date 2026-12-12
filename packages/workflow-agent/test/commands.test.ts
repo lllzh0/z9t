@@ -4,6 +4,7 @@ import * as path from "node:path";
 import * as os from "node:os";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/sdk";
 import { ChangeJournal } from "../src/changes/journal";
+import { describeRestore } from "../src/changes/undo";
 import { Policy } from "../src/policy/policy";
 import type { RunState } from "../src/runtime/state";
 import { restoreFromCommand } from "../src/tui/commands";
@@ -58,6 +59,144 @@ for (const partial of [false, true])
 		},
 		HOST_TEST_TIMEOUT,
 	);
+
+test("restore preview separates files that will be deleted from files that will be overwritten", () => {
+	const base = { id: "a", turn: "t", mode: 0o644, at: "", restored: false, after: "after" };
+	const preview = describeRestore([
+		{ ...base, id: "created-1", path: "/work/created.txt", before: null },
+		{ ...base, id: "created-2", path: "/work/created.txt", before: "first edit" },
+		{ ...base, id: "edited-1", path: "/work/existing.txt", before: "user original" },
+	]);
+	expect(preview.files).toEqual([
+		{ path: "/work/created.txt", action: "delete", changes: 2 },
+		{ path: "/work/existing.txt", action: "overwrite", changes: 1 },
+	]);
+	expect(preview.deleteCount).toBe(1);
+	expect(preview.overwriteCount).toBe(1);
+});
+
+test(
+	"a confirmed undo restores once and a stale selection cannot restore twice",
+	async () => {
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "undo-once-")));
+		const cwd = path.join(root, "work");
+		await fs.mkdir(cwd);
+		const existing = path.join(cwd, "existing.txt");
+		const created = path.join(cwd, "created.txt");
+		await Bun.write(existing, "user original");
+		const journal = new ChangeJournal(path.join(root, "state"), cwd);
+		const policy = new Policy(cwd, { readRoots: [], writeRoots: [], allowNetwork: false });
+		policy.setApprover(async () => "once");
+		const messages: string[] = [];
+		let confirmations = 0;
+		const notifications: string[] = [];
+		const ctx = {
+			hasUI: true,
+			mode: "tui",
+			ui: {
+				editor: async () => "",
+				confirm: async () => {
+					confirmations++;
+					return true;
+				},
+				notify: (message: string) => notifications.push(message),
+			},
+		} as unknown as ExtensionContext;
+		const api = {
+			sendMessage(message: { content: unknown }) {
+				if (typeof message.content === "string") messages.push(message.content);
+			},
+		} as ExtensionAPI;
+		try {
+			await journal.capture("turn", existing, () => Bun.write(existing, "agent edit"));
+			await journal.capture("turn", created, () => Bun.write(created, "agent create"));
+			const changes = journal.latestTurn();
+			await restoreFromCommand(
+				{ cwd, policy, journal, jobs: { hasActiveJobs: false } } as RunState,
+				ctx,
+				api,
+				changes,
+				() => {},
+			);
+			expect(confirmations).toBe(1);
+			expect(await Bun.file(existing).text()).toBe("user original");
+			expect(await Bun.file(created).exists()).toBe(false);
+			expect(messages).toHaveLength(1);
+			expect(notifications.some(message => message.includes("已恢复 2 个文件"))).toBe(true);
+
+			// The same stale selection must not write again or notify the model twice.
+			await restoreFromCommand(
+				{ cwd, policy, journal, jobs: { hasActiveJobs: false } } as RunState,
+				ctx,
+				api,
+				changes,
+				() => {},
+			);
+			expect(confirmations).toBe(1);
+			expect(messages).toHaveLength(1);
+			expect(await Bun.file(existing).text()).toBe("user original");
+			expect(await Bun.file(created).exists()).toBe(false);
+		} finally {
+			await journal.close();
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+for (const mode of ["manual", "auto", "full"] as const)
+	test(`cancelling the undo preview aborts before restore in ${mode} mode`, async () => {
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "undo-cancel-")));
+		const cwd = path.join(root, "work");
+		await fs.mkdir(cwd);
+		const existing = path.join(cwd, "existing.txt");
+		const created = path.join(cwd, "created.txt");
+		await Bun.write(existing, "user original");
+		const journal = new ChangeJournal(path.join(root, "state"), cwd);
+		const policy = new Policy(cwd, { readRoots: [], writeRoots: [], allowNetwork: false });
+		policy.setApprovalMode(mode);
+		policy.setApprover(async () => "once");
+		const messages: string[] = [];
+		let confirmations = 0;
+		const notifications: string[] = [];
+		const ctx = {
+			hasUI: true,
+			mode: "tui",
+			ui: {
+				editor: async () => undefined,
+				confirm: async () => {
+					confirmations++;
+					return true;
+				},
+				notify: (message: string) => notifications.push(message),
+			},
+		} as unknown as ExtensionContext;
+		const api = {
+			sendMessage(message: { content: unknown }) {
+				if (typeof message.content === "string") messages.push(message.content);
+			},
+		} as ExtensionAPI;
+		try {
+			await journal.capture("turn", existing, () => Bun.write(existing, "agent edit"));
+			await journal.capture("turn", created, () => Bun.write(created, "agent create"));
+			await restoreFromCommand(
+				{ cwd, policy, journal, jobs: { hasActiveJobs: false } } as RunState,
+				ctx,
+				api,
+				journal.latestTurn(),
+				() => {},
+			);
+			expect(confirmations).toBe(0);
+			expect(messages).toHaveLength(0);
+			expect(notifications.some(message => message.includes("已取消恢复"))).toBe(true);
+			expect(await Bun.file(existing).text()).toBe("agent edit");
+			expect(await Bun.file(created).text()).toBe("agent create");
+			expect((await journal.stats()).pending).toBe(2);
+		} finally {
+			await journal.close();
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, HOST_TEST_TIMEOUT);
 
 test(
 	"permissions commands enable auto for real writes without an approving callback",
@@ -357,9 +496,40 @@ test(
 			const run = await f.run({ action: "undo", undoScenario: "slow-ui" });
 			expect(run.code, run.stderr).toBe(0);
 			expect(run.result.actionResult).toEqual({ handled: true });
-			expect(run.result.displays.some((item: { title: string }) => item.title.includes("恢复预览"))).toBe(true);
+			const preview = run.result.displays.find((item: { title: string }) => item.title.includes("恢复预览"))!;
+			expect(preview.title).toContain("Esc 取消");
+			expect(preview.text).toContain("删除（该文件由本轮创建");
+			expect(preview.text).toContain("覆盖当前内容");
+			expect(run.result.undoConfirmations).toBe(1);
 			expect(await Bun.file(path.join(f.cwd, "existing.txt")).text()).toBe("first turn");
+			expect(await Bun.file(path.join(f.cwd, "created.txt")).exists()).toBe(false);
 			expect(run.result.notifications.some((text: string) => text.includes("timed out"))).toBe(false);
+		} finally {
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
+	"cancelling the undo preview with Esc leaves files and the journal untouched",
+	async () => {
+		const f = await fixture();
+		try {
+			const run = await f.run({ action: "undo", undoScenario: "preview-cancel" });
+			expect(run.code, run.stderr).toBe(0);
+			expect(run.result.actionResult).toEqual({ handled: true });
+			expect(run.result.displays.some((item: { title: string }) => item.title.includes("恢复预览"))).toBe(true);
+			expect(run.result.undoConfirmations).toBe(0);
+			expect(run.result.notifications.some((text: string) => text.includes("已取消恢复"))).toBe(true);
+			expect(await Bun.file(path.join(f.cwd, "existing.txt")).text()).toBe("second final");
+			expect(await Bun.file(path.join(f.cwd, "created.txt")).text()).toBe("new file");
+			expect(
+				(run.result.changes as { restored: boolean }[]).every(change => change.restored === false),
+			).toBe(true);
+			expect(
+				(run.result.messages as { customType?: string }[]).some(item => item.customType === "file-undo"),
+			).toBe(false);
 		} finally {
 			await f.close();
 		}

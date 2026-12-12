@@ -8,7 +8,7 @@ import { prompt } from "@oh-my-pi/pi-utils";
 import type { RunState } from "../runtime/state";
 import { parseProductCommand } from "../control/input";
 import type { Change } from "../changes/journal";
-import { latestFileTurn, restoreFileChanges } from "../changes/undo";
+import { latestFileTurn, describeRestore, restoreFileChanges } from "../changes/undo";
 import { redact } from "../storage";
 import undoneMessage from "../prompts/files-undone.md" with { type: "text" };
 import { mcpMenu } from "./mcp-menu";
@@ -139,26 +139,67 @@ export async function restoreFromCommand(
 	changes: Change[],
 	ensureIdle: () => void,
 ): Promise<void> {
-	if (!changes.length) {
+	// A menu may hold a selection that was restored by an earlier invocation.
+	// Re-read the journal so a stale list can neither restore twice nor send a
+	// duplicate file-undo notification.
+	const pending = changes.filter(change => state.journal.get(change.id)?.restored !== true);
+	if (!pending.length) {
 		ctx.ui.notify("没有尚未恢复的文件工具修改。", "info");
 		return;
 	}
+	const preview = describeRestore(pending);
 	try {
 		ensureIdle();
-		if (ctx.hasUI)
-			await showProductData(ctx, "恢复预览（关闭后选择是否批准）", {
-				files: [...new Set(changes.map(change => change.path))],
-				diffs: changes.map(change => state.journal.diff(change.id)),
-				note: "只恢复列出的直接文本修改；聊天保留。命令、Git、MCP 和外部服务不在范围内。",
-			});
-		await restoreFileChanges(state, changes, ensureIdle);
-		ctx.ui.notify(`已恢复 ${new Set(changes.map(change => change.path)).size} 个文件；聊天记录保留。`, "info");
+		// Only the interactive TUI guarantees an Esc-cancellable dialog. Other
+		// modes (print/ACP/RPC) keep their prior direct restore, still gated by
+		// the policy approval below.
+		if (ctx.hasUI && ctx.mode === "tui") {
+			// The preview is a decision surface: Esc (undefined result) must abort
+			// before anything touches the disk, even in auto/full mode.
+			const closed = await ctx.ui.editor(
+				"恢复预览（Esc 取消，Ctrl+Enter 继续）",
+				replaceTabs(
+					JSON.stringify(
+						{
+							files: preview.files.map(file => ({
+								path: file.path,
+								action:
+									file.action === "delete"
+										? "删除（该文件由本轮创建，恢复后将不存在）"
+										: "覆盖当前内容（恢复为修改前的版本）",
+								changes: file.changes,
+							})),
+							deleteCount: preview.deleteCount,
+							overwriteCount: preview.overwriteCount,
+							diffs: pending.map(change => state.journal.diff(change.id)),
+							note: "关闭预览不会修改文件。Esc 取消；确认继续后还需单独确认本次恢复。只恢复列出的直接文本修改；聊天保留。命令、Git、MCP 和外部服务不在范围内。",
+						},
+						null,
+						2,
+					),
+				),
+			);
+			if (closed === undefined) {
+				ctx.ui.notify("已取消恢复；没有修改任何文件。", "info");
+				return;
+			}
+			const confirmed = await ctx.ui.confirm(
+				"确认恢复这些文件？",
+				`共 ${preview.files.length} 个文件：删除 ${preview.deleteCount} 个（本轮创建），覆盖 ${preview.overwriteCount} 个（恢复修改前内容）。确认后会实际修改工作区；取消不会写入。`,
+			);
+			if (!confirmed) {
+				ctx.ui.notify("已取消恢复；没有修改任何文件。", "info");
+				return;
+			}
+		}
+		await restoreFileChanges(state, pending, ensureIdle);
+		ctx.ui.notify(`已恢复 ${preview.files.length} 个文件；聊天记录保留。`, "info");
 	} catch (error) {
 		ctx.ui.notify(replaceTabs(error instanceof Error ? error.message : String(error)), "error");
 	} finally {
 		// A disk error during a batch may leave a subset restored. Tell the model
 		// about exactly those files even if the command did not finish completely.
-		const restored = changes
+		const restored = pending
 			.map(change => state.journal.get(change.id))
 			.filter((change): change is Change => change?.restored === true);
 		if (restored.length)

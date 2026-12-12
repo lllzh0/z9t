@@ -687,6 +687,35 @@ button.primary {
 	min-width: 0;
 	gap: 0.4rem;
 }
+.draft-conflict {
+	border: 1px solid var(--warning, #b7791f);
+	border-radius: 0.4rem;
+	padding: 0.5rem 0.65rem;
+	background: color-mix(in srgb, var(--warning, #b7791f) 10%, transparent);
+	display: flex;
+	flex-direction: column;
+	gap: 0.35rem;
+	font-size: 0.85rem;
+}
+.draft-conflict p {
+	margin: 0;
+}
+.draft-compare {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+	gap: 0.5rem;
+}
+.draft-compare pre {
+	max-height: 8rem;
+	overflow: auto;
+	white-space: pre-wrap;
+	word-break: break-word;
+	margin: 0.2rem 0 0;
+	padding: 0.35rem;
+	background: var(--panel);
+	border: 1px solid var(--border);
+	border-radius: 0.3rem;
+}
 .composer-toolbar,
 .composer-actions,
 .composer-send,

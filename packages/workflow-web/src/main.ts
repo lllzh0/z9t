@@ -75,6 +75,16 @@ import {
 	type WorkbenchState,
 } from "./state";
 import { sessionBadge, skillOptions, tasksForSession } from "./navigation";
+import {
+	compositionTarget,
+	decideDraftTakeover,
+	parseStoredDraft,
+	sameDraftKey,
+	serializeStoredDraft,
+	type CompositionOwner,
+	type StoredDraft,
+} from "./draft-ownership";
+import { ProjectScopedForm } from "./project-scoped-form";
 import { escapeHtml as esc, renderMarkdown } from "./markdown";
 import { showFirstLogin } from "./first-login";
 import { ModelPicker, modelSelectionKey, shortModelName, thinkingLabel } from "./model-picker";
@@ -126,6 +136,20 @@ interface SideChatPoll {
 	view: SideChatView;
 	timer?: Timer;
 	reading?: boolean;
+}
+
+/**
+ * A local draft that diverged from the server draft when another window last
+ * saved. Both texts stay available until the user picks one or archives one.
+ */
+interface DraftConflict {
+	key: DraftKeyWire;
+	projectId: string | undefined;
+	localText: string;
+	serverText: string;
+	serverRevision: number;
+	baseText: string;
+	baseRevision: number;
 }
 
 const root = document.getElementById("app");
@@ -183,11 +207,17 @@ let traceDetail: TraceDetailWire | undefined;
 let traceCompareResult: TraceCompareWire | undefined;
 let compareSelection: string[] = [];
 let draftKey: DraftKeyWire | undefined;
+let draftProjectId: string | undefined;
+let draftBase = "";
+let draftBaseRevision = 0;
 let draftDirty = false;
 let draftStatus: "idle" | "saving" | "saved" | "failed" = "idle";
 let draftTimer: Timer | undefined;
 let draftSave: Promise<boolean> | undefined;
-const unsavedDrafts = new Map<string, string>();
+let draftConflict: DraftConflict | undefined;
+let heldControl = false;
+let compositionOwner: CompositionOwner | undefined;
+const unsavedDrafts = new Map<string, StoredDraft>();
 let projectReader: string | undefined;
 let uiReader: string | undefined;
 let workspaceRefreshNeeded = false;
@@ -204,7 +234,7 @@ const unclearTaskStarts = new Set<string>();
 let selectedTask: string | undefined;
 const projectScroll = new Map<string, number>();
 const expandedTaskGroups = new Set<string>();
-let taskForm: TaskForm | undefined;
+const taskForms = new ProjectScopedForm<TaskForm>();
 let projectSaving = false;
 let projectFeedback: { text: string; error?: boolean } | undefined;
 let memory: ProjectMemorySnapshot | undefined;
@@ -374,6 +404,7 @@ function receive(raw: unknown): void {
 		const eventType = event.type;
 		const next = applyEvent(state, event);
 		const changed = next !== state;
+		const projectChanged = next.projectId !== state.projectId;
 		const becameIdle = state.runtime?.status !== "idle" && next.runtime?.status === "idle";
 		const modelChanged = modelSelectionKey(next.runtime?.model) !== modelSelectionKey(state.runtime?.model);
 		const memoryContextChanged =
@@ -393,6 +424,9 @@ function receive(raw: unknown): void {
 			if (activePanel === "jobs") activePanel = undefined;
 		}
 		if (next.projectId !== state.projectId) {
+			// The draft storage key embeds the project id; retain the outgoing
+			// project's unsaved text before state switches to the new workspace.
+			if (draftDirty && draftKey) cacheDraft(draftKey, draft);
 			if (state.projectId) {
 				closePreview();
 				closeSearch();
@@ -427,8 +461,9 @@ function receive(raw: unknown): void {
 				delete personalDrafts.soul;
 		}
 		state = next;
+		if (projectChanged) taskForms.switchProject(next.projectId);
 		if (!changed) return;
-		if (recovered && draftDirty && canSend()) scheduleDraftSave();
+		if (recovered && draftDirty && canSend()) resumeOwnDraftSafely();
 		if (event.type === "interaction.settled") answerDrafts.delete(event.payload.requestId);
 		if (event.type === "snapshot") {
 			const pendingIds = new Set(state.pending.map(item => item.requestId));
@@ -457,16 +492,40 @@ function receive(raw: unknown): void {
 	}
 	if (frame.type === "hello") {
 		state = { ...state, status: "open" };
-		control = frame.control !== false;
-		if (!control) {
+		// A timer armed while read-only or before a takeover must not submit the
+		// draft by itself; only an explicit post-takeover edit or choice may.
+		if (draftTimer) {
+			clearTimeout(draftTimer);
+			draftTimer = undefined;
+		}
+		const gainedControl = frame.control !== false;
+		const wasController = heldControl;
+		control = gainedControl;
+		heldControl = gainedControl;
+		if (!gainedControl) {
 			previewCommand = undefined;
 			appRoot.dataset.readonly = "1";
+			// Keep the local edit for a later takeover, but never treat it as a
+			// formal draft while another window owns the session.
+			if (draftDirty && draftKey) {
+				cacheDraft(draftKey, draft);
+				pushNotice(
+					"warning",
+					"另一窗口已接管控制；本页未保存的草稿仅保留在本标签页，尚未写入服务器。",
+				);
+			}
 		} else {
 			delete appRoot.dataset.readonly;
 			if (workspaceRefreshNeeded) hydrateSnapshot();
 			if (activePanel === "memory" && state.projectId) refreshMemoryPanel();
 			if (activePanel === "runtime" && !settings) void readOrSaveSettings();
-			if (draftDirty) scheduleDraftSave();
+			if (wasController) {
+				// The same controller may retry its own interrupted save, but only
+				// when the server draft still matches the version this edit began
+				// from. Otherwise another window may have saved a newer draft
+				// while this tab was away, so keep both and ask.
+				if (draftDirty) resumeOwnDraftSafely();
+			} else reconcileDraftAfterTakeover();
 		}
 		render();
 		if (pickModelAfterLogin && canChangeModel()) {
@@ -715,47 +774,295 @@ function syncDraftFromServer(): void {
 	const session = state.session;
 	if (!session) return;
 	const key = mainDraftKey(session);
-	const changedKey = draftKey?.presetId !== key.presetId || draftKey?.sessionId !== key.sessionId;
+	const changedKey =
+		draftProjectId !== state.projectId ||
+		!sameDraftKey(draftKey, key);
 	if (changedKey) {
 		mainSelection = undefined;
 		const unsaved = localDraft(key);
+		const stored = draftFor(state, key) ?? "";
+		const revision = state.ui?.revision ?? 0;
 		draftKey = key;
-		draftDirty = unsaved !== undefined;
-		draftStatus = draftDirty ? "failed" : "idle";
-		draft = unsaved ?? draftFor(state, key) ?? "";
+		draftProjectId = state.projectId;
+		draftConflict = undefined;
+		draftBase = stored;
+		draftBaseRevision = revision;
+		const decision = decideDraftTakeover({ local: unsaved, serverText: stored, serverRevision: revision });
+		switch (decision.kind) {
+			case "no-local":
+				draft = stored;
+				draftDirty = false;
+				draftStatus = "idle";
+				break;
+			case "adopt-server":
+				draft = stored;
+				draftDirty = false;
+				draftStatus = "idle";
+				cacheDraft(key);
+				break;
+			case "keep-local":
+				draft = decision.text;
+				draftDirty = true;
+				draftStatus = "failed";
+				draftBase = decision.baseText;
+				draftBaseRevision = decision.baseRevision;
+				break;
+			case "conflict":
+				draft = stored;
+				draftDirty = false;
+				draftStatus = "idle";
+				draftConflict = {
+					key,
+					projectId: state.projectId,
+					localText: decision.local.text,
+					serverText: decision.serverText,
+					serverRevision: decision.serverRevision,
+					baseText: decision.local.baseText,
+					baseRevision: decision.local.baseRevision,
+				};
+				cacheDraft(key, decision.local.text, {
+					text: decision.local.baseText,
+					revision: decision.local.baseRevision,
+				});
+				pushNotice(
+					"warning",
+					"本页草稿与服务器上另一窗口保存的草稿不同；服务器草稿已载入，本页草稿保留在本机，请比较后选择。",
+				);
+				break;
+		}
 		skillHidden = true;
 		return;
 	}
 	if (!draftDirty) {
 		const stored = draftFor(state, key);
 		draft = stored ?? "";
+		draftBase = stored ?? "";
+		draftBaseRevision = state.ui?.revision ?? draftBaseRevision;
+		if (draftConflict && sameDraftKey(draftConflict.key, key))
+			draftConflict = { ...draftConflict, serverText: draft, serverRevision: draftBaseRevision };
 	}
 }
 
-function draftStorageKey(key: DraftKeyWire): string {
+/**
+ * Runs only when this tab gains control without having held it before (initial
+ * load or an explicit takeover). It never writes: a differing server draft is
+ * preserved beside the local edit until the user chooses.
+ */
+function reconcileDraftAfterTakeover(): void {
+	if (!draftKey) return;
+	const key = draftKey;
+	const serverText = draftFor(state, key) ?? "";
+	const serverRevision = state.ui?.revision ?? 0;
+	if (draftConflict && sameDraftKey(draftConflict.key, key)) {
+		// The conflict was already surfaced when this key loaded; keep the user's
+		// choice intact and only refresh the server side.
+		draft = serverText;
+		draftDirty = false;
+		draftBase = serverText;
+		draftBaseRevision = serverRevision;
+		if (draftConflict.serverText !== serverText)
+			draftConflict = { ...draftConflict, serverText, serverRevision };
+		return;
+	}
+	const local = localDraft(key);
+	const decision = decideDraftTakeover({ local, serverText, serverRevision });
+	draftConflict = undefined;
+	draftBase = serverText;
+	draftBaseRevision = serverRevision;
+	switch (decision.kind) {
+		case "no-local":
+			draft = serverText;
+			draftDirty = false;
+			draftStatus = "idle";
+			break;
+		case "adopt-server":
+			draft = serverText;
+			draftDirty = false;
+			draftStatus = "idle";
+			cacheDraft(key);
+			break;
+		case "keep-local":
+			draft = decision.text;
+			draftBase = decision.baseText;
+			draftBaseRevision = decision.baseRevision;
+			draftDirty = true;
+			draftStatus = "idle";
+			pushNotice("info", "已接管控制；本页未保存的草稿保留在输入框，尚未写入服务器。");
+			break;
+		case "conflict":
+			draft = serverText;
+			draftDirty = false;
+			draftStatus = "idle";
+			draftConflict = {
+				key,
+				projectId: state.projectId,
+				localText: decision.local.text,
+				serverText: decision.serverText,
+				serverRevision: decision.serverRevision,
+				baseText: decision.local.baseText,
+				baseRevision: decision.local.baseRevision,
+			};
+			// Keep both versions: the server draft stays on disk, the local one
+			// stays in this tab until the user adopts, keeps or archives it.
+			cacheDraft(key, decision.local.text, {
+				text: decision.local.baseText,
+				revision: decision.local.baseRevision,
+			});
+			pushNotice(
+				"warning",
+				"接管时发现另一窗口已保存不同草稿。服务器草稿已载入输入框，本页草稿仍保留在本机，请比较后选择。",
+			);
+			break;
+	}
+}
+
+function resumeOwnDraftSafely(): void {
+	if (!draftKey || !draftDirty) return;
+	cacheDraft(draftKey, draft);
+	const serverText = draftFor(state, draftKey) ?? "";
+	if (serverText === draftBase) scheduleDraftSave();
+	else reconcileDraftAfterTakeover();
+}
+
+function draftStorageKey(key: DraftKeyWire, projectId = state.projectId): string {
 	// Existing tabs may have unsent drafts under the pre-rename prefix.
-	return `my-agent-draft:${JSON.stringify([state.projectId, key.presetId, key.sessionId, key.channelId])}`;
+	return `my-agent-draft:${JSON.stringify([projectId, key.presetId, key.sessionId, key.channelId])}`;
 }
 
-function localDraft(key: DraftKeyWire): string | undefined {
-	const storageKey = draftStorageKey(key);
+function localDraft(key: DraftKeyWire, projectId = state.projectId): StoredDraft | undefined {
+	const storageKey = draftStorageKey(key, projectId);
+	const cached = unsavedDrafts.get(storageKey);
+	if (cached) return cached;
 	try {
-		return unsavedDrafts.get(storageKey) ?? sessionStorage.getItem(storageKey) ?? undefined;
+		return parseStoredDraft(sessionStorage.getItem(storageKey));
 	} catch {
-		return unsavedDrafts.get(storageKey);
+		return undefined;
 	}
 }
 
-function cacheDraft(key: DraftKeyWire, text?: string): void {
-	const storageKey = draftStorageKey(key);
-	if (text === undefined) unsavedDrafts.delete(storageKey);
-	else unsavedDrafts.set(storageKey, text);
+function cacheDraft(
+	key: DraftKeyWire,
+	text?: string,
+	base?: { text: string; revision: number },
+	projectId = state.projectId,
+): void {
+	const storageKey = draftStorageKey(key, projectId);
+	if (text === undefined) {
+		unsavedDrafts.delete(storageKey);
+	} else {
+		unsavedDrafts.set(storageKey, {
+			text,
+			baseText: base?.text ?? draftBase,
+			baseRevision: base?.revision ?? draftBaseRevision,
+			updatedAt: Date.now(),
+		});
+	}
 	try {
 		if (text === undefined) sessionStorage.removeItem(storageKey);
-		else sessionStorage.setItem(storageKey, text);
+		else
+			sessionStorage.setItem(
+				storageKey,
+				serializeStoredDraft({
+					text,
+					baseText: base?.text ?? draftBase,
+					baseRevision: base?.revision ?? draftBaseRevision,
+					updatedAt: Date.now(),
+				}),
+			);
 	} catch {
 		// The current page still retains the draft if browser storage is blocked or full.
 	}
+}
+
+function renderDraftConflict(): string {
+	const conflict = draftConflict;
+	if (!conflict || conflict.projectId !== state.projectId || !draftKey || !sameDraftKey(conflict.key, draftKey))
+		return "";
+	return `<section class="draft-conflict" role="alert" aria-label="草稿冲突">
+		<strong>草稿冲突：另一窗口已保存新稿</strong>
+		<p>服务器草稿已载入输入框；本页未保存的草稿仍保留在本机。请比较后选择保留哪一版。</p>
+		<details><summary>比较两版</summary>
+			<div class="draft-compare">
+				<div><strong>本页草稿</strong><pre>${esc(conflict.localText)}</pre></div>
+				<div><strong>服务器草稿</strong><pre>${esc(conflict.serverText)}</pre></div>
+			</div>
+		</details>
+		<div class="composer-actions">
+			<button type="button" data-draft-conflict="local" ${canSend() ? "" : "disabled"}>采用本页草稿</button>
+			<button type="button" data-draft-conflict="server" ${canSend() ? "" : "disabled"}>采用服务器草稿</button>
+			<button type="button" data-draft-conflict="archive" ${canSend() ? "" : "disabled"}>另存本页草稿</button>
+		</div>
+		${canSend() ? "" : '<p class="task-meta">接管控制后可选择保留哪一版；此前不会写入服务器。</p>'}
+	</section>`;
+}
+
+function downloadDraftCopy(text: string, key: DraftKeyWire): void {
+	if (typeof URL === "undefined" || typeof document === "undefined") return;
+	const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+	const url = URL.createObjectURL(blob);
+	const link = document.createElement("a");
+	link.href = url;
+	link.download = `z9t-draft-${key.sessionId.slice(0, 12) || "session"}.txt`;
+	link.click();
+	setTimeout(() => URL.revokeObjectURL(url), 1_000);
+}
+
+async function resolveDraftConflict(choice: "local" | "server" | "archive"): Promise<void> {
+	const conflict = draftConflict;
+	if (!conflict || conflict.projectId !== state.projectId || !draftKey || !sameDraftKey(conflict.key, draftKey))
+		return;
+	draftConflict = undefined;
+	draftBase = conflict.serverText;
+	draftBaseRevision = state.ui?.revision ?? conflict.serverRevision;
+	if (choice === "local") {
+		draft = conflict.localText;
+		draftDirty = true;
+		cacheDraft(
+			conflict.key,
+			draft,
+			{ text: conflict.serverText, revision: draftBaseRevision },
+			conflict.projectId,
+		);
+		const saved = await flushDraft();
+		pushNotice(saved ? "info" : "warning", saved ? "已采用本页草稿并保存。" : "已采用本页草稿，但尚未保存；草稿保留在本标签页。");
+		return;
+	}
+	if (choice === "archive") downloadDraftCopy(conflict.localText, conflict.key);
+	cacheDraft(conflict.key, undefined, undefined, conflict.projectId);
+	draft = conflict.serverText;
+	draftDirty = false;
+	draftStatus = "idle";
+	pushNotice(
+		"info",
+		choice === "archive" ? "已另存本页草稿；服务器上的新稿保持不变。" : "已采用服务器草稿；本页草稿已丢弃。",
+	);
+	render();
+}
+
+function preserveLateComposition(owner: CompositionOwner, text: string): void {
+	if (text) cacheDraft(owner.key, text, { text: owner.baseText, revision: owner.baseRevision }, owner.projectId);
+	else cacheDraft(owner.key, undefined, undefined, owner.projectId);
+	// Write through only when this project still accepts commands. The key is
+	// the original session, never the session that appeared during composition.
+	if (owner.projectId === state.projectId && canSend()) {
+		const command = uiSaveCommand(state, { drafts: [{ key: owner.key, text: text || null }] }, context());
+		if (command)
+			void awaitCommand(command, 4_000).then(reply => {
+				if (reply?.ok) {
+					const ui = reply.data?.ui as WorkbenchState["ui"];
+					if (ui && ui.revision >= (state.ui?.revision ?? 0)) state = { ...state, ui };
+					const stored = localDraft(owner.key, owner.projectId);
+					if (stored?.text === text) cacheDraft(owner.key, undefined, undefined, owner.projectId);
+					render();
+				} else if (reply?.code === "conflict") {
+					state = { ...state, ui: undefined };
+					hydrateWorkspace();
+				}
+				// A failed write keeps the local copy above; it is never retargeted
+				// to the session that is now displayed.
+			});
+	}
+	pushNotice("warning", "输入法完成时已切换到其他会话；文字已存回原会话的草稿，未写入当前会话。");
 }
 
 function scheduleDraftSave(): void {
@@ -790,6 +1097,8 @@ async function flushDraft(): Promise<boolean> {
 			if (ui && ui.revision >= (state.ui?.revision ?? 0)) state = { ...state, ui };
 			if (draft === text) {
 				draftDirty = false;
+				draftBase = text;
+				draftBaseRevision = ui?.revision ?? state.ui?.revision ?? draftBaseRevision;
 				if (key) cacheDraft(key);
 			}
 		}
@@ -814,6 +1123,10 @@ function hydrateTranscript(): void {
 }
 
 function submit(delivery?: "steer"): void {
+	if (draftConflict) {
+		pushNotice("warning", "请先处理草稿冲突：采用本页草稿、采用服务器草稿或另存后再发送。");
+		return;
+	}
 	const text = draft;
 	const slash = parseWorkbenchSlash(text);
 	if (delivery && slash) {
@@ -1499,24 +1812,25 @@ function shell(): string {
 			<form class="composer" id="composer">
 				${renderWorkbenchCommands()}
 				${renderSkills()}
-				<textarea id="draft" rows="2" aria-label="输入任务" aria-autocomplete="list" ${switchingSession ? "readonly" : ""}
+				${renderDraftConflict()}
+				<textarea id="draft" rows="2" aria-label="输入任务" aria-autocomplete="list" ${switchingSession || draftConflict ? "readonly" : ""}
 					aria-controls="${visibleWorkbenchCommands().length ? "slash-list" : "skill-list"}"
 					placeholder="输入任务，/ 命令，$ 技能，Shift+Enter 换行"></textarea>
 				<div class="composer-toolbar">
 					${renderModelControls()}
 					<div class="composer-actions">
-						<button type="button" id="open-commands" aria-expanded="${visibleWorkbenchCommands().length > 0}" ${canSend() ? "" : "disabled"}>命令</button>
+						<button type="button" id="open-commands" aria-expanded="${visibleWorkbenchCommands().length > 0}" ${canSend() && !draftConflict ? "" : "disabled"}>命令</button>
 						<button type="button" id="open-history" ${state.session && control && !previewCommand ? "" : "disabled"}>历史消息</button>
 						<button type="button" id="find-in-session" aria-keyshortcuts="Control+F Meta+F" ${state.session && canSend() ? "" : "disabled"}>查找本会话</button>
 						${runtime?.jobs.length ? `<button type="button" id="open-job-logs" data-panel="jobs" aria-expanded="${activePanel === "jobs"}">命令日志</button>` : ""}
 						${unconfirmedSession ? `<button type="button" id="check-submit-history" ${canSend() ? "" : "disabled"}>查看最近消息</button>` : ""}
-						${draftStatus === "failed" && canSend() ? '<button type="button" id="retry-draft-save">重试保存</button>' : ""}
+						${draftStatus === "failed" && canSend() && !draftConflict ? '<button type="button" id="retry-draft-save">重试保存</button>' : ""}
 					</div>
 					<div class="composer-send">
-						<span class="draft-status">${draftStatus === "saved" ? "草稿已保存" : draftStatus === "saving" ? "保存中…" : draftStatus === "failed" ? "草稿尚未保存" : ""}</span>
+						<span class="draft-status">${draftConflict ? "请先处理草稿冲突" : control !== true && draftDirty ? "草稿仅保存在本标签页（未接管）" : draftStatus === "saved" ? "草稿已保存" : draftStatus === "saving" ? "保存中…" : draftStatus === "failed" ? "草稿尚未保存" : ""}</span>
 						${running ? `<button type="button" id="stop" aria-keyshortcuts="Escape" ${canSend() ? "" : "disabled"}>停止</button>` : ""}
-						${running && runtime?.steeringRunId && !runtime.chatWorkRunning ? `<button type="button" id="steer-current-task" aria-keyshortcuts="Control+Enter Meta+Enter" title="在当前任务的下一次可接收时机应用这条消息" ${canSend() && !submitPending && !switchingSession && !modelChangePending ? "" : "disabled"}>引导当前任务</button>` : ""}
-						<button type="submit" class="primary" ${runtime && canSend() && !submitPending && !switchingSession && !modelChangePending && !runtime.chatWorkRunning ? "" : "disabled"}>${submitPending ? "发送中…" : runtime?.chatWorkRunning ? "正在处理聊天派单" : running ? "排队发送" : "发送"}</button>
+						${running && runtime?.steeringRunId && !runtime.chatWorkRunning ? `<button type="button" id="steer-current-task" aria-keyshortcuts="Control+Enter Meta+Enter" title="在当前任务的下一次可接收时机应用这条消息" ${canSend() && !submitPending && !switchingSession && !modelChangePending && !draftConflict ? "" : "disabled"}>引导当前任务</button>` : ""}
+						<button type="submit" class="primary" ${runtime && canSend() && !submitPending && !switchingSession && !modelChangePending && !runtime.chatWorkRunning && !draftConflict ? "" : "disabled"}>${submitPending ? "发送中…" : runtime?.chatWorkRunning ? "正在处理聊天派单" : running ? "排队发送" : "发送"}</button>
 					</div>
 				</div>
 			</form>
@@ -2143,8 +2457,8 @@ function projectWriteDisabled(): string {
 }
 
 function renderTaskForm(): string {
-	const form = taskForm;
-	if (!form) return "";
+	const form = taskForms.current;
+	if (!form || taskForms.projectId !== state.projectId) return "";
 	let fields: string;
 	let title: string;
 	switch (form.type) {
@@ -2572,10 +2886,13 @@ async function saveProject(command: ProjectApplyCommandWire): Promise<CommandRes
 
 async function applyProject(command: ProjectApplyCommandWire, form?: TaskForm): Promise<void> {
 	if (projectWriteDisabled()) return;
+	// Capture the owning project before the await: a project switch while the
+	// save is in flight must still clear the submitted project's draft only.
+	const formProjectId = form ? taskForms.projectId : undefined;
 	projectFeedback = undefined;
 	const result = await saveProject(command);
 	if (result?.ok) {
-		if (form === taskForm) taskForm = undefined;
+		if (form) taskForms.close(formProjectId);
 		projectFeedback = { text: command.type === "accept" ? "已验收，依据已保存" : "任务已更新" };
 		if (command.type === "create") {
 			selectedTask = undefined;
@@ -2594,13 +2911,23 @@ async function applyProject(command: ProjectApplyCommandWire, form?: TaskForm): 
 }
 
 function showTaskForm(form: TaskForm): void {
-	taskForm = form;
+	taskForms.show(state.projectId, form);
 	projectFeedback = undefined;
 	render();
 	appRoot.querySelector<HTMLElement>("#task-form input, #task-form textarea, #task-form select")?.focus();
 }
 
 function submitTaskForm(form: TaskForm): void {
+	// The form is owned by the project it was opened in. If the workspace has
+	// moved on, reject the submission without writing to the new project.
+	if (!taskForms.canSubmit(state.projectId) || form !== taskForms.current) {
+		projectFeedback = {
+			error: true,
+			text: "任务表单属于另一个项目；未保存。请回到原项目继续编辑。",
+		};
+		render();
+		return;
+	}
 	if (form.type === "accept") {
 		if (form.summary.trim())
 			void applyProject(
@@ -3914,28 +4241,32 @@ function bind(): void {
 		});
 	}
 	appRoot.querySelector("#cancel-task-form")?.addEventListener("click", () => {
-		taskForm = undefined;
+		taskForms.close();
 		projectFeedback = undefined;
 		render();
 		appRoot.querySelector<HTMLElement>("#create-task")?.focus();
 	});
 	const taskFormElement = appRoot.querySelector("#task-form");
 	taskFormElement?.addEventListener("input", event => {
+		const form = taskForms.current;
+		if (!form) return;
 		const { name, value } = event.target as HTMLInputElement | HTMLTextAreaElement;
-		if (taskForm?.type === "accept" && name === "summary") taskForm.summary = value;
-		if (taskForm?.type === "waiting" && name === "reason") taskForm.reason = value;
-		if (taskForm?.type === "create" || taskForm?.type === "update") {
+		if (form.type === "accept" && name === "summary") form.summary = value;
+		if (form.type === "waiting" && name === "reason") form.reason = value;
+		if (form.type === "create" || form.type === "update") {
 			if (name === "title" || name === "description" || name === "nextStep" || name === "acceptance")
-				taskForm[name] = value;
+				form[name] = value;
 		}
 	});
 	taskFormElement?.querySelector("#task-form-kind")?.addEventListener("change", event => {
+		const form = taskForms.current;
 		const kind = (event.target as HTMLSelectElement).value as keyof typeof waitingLabels;
-		if (taskForm?.type === "waiting" && Object.hasOwn(waitingLabels, kind)) taskForm.kind = kind;
+		if (form?.type === "waiting" && Object.hasOwn(waitingLabels, kind)) form.kind = kind;
 	});
 	taskFormElement?.addEventListener("submit", event => {
 		event.preventDefault();
-		if (taskForm) submitTaskForm(taskForm);
+		const form = taskForms.current;
+		if (form) submitTaskForm(form);
 	});
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-task-primary]")) {
 		button.addEventListener("click", () => {
@@ -4058,6 +4389,13 @@ function bind(): void {
 			runWorkbenchCommand(button.dataset.slash!, "", !!parseWorkbenchSlash(draft)),
 		);
 	}
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-draft-conflict]")) {
+		button.addEventListener("click", () => {
+			const choice = button.dataset.draftConflict;
+			if (choice === "local" || choice === "server" || choice === "archive")
+				void resolveDraftConflict(choice);
+		});
+	}
 	const rememberSelection = () => {
 		if (textarea && typeof textarea.selectionStart === "number")
 			mainSelection = [textarea.selectionStart, textarea.selectionEnd];
@@ -4129,10 +4467,40 @@ function bind(): void {
 	});
 	textarea?.addEventListener("compositionstart", () => {
 		composing = true;
+		// Bind the in-progress IME text to the session that owns the box right
+		// now. A session switch while candidates are open must not re-home it.
+		compositionOwner = draftKey
+			? {
+					key: { ...draftKey },
+					projectId: state.projectId,
+					baseText: draftBase,
+					baseRevision: draftBaseRevision,
+				}
+			: undefined;
 	});
 	textarea?.addEventListener("compositionend", () => {
+		const owner = compositionOwner;
+		const value = textarea.value;
+		compositionOwner = undefined;
 		composing = false;
-		draft = textarea.value;
+		if (owner && compositionTarget(owner, { key: draftKey, projectId: state.projectId }) === "original") {
+			preserveLateComposition(owner, value);
+			return;
+		}
+		if (draftConflict) {
+			// Control arrived while the IME was open: keep the server draft in the
+			// box and treat the composed text as the local side of the choice.
+			draftConflict = { ...draftConflict, localText: value };
+			cacheDraft(
+				draftConflict.key,
+				value,
+				{ text: draftConflict.baseText, revision: draftConflict.baseRevision },
+				draftConflict.projectId,
+			);
+			render();
+			return;
+		}
+		draft = value;
 		draftDirty = true;
 		scheduleDraftSave();
 		updateSkillCursor(textarea);
