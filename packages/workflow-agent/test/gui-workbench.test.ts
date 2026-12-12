@@ -1355,6 +1355,160 @@ test("an existing session draft is not overwritten and the task brief offers a c
 	expect(gui.commands.some(c => c.type === "chat.submit")).toBe(false);
 });
 
+test("the task brief choice gates sending and both versions remain swappable", async () => {
+	const existing = "我自己正在写的消息，不要覆盖";
+	const task = {
+		...projectTask,
+		stage: "queued" as const,
+		waiting: undefined,
+		sessions: [session],
+		nextStep: "先核对 768K 原文",
+	};
+	const gui = await workbench();
+	gui.control(true);
+	const project = { ...projectFixture, tasks: [task] };
+	const ui = {
+		v: 1 as const,
+		revision: 1,
+		view: {},
+		drafts: [{ key: { ...session, channelId: "main" }, text: existing, updatedAt: 1 }],
+		updatedAt: 1,
+	};
+	gui.emit("snapshot", {
+		...snapshot,
+		cursor: 2,
+		pending: [],
+		project,
+		ui,
+		runtime: { ...snapshot.runtime!, status: "idle", jobs: [] },
+	});
+	const initial = gui.commands.findLast(item => item.type === "project.read");
+	if (initial) gui.reply({ commandId: initial.commandId, ok: true, data: { project } });
+	gui.select("#project-capsule").click();
+	gui.select("[data-task-primary]").click();
+	await Bun.sleep(0);
+	expect(gui.select(".task-draft-choice")).not.toBeNull();
+
+	// Enter must not send the existing draft while the choice is unresolved.
+	gui.keydown(gui.select("#draft"), { key: "Enter" });
+	await Bun.sleep(0);
+	expect(gui.commands.some(command => command.type === "chat.submit")).toBe(false);
+	expect(gui.select(".task-draft-choice")).not.toBeNull();
+	expect(gui.select<HTMLButtonElement>("#composer button[type=submit]").disabled).toBe(true);
+	expect(gui.select(".notices").textContent).toContain("请先选择保留现有草稿还是改用任务说明");
+
+	gui.select('[data-task-draft-choice="prepared"]').click();
+	await Bun.sleep(0);
+	expect(gui.document.querySelector(".task-draft-choice")).toBeNull();
+	const prepared = gui.select<HTMLTextAreaElement>("#draft").value;
+	expect(prepared).toContain("任务：T1 · 联调验收");
+	expect(prepared).toContain("先核对 768K 原文");
+	gui.runTimer(500);
+	await Bun.sleep(0);
+	const save = gui.commands.findLast(command => command.type === "ui.save")!;
+	expect(save).toMatchObject({ type: "ui.save", update: { drafts: [{ text: prepared }] } });
+	gui.reply({
+		ok: true,
+		commandId: save.commandId,
+		data: { ui: { ...ui, revision: 2, drafts: [{ key: { ...session, channelId: "main" }, text: prepared }] } },
+	});
+	await Bun.sleep(0);
+
+	// After choosing the brief, the normal send path works.
+	gui.keydown(gui.select("#draft"), { key: "Enter" });
+	await Bun.sleep(0);
+	const submit = gui.commands.findLast(command => command.type === "chat.submit")!;
+	expect(submit).toMatchObject({ type: "chat.submit", text: expect.stringContaining("任务：T1") });
+	gui.reply({ ok: true, commandId: submit.commandId });
+	await Bun.sleep(0);
+	const stage = gui.commands.findLast(command => command.type === "project.apply")!;
+	expect(stage).toMatchObject({
+		type: "project.apply",
+		command: { type: "stage", taskId: task.id, stage: "active" },
+	});
+	gui.reply({
+		ok: true,
+		commandId: stage.commandId,
+		data: { project: { ...project, revision: 2, tasks: [{ ...task, stage: "active" }] } },
+	});
+	await Bun.sleep(0);
+
+	// The original draft remains recoverable on this page after switching.
+	gui.select("#project-capsule").click();
+	const restore = gui.select<HTMLButtonElement>('[data-action="restore-task-draft"]');
+	expect(restore.textContent).toContain("刷新后不可用");
+	restore.click();
+	await Bun.sleep(0);
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe(existing);
+});
+
+test("a refused first message leaves a linked task in 待发送", async () => {
+	const task = { ...projectTask, stage: "queued" as const, waiting: undefined, sessions: [session] };
+	const gui = await workbench();
+	gui.control(true);
+	const project = { ...projectFixture, tasks: [task] };
+	gui.emit("snapshot", {
+		...snapshot,
+		cursor: 2,
+		pending: [],
+		project,
+		runtime: { ...snapshot.runtime!, status: "idle", jobs: [] },
+	});
+	const initial = gui.commands.findLast(item => item.type === "project.read");
+	if (initial) gui.reply({ commandId: initial.commandId, ok: true, data: { project } });
+	gui.select("#project-capsule").click();
+	const draft = gui.select<HTMLTextAreaElement>("#draft");
+	gui.dispatch(draft, "compositionstart");
+	draft.value = "开始核对";
+	gui.dispatch(draft, "input");
+	gui.dispatch(draft, "compositionend");
+	gui.dispatch(gui.select("#composer"), "submit");
+	await Bun.sleep(0);
+	const submit = gui.commands.findLast(command => command.type === "chat.submit")!;
+	gui.reply({ ok: false, commandId: submit.commandId, code: "invalid", message: "发送被拒绝" });
+	await Bun.sleep(0);
+	expect(gui.commands.some(c => c.type === "project.apply" && c.command.type === "stage")).toBe(false);
+	expect(gui.select('[data-project-task="task-1"] .badge').textContent).toBe("待发送");
+	expect(gui.select(".notices").textContent).toContain("发送被拒绝");
+	expect(submit).toBeDefined();
+});
+
+test("a failed start-stage write keeps the task in 待发送 with a visible notice", async () => {
+	const task = { ...projectTask, stage: "queued" as const, waiting: undefined, sessions: [session] };
+	const gui = await workbench();
+	gui.control(true);
+	const project = { ...projectFixture, tasks: [task] };
+	gui.emit("snapshot", {
+		...snapshot,
+		cursor: 2,
+		pending: [],
+		project,
+		runtime: { ...snapshot.runtime!, status: "idle", jobs: [] },
+	});
+	const initial = gui.commands.findLast(item => item.type === "project.read");
+	if (initial) gui.reply({ commandId: initial.commandId, ok: true, data: { project } });
+	gui.select("#project-capsule").click();
+	const draft = gui.select<HTMLTextAreaElement>("#draft");
+	gui.dispatch(draft, "compositionstart");
+	draft.value = "开始核对";
+	gui.dispatch(draft, "input");
+	gui.dispatch(draft, "compositionend");
+	gui.dispatch(gui.select("#composer"), "submit");
+	await Bun.sleep(0);
+	const submit = gui.commands.findLast(command => command.type === "chat.submit")!;
+	gui.reply({ ok: true, commandId: submit.commandId });
+	await Bun.sleep(0);
+	const stage = gui.commands.findLast(command => command.type === "project.apply")!;
+	gui.reply({ ok: false, commandId: stage.commandId, code: "conflict" });
+	await Bun.sleep(0);
+	const reload = gui.commands.findLast(command => command.type === "project.read")!;
+	gui.reply({ ok: true, commandId: reload.commandId, data: { project: { ...project, revision: 2 } } });
+	await Bun.sleep(0);
+	expect(gui.select('[data-project-task="task-1"] .badge').textContent).toBe("待发送");
+	expect(gui.select(".notices").textContent).toContain("任务仍为待发送");
+	expect(gui.commands.filter(c => c.type === "project.apply" && c.command.type === "stage")).toHaveLength(1);
+});
+
 test("the first accepted message moves a linked task from 待发送 to 执行中", async () => {
 	const task = { ...projectTask, stage: "queued" as const, waiting: undefined, sessions: [session] };
 	const gui = await workbench();
@@ -1371,6 +1525,9 @@ test("the first accepted message moves a linked task from 待发送 to 执行中
 	if (initial) gui.reply({ commandId: initial.commandId, ok: true, data: { project } });
 	gui.select("#project-capsule").click();
 	expect(gui.select('[data-project-task="task-1"] .badge').textContent).toBe("待发送");
+	expect(gui.select(".session-tasks button").getAttribute("title")).toBe(
+		"待发送：已关联会话，等待发送第一条消息",
+	);
 	// Type a message into the already-linked session and submit it.
 	const draft = gui.select<HTMLTextAreaElement>("#draft");
 	gui.dispatch(draft, "compositionstart");
@@ -1398,7 +1555,8 @@ test("the first accepted message moves a linked task from 待发送 to 执行中
 });
 
 test("cancelling and archiving a task keeps it out of progress and restorable", async () => {
-	const { gui, project } = await openTaskBoardForTest({ ...projectTask, stage: "review", waiting: undefined });
+	const task = { ...projectTask, stage: "review" as const, waiting: undefined, sessions: [session] };
+	const { gui, project } = await openTaskBoardForTest(task);
 	gui.select('[data-action="cancel"]').click();
 	const reason = gui.select<HTMLTextAreaElement>('#task-form [name="reason"]');
 	reason.value = "重复创建";
@@ -1413,12 +1571,13 @@ test("cancelling and archiving a task keeps it out of progress and restorable", 
 			project: {
 				...project,
 				revision: 2,
-				tasks: [{ ...projectTask, stage: "review", waiting: undefined, cancelled: { reason: "重复创建", at: 2 } }],
+				tasks: [{ ...task, cancelled: { reason: "重复创建", at: 2 } }],
 			},
 		},
 	});
 	await Bun.sleep(0);
 	expect(gui.select(".project-summary").textContent).toContain("已完成 0/0");
+	expect(gui.select(".session-tasks button").getAttribute("title")).toBe("已取消：重复创建");
 	gui.document.querySelector<HTMLButtonElement>("#task-group-cancelled")?.click();
 	expect(gui.select('[data-project-task="task-1"]').textContent).toContain("已取消：重复创建");
 	gui.select('[data-action="archive"]').click();
@@ -1433,9 +1592,7 @@ test("cancelling and archiving a task keeps it out of progress and restorable", 
 				revision: 3,
 				tasks: [
 					{
-						...projectTask,
-						stage: "review",
-						waiting: undefined,
+						...task,
 						cancelled: { reason: "重复创建", at: 2 },
 						archivedAt: 3,
 					},

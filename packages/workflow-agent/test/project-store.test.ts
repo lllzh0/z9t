@@ -490,3 +490,87 @@ test("cancelled and archived tasks leave progress, focus slots and evidence inta
 		await fs.rm(root, { recursive: true, force: true });
 	}
 });
+
+test("archive and restore round-trips typos, duplicates, active and accepted work", async () => {
+	const { root, store } = await fixture();
+	try {
+		let snapshot = await store.read();
+		for (const title of ["误建任务", "重复任务", "执行中任务", "已验收任务"])
+			snapshot = await created(store, title);
+		const [typo, duplicate, running, acceptedTask] = snapshot.tasks.map(task => task.id) as [
+			string,
+			string,
+			string,
+			string,
+		];
+		const session = { presetId: "research", sessionId: "round-trip" };
+		const fragment = {
+			sourceId: "message-round-trip",
+			session,
+			role: "assistant" as const,
+			snippet: "保留的交付证据",
+			at: 1,
+		};
+		snapshot = await store.apply({ type: "linkSession", taskId: duplicate, session }, snapshot.revision);
+		snapshot = await store.apply({ type: "attachFragment", taskId: duplicate, fragment }, snapshot.revision);
+		snapshot = await store.apply({ type: "stage", taskId: running, stage: "active" }, snapshot.revision);
+		snapshot = await store.apply({ type: "stage", taskId: acceptedTask, stage: "review" }, snapshot.revision);
+		snapshot = await store.apply(
+			{ type: "accept", taskId: acceptedTask, evidence: { kind: "user", summary: "验收通过" } },
+			snapshot.revision,
+		);
+		snapshot = await store.apply({ type: "cancel", taskId: typo, reason: "重复创建" }, snapshot.revision);
+
+		const expected: [string, Record<string, unknown>][] = [
+			[typo, { stage: "queued", cancelled: { reason: "重复创建", at: expect.any(Number) } }],
+			[duplicate, { stage: "queued", sessions: [expect.objectContaining(session)], fragments: [fragment] }],
+			[running, { stage: "active" }],
+			[
+				acceptedTask,
+				{
+					stage: "done",
+					acceptances: [expect.objectContaining({ version: 1, criteria: [], evidence: "验收通过" })],
+				},
+			],
+		];
+		for (const [taskId, record] of expected) {
+			const archived = await store.apply({ type: "archive", taskId }, snapshot.revision);
+			expect(archived.tasks.find(task => task.id === taskId)).toMatchObject({
+				...record,
+				archivedAt: expect.any(Number),
+			});
+			expect(projectSummary(archived).total).toBe(taskId === typo ? 3 : 2);
+			snapshot = await store.apply({ type: "restore", taskId }, archived.revision);
+			const restored = snapshot.tasks.find(task => task.id === taskId)!;
+			expect(restored).toMatchObject(record);
+			expect(restored).not.toHaveProperty("archivedAt");
+			expect(projectSummary(snapshot).total).toBe(3);
+		}
+
+		// An active task can be cancelled, archived and restored as cancelled,
+		// then reopened without losing the reason history; done work cannot be
+		// cancelled without reopening first.
+		const cancelledRunning = await store.apply(
+			{ type: "cancel", taskId: running, reason: "方案放弃" },
+			snapshot.revision,
+		);
+		expect(cancelledRunning.tasks.find(task => task.id === running)).toMatchObject({
+			stage: "active",
+			cancelled: { reason: "方案放弃", at: expect.any(Number) },
+		});
+		const archivedCancelled = await store.apply({ type: "archive", taskId: running }, cancelledRunning.revision);
+		const restoredCancelled = await store.apply({ type: "restore", taskId: running }, archivedCancelled.revision);
+		expect(restoredCancelled.tasks.find(task => task.id === running)).toMatchObject({
+			stage: "active",
+			cancelled: { reason: "方案放弃", at: expect.any(Number) },
+		});
+		const reopenedRunning = await store.apply({ type: "reopen", taskId: running }, restoredCancelled.revision);
+		expect(reopenedRunning.tasks.find(task => task.id === running)).toMatchObject({ stage: "queued" });
+		expect(reopenedRunning.tasks.find(task => task.id === running)).not.toHaveProperty("cancelled");
+		await expect(
+			store.apply({ type: "cancel", taskId: acceptedTask, reason: "直接取消" }, reopenedRunning.revision),
+		).rejects.toMatchObject({ code: "invalid" });
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});

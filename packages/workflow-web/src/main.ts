@@ -286,6 +286,8 @@ interface PreparedTaskDraft {
 	taskId: string;
 	key: DraftKeyWire;
 	text: string;
+	/** An explicit restore may replace the visible draft; the other version stays offered. */
+	force?: boolean;
 }
 const pendingTaskDrafts = new Map<string, PreparedTaskDraft>();
 const taskDraftOffers = new Map<string, PreparedTaskDraft>();
@@ -1207,6 +1209,12 @@ function taskDraftKeyId(key: DraftKeyWire): string {
 	return JSON.stringify([key.presetId, key.sessionId, key.channelId]);
 }
 
+/** A two-version task brief choice belongs to the draft target on screen. */
+function taskDraftChoicePending(): boolean {
+	const choice = taskDraftChoice;
+	return !!choice && choice.projectId === state.projectId && !!draftKey && sameDraftKey(choice.key, draftKey);
+}
+
 /** The editable brief shown when a task is opened before its first message. */
 function taskDraftText(task: ProjectTaskWire): string {
 	const lines = [`任务：${taskLabel(task)}`];
@@ -1275,6 +1283,17 @@ function maybeApplyTaskDraft(): void {
 	const id = taskDraftKeyId(key);
 	const offer = pendingTaskDrafts.get(id);
 	if (!offer || offer.projectId !== state.projectId) return;
+	if (offer.force) {
+		// Explicit "restore original draft": replace the visible brief, which
+		// remains in taskDraftOffers so the two versions can still be swapped.
+		draft = offer.text;
+		draftDirty = true;
+		draftStatus = "idle";
+		pendingTaskDrafts.delete(id);
+		scheduleDraftSave();
+		render();
+		return;
+	}
 	if (draft.trim() && draft.trim() !== offer.text.trim()) {
 		pendingTaskDrafts.delete(id);
 		taskDraftChoice = {
@@ -1305,13 +1324,7 @@ function maybeApplyTaskDraft(): void {
 
 function renderTaskDraftChoice(): string {
 	const choice = taskDraftChoice;
-	if (
-		!choice ||
-		choice.projectId !== state.projectId ||
-		!draftKey ||
-		!sameDraftKey(choice.key, draftKey)
-	)
-		return "";
+	if (!choice || !taskDraftChoicePending()) return "";
 	return `<section class="draft-conflict task-draft-choice" role="alert" aria-label="任务说明与现有草稿">
 		<strong>会话里已有草稿</strong>
 		<p>任务说明不会自动覆盖现有草稿。请选择一项；未采用的另一版仍保留在本页的任务卡中。</p>
@@ -1321,7 +1334,7 @@ function renderTaskDraftChoice(): string {
 		</div>
 		<div class="composer-actions">
 			<button type="button" data-task-draft-choice="existing" ${canSend() ? "" : "disabled"}>保留现有草稿</button>
-			<button type="button" data-task-draft-choice="prepared" ${canSend() ? "" : "disabled"}>改用任务说明（原稿可恢复）</button>
+			<button type="button" data-task-draft-choice="prepared" ${canSend() ? "" : "disabled"}>改用任务说明（原稿仅本页可恢复）</button>
 		</div>
 	</section>`;
 }
@@ -1356,9 +1369,17 @@ function applyTaskDraftChoice(choice: "existing" | "prepared"): void {
 	render();
 }
 
-function queueTaskDraft(text: string, key: DraftKeyWire, taskId: string): void {
+function queueTaskDraft(text: string, key: DraftKeyWire, taskId: string, force = false): void {
 	if (!state.projectId) return;
-	pendingTaskDrafts.set(taskDraftKeyId(key), { projectId: state.projectId, taskId, key, text });
+	pendingTaskDrafts.set(taskDraftKeyId(key), { projectId: state.projectId, taskId, key, text, force });
+}
+
+/** Cancel/archive must not let an obsolete task brief prefill a later session. */
+function forgetTaskDraft(taskId: string): void {
+	for (const [id, offer] of pendingTaskDrafts)
+		if (offer.taskId === taskId) pendingTaskDrafts.delete(id);
+	taskDraftOffers.delete(taskId);
+	if (taskDraftChoice?.taskId === taskId) taskDraftChoice = undefined;
 }
 
 function loadTaskDraftOffer(taskId: string): void {
@@ -1377,7 +1398,9 @@ function restoreTaskDraftBackup(taskId: string): void {
 	const backup = taskDraftBackups.get(taskId);
 	if (!backup || backup.projectId !== state.projectId || !canSend()) return;
 	taskDraftBackups.delete(taskId);
-	queueTaskDraft(backup.text, backup.key, taskId);
+	// Restoring is an explicit choice: the prepared brief stays in
+	// taskDraftOffers, so this may replace the visible draft directly.
+	queueTaskDraft(backup.text, backup.key, taskId, true);
 	if (draftKey && sameDraftKey(draftKey, backup.key)) maybeApplyTaskDraft();
 	else void switchSession(backup.key);
 }
@@ -1796,6 +1819,10 @@ function hydrateTranscript(): void {
 }
 
 function submit(delivery?: "steer"): void {
+	if (taskDraftChoicePending()) {
+		pushNotice("warning", "请先选择保留现有草稿还是改用任务说明，再发送。");
+		return;
+	}
 	if (draftConflict || draftConflictRead || draftNeedsServer) {
 		pushNotice(
 			"warning",
@@ -2725,7 +2752,7 @@ function shell(): string {
 				<div class="composer-toolbar">
 					${renderModelControls()}
 					<div class="composer-actions">
-						<button type="button" id="open-commands" aria-expanded="${visibleWorkbenchCommands().length > 0}" ${canSend() && !draftConflict ? "" : "disabled"}>命令</button>
+						<button type="button" id="open-commands" aria-expanded="${visibleWorkbenchCommands().length > 0}" ${canSend() && !draftConflict && !taskDraftChoicePending() ? "" : "disabled"}>命令</button>
 						<button type="button" id="open-history" ${state.session && canRead() && !previewCommand ? "" : "disabled"}>历史消息</button>
 						<button type="button" id="find-in-session" aria-keyshortcuts="Control+F Meta+F" ${state.session && canRead() ? "" : "disabled"}>查找本会话</button>
 						${runtime?.jobs.length ? `<button type="button" id="open-job-logs" data-panel="jobs" aria-expanded="${activePanel === "jobs"}">命令日志</button>` : ""}
@@ -2735,8 +2762,8 @@ function shell(): string {
 					<div class="composer-send">
 						<span class="draft-status">${draftConflict ? "请先处理草稿冲突" : control !== true && draftDirty ? "草稿仅保存在本标签页（未接管）" : draftStatus === "saved" ? "草稿已保存" : draftStatus === "saving" ? "保存中…" : draftStatus === "failed" ? "草稿尚未保存" : ""}</span>
 						${running ? `<button type="button" id="stop" aria-keyshortcuts="Escape" ${canSend() ? "" : "disabled"}>停止</button>` : ""}
-						${running && runtime?.steeringRunId && !runtime.chatWorkRunning ? `<button type="button" id="steer-current-task" aria-keyshortcuts="Control+Enter Meta+Enter" title="在当前任务的下一次可接收时机应用这条消息" ${canSend() && !submitPending && !switchingSession && !modelChangePending && !draftConflict ? "" : "disabled"}>引导当前任务</button>` : ""}
-						<button type="submit" class="primary" ${runtime && canSend() && !submitPending && !switchingSession && !modelChangePending && !runtime.chatWorkRunning && !draftConflict ? "" : "disabled"}>${submitPending ? "发送中…" : runtime?.chatWorkRunning ? "正在处理聊天派单" : running ? "排队发送" : "发送"}</button>
+						${running && runtime?.steeringRunId && !runtime.chatWorkRunning ? `<button type="button" id="steer-current-task" aria-keyshortcuts="Control+Enter Meta+Enter" title="在当前任务的下一次可接收时机应用这条消息" ${canSend() && !submitPending && !switchingSession && !modelChangePending && !draftConflict && !taskDraftChoicePending() ? "" : "disabled"}>引导当前任务</button>` : ""}
+						<button type="submit" class="primary" ${runtime && canSend() && !submitPending && !switchingSession && !modelChangePending && !runtime.chatWorkRunning && !draftConflict && !taskDraftChoicePending() ? "" : "disabled"}>${submitPending ? "发送中…" : runtime?.chatWorkRunning ? "正在处理聊天派单" : running ? "排队发送" : "发送"}</button>
 					</div>
 				</div>
 			</form>
@@ -2909,7 +2936,7 @@ function renderSessionTasks(session: SessionKey | undefined): string {
 	if (!session || !state.project) return "";
 	const tasks = tasksForSession(state.project.tasks, session);
 	return `<div class="session-tasks" aria-label="会话关联任务">
-		${tasks.map(task => `<button data-task-view="${esc(task.id)}" title="${esc(task.waiting?.reason ?? stageLabel(task.stage))}">${esc(taskLabel(task))}</button>`).join("")}
+		${tasks.map(task => `<button data-task-view="${esc(task.id)}" title="${esc(taskStatusTooltip(task))}">${esc(taskLabel(task))}</button>`).join("")}
 		${control && !tasks.length ? '<button data-task-view="">关联项目任务</button>' : ""}
 	</div>`;
 }
@@ -3902,6 +3929,16 @@ function taskStatusLabel(task: ProjectTaskWire): string {
 	return task.sessions.length ? "待发送" : "排队";
 }
 
+/** Chip tooltips need the same distinctions as the card badge, including why. */
+function taskStatusTooltip(task: ProjectTaskWire): string {
+	const status = taskStatusLabel(task);
+	if (task.archivedAt !== undefined) return `${status}；归档只隐藏列表，未删除依据或关联`;
+	if (task.cancelled) return `${status}：${task.cancelled.reason}`;
+	if (status === "待发送") return `${status}：已关联会话，等待发送第一条消息`;
+	if (task.waiting) return `${status} · ${waitingLabels[task.waiting.kind]}：${task.waiting.reason}`;
+	return status;
+}
+
 function renderProjectTask(task: ProjectTaskWire): string {
 	const evidence = task.evidence.at(-1);
 	const disabled = projectWriteDisabled();
@@ -3958,7 +3995,7 @@ function renderProjectTask(task: ProjectTaskWire): string {
 								? `<button data-task="${esc(task.id)}" data-action="load-task-draft" ${disabled}>载入任务说明</button>`
 								: ""
 						}
-						${backup ? `<button data-task="${esc(task.id)}" data-action="restore-task-draft" ${disabled}>恢复原草稿</button>` : ""}
+						${backup ? `<button data-task="${esc(task.id)}" data-action="restore-task-draft" ${disabled} title="恢复改用任务说明前的草稿；只在本页有效，刷新后不可用">恢复原草稿（本页，刷新后不可用）</button>` : ""}
 						<button data-task="${esc(task.id)}" data-action="archive" ${disabled} title="归档只从日常列表隐藏任务，不会停止仍在运行的任务" aria-label="归档 ${esc(taskLabel(task))}（仅隐藏在列表中的显示，不会停止正在运行的任务）">归档</button>`
 			}
 		</div>
@@ -4021,8 +4058,18 @@ async function markTaskStarted(projectId: string | undefined, key: DraftKeyWire)
 	for (const task of tasks) {
 		if (state.projectId !== projectId) return;
 		const result = await saveProject({ type: "stage", taskId: task.id, stage: "active" });
+		if (state.projectId !== projectId) return;
 		if (!result?.ok) {
+			const text =
+				result?.code === "conflict"
+					? "消息已发送，但项目记录已被其他窗口修改，任务仍为待发送。请核对后手动标为进行中。"
+					: `消息已发送，但任务未能转为执行中${result?.message ? `：${result.message}` : "。"}请核对后手动处理。`;
+			// The task stays 待发送: never imply work started when the stage
+			// write was not accepted.
+			projectFeedback = { error: true, text };
+			pushNotice("warning", text);
 			if (result?.code === "conflict") reloadProject();
+			render();
 			return;
 		}
 	}
@@ -4045,6 +4092,7 @@ async function applyProject(command: ProjectApplyCommandWire, form?: TaskForm): 
 	}
 	if (result?.ok) {
 		projectFeedback = { text: projectApplyFeedback(command) };
+		if (command.type === "cancel" || command.type === "archive") forgetTaskDraft(command.taskId);
 		if (command.type === "create") {
 			selectedTask = undefined;
 			expandedTaskGroups.add("queued");
@@ -5955,6 +6003,10 @@ function bind(): void {
 					return;
 				case "Enter":
 					event.preventDefault();
+					if (taskDraftChoicePending()) {
+						pushNotice("warning", "请先选择保留现有草稿还是改用任务说明，再执行命令。");
+						return;
+					}
 					runWorkbenchCommand(
 						commands[Math.min(slashIndex, commands.length - 1)]!.name,
 						"",
