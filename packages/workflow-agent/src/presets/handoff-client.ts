@@ -14,10 +14,14 @@ export interface PresetHandoff {
 	switch(target: PresetTarget, signal?: AbortSignal): Promise<void>;
 }
 
-/** The TUI optionally carries an unsent composer draft across the process swap. */
+/** The TUI optionally carries every unsent draft across the process swap. */
 export interface HandoffDraftCarrier {
-	save(target: PresetTarget): Promise<boolean | void>;
-	discard(target: PresetTarget): Promise<void>;
+	/** Persist all drafts and return the unique bundle path. */
+	save(target: PresetTarget, context: { requestId: string; sourceSession: string }): Promise<string | undefined>;
+	/** Record keys typed while the source gate was frozen, before commit. */
+	finalize(file: string): Promise<void>;
+	/** Drop the bundle when the switch is canceled or fails before commit. */
+	discard(file: string): Promise<void>;
 }
 
 /** This channel exists only for the launcher-owned child, never model text/stdout. */
@@ -86,7 +90,7 @@ export class HandoffConnection implements PresetHandoff {
 		this.#requestId = Bun.randomUUIDv7();
 		const id = this.#requestId;
 		let cancelled = false;
-		let draftSaved = false;
+		let draftFile: string | undefined;
 		const release = this.#freeze(() => {
 			cancelled = true;
 			this.send({ type: "cancel", requestId: id });
@@ -95,16 +99,26 @@ export class HandoffConnection implements PresetHandoff {
 		try {
 			await saveSessionSnapshot(host.state, host.session);
 			if (cancelled) throw new Error("交接已取消，原会话保留。");
-			// A replaced process cannot keep memory drafts; the target reads this file.
-			draftSaved = (await this.#draft?.save(target)) === true;
+			// A replaced process cannot keep memory drafts; the target reads the bundle.
+			draftFile = await this.#draft?.save(target, {
+				requestId: id,
+				sourceSession: host.session.sessionManager.getSessionId(),
+			});
 			if (cancelled) throw new Error("交接已取消，原会话保留。");
-			this.send({ type: "request", requestId: id, target, session: this.session(host) });
+			const session = this.session(host);
+			this.send({
+				type: "request",
+				requestId: id,
+				target: draftFile ? { ...target, draftFile } : target,
+				session: draftFile ? { ...session, draftFile } : session,
+			});
 			for (;;) {
 				const message = await this.#inbox.next(deadline.signal);
 				if (message.requestId !== id) continue;
 				if (message.type === "failed") throw new Error(message.error ?? "预设准备失败，原会话保留。");
 				if (message.type === "close") {
 					host.state.sessions!.assertIdle();
+					if (draftFile) await this.#draft?.finalize(draftFile).catch(() => {});
 					this.committed = true;
 					this.#close?.();
 					return;
@@ -113,7 +127,7 @@ export class HandoffConnection implements PresetHandoff {
 		} finally {
 			deadline.dispose();
 			if (!this.committed) {
-				if (draftSaved) await this.#draft?.discard(target).catch(() => {});
+				if (draftFile) await this.#draft?.discard(draftFile).catch(() => {});
 				this.send({ type: "cancel", requestId: id });
 				release();
 				this.busy = false;

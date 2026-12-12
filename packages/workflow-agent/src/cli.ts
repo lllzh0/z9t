@@ -16,6 +16,7 @@ import { initializeProductInput } from "./tui/startup-input";
 import { createSkillAutocompleteProvider } from "./tui/skill-input";
 import { InkShell } from "./tui/ink-shell";
 import { SessionDrafts } from "./tui/session-drafts";
+import { cleanupExpiredHandoffBundles } from "./tui/handoff-draft";
 import { diagnosticReport, nativeCredentialStatus, saveDiagnosticReport } from "./diagnostics/report";
 import { classifyError, ModelRequestError } from "./diagnostics/errors";
 import type { ApprovalMode } from "./policy/policy";
@@ -192,6 +193,9 @@ async function run(): Promise<void> {
 		throw new Error("/goal 和 /btw 需要交互终端；请正常启动后输入命令。");
 	if (!values.print && !process.stdin.isTTY) throw new Error("TUI 需要真实终端；可使用 --print --prompt");
 	await fs.mkdir(home, { recursive: true, mode: 0o700 });
+	await cleanupExpiredHandoffBundles(home).catch(() => {});
+	const handoffDraftFile =
+		typeof values["handoff-drafts"] === "string" && values["handoff-drafts"] ? values["handoff-drafts"] : undefined;
 	const handoffToken = process.env.MY_AGENT_HANDOFF_TOKEN;
 	const preparing = process.env.MY_AGENT_HANDOFF_PREPARE === "1";
 	const startPlan = process.env.MY_AGENT_HANDOFF_PLAN === "1";
@@ -290,6 +294,10 @@ async function run(): Promise<void> {
 					discarded ? "输入已恢复；切换期间的按键未录入，请重新输入。" : "输入已恢复 · 会话草稿已就位",
 				),
 		);
+		let restoredDraft = false;
+		let handoffDiscarded = false;
+		let draftImport: Awaited<ReturnType<SessionDrafts["importHandoff"]>> | undefined;
+		let handoffTyped = false;
 		host.setResumeUI(target => {
 			mode.showStatus("正在切换会话，输入暂不可用；完成后恢复草稿。");
 			return drafts.switch(async () => {
@@ -341,11 +349,22 @@ async function run(): Promise<void> {
 					} catch (error) {
 						historyError = error;
 					}
-					// A replaced preset process cannot keep its in-memory draft; the
-					// target prepares this file before activation and consumes it here.
-					const restoredDraft = preparing
-						? await drafts.restoreHandoff(home, cwd, values.preset ?? "legacy")
-						: false;
+					// A replaced preset process cannot keep its in-memory drafts. The
+					// bundle carries the focused draft and every parked session draft;
+					// the target claims it and the active draft is restored here.
+					if (handoffDraftFile) {
+						draftImport = await drafts.importHandoff({
+							home,
+							cwd,
+							file: handoffDraftFile,
+							activeSession: host.session.sessionManager.getSessionId(),
+							// The rollback child arrives without PREPARE and may take
+							// over the lock left by a target that crashed.
+							takeover: !preparing,
+						});
+						restoredDraft = draftImport?.restoredActive === true;
+						handoffDiscarded = draftImport?.discarded === true;
+					}
 					if (historyError)
 						mode.showWarning(
 							`历史记录渲染失败（已载入历史 ${mode.session.messages.length} 条，可用 /resume 查看或 /new 另开）：${historyError instanceof Error ? historyError.message : String(historyError)}`,
@@ -357,28 +376,33 @@ async function run(): Promise<void> {
 						),
 					);
 					await ink?.start();
-					if (restoredDraft)
-						mode.showStatus("已恢复切换预设前的未发送草稿；确认后再发送。 / 命令 · $ 技能");
 				},
 				host.closed,
+				() => {
+					const notices = [
+						restoredDraft ? "已恢复切换预设前的未发送草稿，请确认后再发送" : undefined,
+						handoffDiscarded ? "切换期间的按键未录入，请重新输入" : undefined,
+					].filter((notice): notice is string => !!notice);
+					return notices.length ? notices.join("；") : undefined;
+				},
 			);
 			host.state.snapshotWritable = true;
 			if (signedIn) mode.showStatus("登录完成 · 输入 /model 选择模型");
 			handoff?.attach(
 				host,
 				cancel => {
+					handoffTyped = false;
 					mode.showStatus("正在准备预设，输入已冻结；未发送草稿会带到目标预设；Esc 取消。");
-					let discarded = false;
 					const release = mode.ui.addInputListener(data => {
 						if (data === "\u001b") cancel();
-						else discarded = true;
+						else handoffTyped = true;
 						return { consume: true };
 					});
 					return () => {
 						mode.ui.terminal.discardPendingInput?.();
 						release();
 						mode.showStatus(
-							discarded
+							handoffTyped
 								? "交接未完成，原会话已保留；切换期间的按键未录入，草稿仍在输入区。"
 								: "交接未完成，原会话已保留；草稿仍在输入区。",
 						);
@@ -386,10 +410,22 @@ async function run(): Promise<void> {
 				},
 				() => handoffClosed.resolve(),
 				{
-					save: target => drafts.saveForHandoff(home, cwd, target.preset),
-					discard: target => drafts.discardHandoff(home, cwd, target.preset),
+					save: (_target, context) =>
+						drafts.exportHandoff({
+							home,
+							cwd,
+							sourcePreset: host.state.preset?.id ?? "legacy",
+							sourceSession: context.sourceSession,
+							activeSession: host.session.sessionManager.getSessionId(),
+							requestId: context.requestId,
+						}),
+					finalize: file => drafts.finalizeHandoff(file, handoffTyped),
+					discard: file => drafts.discardHandoff(file),
 				},
 			);
+			// The target is only considered online after attach; keep the bundle
+			// until then so a crash can still be recovered by the rollback child.
+			await draftImport?.commit();
 			const selectionUi = signedIn ? mode.getToolUIContext() : undefined;
 			if (selectionUi) {
 				try {

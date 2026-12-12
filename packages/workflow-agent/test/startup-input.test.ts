@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { HOST_TEST_TIMEOUT } from "./helpers";
+import { initializeProductInput } from "../src/tui/startup-input";
 
 for (const scenario of [
 	{ name: "cooked-mode command and question", input: "/trace on\rEARLY_QUESTION\r" },
@@ -157,3 +158,23 @@ test.skipIf(process.platform === "win32")(
 	},
 	HOST_TEST_TIMEOUT,
 );
+
+test("a restored-draft notice is appended to the startup-ready status instead of being overwritten", async () => {
+	const statuses: string[] = [];
+	const mode = {
+		ui: {
+			addInputListener: () => () => {},
+			terminal: { discardPendingInput() {} },
+		},
+		showStatus: (text: string) => statuses.push(text),
+	};
+	await initializeProductInput(
+		mode as never,
+		async () => {},
+		new Promise<void>(() => {}),
+		() => "已恢复切换预设前的未发送草稿，请确认后再发送；切换期间的按键未录入，请重新输入",
+	);
+	expect(statuses.at(-1)).toContain("输入已就绪");
+	expect(statuses.at(-1)).toContain("已恢复切换预设前的未发送草稿");
+	expect(statuses.at(-1)).toContain("切换期间的按键未录入");
+});

@@ -1,25 +1,52 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { atomicJson, digest, readJson } from "../storage";
+import { atomicJson, readJson } from "../storage";
 
-/** Unsent composer content that must survive a cross-preset process handoff. */
-export interface HandoffDraft {
-	version: 1;
-	preset: string;
-	cwd: string;
-	at: number;
+/** One unsent composer draft, scoped by session key. */
+export interface HandoffDraftEntry {
 	text: string;
 	images: ImageContent[];
 	links: (string | undefined)[];
 	cursor?: { line: number; col: number };
 }
 
-/** A stale file from an interrupted switch must not reappear much later. */
+/** Every draft that must survive a preset handoff, including parked sessions. */
+export interface HandoffBundle {
+	version: 2;
+	/** Preset that wrote the bundle. */
+	sourcePreset: string;
+	cwd: string;
+	/** Session that initiated the switch (rollback restores this one). */
+	sourceSession: string;
+	/** Session whose draft was in the focused editor when the switch started. */
+	activeSession: string;
+	createdAt: number;
+	/** Keys typed while the source input was frozen; only reported, never replayed. */
+	discardedDuringSwitch: boolean;
+	drafts: Record<string, HandoffDraftEntry>;
+}
+
+export interface HandoffImport {
+	/** Draft of the bundle's active session was put back into the editor. */
+	restoredActive: boolean;
+	discarded: boolean;
+	/** Number of session slots carried, including parked sessions. */
+	count: number;
+	/** Delete the bundle after the target has confirmed activation. */
+	commit(): Promise<void>;
+}
+
 export const HANDOFF_DRAFT_TTL_MS = 10 * 60_000;
 
-export function handoffDraftFile(home: string, cwd: string, preset: string): string {
-	return path.join(home, "drafts", "handoff", `${digest(`${preset}\0${cwd}`)}.json`);
+export function handoffDraftDirectory(home: string): string {
+	return path.join(home, "drafts", "handoff");
+}
+
+/** Unique per handoff request; no preset/cwd/session can overwrite another slot. */
+export function newHandoffDraftFile(home: string, requestId: string): string {
+	if (!/^[\da-f-]{36}$/i.test(requestId)) throw new Error("交接草稿请求 ID 无效。");
+	return path.join(handoffDraftDirectory(home), `${requestId}-${Bun.randomUUIDv7()}.json`);
 }
 
 function validImage(value: unknown): value is ImageContent {
@@ -28,22 +55,18 @@ function validImage(value: unknown): value is ImageContent {
 	return image.type === "image" && typeof image.data === "string" && typeof image.mimeType === "string";
 }
 
-function parseDraft(value: unknown, cwd: string, preset: string): HandoffDraft | undefined {
+function parseEntry(value: unknown): HandoffDraftEntry | undefined {
 	if (!value || typeof value !== "object") return;
-	const draft = value as Record<string, unknown>;
-	if (draft.version !== 1 || draft.preset !== preset || draft.cwd !== cwd) return;
-	if (typeof draft.at !== "number" || !Number.isFinite(draft.at)) return;
-	const age = Date.now() - draft.at;
-	if (age < -60_000 || age > HANDOFF_DRAFT_TTL_MS) return;
-	if (typeof draft.text !== "string") return;
-	if (!Array.isArray(draft.images) || !draft.images.every(validImage)) return;
-	const images = draft.images as ImageContent[];
-	if (!Array.isArray(draft.links) || draft.links.length !== images.length) return;
-	if (!draft.links.every(link => link === undefined || typeof link === "string")) return;
-	let cursor: HandoffDraft["cursor"];
-	if (draft.cursor !== undefined) {
-		if (!draft.cursor || typeof draft.cursor !== "object") return;
-		const value = draft.cursor as Record<string, unknown>;
+	const entry = value as Record<string, unknown>;
+	if (typeof entry.text !== "string") return;
+	if (!Array.isArray(entry.images) || !entry.images.every(validImage)) return;
+	const images = entry.images as ImageContent[];
+	if (!Array.isArray(entry.links) || entry.links.length !== images.length) return;
+	if (!entry.links.every(link => link === undefined || typeof link === "string")) return;
+	let cursor: HandoffDraftEntry["cursor"];
+	if (entry.cursor !== undefined) {
+		if (!entry.cursor || typeof entry.cursor !== "object") return;
+		const value = entry.cursor as Record<string, unknown>;
 		if (
 			typeof value.line !== "number" ||
 			!Number.isInteger(value.line) ||
@@ -55,61 +78,177 @@ function parseDraft(value: unknown, cwd: string, preset: string): HandoffDraft |
 			return;
 		cursor = { line: value.line, col: value.col };
 	}
-	if (!draft.text.trim() && images.length === 0) return;
+	return { text: entry.text, images, links: entry.links as (string | undefined)[], cursor };
+}
+
+function parseBundle(value: unknown): HandoffBundle | undefined {
+	if (!value || typeof value !== "object") return;
+	const bundle = value as Record<string, unknown>;
+	if (bundle.version !== 2) return;
+	if (
+		typeof bundle.sourcePreset !== "string" ||
+		typeof bundle.cwd !== "string" ||
+		typeof bundle.sourceSession !== "string" ||
+		typeof bundle.activeSession !== "string" ||
+		typeof bundle.createdAt !== "number" ||
+		!Number.isFinite(bundle.createdAt) ||
+		typeof bundle.discardedDuringSwitch !== "boolean"
+	)
+		return;
+	if (!bundle.drafts || typeof bundle.drafts !== "object" || Array.isArray(bundle.drafts)) return;
+	const drafts: Record<string, HandoffDraftEntry> = {};
+	for (const [key, entry] of Object.entries(bundle.drafts as Record<string, unknown>)) {
+		if (!key || key.length > 200) return;
+		const parsed = parseEntry(entry);
+		if (!parsed) return;
+		drafts[key] = parsed;
+	}
 	return {
-		version: 1,
-		preset,
-		cwd,
-		at: draft.at,
-		text: draft.text,
-		images,
-		links: draft.links as (string | undefined)[],
-		cursor,
+		version: 2,
+		sourcePreset: bundle.sourcePreset,
+		cwd: bundle.cwd,
+		sourceSession: bundle.sourceSession,
+		activeSession: bundle.activeSession,
+		createdAt: bundle.createdAt,
+		discardedDuringSwitch: bundle.discardedDuringSwitch,
+		drafts,
 	};
 }
 
-/** Persist the draft before a preset handoff request leaves this process. */
-export async function saveHandoffDraft(
-	home: string,
-	cwd: string,
-	preset: string,
-	draft: Pick<HandoffDraft, "text" | "images" | "links" | "cursor">,
-): Promise<boolean> {
-	const file = handoffDraftFile(home, cwd, preset);
-	if (!draft.text.trim() && draft.images.length === 0) {
-		await fs.rm(file, { force: true });
-		return false;
-	}
-	await atomicJson(file, {
-		version: 1,
-		preset,
-		cwd,
-		at: Date.now(),
-		text: draft.text,
-		images: draft.images,
-		links: draft.links,
-		...(draft.cursor ? { cursor: draft.cursor } : {}),
-	} satisfies HandoffDraft);
-	return true;
+function contained(root: string, target: string): boolean {
+	const relative = path.relative(root, target);
+	return !!relative && !relative.startsWith("..") && !path.isAbsolute(relative);
 }
 
-/** Read and consume the pending draft exactly once. Invalid or stale files are removed. */
-export async function takeHandoffDraft(home: string, cwd: string, preset: string): Promise<HandoffDraft | undefined> {
-	const file = handoffDraftFile(home, cwd, preset);
+function validDraftPath(home: string, file: string): boolean {
+	const root = path.resolve(handoffDraftDirectory(home));
+	const target = path.resolve(file);
+	return contained(root, target) && path.dirname(target) === root && target.endsWith(".json");
+}
+
+/** Write every draft (active and parked) before the handoff request leaves. */
+export async function writeHandoffBundle(
+	home: string,
+	requestId: string,
+	bundle: Omit<HandoffBundle, "version" | "createdAt">,
+): Promise<string> {
+	const file = newHandoffDraftFile(home, requestId);
+	await atomicJson(file, { ...bundle, version: 2, createdAt: Date.now() } satisfies HandoffBundle);
+	return file;
+}
+
+/** Record keys consumed by the source gate before the source exits. */
+export async function finalizeHandoffBundle(file: string, discarded: boolean): Promise<void> {
 	let value: unknown;
 	try {
 		value = await readJson(file);
 	} catch {
-		await fs.rm(file, { force: true });
 		return;
 	}
-	if (value === undefined) return;
-	const draft = parseDraft(value, cwd, preset);
-	await fs.rm(file, { force: true });
-	return draft;
+	const bundle = parseBundle(value);
+	if (!bundle) return;
+	await atomicJson(file, { ...bundle, discardedDuringSwitch: bundle.discardedDuringSwitch || discarded });
 }
 
-/** A canceled or failed handoff keeps the draft in the live editor; drop the copy. */
-export async function discardHandoffDraft(home: string, cwd: string, preset: string): Promise<void> {
-	await fs.rm(handoffDraftFile(home, cwd, preset), { force: true });
+export interface ClaimedHandoff {
+	bundle: HandoffBundle;
+	commit(): Promise<void>;
+}
+
+/**
+ * Claim one bundle for one target process. A lock file prevents two live readers;
+ * the bundle itself is not deleted until {@link ClaimedHandoff.commit}, so a target
+ * that crashes before activation leaves it readable by the rollback process.
+ */
+export async function claimHandoffBundle(
+	home: string,
+	file: string,
+	takeover = false,
+	expectedCwd?: string,
+): Promise<ClaimedHandoff | undefined> {
+	if (!validDraftPath(home, file)) return;
+	const target = path.resolve(file);
+	const lock = `${target}.lock`;
+	const acquire = async (): Promise<boolean> => {
+		try {
+			const handle = await fs.open(lock, "wx", 0o600);
+			await handle.writeFile(String(process.pid));
+			await handle.close();
+			return true;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			return false;
+		}
+	};
+	const releaseLock = () => fs.rm(lock, { force: true }).catch(() => {});
+	if (!(await acquire())) {
+		// Only the rollback process may take over a lock left by a crashed target.
+		if (!takeover) return;
+		await releaseLock();
+		if (!(await acquire())) return;
+	}
+	let value: unknown;
+	try {
+		value = await readJson(target);
+	} catch {
+		await releaseLock();
+		await fs.rm(target, { force: true });
+		return;
+	}
+	const bundle = parseBundle(value);
+	if (value === undefined || !bundle) {
+		await releaseLock();
+		await fs.rm(target, { force: true });
+		return;
+	}
+	if (expectedCwd !== undefined && bundle.cwd !== expectedCwd) {
+		// Another workspace owns this slot; leave it for its own target/TTL.
+		await releaseLock();
+		return;
+	}
+	const age = Date.now() - bundle.createdAt;
+	if (age < -60_000 || age > HANDOFF_DRAFT_TTL_MS) {
+		await releaseLock();
+		await fs.rm(target, { force: true });
+		return;
+	}
+	return {
+		bundle,
+		async commit() {
+			await fs.rm(target, { force: true });
+			await releaseLock();
+		},
+	};
+}
+
+/** Remove abandoned bundles/locks so a stale draft cannot reappear much later. */
+export async function cleanupExpiredHandoffBundles(
+	home: string,
+	now = Date.now(),
+	ttl = HANDOFF_DRAFT_TTL_MS,
+): Promise<void> {
+	const directory = handoffDraftDirectory(home);
+	const entries = await fs.readdir(directory, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+		if (error.code === "ENOENT") return [];
+		throw error;
+	});
+	await Promise.all(
+		entries
+			.filter(entry => entry.isFile() && (entry.name.endsWith(".json") || entry.name.endsWith(".json.lock")))
+			.map(async entry => {
+				const file = path.join(directory, entry.name);
+				try {
+					const info = await fs.lstat(file);
+					if (now - info.mtimeMs > ttl) await fs.rm(file, { force: true });
+				} catch {
+					/* A concurrent claim may have removed it. */
+				}
+			}),
+	);
+}
+
+/** Cancellation/failure in the live source process drops only its own bundle. */
+export async function discardHandoffBundle(file: string): Promise<void> {
+	await fs.rm(file, { force: true });
+	await fs.rm(`${file}.lock`, { force: true });
 }

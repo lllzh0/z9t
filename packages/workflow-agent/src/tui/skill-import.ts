@@ -9,6 +9,7 @@ import {
 	importExternalSkills,
 	type ExternalSkillRoot,
 } from "../skills/external";
+import { showProductDocument } from "./product-document";
 
 function display(text: string): string {
 	// External skill metadata and paths are untrusted terminal text.
@@ -38,9 +39,16 @@ export async function skillImportFromMenu(state: RunState, ctx: ExtensionContext
 		if (!source || source === "取消") return;
 		roots = source === "全部常见来源" ? all : [all[labels.indexOf(source)]];
 	}
+	const document = (title: string, body: string) =>
+		showProductDocument(ctx.ui, title, body, {
+			mode: ctx.mode,
+			hasUI: ctx.hasUI,
+			supportsEditor: ctx.ui.supportsEditor,
+			signal: ctx.signal,
+		});
 	const discovery = await discoverExternalSkills({ home: os.homedir(), roots, signal: ctx.signal });
 	if (discovery.diagnostics.length || discovery.truncated)
-		await ctx.ui.editor(
+		await document(
 			"扫描说明 · 未扫描或无效的项目不会自动启用",
 			JSON.stringify({ truncated: discovery.truncated, diagnostics: discovery.diagnostics }, null, 2),
 		);
@@ -64,7 +72,7 @@ export async function skillImportFromMenu(state: RunState, ctx: ExtensionContext
 		ctx.signal?.throwIfAborted();
 		if (!item || item === "取消导入") return;
 		if (item === "查看技能说明") {
-			await ctx.ui.editor("来源技能说明", JSON.stringify(discovery.candidates, null, 2));
+			await document("来源技能说明", JSON.stringify(discovery.candidates, null, 2));
 			continue;
 		}
 		if (item === "预览并继续") {
@@ -78,7 +86,7 @@ export async function skillImportFromMenu(state: RunState, ctx: ExtensionContext
 			else selected.add(candidate.id);
 		}
 	}
-	await ctx.ui.editor(
+	await document(
 		"导入预览 · 所选技能会加入资源并启用；同目录或同名冲突将跳过",
 		JSON.stringify(
 			{
@@ -101,7 +109,7 @@ export async function skillImportFromMenu(state: RunState, ctx: ExtensionContext
 		mode === "复制（推荐）" ? "copy" : "link",
 		ctx.signal,
 	);
-	await ctx.ui.editor("本次技能导入结果", JSON.stringify(result, null, 2));
+	await document("本次技能导入结果", JSON.stringify(result, null, 2));
 	const imported = result.results.filter(item => item.status === "imported").length;
 	const skipped = result.results.filter(item => item.status === "skipped").length;
 	const failed = result.results.filter(item => item.status === "failed").length;

@@ -24,7 +24,7 @@ import { traceFromCommand } from "./trace";
 import { presetFromCommand } from "./presets";
 import { toolsFromCommand } from "./tool-access";
 import { skillsFromCommand, temporaryMcpMenu } from "./resource-access";
-import { InkDocument } from "./ink-document";
+import { showProductDocument } from "./product-document";
 
 const commands: SlashCommand[] = [
 	{ name: "help", description: "显示当前产品支持的命令" },
@@ -120,25 +120,13 @@ export { parseProductCommand } from "../control/input";
 /** Read-only command output: starts at the top, pages, and never offers submit or
  *  external-editor actions. The editable preview stays reserved for /undo (issue 01). */
 export async function showProductData(ctx: ExtensionContext, title: string, data: unknown): Promise<void> {
-	const body = replaceTabs(typeof data === "string" ? data : JSON.stringify(redact(data), null, 2));
-	if (ctx.mode === "tui" && ctx.hasUI && ctx.ui.supportsEditor === true) {
-		await ctx.ui.custom<void>(
-			(tui, _theme, _keys, done) =>
-				new InkDocument(
-					title,
-					body,
-					() => Math.max(5, tui.terminal.rows - 2),
-					() => done(),
-				),
-			{
-				overlay: true,
-				overlayOptions: { fullscreen: true, width: "100%", maxHeight: "100%", margin: 1, mouseTracking: false },
-				signal: ctx.signal,
-			},
-		);
-		return;
-	}
-	await ctx.ui.editor(title, body);
+	const body = typeof data === "string" ? data : JSON.stringify(redact(data), null, 2);
+	await showProductDocument(ctx.ui, title, body, {
+		mode: ctx.mode,
+		hasUI: ctx.hasUI,
+		supportsEditor: ctx.ui.supportsEditor,
+		signal: ctx.signal,
+	});
 }
 
 export function toggleProductPlan(state: RunState, ctx: ExtensionContext, session?: AgentSession): void {
@@ -495,7 +483,12 @@ export async function handleProductCommand(
 				if (args === "temporary") {
 					if (!ctx.hasUI || !state.mcpAccess) throw new Error("MCP 临时授权管理需要人工交互终端。");
 					await temporaryMcpMenu(state.mcpAccess, ctx.ui, ctx.signal, ensureIdle);
-				} else await mcpMenu(state, ctx.ui, ctx.signal);
+				} else
+					await mcpMenu(state, ctx.ui, ctx.signal, {
+						mode: ctx.mode,
+						hasUI: ctx.hasUI,
+						supportsEditor: ctx.ui.supportsEditor,
+					});
 				break;
 			case "permissions":
 				await selectPermissions(state, ctx, args, ensureIdle);

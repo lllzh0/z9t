@@ -397,8 +397,88 @@ test("a named-preset F2 A→B→A round trip keeps multiline text, images, links
 	expect(editor.getCursor()).toEqual(caret);
 });
 
-test("cross-preset handoff carries the draft to the target process exactly once and a cancel keeps it", async () => {
+test("cross-preset handoff carries every active and parked draft, scoped by session", async () => {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "handoff-draft-"));
+	const cwd = path.join(root, "workspace");
+	await fs.mkdir(cwd);
+	try {
+		const sourceTui = new TUI(new VirtualTerminal());
+		const sourceEditor = new CustomEditor(sourceTui);
+		let sourceSession = "session-a";
+		const source = new SessionDrafts(
+			() => sourceEditor,
+			() => sourceSession,
+			sourceTui,
+		);
+		// Park A behind a new session B, then leave a different active draft in B.
+		sourceEditor.setDraft("PARKED_A_DRAFT\nLINE2", [
+			{ type: "image", data: "cGFya2Vk", mimeType: "image/png" },
+		]);
+		sourceEditor.pendingImageLinks = ["file:///tmp/parked.png"];
+		sourceEditor.imageLinks = [...sourceEditor.pendingImageLinks];
+		await source.switch(async () => {
+			sourceSession = "session-b";
+			sourceEditor.clearDraft();
+		});
+		sourceEditor.setDraft("ACTIVE_B_DRAFT");
+		const file = await source.exportHandoff({
+			home: root,
+			cwd,
+			sourcePreset: "bare",
+			sourceSession: "session-b",
+			activeSession: "session-b",
+			requestId: Bun.randomUUIDv7(),
+		});
+		expect(await Bun.file(file).exists()).toBe(true);
+		if (process.platform !== "win32") expect((await fs.stat(file)).mode & 0o777).toBe(0o600);
+
+		let targetSession = "target-c";
+		const targetTui = new TUI(new VirtualTerminal());
+		const targetEditor = new CustomEditor(targetTui);
+		const target = new SessionDrafts(
+			() => targetEditor,
+			() => targetSession,
+			targetTui,
+		);
+		const imported = await target.importHandoff({
+			home: root,
+			cwd,
+			file,
+			activeSession: "target-c",
+			takeover: false,
+		});
+		expect(imported).toBeDefined();
+		expect(imported!.restoredActive).toBe(false);
+		expect(imported!.count).toBe(2);
+		// An unrelated target session must not receive the source session's draft.
+		expect(targetEditor.getText()).toBe("");
+		// A second live reader cannot claim the same bundle.
+		expect(
+			await target.importHandoff({ home: root, cwd, file, activeSession: "target-c", takeover: false }),
+		).toBeUndefined();
+		// Resuming A then B in the target process restores each parked draft.
+		await target.switch(async () => {
+			targetSession = "session-a";
+			targetEditor.clearDraft();
+		});
+		expect(targetEditor.getExpandedText()).toBe("PARKED_A_DRAFT\nLINE2");
+		expect(targetEditor.pendingImages[0]?.data).toBe("cGFya2Vk");
+		expect(targetEditor.pendingImageLinks).toEqual(["file:///tmp/parked.png"]);
+		await target.switch(async () => {
+			targetSession = "session-b";
+			targetEditor.clearDraft();
+		});
+		expect(targetEditor.getExpandedText()).toBe("ACTIVE_B_DRAFT");
+		await imported!.commit();
+		expect(await Bun.file(file).exists()).toBe(false);
+		expect(await Bun.file(`${file}.lock`).exists()).toBe(false);
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});
+
+test("a rollback takes over a bundle left by a crashed target and restores the source draft", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "handoff-rollback-"));
 	const cwd = path.join(root, "workspace");
 	await fs.mkdir(cwd);
 	try {
@@ -406,37 +486,159 @@ test("cross-preset handoff carries the draft to the target process exactly once 
 		const sourceEditor = new CustomEditor(sourceTui);
 		const source = new SessionDrafts(
 			() => sourceEditor,
-			() => "a",
+			() => "session-a",
 			sourceTui,
 		);
-		sourceEditor.setDraft("CROSS_PRESET_LINE1\nLINE2", [
-			{ type: "image", data: "c291cmNl", mimeType: "image/png" },
-		]);
-		sourceEditor.pendingImageLinks = ["file:///tmp/source.png"];
-		sourceEditor.imageLinks = [...sourceEditor.pendingImageLinks];
-		expect(await source.saveForHandoff(root, cwd, "b")).toBe(true);
+		sourceEditor.setDraft("ROLLBACK_TARGET_A");
+		const file = await source.exportHandoff({
+			home: root,
+			cwd,
+			sourcePreset: "bare",
+			sourceSession: "session-a",
+			activeSession: "session-a",
+			requestId: Bun.randomUUIDv7(),
+		});
+		// The prepared target claims and reads but crashes before online/commit.
+		const crashedTui = new TUI(new VirtualTerminal());
+		const crashedEditor = new CustomEditor(crashedTui);
+		const crashed = new SessionDrafts(
+			() => crashedEditor,
+			() => "target-b",
+			crashedTui,
+		);
+		const crashedImport = await crashed.importHandoff({
+			home: root,
+			cwd,
+			file,
+			activeSession: "target-b",
+			takeover: false,
+		});
+		expect(crashedImport).toBeDefined();
+		expect(await Bun.file(`${file}.lock`).exists()).toBe(true);
+		expect(await Bun.file(file).exists()).toBe(true);
+		// The rollback child has no PREPARE flag and may take over the stale lock.
+		const rollbackTui = new TUI(new VirtualTerminal());
+		const rollbackEditor = new CustomEditor(rollbackTui);
+		const rollback = new SessionDrafts(
+			() => rollbackEditor,
+			() => "session-a",
+			rollbackTui,
+		);
+		const restored = await rollback.importHandoff({
+			home: root,
+			cwd,
+			file,
+			activeSession: "session-a",
+			takeover: true,
+		});
+		expect(restored?.restoredActive).toBe(true);
+		expect(rollbackEditor.getExpandedText()).toBe("ROLLBACK_TARGET_A");
+		await restored!.commit();
+		expect(await Bun.file(file).exists()).toBe(false);
+		expect(await Bun.file(`${file}.lock`).exists()).toBe(false);
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});
 
-		const targetTui = new TUI(new VirtualTerminal());
-		const targetEditor = new CustomEditor(targetTui);
+test("handoff bundles are unique, TTL-bound, report discarded keys and keep other slots", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "handoff-bundle-"));
+	const cwd = path.join(root, "workspace");
+	await fs.mkdir(cwd);
+	try {
+		const tui = new TUI(new VirtualTerminal());
+		const editor = new CustomEditor(tui);
+		const drafts = new SessionDrafts(
+			() => editor,
+			() => "session-a",
+			tui,
+		);
+		editor.setDraft("FIRST_BUNDLE_DRAFT");
+		const first = await drafts.exportHandoff({
+			home: root,
+			cwd,
+			sourcePreset: "bare",
+			sourceSession: "session-a",
+			activeSession: "session-a",
+			requestId: Bun.randomUUIDv7(),
+		});
+		editor.clearDraft();
+		const second = await drafts.exportHandoff({
+			home: root,
+			cwd,
+			sourcePreset: "bare",
+			sourceSession: "session-a",
+			activeSession: "session-a",
+			requestId: Bun.randomUUIDv7(),
+		});
+		expect(first).not.toBe(second);
+		await drafts.finalizeHandoff(second, true);
+		// Discarding one handoff must not delete another slot.
+		await drafts.discardHandoff(first);
+		expect(await Bun.file(first).exists()).toBe(false);
+		expect(await Bun.file(second).exists()).toBe(true);
+
+		let targetSession = "session-a";
+		const targetEditor = new CustomEditor(new TUI(new VirtualTerminal()));
 		const target = new SessionDrafts(
 			() => targetEditor,
-			() => "b",
-			targetTui,
+			() => targetSession,
+			new TUI(new VirtualTerminal()),
 		);
-		expect(await target.restoreHandoff(root, cwd, "b")).toBe(true);
-		expect(targetEditor.getExpandedText()).toBe("CROSS_PRESET_LINE1\nLINE2");
-		expect(targetEditor.pendingImages[0]?.data).toBe("c291cmNl");
-		expect(targetEditor.pendingImageLinks).toEqual(["file:///tmp/source.png"]);
-		expect(await target.restoreHandoff(root, cwd, "b")).toBe(false);
+		// A bundle for another workspace is left intact for its own target/TTL.
+		expect(
+			await target.importHandoff({
+				home: root,
+				cwd: "/other-workspace",
+				file: second,
+				activeSession: "session-a",
+				takeover: false,
+			}),
+		).toBeUndefined();
+		expect(await Bun.file(second).exists()).toBe(true);
+		const imported = await target.importHandoff({
+			home: root,
+			cwd,
+			file: second,
+			activeSession: "session-a",
+			takeover: false,
+		});
+		expect(imported?.discarded).toBe(true);
+		expect(imported?.restoredActive).toBe(false);
+		await imported!.commit();
 
-		// A canceled or failed switch leaves the live editor untouched and drops the copy.
-		expect(await source.saveForHandoff(root, cwd, "b")).toBe(true);
-		await source.discardHandoff(root, cwd, "b");
-		expect(await target.restoreHandoff(root, cwd, "b")).toBe(false);
-		expect(sourceEditor.getExpandedText()).toBe("CROSS_PRESET_LINE1\nLINE2");
-		sourceEditor.clearDraft();
-		expect(await source.saveForHandoff(root, cwd, "b")).toBe(false);
-		expect(await target.restoreHandoff(root, cwd, "b")).toBe(false);
+		// Expired bundles are removed instead of resurrecting much later.
+		const stale = await drafts.exportHandoff({
+			home: root,
+			cwd,
+			sourcePreset: "bare",
+			sourceSession: "session-a",
+			activeSession: "session-a",
+			requestId: Bun.randomUUIDv7(),
+		});
+		const value = JSON.parse(await Bun.file(stale).text()) as { createdAt: number };
+		value.createdAt = Date.now() - 11 * 60_000;
+		await Bun.write(stale, JSON.stringify(value));
+		expect(
+			await target.importHandoff({ home: root, cwd, file: stale, activeSession: "session-a", takeover: false }),
+		).toBeUndefined();
+		expect(await Bun.file(stale).exists()).toBe(false);
+		expect(targetEditor.getExpandedText()).toBe("");
+		// An empty editor still writes only its own unique slot; cancel keeps the live draft.
+		editor.setDraft("CANCEL_KEEPS_ME");
+		const canceled = await drafts.exportHandoff({
+			home: root,
+			cwd,
+			sourcePreset: "bare",
+			sourceSession: "session-a",
+			activeSession: "session-a",
+			requestId: Bun.randomUUIDv7(),
+		});
+		await drafts.discardHandoff(canceled);
+		expect(editor.getExpandedText()).toBe("CANCEL_KEEPS_ME");
+		expect(
+			await target.importHandoff({ home: root, cwd, file: canceled, activeSession: "session-a", takeover: false }),
+		).toBeUndefined();
 	} finally {
 		await fs.rm(root, { recursive: true, force: true });
 	}

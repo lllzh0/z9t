@@ -20,6 +20,7 @@ export async function initializeProductInput(
 	mode: InteractiveMode,
 	initialize: () => Promise<void>,
 	closed: Promise<void>,
+	readySuffix?: () => string | undefined,
 ): Promise<void> {
 	/** Any startup byte was consumed by the gate, not typed into the editor. */
 	let discarded = false;
@@ -65,7 +66,10 @@ export async function initializeProductInput(
 		process.stdin.removeListener("data", activity);
 		removeGate();
 	}
-	if (overflowed) mode.showStatus("输入已恢复 · 启动期间的输入已忽略，请重新输入。 / 命令 · $ 技能");
-	else if (discarded) mode.showStatus("输入已就绪；已忽略启动期间的按键，请重新输入。 / 命令 · $ 技能");
-	else mode.showStatus("输入已就绪 · / 命令 · $ 技能");
+	const suffix = readySuffix?.();
+	if (overflowed)
+		mode.showStatus(`输入已恢复 · 启动期间的输入已忽略，请重新输入。${suffix ? ` · ${suffix}` : ""} / 命令 · $ 技能`);
+	else if (discarded)
+		mode.showStatus(`输入已就绪；已忽略启动期间的按键，请重新输入。${suffix ? ` · ${suffix}` : ""} / 命令 · $ 技能`);
+	else mode.showStatus(`输入已就绪${suffix ? ` · ${suffix}` : ""} · / 命令 · $ 技能`);
 }

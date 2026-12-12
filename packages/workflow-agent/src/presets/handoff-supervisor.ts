@@ -31,6 +31,8 @@ export interface HandoffLaunch {
 }
 
 export async function validateHandoffSession(home: string, cwd: string, session: HandoffSession): Promise<void> {
+	if (session.draftFile && !validDraftFile(home, session.draftFile))
+		throw new Error("交接草稿路径异常，未切换预设。");
 	if ((await launchPreset(home, cwd, { resume: session.resume })) !== session.preset)
 		throw new Error("交接会话不属于目标预设。");
 	const manifest = record(await readJson(path.join(home, "state", session.id, "manifest.json")), "交接会话");
@@ -38,6 +40,21 @@ export async function validateHandoffSession(home: string, cwd: string, session:
 		throw new Error("交接会话身份或工作区不匹配。");
 	const stored = manifest.preset as { id?: string } | undefined;
 	if ((stored?.id ?? "legacy") !== session.preset) throw new Error("交接预设身份不匹配。");
+}
+
+/** Draft bundles live only in this home's private handoff directory. */
+export function validDraftFile(home: string, file: string): boolean {
+	const root = path.resolve(home, "drafts", "handoff");
+	const target = path.resolve(file);
+	const relative = path.relative(root, target);
+	return (
+		!!relative &&
+		!relative.startsWith("..") &&
+		!path.isAbsolute(relative) &&
+		!relative.includes(path.sep) &&
+		path.dirname(target) === root &&
+		target.endsWith(".json")
+	);
 }
 
 /** Terminal ownership changes only after source teardown and process exit both succeed. */
@@ -134,6 +151,8 @@ export async function superviseHandoffs(options: HandoffLaunch, initial: PresetT
 			const source = active;
 			const sourceSession = request.session;
 			const target = { ...request.target, plan: request.session.plan || request.target.plan };
+			if (target.draftFile && !validDraftFile(options.home, target.draftFile))
+				throw new Error("交接草稿路径异常，未切换预设。");
 			const controller = new AbortController();
 			cancelling = { id: request.requestId, controller };
 			const preparation = handoffDeadline(timeout, [controller.signal]);

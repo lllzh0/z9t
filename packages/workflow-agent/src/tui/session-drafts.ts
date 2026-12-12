@@ -1,7 +1,14 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
 import type { TUI } from "@oh-my-pi/pi-tui";
-import { discardHandoffDraft, saveHandoffDraft, takeHandoffDraft } from "./handoff-draft";
+import {
+	claimHandoffBundle,
+	discardHandoffBundle,
+	finalizeHandoffBundle,
+	type HandoffDraftEntry,
+	type HandoffImport,
+	writeHandoffBundle,
+} from "./handoff-draft";
 
 interface Draft {
 	text: string;
@@ -25,11 +32,23 @@ function moveCursor(editor: CustomEditor, cursor: { line: number; col: number })
 }
 
 function snapshot(editor: CustomEditor): Draft {
+	// Large pastes are stored expanded: submit content stays exact, but a restored
+	// draft shows the pasted body instead of a `[Paste #N]` chip (the editor has no
+	// public API to restore its private paste table/counter).
 	return {
 		text: editor.getExpandedText(),
 		images: [...editor.pendingImages],
 		links: [...editor.pendingImageLinks],
 		cursor: editor.getCursor(),
+	};
+}
+
+function entry(draft: RestorableDraft): HandoffDraftEntry {
+	return {
+		text: draft.text,
+		images: [...draft.images],
+		links: [...draft.links],
+		...(draft.cursor ? { cursor: { ...draft.cursor } } : {}),
 	};
 }
 
@@ -44,7 +63,7 @@ function apply(editor: CustomEditor, draft: RestorableDraft | undefined): void {
 
 /** Process-local drafts follow the actual committed session, even when UI refresh throws. */
 export class SessionDrafts {
-	readonly #drafts = new Map<string, Draft>();
+	readonly #drafts = new Map<string, RestorableDraft>();
 	constructor(
 		readonly editor: () => CustomEditor,
 		readonly sessionKey: () => string,
@@ -71,18 +90,69 @@ export class SessionDrafts {
 			}
 		}
 	}
-	/** Cross-preset handoffs replace this process, so the draft travels on disk. */
-	async saveForHandoff(home: string, cwd: string, preset: string): Promise<boolean> {
-		return saveHandoffDraft(home, cwd, preset, snapshot(this.editor()));
+	/** Persist the focused draft and every parked session draft for a handoff. */
+	async exportHandoff(input: {
+		home: string;
+		cwd: string;
+		sourcePreset: string;
+		sourceSession: string;
+		activeSession: string;
+		requestId: string;
+	}): Promise<string> {
+		const drafts: Record<string, HandoffDraftEntry> = {};
+		for (const [key, draft] of this.#drafts) drafts[key] = entry(draft);
+		drafts[input.activeSession] = entry(snapshot(this.editor()));
+		return writeHandoffBundle(input.home, input.requestId, {
+			sourcePreset: input.sourcePreset,
+			cwd: input.cwd,
+			sourceSession: input.sourceSession,
+			activeSession: input.activeSession,
+			discardedDuringSwitch: false,
+			drafts,
+		});
 	}
-	/** Restore a draft written by the previous preset process, once. */
-	async restoreHandoff(home: string, cwd: string, preset: string): Promise<boolean> {
-		const draft = await takeHandoffDraft(home, cwd, preset);
-		if (!draft) return false;
-		apply(this.editor(), draft);
-		return true;
+	/** Update the flag just before the source commits and exits. */
+	async finalizeHandoff(file: string, discarded: boolean): Promise<void> {
+		await finalizeHandoffBundle(file, discarded);
 	}
-	async discardHandoff(home: string, cwd: string, preset: string): Promise<void> {
-		await discardHandoffDraft(home, cwd, preset);
+	async discardHandoff(file: string): Promise<void> {
+		await discardHandoffBundle(file);
+	}
+	/**
+	 * Claim a handoff bundle, restore the active session's draft, and park every
+	 * other session's draft so a later `/resume` in this process still has it.
+	 * The bundle is deleted only after {@link HandoffImport.commit}, letting a
+	 * rollback process read it when the target never activates.
+	 */
+	async importHandoff(input: {
+		home: string;
+		cwd: string;
+		file: string;
+		activeSession: string;
+		takeover: boolean;
+	}): Promise<HandoffImport | undefined> {
+		const claimed = await claimHandoffBundle(input.home, input.file, input.takeover, input.cwd);
+		if (!claimed) return;
+		const { bundle } = claimed;
+		const keys = Object.keys(bundle.drafts);
+		let restoredActive = false;
+		for (const key of keys) {
+			const draft = bundle.drafts[key]!;
+			// Keeping the active slot in the map too means clearing the editor without
+			// switching cannot silently drop the carried draft again.
+			this.#drafts.set(key, draft);
+			if (key === input.activeSession) {
+				if (draft.text.trim() || draft.images.length) {
+					apply(this.editor(), draft);
+					restoredActive = true;
+				}
+			}
+		}
+		return {
+			restoredActive,
+			discarded: bundle.discardedDuringSwitch,
+			count: keys.length,
+			commit: claimed.commit,
+		};
 	}
 }
