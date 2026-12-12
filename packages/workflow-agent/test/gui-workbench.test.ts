@@ -1236,6 +1236,40 @@ async function openTaskBoardForTest(task: ProjectSnapshotWire["tasks"][number]) 
 	return { gui, project };
 }
 
+async function openTaskBriefChoiceForTest(existing: string) {
+	const task = {
+		...projectTask,
+		stage: "queued" as const,
+		waiting: undefined,
+		sessions: [session],
+		nextStep: "先核对 768K 原文",
+	};
+	const gui = await workbench();
+	gui.control(true);
+	const project = { ...projectFixture, tasks: [task] };
+	const ui = {
+		v: 1 as const,
+		revision: 1,
+		view: {},
+		drafts: [{ key: { ...session, channelId: "main" }, text: existing, updatedAt: 1 }],
+		updatedAt: 1,
+	};
+	gui.emit("snapshot", {
+		...snapshot,
+		cursor: 2,
+		pending: [],
+		project,
+		ui,
+		runtime: { ...snapshot.runtime!, status: "idle", jobs: [] },
+	});
+	const initial = gui.commands.findLast(item => item.type === "project.read");
+	if (initial) gui.reply({ commandId: initial.commandId, ok: true, data: { project } });
+	gui.select("#project-capsule").click();
+	gui.select("[data-task-primary]").click();
+	await Bun.sleep(0);
+	return { gui, project, task };
+}
+
 test("starts a task from its card, prepares an editable brief, and never submits a message", async () => {
 	const task = {
 		...projectTask,
@@ -1440,6 +1474,92 @@ test("the task brief choice gates sending and both versions remain swappable", a
 	restore.click();
 	await Bun.sleep(0);
 	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe(existing);
+});
+
+test("slash and skill menus stay closed and inert while the task brief choice is open", async () => {
+	const { gui } = await openTaskBriefChoiceForTest("/te");
+	expect(gui.select(".task-draft-choice")).not.toBeNull();
+	expect(gui.document.querySelector("[data-slash]")).toBeNull();
+	expect(gui.select<HTMLButtonElement>("#open-commands").disabled).toBe(true);
+	gui.select("#open-commands").click();
+	await Bun.sleep(0);
+	expect(gui.document.querySelector("[data-slash]")).toBeNull();
+	gui.keydown(gui.select("#draft"), { key: "Enter" });
+	await Bun.sleep(0);
+	expect(gui.commands.some(command => command.type === "chat.submit")).toBe(false);
+	expect(gui.select(".notices").textContent).toContain("请先选择");
+	expect(gui.select(".task-draft-choice")).not.toBeNull();
+
+	// Steering is also disabled while the two versions are unresolved.
+	gui.emit("runtime", {
+		...snapshot.runtime!,
+		status: "running",
+		steeringRunId: "run-1",
+		chatWorkRunning: false,
+		jobs: [],
+	});
+	await Bun.sleep(0);
+	expect(gui.select<HTMLButtonElement>("#steer-current-task").disabled).toBe(true);
+});
+
+test("skill selection cannot rewrite the draft while the task brief choice is open", async () => {
+	const { gui } = await openTaskBriefChoiceForTest("$br");
+	gui.emit("resources", {
+		resources: [
+			{
+				kind: "skill",
+				key: "brainstorming",
+				label: "brainstorming",
+				enabled: true,
+				temporary: false,
+				description: "发散讨论",
+			},
+		],
+		tracesEnabled: false,
+	});
+	await Bun.sleep(0);
+	expect(gui.document.querySelector("[data-skill]")).toBeNull();
+	gui.keydown(gui.select("#draft"), { key: "Enter" });
+	await Bun.sleep(0);
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("$br");
+	expect(gui.commands.some(command => command.type === "chat.submit")).toBe(false);
+	expect(gui.select(".notices").textContent).toContain("请先选择");
+});
+
+test("a task cancelled elsewhere closes the brief choice and clears queued briefs", async () => {
+	const { gui, project, task } = await openTaskBriefChoiceForTest("保留这段手写草稿");
+	expect(gui.select(".task-draft-choice")).not.toBeNull();
+	gui.emit("project", {
+		...project,
+		revision: 2,
+		tasks: [{ ...task, cancelled: { reason: "别处取消", at: 2 } }],
+	});
+	await Bun.sleep(0);
+	expect(gui.document.querySelector(".task-draft-choice")).toBeNull();
+	const draft = gui.select<HTMLTextAreaElement>("#draft");
+	expect(draft.value).toBe("保留这段手写草稿");
+	expect(draft.hasAttribute("readonly")).toBe(false);
+});
+
+test("a task chip explains a waiting reason before the generic status", async () => {
+	const task = {
+		...projectTask,
+		stage: "queued" as const,
+		focus: false,
+		waiting: { kind: "user" as const, reason: "等确认" },
+		sessions: [session],
+	};
+	const gui = await workbench();
+	gui.control(true);
+	const project = { ...projectFixture, tasks: [task] };
+	gui.emit("snapshot", {
+		...snapshot,
+		cursor: 2,
+		pending: [],
+		project,
+		runtime: { ...snapshot.runtime!, status: "idle", jobs: [] },
+	});
+	expect(gui.select(".session-tasks button").getAttribute("title")).toBe("待发送 · 待你决定：等确认");
 });
 
 test("a refused first message leaves a linked task in 待发送", async () => {

@@ -538,7 +538,22 @@ function receive(raw: unknown): void {
 			if (next.runtime?.scope.presetId !== state.runtime?.scope.presetId && personalDrafts.soul)
 				delete personalDrafts.soul;
 		}
+		// A cancel/archive written by another window invalidates any brief that
+		// was queued or offered here; the task no longer needs it.
+		const externallyClosed: string[] = [];
+		if ((event.type === "project" || event.type === "snapshot") && state.project && next.project) {
+			const previous = new Map(state.project.tasks.map(task => [task.id, task]));
+			for (const task of next.project.tasks) {
+				const before = previous.get(task.id);
+				if (
+					(task.cancelled !== undefined && before?.cancelled === undefined) ||
+					(task.archivedAt !== undefined && before?.archivedAt === undefined)
+				)
+					externallyClosed.push(task.id);
+			}
+		}
 		state = next;
+		for (const taskId of externallyClosed) forgetTaskDraft(taskId);
 		if (traceScopeChanged) {
 			resetTraceScope();
 			// The panel may stay open across a session switch; its old list/detail
@@ -3027,7 +3042,7 @@ function renderSearch(): string {
 }
 
 function currentSkills() {
-	if (slashHelpOpen || parseWorkbenchSlash(draft)) return [];
+	if (taskDraftChoicePending() || slashHelpOpen || parseWorkbenchSlash(draft)) return [];
 	return skillHidden ? [] : skillOptions(state.resources, draft, skillCursor);
 }
 
@@ -3052,7 +3067,7 @@ function renderSkills(): string {
 }
 
 function visibleWorkbenchCommands(): readonly WorkbenchCommand[] {
-	if (!canSend() || slashHidden || switchingSession) return [];
+	if (!canSend() || slashHidden || switchingSession || taskDraftChoicePending()) return [];
 	return slashHelpOpen ? WORKBENCH_COMMANDS : slashSuggestions(draft);
 }
 
@@ -3075,6 +3090,10 @@ function renderWorkbenchCommands(): string {
 }
 
 function runWorkbenchCommand(name: string, args = "", consume = false): void {
+	if (taskDraftChoicePending()) {
+		pushNotice("warning", "请先选择保留现有草稿还是改用任务说明，再运行命令。");
+		return;
+	}
 	if (!canSend() || switchingSession) return;
 	if (draftConflict) {
 		pushNotice("warning", "请先处理草稿冲突，再运行命令。");
@@ -3934,8 +3953,10 @@ function taskStatusTooltip(task: ProjectTaskWire): string {
 	const status = taskStatusLabel(task);
 	if (task.archivedAt !== undefined) return `${status}；归档只隐藏列表，未删除依据或关联`;
 	if (task.cancelled) return `${status}：${task.cancelled.reason}`;
-	if (status === "待发送") return `${status}：已关联会话，等待发送第一条消息`;
+	// A waiting reason explains why the task is stuck and takes precedence over
+	// the generic 待发送/待验收 state.
 	if (task.waiting) return `${status} · ${waitingLabels[task.waiting.kind]}：${task.waiting.reason}`;
+	if (status === "待发送") return `${status}：已关联会话，等待发送第一条消息`;
 	return status;
 }
 
@@ -5310,6 +5331,10 @@ function openHit(hit: SessionSearchHit): void {
 }
 
 function selectSkill(index: number): void {
+	if (taskDraftChoicePending()) {
+		pushNotice("warning", "请先选择保留现有草稿还是改用任务说明，再选择技能。");
+		return;
+	}
 	if (draftConflict) {
 		pushNotice("warning", "请先处理草稿冲突，再选择技能。");
 		return;
