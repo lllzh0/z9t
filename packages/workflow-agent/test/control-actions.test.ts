@@ -158,3 +158,22 @@ test("stop without an active goal does not pause anything but still aborts", asy
 	expect(result.goalPaused).toBe(false);
 	expect(result.remainingJobs).toEqual([]);
 });
+
+test("a failed abort is reported instead of pretending the main turn stopped", async () => {
+	const { actions } = stub({
+		abort: async () => {
+			throw new Error("abort failed");
+		},
+	});
+	const result = await actions.stop();
+	expect(result.mainStopped).toBe(false);
+	expect(result.error).toContain("abort failed");
+});
+
+test("a caller whose session was switched away can cancel the abort", async () => {
+	const { actions, abortCalls } = stub();
+	const result = await actions.stop(() => false);
+	expect(abortCalls).toHaveLength(0);
+	expect(result.skipped).toBe(true);
+	expect(result.mainStopped).toBe(true);
+});

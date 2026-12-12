@@ -93,7 +93,8 @@ export interface RuntimePort {
 	): Promise<{ status: "resumed" | "missing" | "refused"; error?: string }>;
 	/** Remove a paused message without sending it; repeated calls are no-ops. */
 	discardPausedMessage?(id: string): { status: "discarded" | "missing" };
-	stop(): Promise<void>;
+	/** Stop the turn that `scope` was validated for; a session switch makes it stale. */
+	stop(scope?: RuntimeScope): Promise<void>;
 	pauseGoal(): Promise<void>;
 	dropGoal(): Promise<void>;
 	setPlan(plan: boolean): void;
@@ -205,7 +206,7 @@ export class GuiController {
 		} catch (error) {
 			if (error instanceof CommandFailure) return { ...base, ok: false, code: error.code, message: error.message };
 			const external = (error as { code?: unknown } | null)?.code;
-			if (typeof external === "string" && ["conflict", "corrupt", "invalid", "restart_required"].includes(external))
+			if (typeof external === "string" && ["conflict", "corrupt", "invalid", "restart_required", "stale_scope"].includes(external))
 				return {
 					...base,
 					ok: false,
@@ -318,7 +319,7 @@ export class GuiController {
 				return { admitted: true };
 			}
 			case "chat.stop":
-				await runtime.stop();
+				await runtime.stop(command.target);
 				return undefined;
 			case "chat.queue.remove":
 				if (!runtime.removeQueuedMessage) fail("unsupported", "当前运行不支持撤回排队消息");

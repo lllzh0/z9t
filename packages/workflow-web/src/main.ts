@@ -1455,6 +1455,8 @@ function pausedMessage(id: string): PausedMessage | undefined {
 	return state.runtime?.pausedMessages?.find(item => item.id === id);
 }
 
+const draftPausedInFlight = new Set<string>();
+
 /** Put paused text back in the composer without sending or re-queueing it. */
 function adoptPausedText(text: string): void {
 	draft = draft.trim() ? `${draft.replace(/\s+$/u, "")}\n\n${text}` : text;
@@ -1489,7 +1491,7 @@ async function discardPaused(id: string): Promise<void> {
 
 /** Discard server-side, then restore the exact text locally without sending. */
 async function draftPaused(id: string): Promise<void> {
-	if (!canSend()) return;
+	if (!canSend() || draftPausedInFlight.has(id)) return;
 	if (draftConflict || draftConflictRead || draftNeedsServer) {
 		pushNotice("warning", "请先处理草稿冲突或等待服务器草稿核对完成，再转为草稿。");
 		return;
@@ -1497,17 +1499,29 @@ async function draftPaused(id: string): Promise<void> {
 	const item = pausedMessage(id);
 	const command = discardPausedCommand(state, id, context());
 	if (!item || !command) return;
-	const result = await awaitCommand(command);
-	if (!result) {
-		pushNotice("warning", "转为草稿的结果未确认；请刷新后核对暂停列表，消息不会被自动发送。");
-		return;
+	// A second click must not append the same text twice. The server also
+	// reports "missing" for an already-discarded id; only "discarded" may be
+	// adopted into the composer.
+	draftPausedInFlight.add(id);
+	try {
+		const result = await awaitCommand(command);
+		if (!result) {
+			pushNotice("warning", "转为草稿的结果未确认；请刷新后核对暂停列表，消息不会被自动发送。");
+			return;
+		}
+		if (!result.ok) {
+			pushNotice("warning", result.message ?? "转为草稿失败；消息仍保持暂停。");
+			return;
+		}
+		if (result.data?.status !== "discarded") {
+			pushNotice("warning", "这条消息已经处理过，未再次放回输入框。");
+			return;
+		}
+		adoptPausedText(item.text);
+		pushNotice("info", "已放回输入框，尚未发送。");
+	} finally {
+		draftPausedInFlight.delete(id);
 	}
-	if (!result.ok) {
-		pushNotice("warning", result.message ?? "转为草稿失败；消息仍保持暂停。");
-		return;
-	}
-	adoptPausedText(item.text);
-	pushNotice("info", "已放回输入框，尚未发送。");
 }
 
 async function resumeAllPaused(): Promise<void> {
@@ -1957,7 +1971,7 @@ async function switchWorkspace(path: string, session?: SessionKey): Promise<void
 	const projectId = state.projectId;
 	if (!projectId || !canSend() || switchingSession || workspaceLoading || composing) return;
 	if (presetSwitchBlocked()) {
-		pushNotice("warning", "会话空闲后可切换工作区。");
+		pushNotice("warning", pausedMessageCount() ? pausedSwitchNotice() : "会话空闲后可切换工作区。");
 		return;
 	}
 	switchingSession = true;
@@ -2225,8 +2239,8 @@ function shell(): string {
 			${
 				runtime?.pausedMessages?.length
 					? `<section class="message-queue paused-queue" aria-label="已暂停的消息">
-				<strong>已暂停 · 待你决定 · ${runtime.pausedMessages.length}</strong>
-				<p class="paused-hint">停止后这些消息不会自动执行。继续会把该消息作为新消息发送${isRunning(state) ? "（排在当前回答之后）" : ""}；转为草稿只放回输入框，不发送。</p>
+				<strong>已暂停${isRunning(state) ? "（停止未确认）" : ""} · 待你决定 · ${runtime.pausedMessages.length}</strong>
+				<p class="paused-hint">${isRunning(state) ? "停止未确认，回答可能仍在运行。" : ""}这些消息不会自动执行。继续会把该消息作为新消息发送${isRunning(state) ? "（排在当前回答之后）" : ""}；转为草稿只放回输入框，不发送。</p>
 				<ul>${runtime.pausedMessages
 					.map(
 						item => `<li data-paused-id="${esc(item.id)}">
@@ -3166,7 +3180,7 @@ function renderRuntimePanel(): string {
 			)
 			.join(
 				"",
-			)}</select>（${presetSwitchBlocked() ? "当前会话忙，结束后可切换" : "切换会重启工作进程并载入新预设"}）</div>
+			)}</select>（${presetSwitchBlocked() ? (pausedMessageCount() ? "还有已暂停消息：先「继续」或「丢弃」，再切换" : "当前会话忙，结束后可切换") : "切换会重启工作进程并载入新预设"}）</div>
 		<h3>资源</h3>
 		<ul class="resource-list">${resources}</ul>`;
 }
@@ -4200,6 +4214,11 @@ function pausedMessageCount(): number {
 	return state.runtime?.pausedMessages?.length ?? 0;
 }
 
+/** Names the paused messages and the two actions that unblock a switch. */
+function pausedSwitchNotice(): string {
+	return `还有 ${pausedMessageCount()} 条已暂停消息：请先「继续」或「丢弃」，再切换会话、预设或工作区。`;
+}
+
 function presetSwitchBlocked(): boolean {
 	const runtime = state.runtime;
 	return !!(
@@ -4223,7 +4242,7 @@ async function switchSession(
 ): Promise<boolean | undefined> {
 	if (switchingSession || !canSend() || submitPending || modelChangePending || composing) return;
 	if (pausedMessageCount()) {
-		pushNotice("warning", "当前会话还有已暂停的消息；请先继续或丢弃，再切换会话。");
+		pushNotice("warning", pausedSwitchNotice());
 		return;
 	}
 	const presetId = preset ?? (key && key.presetId !== state.session?.presetId ? key.presetId : undefined);

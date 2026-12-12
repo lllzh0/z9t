@@ -30,6 +30,10 @@ export interface RunStopResult {
 	goalPaused: boolean;
 	/** Background jobs that are still running; stopping the main turn must not report them as stopped. */
 	remainingJobs: { id: string; status: string }[];
+	/** Why the abort failed; `mainStopped` is false when set. */
+	error?: string;
+	/** The caller cancelled the abort because its target session was already gone. */
+	skipped?: boolean;
 }
 
 /**
@@ -88,10 +92,7 @@ export class ProductActions {
 		return Promise.race([dispatched.promise, completion]);
 	}
 
-	async stop(captureQueuedMessages?: () => void): Promise<RunStopResult> {
-		// Capture synchronously before the first await: once abort starts, its
-		// cleanup may otherwise drain or record queued input the user never saw.
-		captureQueuedMessages?.();
+	async stop(beforeAbort?: () => boolean | void): Promise<RunStopResult> {
 		let goalPaused = false;
 		const goal = this.#session.getGoalModeState();
 		if (goal?.enabled && goal.mode === "active") {
@@ -101,18 +102,27 @@ export class ProductActions {
 				goalPaused = false;
 			}
 		}
+		const remainingJobs = () =>
+			this.#state.jobs
+				.list()
+				.filter(job => job.status === "running")
+				.map(job => ({ id: job.id, status: job.status }));
+		// Runs after the goal pause and synchronously before abort: callers use it
+		// to withdraw queued input at the last moment and to cancel an abort whose
+		// target session was switched away while the pause awaited.
+		if (beforeAbort?.() === false) {
+			return { mainStopped: true, goalPaused, remainingJobs: remainingJobs(), skipped: true };
+		}
 		let mainStopped = false;
+		let error: string | undefined;
 		try {
 			await this.#session.abort({ reason: USER_INTERRUPT_LABEL });
 			mainStopped = !this.#session.isStreaming && !this.#session.hasAdmittedSubmission;
-		} catch {
+		} catch (cause) {
 			mainStopped = false;
+			error = String(redact(messageOf(cause)));
 		}
-		const remainingJobs = this.#state.jobs
-			.list()
-			.filter(job => job.status === "running")
-			.map(job => ({ id: job.id, status: job.status }));
-		return { mainStopped, goalPaused, remainingJobs };
+		return { mainStopped, goalPaused, remainingJobs: remainingJobs(), ...(error ? { error } : {}) };
 	}
 }
 

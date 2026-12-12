@@ -281,6 +281,10 @@ export interface QueuedMessage {
  * - `steer`: 中途引导在停止前没有送达模型；
  * - `followUp`: 排队等待上一轮结束的后续指令。
  * Background jobs are tracked separately in `RuntimeSnapshot.jobs`.
+ *
+ * Paused state lives with the worker process (memory): it survives browser
+ * refresh/reconnect because the server re-snapshots the same worker, but it is
+ * intentionally not persisted across a worker restart.
  */
 export interface PausedMessage {
 	id: string;

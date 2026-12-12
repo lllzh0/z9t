@@ -320,12 +320,60 @@ test("a reconnect snapshot keeps paused messages and never auto-resumes them", a
 	expect(gui.commands.filter(command => command.type.startsWith("chat.paused."))).toHaveLength(0);
 });
 
-test("paused messages block session switches with a visible notice", async () => {
+test("paused messages block session, preset and workspace switches with paused-specific copy", async () => {
 	const gui = await workbench(new Map(), pausedSnapshot);
 	gui.control(true);
 	gui.select("#new-session").click();
 	expect(gui.commands.some(command => command.type === "sessions.new")).toBe(false);
-	expect(gui.select(".notices").textContent).toContain("已暂停");
+	const notices = gui.select(".notices").textContent;
+	expect(notices).toContain("还有 2 条已暂停消息");
+	expect(notices).toContain("「继续」");
+	expect(notices).toContain("「丢弃」");
+
+	// The preset hint names paused messages instead of claiming a busy session.
+	gui.select("[data-panel=runtime]").click();
+	expect(gui.select(".project-panel").textContent).toContain("还有已暂停消息：先「继续」或「丢弃」，再切换");
+
+	// A workspace switch gets the same paused-specific copy and never reaches the server.
+	gui.select("#choose-workspace").click();
+	const browse = gui.commands.findLast(command => command.type === "workspaces.browse")!;
+	gui.reply({
+		commandId: browse.commandId,
+		ok: true,
+		data: { directory: { path: "/fixture", directories: [], truncated: false } },
+	});
+	await Bun.sleep(0);
+	const path = gui.select<HTMLInputElement>("#workspace-path");
+	path.value = "/other-workspace";
+	gui.dispatch(path, "input");
+	gui.dispatch(gui.select("#workspace-form"), "submit");
+	await Bun.sleep(0);
+	expect(gui.commands.some(command => command.type === "workspaces.select")).toBe(false);
+	expect(gui.select(".notices").textContent).toContain("还有 2 条已暂停消息");
+});
+
+test("double-clicking to-draft adopts the paused text at most once", async () => {
+	const gui = await workbench(new Map(), pausedSnapshot);
+	gui.control(true);
+	const button = gui.select<HTMLButtonElement>('[data-draft-paused="pause-2"]');
+	button.click();
+	button.click();
+	let discards = gui.commands.filter(command => command.type === "chat.paused.discard");
+	expect(discards).toHaveLength(1);
+	gui.reply({ commandId: discards[0]!.commandId, ok: true, data: { status: "discarded" } });
+	await Bun.sleep(0);
+	const adopted = () => gui.select<HTMLTextAreaElement>("#draft").value.split("引导 S").length - 1;
+	expect(adopted()).toBe(1);
+
+	// A stale second click may still reach the server, but a "missing" reply must
+	// not append the same text again.
+	gui.select<HTMLButtonElement>('[data-draft-paused="pause-2"]').click();
+	discards = gui.commands.filter(command => command.type === "chat.paused.discard");
+	expect(discards).toHaveLength(2);
+	gui.reply({ commandId: discards[1]!.commandId, ok: true, data: { status: "missing" } });
+	await Bun.sleep(0);
+	expect(adopted()).toBe(1);
+	expect(gui.select(".notices").textContent).toContain("已经处理过");
 });
 
 test("file approval shows readable changes, labels incomplete previews, and keeps expanded details open", async () => {

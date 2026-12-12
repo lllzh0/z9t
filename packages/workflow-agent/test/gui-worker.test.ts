@@ -627,8 +627,22 @@ test(
 				: { text: "已收到" },
 		);
 		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		const notices: string[] = [];
+		const offNotices = client.onEvent(event => {
+			if (event.type === "notice") notices.push(event.payload.message);
+		});
 		try {
 			const { runtime: target, workspace: workspaceTarget } = await client.waitReady();
+			// Stopping an idle session is a no-op and must not invent paused messages.
+			const idleStop = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "pause-test",
+				type: "chat.stop",
+				target,
+			});
+			expect(idleStop.ok, idleStop.message).toBe(true);
+			expect((await client.snapshot()).runtime?.pausedMessages ?? []).toEqual([]);
 			const submit = (text: string, steeringRunId?: string) => {
 				const command: Extract<GuiCommand, { type: "chat.submit" }> = {
 					v: GUI_PROTOCOL_VERSION,
@@ -684,6 +698,7 @@ test(
 				[steer, "steer"],
 				[followUp, "followUp"],
 			]);
+			expect(notices.some(message => message.includes("停止未确认"))).toBe(false);
 			const stopped = await client.snapshot();
 			expect(stopped.runtime?.queuedMessages ?? []).toEqual([]);
 			// Neither the undelivered steer nor the queued follow-up became a user turn.
@@ -777,6 +792,7 @@ test(
 			});
 			expect(created.ok, created.message).toBe(true);
 		} finally {
+			offNotices();
 			await client.close();
 			if (keyBefore === undefined) delete process.env.PRODUCT_TEST_KEY;
 			else process.env.PRODUCT_TEST_KEY = keyBefore;
