@@ -303,7 +303,9 @@ export async function fixture(homeInsideWorkspace = false) {
 					| "queued-plan"
 					| "pending-job"
 					| "late-plan"
-					| "slow-ui";
+					| "slow-ui"
+					| "preview-cancel"
+					| "preview-decline";
 				cwd?: string;
 			} = {},
 		) {

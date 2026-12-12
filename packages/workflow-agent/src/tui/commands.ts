@@ -8,7 +8,7 @@ import { prompt } from "@oh-my-pi/pi-utils";
 import type { RunState } from "../runtime/state";
 import { parseProductCommand } from "../control/input";
 import type { Change } from "../changes/journal";
-import { latestFileTurn, restoreFileChanges } from "../changes/undo";
+import { latestFileTurn, describeRestore, restoreFileChanges } from "../changes/undo";
 import { redact } from "../storage";
 import undoneMessage from "../prompts/files-undone.md" with { type: "text" };
 import { mcpMenu } from "./mcp-menu";
@@ -139,26 +139,79 @@ export async function restoreFromCommand(
 	changes: Change[],
 	ensureIdle: () => void,
 ): Promise<void> {
-	if (!changes.length) {
+	// A menu may hold a selection that was restored by an earlier invocation.
+	// Re-read the journal so a stale list can neither restore twice nor send a
+	// duplicate file-undo notification. Unknown ids are treated as absent.
+	const pending = changes.filter(change => state.journal.get(change.id)?.restored === false);
+	if (!pending.length) {
 		ctx.ui.notify("没有尚未恢复的文件工具修改。", "info");
 		return;
 	}
+	const preview = describeRestore(pending);
+	const actionLabel = (action: "delete" | "overwrite" | "recreate"): string =>
+		action === "delete"
+			? "删除（本轮创建，恢复后将不存在）"
+			: action === "recreate"
+				? "重建（本轮删除，恢复为原内容）"
+				: "覆盖（恢复为修改前的内容）";
 	try {
 		ensureIdle();
-		if (ctx.hasUI)
-			await showProductData(ctx, "恢复预览（关闭后选择是否批准）", {
-				files: [...new Set(changes.map(change => change.path))],
-				diffs: changes.map(change => state.journal.diff(change.id)),
-				note: "只恢复列出的直接文本修改；聊天保留。命令、Git、MCP 和外部服务不在范围内。",
-			});
-		await restoreFileChanges(state, changes, ensureIdle);
-		ctx.ui.notify(`已恢复 ${new Set(changes.map(change => change.path)).size} 个文件；聊天记录保留。`, "info");
+		if (ctx.hasUI) {
+			// The preview is a decision surface: in the TUI, Esc (undefined
+			// result) must abort before anything touches the disk, even in
+			// auto/full mode. The per-file list sits last so the editor cursor,
+			// which starts at the end, opens on the affected paths.
+			const previewTitle =
+				ctx.mode === "tui" ? "恢复预览（Esc 取消，Ctrl+Enter 继续）" : "恢复预览（关闭后确认）";
+			const closed = await ctx.ui.editor(
+				previewTitle,
+				replaceTabs(
+					JSON.stringify(
+						redact({
+							diffs: pending.map(change => state.journal.diff(change.id)),
+							note: "关闭预览不会修改文件。Esc 取消；确认继续后还需单独确认本次恢复。只恢复列出的直接文本修改；聊天保留。命令、Git、MCP 和外部服务不在范围内。恢复会先整批校验；写入中若某文件变化会停止，并列出已恢复文件。",
+							deleteCount: preview.deleteCount,
+							overwriteCount: preview.overwriteCount,
+							recreateCount: preview.recreateCount,
+							files: preview.files.map(file => ({
+								path: file.path,
+								action: actionLabel(file.action),
+								changes: file.changes,
+							})),
+						}),
+						null,
+						2,
+					),
+				),
+			);
+			if (closed === undefined && ctx.mode === "tui") {
+				ctx.ui.notify("已取消恢复；没有修改任何文件。", "info");
+				return;
+			}
+			// A cancel-first select keeps Enter on the safe choice and still shows
+			// every path on hosts whose editor cannot render the preview. Keep the
+			// title short enough for the selector; the preview has the full list.
+			const shown = preview.files.slice(0, 8);
+			const lines = shown.map(file => `${actionLabel(file.action)}：${file.path}`);
+			if (preview.files.length > shown.length)
+				lines.push(`……还有 ${preview.files.length - shown.length} 个文件，完整列表见预览。`);
+			const choice = await ctx.ui.select(
+				`确认恢复这些文件？\n共 ${preview.files.length} 个：删除 ${preview.deleteCount}、重建 ${preview.recreateCount}、覆盖 ${preview.overwriteCount}。\n${lines.join("\n")}\n\n确认后会实际修改工作区；写入中若某文件变化会停止并列出已恢复文件。`,
+				["取消恢复", "确认恢复"],
+			);
+			if (choice !== "确认恢复") {
+				ctx.ui.notify("已取消恢复；没有修改任何文件。", "info");
+				return;
+			}
+		}
+		await restoreFileChanges(state, pending, ensureIdle);
+		ctx.ui.notify(`已恢复 ${preview.files.length} 个文件；聊天记录保留。`, "info");
 	} catch (error) {
 		ctx.ui.notify(replaceTabs(error instanceof Error ? error.message : String(error)), "error");
 	} finally {
 		// A disk error during a batch may leave a subset restored. Tell the model
 		// about exactly those files even if the command did not finish completely.
-		const restored = changes
+		const restored = pending
 			.map(change => state.journal.get(change.id))
 			.filter((change): change is Change => change?.restored === true);
 		if (restored.length)
