@@ -54,6 +54,7 @@ test(
 		});
 		try {
 			const { runtime: target } = await client.waitReady();
+			expect((await client.snapshot()).workspace.demo).toBe(true);
 			const enableAuto = () =>
 				client.execute({
 					v: GUI_PROTOCOL_VERSION,

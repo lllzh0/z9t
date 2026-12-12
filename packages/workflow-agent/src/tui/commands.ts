@@ -154,6 +154,9 @@ export function productCommandCatalog(_state: Pick<RunState, "resources">): Slas
 	return [...commands];
 }
 
+/** Demo/onboarding checks keep recommended commands inside the real catalog. */
+export const PRODUCT_COMMAND_NAMES: readonly string[] = commands.map(command => command.name);
+
 export { parseProductCommand } from "../control/input";
 
 /** Read-only command output: starts at the top, pages, and never offers submit or

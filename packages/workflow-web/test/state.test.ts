@@ -7,12 +7,16 @@ import type {
 	WorkspaceUiStateWire,
 } from "@z9t/workflow-ui-protocol";
 import {
+	addNotice,
 	applyEvent,
+	clearVisibleNotices,
 	discardPausedCommand,
+	dismissNotice,
 	draftFor,
 	initialState,
 	mainDraftKey,
 	newSessionCommand,
+	noticeHistory,
 	orderedProjectTasks,
 	projectApplyCommand,
 	projectProgress,
@@ -22,6 +26,7 @@ import {
 	submitCommand,
 	uiSaveCommand,
 	stopCommand,
+	visibleNotices,
 	type WorkbenchState,
 } from "../src/state";
 
@@ -191,6 +196,75 @@ test("notices are bounded and error events surface as errors", () => {
 		event({ type: "error", seq: state.cursor + 1, payload: { code: "internal", message: "boom" } }),
 	);
 	expect(failed.notices.at(-1)).toMatchObject({ level: "error", message: "boom" });
+});
+
+test("repeated identical notices collapse into one countable row", () => {
+	let state = open();
+	const now = 1_000;
+	for (let index = 0; index < 3; index++)
+		state = addNotice(state, "error", "工作台没有 /bogus 命令。", now + index);
+	const visible = visibleNotices(state, now + 10);
+	expect(visible).toHaveLength(1);
+	expect(visible[0]).toMatchObject({ message: "工作台没有 /bogus 命令。", count: 3 });
+});
+
+test("success and info notices expire while ordinary errors need a dismiss", () => {
+	let state = addNotice(open(), "success", "会话已归档。", 1_000);
+	state = addNotice(state, "info", "已接管控制。", 1_000);
+	state = addNotice(state, "error", "读取历史失败", 1_000);
+	expect(visibleNotices(state, 1_100)).toHaveLength(3);
+	expect(visibleNotices(state, 20_000).map(item => item.message)).toEqual(["读取历史失败"]);
+	expect(noticeHistory(state, 20_000).map(item => item.message)).toEqual(["已接管控制。", "会话已归档。"]);
+	state = dismissNotice(state, visibleNotices(state, 20_000)[0]!.id);
+	expect(visibleNotices(state, 20_000)).toEqual([]);
+	expect(noticeHistory(state, 20_000).some(item => item.message === "读取历史失败")).toBe(true);
+});
+
+test("a new session hides the previous session's ordinary error but keeps unconfirmed delivery", () => {
+	let state = addNotice(open(), "error", "工作台没有 /bogus 命令。", 1_000);
+	state = addNotice(state, "warning", "发送结果未确认，草稿已保留。", 1_000);
+	const nextSession = { presetId: "default", sessionId: "session-2" };
+	const switched = applyEvent(
+		state,
+		event({
+			type: "runtime",
+			seq: state.cursor + 1,
+			payload: {
+				...snapshot.runtime!,
+				scope: { ...scope, sessionId: "session-2", generation: 3 },
+				session: nextSession,
+			},
+		}),
+	);
+	expect(visibleNotices(switched, 1_100).map(item => item.message)).toEqual(["发送结果未确认，草稿已保留。"]);
+	expect(noticeHistory(switched, 1_100).map(item => item.message)).toEqual(["工作台没有 /bogus 命令。"]);
+});
+
+test("a workspace switch hides ordinary notices from the old project but keeps important ones", () => {
+	let state = addNotice(open(), "error", "读取历史失败", 1_000);
+	state = addNotice(state, "warning", "发送结果未确认，草稿已保留。", 1_000);
+	const switched = applyEvent(
+		state,
+		event({
+			type: "snapshot",
+			seq: 5,
+			payload: {
+				...snapshot,
+				cursor: 5,
+				workspace: { ...snapshot.workspace, projectId: "project-2", cwd: "/other" },
+			},
+		}),
+	);
+	expect(switched.projectId).toBe("project-2");
+	expect(visibleNotices(switched, 1_100).map(item => item.message)).toEqual(["发送结果未确认，草稿已保留。"]);
+	expect(noticeHistory(switched, 1_100).map(item => item.message)).toEqual(["读取历史失败"]);
+});
+
+test("clear dismisses the visible rows without losing important history", () => {
+	const state = addNotice(addNotice(open(), "error", "读取失败", 1_000), "warning", "结果未确认", 1_000);
+	const cleared = clearVisibleNotices(state, 1_100);
+	expect(visibleNotices(cleared, 1_100)).toEqual([]);
+	expect(noticeHistory(cleared, 1_100).map(item => item.message)).toEqual(["结果未确认", "读取失败"]);
 });
 
 test("runtime and session commands carry the live runtime scope", () => {

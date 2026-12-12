@@ -1371,6 +1371,10 @@ class WorkerWorkspace implements WorkspacePort {
 		return this.#host.state.traces?.enabled ?? false;
 	}
 
+	demo(): boolean {
+		return this.#host.state.models?.mode === "demo";
+	}
+
 	async newSession(): Promise<SessionKey> {
 		this.#assertNoPausedMessages();
 		const sessions = this.#host.state.sessions;
@@ -1994,7 +1998,7 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 		...(settings.preset ? { preset: settings.preset } : {}),
 		...(resume ? { resume } : {}),
 		...(settings.light ? { light: true } : {}),
-		...(settings.demo ? { demo: true } : {}),
+		...(settings.demo ? { demo: true, demoSurface: "gui" as const } : {}),
 		...(settings.permissions ? { permissions: settings.permissions } : {}),
 		...(settings.plan ? { plan: true } : {}),
 		ui: {

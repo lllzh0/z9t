@@ -1,6 +1,18 @@
-import reply from "../prompts/demo.md" with { type: "text" };
+import guiReply from "../prompts/demo-gui.md" with { type: "text" };
+import tuiReply from "../prompts/demo.md" with { type: "text" };
 
-export function startDemo() {
+export type DemoSurface = "gui" | "tui";
+
+/**
+ * The demo reply must only recommend actions the current surface understands.
+ * The browser has no /agent; the terminal keeps its product menu.
+ */
+export function demoReplyFor(surface: DemoSurface = "tui"): string {
+	return surface === "gui" ? guiReply : tuiReply;
+}
+
+export function startDemo(surface: DemoSurface = "tui") {
+	const reply = demoReplyFor(surface);
 	return Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,

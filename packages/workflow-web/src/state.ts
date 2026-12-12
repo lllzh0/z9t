@@ -32,11 +32,28 @@ import { parseWorkbenchSlash } from "./slash-commands";
 /** Mirrors GUI_PROTOCOL_VERSION; the client only builds commands it understands. */
 const PROTOCOL_VERSION = 1 as const;
 const MAX_NOTICES = 50;
+/** Success and info notices are status updates, not a permanent log. */
+const TRANSIENT_NOTICE_MS = 8_000;
+
+export interface NoticeScope {
+	projectId?: string;
+	presetId?: string;
+	sessionId?: string;
+}
 
 export interface Notice {
+	/** Stable per scope/level/message so repeated identical failures fold into one row. */
+	id: string;
 	message: string;
 	level: "info" | "warning" | "error" | "success";
 	at: number;
+	scope: NoticeScope;
+	count: number;
+	/** Success/info notices disappear on their own; unresolved warnings stay. */
+	expiresAt?: number;
+	/** Disconnect, unconfirmed delivery and pending decisions survive a session switch. */
+	important?: boolean;
+	dismissed?: boolean;
 }
 
 export interface WorkbenchState {
@@ -53,6 +70,8 @@ export interface WorkbenchState {
 	resourcesEnabled: boolean;
 	models: ModelSummaryWire[];
 	projectRules?: ProjectRulesSnapshot;
+	/** The worker is running the local simulated model (`--demo`). */
+	demo?: boolean;
 	session?: SessionKey;
 	runtime?: RuntimeSnapshot;
 	transcript: TranscriptEntry[];
@@ -85,8 +104,88 @@ export function initialState(): WorkbenchState {
 	};
 }
 
+export function noticeScope(state: WorkbenchState): NoticeScope {
+	return {
+		projectId: state.projectId,
+		presetId: state.session?.presetId,
+		sessionId: state.session?.sessionId,
+	};
+}
+
+export function noticeScopeKey(scope: NoticeScope | undefined): string {
+	return `${scope?.projectId ?? ""}\u0000${scope?.presetId ?? ""}\u0000${scope?.sessionId ?? ""}`;
+}
+
+/**
+ * Unresolved conditions the user must not lose by changing sessions: a dropped
+ * connection, a send whose receipt never arrived, or a decision still waiting.
+ * Ordinary command errors stay dismissible and do not follow the user.
+ */
+export function noticeIsImportant(level: Notice["level"], message: string): boolean {
+	if (level === "success" || level === "info") return false;
+	return /未确认|连接已断开|待审批|等待审批|待处理|未送达|停止未确认/u.test(message);
+}
+
+export function addNotice(
+	state: WorkbenchState,
+	level: Notice["level"],
+	message: string,
+	now = Date.now(),
+	scope: NoticeScope = noticeScope(state),
+): WorkbenchState {
+	const id = `${noticeScopeKey(scope)}\u0000${level}\u0000${message}`;
+	const important = noticeIsImportant(level, message);
+	const expiresAt =
+		!important && (level === "success" || level === "info") ? now + TRANSIENT_NOTICE_MS : undefined;
+	const existing = state.notices.find(item => item.id === id);
+	const next: Notice = existing
+		? { ...existing, at: now, count: existing.count + 1, expiresAt, important, dismissed: false }
+		: { id, message, level, at: now, scope, count: 1, expiresAt, important };
+	// Expired status rows are dead weight; unresolved rows remain until resolved.
+	const kept = state.notices.filter(item => item.id !== id && !(item.expiresAt !== undefined && item.expiresAt <= now));
+	return { ...state, notices: [...kept, next].slice(-MAX_NOTICES) };
+}
+
+/** Notices for the active session, plus unresolved important ones from elsewhere. */
+export function visibleNotices(state: WorkbenchState, now = Date.now()): Notice[] {
+	const current = noticeScopeKey(noticeScope(state));
+	return state.notices.filter(
+		item =>
+			!item.dismissed &&
+			(item.expiresAt === undefined || item.expiresAt > now) &&
+			(item.important || noticeScopeKey(item.scope) === current),
+	);
+}
+
+/** Old-session, dismissed and expired rows stay reachable in a small history list. */
+export function noticeHistory(state: WorkbenchState, now = Date.now()): Notice[] {
+	const current = noticeScopeKey(noticeScope(state));
+	return state.notices
+		.filter(
+			item =>
+				item.dismissed ||
+				(item.expiresAt !== undefined && item.expiresAt <= now) ||
+				(!item.important && noticeScopeKey(item.scope) !== current),
+		)
+		.slice(-20)
+		.reverse();
+}
+
+export function dismissNotice(state: WorkbenchState, id: string): WorkbenchState {
+	return { ...state, notices: state.notices.map(item => (item.id === id ? { ...item, dismissed: true } : item)) };
+}
+
+/** Clears what is visible now. Unresolved important rows need an explicit dismiss too. */
+export function clearVisibleNotices(state: WorkbenchState, now = Date.now()): WorkbenchState {
+	const visible = new Set(visibleNotices(state, now).map(item => item.id));
+	return {
+		...state,
+		notices: state.notices.map(item => (visible.has(item.id) ? { ...item, dismissed: true } : item)),
+	};
+}
+
 function notice(state: WorkbenchState, level: Notice["level"], message: string): WorkbenchState {
-	return { ...state, notices: [...state.notices, { level, message, at: Date.now() }].slice(-MAX_NOTICES) };
+	return addNotice(state, level, message);
 }
 
 function fromSnapshot(previous: WorkbenchState, snapshot: GuiSnapshot): WorkbenchState {
@@ -108,6 +207,7 @@ function fromSnapshot(previous: WorkbenchState, snapshot: GuiSnapshot): Workbenc
 		resourcesEnabled: snapshot.workspace.tracesEnabled,
 		models: snapshot.workspace.models ?? [],
 		projectRules: snapshot.workspace.projectRules,
+		demo: snapshot.workspace.demo,
 		runtime,
 		session: runtime?.session,
 		transcript: snapshot.transcript ?? (sessionChanged ? [] : previous.transcript),

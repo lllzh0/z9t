@@ -299,6 +299,57 @@ test("personal memory requires a separate confirmation for the exact displayed m
 	});
 });
 
+test("the demo badge and onboarding mark the simulated model as local", async () => {
+	const gui = await workbench(new Map(), {
+		...snapshot,
+		pending: [],
+		workspace: { ...snapshot.workspace, demo: true },
+		runtime: { ...snapshot.runtime!, status: "idle" },
+	});
+	gui.control(true);
+	expect(gui.select("#demo-badge").textContent).toContain("离线演示");
+	expect(gui.select(".onboarding").textContent).toContain("本机模拟回复");
+	expect(gui.select(".onboarding").textContent).toContain("不调用真实模型");
+});
+
+test("an empty workspace explains the surfaces and starter actions only fill the composer", async () => {
+	const gui = await workbench(new Map(), {
+		...snapshot,
+		pending: [],
+		runtime: { ...snapshot.runtime!, status: "idle" },
+	});
+	gui.control(true);
+	const onboarding = gui.select(".onboarding");
+	expect(onboarding.textContent).toContain("工作区对话");
+	expect(onboarding.textContent).toContain("聊天窗");
+	expect(onboarding.textContent).toContain("项目任务");
+	expect(onboarding.textContent).toContain("/fixture");
+	expect(onboarding.textContent).toContain("手动授权");
+	const starters = onboarding.querySelectorAll("[data-starter]");
+	expect(starters).toHaveLength(2);
+	gui.select<HTMLButtonElement>('[data-starter="coding"]').click();
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toContain("先只读地了解当前目录");
+	expect(gui.commands.some(command => command.type === "chat.submit")).toBe(false);
+});
+
+test("a drawer backdrop closes ordinary panels, keeps the draft and never answers a decision", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	const draft = gui.select<HTMLTextAreaElement>("#draft");
+	draft.value = "未发送草稿";
+	gui.dispatch(draft, "input");
+	gui.select<HTMLButtonElement>("#open-panel-project").click();
+	expect(gui.document.querySelector(".project-panel")).toBeTruthy();
+	expect(gui.select<HTMLElement & { inert: boolean }>(".chat").inert).toBe(true);
+	gui.dispatch(gui.select(".drawer-backdrop"), "click");
+	expect(gui.document.querySelector(".project-panel")).toBeNull();
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("未发送草稿");
+	expect(gui.select<HTMLElement & { inert: boolean }>(".chat").inert).toBe(false);
+	// The open question is untouched: a backdrop is never an approval answer.
+	expect(gui.answers).toHaveLength(0);
+	expect(gui.document.querySelector(".interaction")).toBeTruthy();
+});
+
 test("Escape closes overlays and leaves composition and approvals alone before stopping the active chat", async () => {
 	const gui = await workbench();
 	gui.control(true);

@@ -74,17 +74,23 @@ import type {
 } from "@z9t/workflow-ui-protocol";
 import {
 	activateSessionCommand,
+	addNotice,
 	applyEvent,
 	answerFor,
 	compactCommand,
 	discardPausedCommand,
 	dismissRecoveryCommand,
+	clearVisibleNotices,
+	dismissNotice,
 	draftFor,
 	goalCommand,
 	initialState,
 	isRunning,
 	mainDraftKey,
 	newSessionCommand,
+	noticeHistory,
+	noticeScope,
+	noticeScopeKey,
 	organizeSessionCommand,
 	orderedProjectTasks,
 	presetSelectCommand,
@@ -106,6 +112,8 @@ import {
 	taskNeedsAttention,
 	uiReadCommand,
 	uiSaveCommand,
+	visibleNotices,
+	type Notice,
 	type WorkbenchState,
 } from "./state";
 import {
@@ -156,6 +164,8 @@ import {
 } from "./attachments";
 import { parseWorkbenchSlash, slashSuggestions, WORKBENCH_COMMANDS, type WorkbenchCommand } from "./slash-commands";
 import { HistoryImageStore } from "./image-cache";
+import { emptyWorkspaceOnboarding, projectNextStep, sideChatExplanation } from "./onboarding";
+import { backdropTarget, choosePanelLayout, type PanelLayout } from "./layout";
 import { renderTranscript } from "./transcript-tools";
 
 type PanelId =
@@ -305,6 +315,9 @@ let activePanel: PanelId | undefined;
 let sidebarOpen = false;
 let panelOpener: string | undefined;
 let previewOpener: string | undefined;
+/** Ordinary panels dock beside the chat only while the chat keeps a usable width. */
+let panelLayout: PanelLayout = "drawer";
+let noticeHistoryOpen = false;
 let sideChannelId = "main";
 let sideNewChannelOpen = false;
 let sideNewChannelDraft = "";
@@ -907,10 +920,7 @@ function receive(raw: unknown): void {
 }
 
 function pushNotice(level: "info" | "warning" | "error" | "success", message: string): void {
-	state =
-		state === undefined
-			? state
-			: { ...state, notices: [...state.notices, { level, message, at: Date.now() }].slice(-50) };
+	state = addNotice(state, level, message);
 	render();
 }
 
@@ -2243,8 +2253,8 @@ function pausedMessage(id: string): PausedMessage | undefined {
 
 const draftPausedInFlight = new Set<string>();
 
-/** Put paused text back in the composer without sending or re-queueing it. */
-function adoptPausedText(text: string): void {
+/** Put text back in the composer without sending or re-queueing it. */
+function fillComposer(text: string): void {
 	draft = draft.trim() ? `${draft.replace(/\s+$/u, "")}\n\n${text}` : text;
 	draftDirty = true;
 	draftStatus = "idle";
@@ -2410,6 +2420,8 @@ async function runGoalAction(action: "pause" | "resume" | "drop"): Promise<void>
 			action === "pause" ? "目标已暂停；计划、模式和预设控件已恢复。" : action === "resume" ? "目标已继续。" : "目标已放弃。",
 		);
 	render();
+function adoptPausedText(text: string): void {
+	fillComposer(text);
 }
 
 async function resumePaused(id: string): Promise<void> {
@@ -2534,6 +2546,13 @@ function restoreToolReadingPosition(transcript: HTMLElement, position: ToolReadi
 }
 
 function liveTranscriptContent(): string {
+	if (!state.transcript.length && state.status === "open" && state.runtime && !isRunning(state))
+		return emptyWorkspaceOnboarding({
+			cwd: state.cwd,
+			approval: state.runtime.permissions,
+			demo: state.demo,
+			connected: canRead(),
+		});
 	return (
 		renderTranscript(
 			state.transcript.map(entry => displayEntry(state.session, entry)),
@@ -2857,6 +2876,7 @@ function render(): void {
 	const searchTop = appRoot.querySelector(".session-search-panel")?.scrollTop;
 	const skillTop = appRoot.querySelector("#skill-list")?.scrollTop;
 	const jobsTop = appRoot.querySelector(".sidebar")?.scrollTop;
+	syncPanelLayout();
 	appRoot.innerHTML = shell();
 	for (const transcript of appRoot.querySelectorAll<HTMLElement>(".transcript[data-scope]")) {
 		const position = toolPositions.get(transcript.dataset.scope);
@@ -2922,18 +2942,78 @@ function render(): void {
 	syncDrawerFocus();
 	syncSideWorkPoll();
 	syncSideHistoryPoll();
+	scheduleNoticeExpiry();
+	scheduleTransientStatusClear();
 	if (modelPicker.visible && !canChangeModel()) modelPicker.close();
+}
+
+let draftStatusClearTimer: Timer | undefined;
+let projectFeedbackClearTimer: Timer | undefined;
+
+/** “草稿已保存” and “任务已更新” are acknowledgements, not permanent banners. */
+function scheduleTransientStatusClear(): void {
+	if (draftStatus === "saved" && draftStatusClearTimer === undefined)
+		draftStatusClearTimer = setTimeout(() => {
+			draftStatusClearTimer = undefined;
+			if (draftStatus === "saved") {
+				draftStatus = "idle";
+				render();
+			}
+		}, 2_500);
+	if (projectFeedback && !projectFeedback.error && projectFeedbackClearTimer === undefined)
+		projectFeedbackClearTimer = setTimeout(() => {
+			projectFeedbackClearTimer = undefined;
+			if (projectFeedback && !projectFeedback.error) {
+				projectFeedback = undefined;
+				render();
+			}
+		}, 4_000);
+}
+
+let noticeExpiryTimer: Timer | undefined;
+
+/** Re-render when the next transient success/info notice ages out. */
+function scheduleNoticeExpiry(): void {
+	if (noticeExpiryTimer !== undefined) clearTimeout(noticeExpiryTimer);
+	noticeExpiryTimer = undefined;
+	const now = Date.now();
+	const next = state.notices
+		.filter(item => !item.dismissed && item.expiresAt !== undefined && item.expiresAt > now)
+		.reduce<number | undefined>((soonest, item) => Math.min(soonest ?? item.expiresAt!, item.expiresAt!), undefined);
+	if (next === undefined) return;
+	noticeExpiryTimer = setTimeout(() => {
+		noticeExpiryTimer = undefined;
+		render();
+	}, Math.max(100, next - now + 30));
 }
 
 const narrowLayout = typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 48rem)") : undefined;
 
+/**
+ * A fixed side panel may only stay docked while the chat keeps a practical
+ * composer width. Counting the real viewport (sidebar + every open surface)
+ * is more reliable than a single breakpoint: 855px is too narrow for both,
+ * while 1280px is not.
+ */
+function preferredPanelLayout(): PanelLayout {
+	return choosePanelLayout({
+		narrow: !!narrowLayout?.matches,
+		viewportWidth: window.innerWidth || document.documentElement.clientWidth || 0,
+		openSurfaces: (activePanel ? 1 : 0) + (previewSession ? 1 : 0),
+	});
+}
+
+function syncPanelLayout(): void {
+	panelLayout = preferredPanelLayout();
+}
+
 function activeDrawer(): HTMLElement | undefined {
-	if (!narrowLayout?.matches) return;
+	if (panelLayout !== "drawer") return;
 	const selector = activePanel
 		? ".project-panel"
 		: previewSession
 			? ".preview-overlay"
-			: sidebarOpen
+			: narrowLayout?.matches && sidebarOpen
 				? ".sidebar"
 				: "";
 	return selector ? (appRoot.querySelector<HTMLElement>(selector) ?? undefined) : undefined;
@@ -3716,6 +3796,20 @@ function renderRuntimeStrip(): string {
 				: ""
 		}
 	</section>`;
+function noticeLevelLabel(level: Notice["level"]): string {
+	return level === "error" ? "错误" : level === "warning" ? "注意" : level === "success" ? "完成" : "信息";
+}
+
+function renderNotice(item: Notice, currentScopeKey: string): string {
+	const count = item.count > 1 ? ` <span class="notice-count" title="重复 ${item.count} 次">×${item.count}</span>` : "";
+	const otherScope = noticeScopeKey(item.scope) !== currentScopeKey;
+	const scope = otherScope
+		? ` <span class="notice-scope">（${item.important ? "未解决 · 其他会话" : "历史"}）</span>`
+		: "";
+	return `<div class="notice notice-${item.level}" role="${item.level === "error" ? "alert" : "status"}">
+		<span class="notice-text">${esc(item.message)}${count}${scope}</span>
+		<button type="button" class="notice-dismiss" data-dismiss-notice="${esc(item.id)}" aria-label="关闭通知">×</button>
+	</div>`;
 }
 
 function shell(): string {
@@ -3734,6 +3828,26 @@ function shell(): string {
 				: "回答仍在运行；先停止或等待完成"
 		: "";
 	const progress = projectProgress(state.project);
+	const currentScopeKey = noticeScopeKey(noticeScope(state));
+	const activeNotices = visibleNotices(state);
+	const notices = activeNotices
+		.slice(-4)
+		.map(item => renderNotice(item, currentScopeKey))
+		.join("");
+	const history = noticeHistory(state);
+	const historyRows = history
+		.slice(0, 10)
+		.map(
+			item =>
+				`<li><span class="notice-history-level">${esc(noticeLevelLabel(item.level))}</span><span>${esc(item.message)}${item.count > 1 ? ` ×${item.count}` : ""}</span><time>${new Date(item.at).toLocaleTimeString()}</time></li>`,
+		)
+		.join("");
+	const noticeActions =
+		activeNotices.length > 0
+			? `<div class="notice-actions"><button type="button" id="clear-notices">清空通知</button>${history.length ? `<details class="notice-history" ${noticeHistoryOpen ? "open" : ""}><summary>通知历史 · ${history.length}</summary><ul>${historyRows}</ul></details>` : ""}</div>`
+			: history.length
+				? `<details class="notice-history" ${noticeHistoryOpen ? "open" : ""}><summary>通知历史 · ${history.length}</summary><ul>${historyRows}</ul></details>`
+				: "";
 	const sessions: WorkbenchState["sessions"] =
 		runtime && !state.sessions.some(item => sameSession(item.key, runtime.session))
 			? [{ key: runtime.session, title: "新会话", updatedAt: 0, active: true }, ...state.sessions]
@@ -3745,24 +3859,21 @@ function shell(): string {
 		.filter(item => activePanel !== "sidechat" || item.sideChannelId !== sideChannelId)
 		.map(renderInteraction)
 		.join("");
-	const notices = state.notices
-		.slice(-6)
-		.map(item => `<div class="notice notice-${item.level}">${esc(item.message)}</div>`)
-		.join("");
 	return `
-<div class="workbench">
+<div class="workbench" data-panel-layout="${panelLayout}" data-open-panels="${(activePanel ? 1 : 0) + (previewSession ? 1 : 0)}" data-has-project="${state.project ? "1" : "0"}">
 	<header class="topbar">
 		<button type="button" id="toggle-sidebar" aria-controls="session-sidebar" aria-expanded="${sidebarOpen}">会话</button>
 		<div class="brand">z9t<span class="tag">本地工作台</span></div>
-		<div class="status status-${state.status}" title="只表示浏览器与本机工作台之间的连接；模型请求状态见下方用量条和失败消息">工作台 · ${replay ? "正在恢复消息" : state.status === "open" ? "已连接" : state.status === "connecting" ? "连接中" : "已断开"}</div>
+		<div class="status status-${state.status}" role="status" aria-label="工作台 · ${replay ? "正在恢复消息" : state.status === "open" ? "已连接" : state.status === "connecting" ? "连接中" : "已断开"}" title="只表示浏览器与本机工作台之间的连接；模型请求状态见下方用量条和失败消息"><span class="status-dot" aria-hidden="true"></span><span class="status-text">工作台 · ${replay ? "正在恢复消息" : state.status === "open" ? "已连接" : state.status === "connecting" ? "连接中" : "已断开"}</span></div>
 		<button type="button" id="choose-workspace" class="workspace-trigger" aria-label="切换工作区" title="${esc(state.cwd ?? "切换工作区")}" aria-expanded="${activePanel === "workspaces"}" ${canSend() && !switchingSession ? "" : "disabled"}>${esc(state.cwd ? folderName(state.cwd) : "切换工作区")} <span aria-hidden="true">▾</span></button>
 		${state.projectRules ? `<button type="button" id="project-rules-badge" class="badge" data-panel="runtime" title="${esc(formatProjectRules(state.projectRules))}" aria-label="项目规则来源">规则 · ${esc(projectRulesStatusLabel(state.projectRules))}</button>` : ""}
-		${state.project ? `<button id="project-capsule" class="project-capsule ${activePanel === "project" ? "active" : ""}">项目 · 已完成 ${progress.done}/${progress.total} · 关注 ${progress.focused} · 等你 ${progress.waiting}</button>` : ""}
+		${state.project ? `<button id="project-capsule" class="project-capsule ${activePanel === "project" ? "active" : ""}" title="项目 · 已完成 ${progress.done}/${progress.total} · 关注 ${progress.focused} · 等你 ${progress.waiting}"><span class="capsule-title">项目</span><span class="capsule-detail"> · 已完成 ${progress.done}/${progress.total} · 关注 ${progress.focused} · 等你 ${progress.waiting}</span></button>` : ""}
 		<div class="panel-tabs top-tabs">${panelTabs()}</div>
+		${state.demo ? `<span class="badge demo-badge" id="demo-badge" title="当前使用本机模拟回复，不调用真实模型，也不产生费用">离线演示</span>` : ""}
 		${control === false ? `<span class="badge readonly-badge">只读</span><button id="take-control">接管控制</button>` : ""}
-		${state.resourcesEnabled ? `<span class="badge trace-recording-badge" id="trace-recording-badge" title="请求轨迹正在记录到本机会话状态目录；可在设置或轨迹面板停止">记录中 · 请求轨迹</span>` : ""}
+		${state.resourcesEnabled ? `<span class="badge trace-recording-badge" id="trace-recording-badge" title="请求轨迹正在记录到本机会话状态目录；可在设置或轨迹面板停止"><span class="trace-recording-text">记录中 · 请求轨迹</span><span class="trace-recording-short" aria-hidden="true">记录中</span></span>` : ""}
 		<div class="controls">
-			<label class="toggle" title="${esc(planTitle)}"><input type="checkbox" id="plan-toggle" ${runtime?.plan ? "checked" : ""} ${runtime && canSend() && !switchingSession && !goalBlocksControls ? "" : "disabled"}/> 计划模式</label>
+			<label class="toggle" title="${esc(planTitle)}"><input type="checkbox" id="plan-toggle" aria-label="计划模式" ${runtime?.plan ? "checked" : ""} ${runtime && canSend() && !switchingSession && !goalBlocksControls ? "" : "disabled"}/> <span class="toggle-label">计划模式</span></label>
 			<select id="permissions" aria-label="授权方式" title="${runtime ? `当前：${approvalModeLabel(runtime.permissions)}` : "授权方式"}" ${runtime && canSend() && !running && !switchingSession ? "" : "disabled"}>
 				${(["manual", "auto", "full"] as const)
 					.map(
@@ -3801,7 +3912,7 @@ function shell(): string {
 			</section>
 			<button type="button" id="latest-message" ${hasNewMessages ? "" : "hidden"}>有新消息 · 回到最新</button>
 			${interactions ? `<section class="interactions" id="interactions" tabindex="-1">${interactions}</section>` : ""}
-			${notices ? `<section class="notices">${notices}</section>` : ""}
+			${notices ? `<section class="notices" aria-label="通知">${notices}${noticeActions}</section>` : history.length ? `<section class="notices notices-history-only" aria-label="通知历史">${noticeActions}</section>` : ""}
 			${
 				runtime?.queuedMessages?.length
 					? `<section class="message-queue" aria-label="待发送消息">
@@ -4692,11 +4803,13 @@ function renderProjectPanel(): string {
 		.filter(task => task.archivedAt !== undefined)
 		.sort((left, right) => (right.archivedAt ?? 0) - (left.archivedAt ?? 0));
 	const selected = tasks.find(task => task.id === selectedTask);
+	const nextStep = projectNextStep(tasks);
 	const busy = projectSaving ? '<p role="status" class="task-meta">正在保存任务…</p>' : "";
 	const feedback = projectFeedback
 		? `<p role="${projectFeedback.error ? "alert" : "status"}" class="task-meta">${esc(projectFeedback.text)}</p>`
 		: "";
 	return `<p class="project-summary">已完成 ${progress.done}/${progress.total} · 关注 ${progress.focused} · 等你处理 ${progress.waiting}</p>
+		${nextStep ? `<p class="panel-note project-next-step"><strong>下一步</strong> ${esc(nextStep)}</p>` : '<p class="panel-note">任务卡只是记录；“开始任务”会准备会话和草稿，不会自动发送。</p>'}
 		<div class="project-actions">
 			<button id="create-task" ${projectWriteDisabled()}>＋ 新任务</button>
 			${selectedTask ? '<button id="all-tasks">全部任务</button>' : ""}
@@ -4710,7 +4823,7 @@ function renderProjectPanel(): string {
 				? taskList([selected])
 				: tasks.length
 					? renderTaskGroups(tasks)
-					: '<p class="empty">还没有项目任务。</p>'
+					: '<p class="empty">还没有项目任务。可以先记录需求；创建不会执行，“开始任务”只准备草稿。</p>'
 		}
 		${
 			showArchivedTasks && archived.length
@@ -4899,6 +5012,7 @@ function renderSideChatPanel(): string {
 		)
 		.join("");
 	return `<p class="project-summary">来源会话 · ${state.session ? esc(current?.title ?? state.session.sessionId) : "无活动会话"}</p>
+		${sideChatExplanation()}
 		<div class="side-chat-settings">
 			<label class="runtime-row">聊天分组 <select id="side-channel" ${sideRequest ? "disabled" : ""}>${groupOptions}</select></label>
 			<button type="button" id="side-new-group" ${sideRequest ? "disabled" : ""} aria-expanded="${sideNewChannelOpen}">＋ 新分组</button>
@@ -7806,6 +7920,24 @@ function bind(): void {
 		appRoot.querySelector<HTMLElement>("#close-panel")?.focus({ preventScroll: true });
 	});
 	appRoot.querySelector("#find-in-session")?.addEventListener("click", findInSession);
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-dismiss-notice]")) {
+		button.addEventListener("click", () => {
+			state = dismissNotice(state, button.dataset.dismissNotice!);
+			render();
+			appRoot.querySelector<HTMLElement>("#draft")?.focus({ preventScroll: true });
+		});
+	}
+	appRoot.querySelector("#clear-notices")?.addEventListener("click", () => {
+		state = clearVisibleNotices(state);
+		render();
+		appRoot.querySelector<HTMLElement>("#draft")?.focus({ preventScroll: true });
+	});
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-starter]")) {
+		button.addEventListener("click", () => fillComposer(button.dataset.starterText ?? ""));
+	}
+	appRoot.querySelector(".notice-history")?.addEventListener("toggle", event => {
+		noticeHistoryOpen = (event.currentTarget as HTMLDetailsElement).open;
+	});
 	appRoot.querySelector("#toggle-sidebar")?.addEventListener("click", () => {
 		sidebarOpen = true;
 		render();
@@ -8852,7 +8984,20 @@ appRoot.addEventListener("click", event => {
 });
 
 void connect();
-narrowLayout?.addEventListener("change", render);
+let viewportTimer: Timer | undefined;
+/**
+ * matchMedia can lag one resize event behind; render unconditionally (once per
+ * frame-ish) so the drawer flag and inert state cannot stay stale.
+ */
+const onViewportChange = () => {
+	if (viewportTimer !== undefined) clearTimeout(viewportTimer);
+	viewportTimer = setTimeout(() => {
+		viewportTimer = undefined;
+		render();
+	}, 80);
+};
+narrowLayout?.addEventListener("change", onViewportChange);
+window.addEventListener("resize", onViewportChange);
 
 const shortcuts = {
 	find: (event: KeyboardEvent) =>
@@ -8991,6 +9136,21 @@ window.addEventListener("keydown", event => {
 appRoot.addEventListener("click", event => {
 	const target = event.target;
 	if (!(target instanceof Element)) return;
+	// A backdrop dismisses ordinary surfaces only. Approval decisions live in
+	// explicit buttons, so clicking outside can never count as an answer.
+	if (target.closest(".drawer-backdrop")) {
+		const close = backdropTarget({
+			activePanel: !!activePanel,
+			previewSession: !!previewSession,
+			sidebarOpen,
+			searchOpen,
+		});
+		if (close === "panel") closePanel();
+		else if (close === "preview") closePreview();
+		else if (close === "sidebar") closeSidebar();
+		else if (close === "search") closeSearch();
+		return;
+	}
 	const log = target.closest<HTMLButtonElement>("[data-transcript-log]");
 	if (log?.dataset.transcriptLog) {
 		void readJobLog(log.dataset.transcriptLog, log.id);

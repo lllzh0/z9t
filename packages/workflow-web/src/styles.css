@@ -51,6 +51,8 @@ body {
 .workbench {
 	display: flex;
 	flex-direction: column;
+	min-width: 0;
+	overflow-x: clip;
 }
 .loading,
 .fatal {
@@ -168,6 +170,10 @@ body {
 }
 .status-closed {
 	color: var(--danger);
+}
+.status-dot,
+.trace-recording-short {
+	display: none;
 }
 .controls {
 	margin-left: auto;
@@ -329,6 +335,79 @@ button.primary {
 }
 .empty {
 	color: var(--muted);
+}
+.onboarding {
+	border: 1px solid var(--border);
+	border-radius: 12px;
+	background: var(--panel);
+	padding: 0.9rem 1rem;
+	max-width: 48rem;
+	align-self: start;
+}
+.onboarding h2 {
+	margin: 0 0 0.4rem;
+	font-size: 1.05rem;
+}
+.onboarding-intro {
+	margin: 0 0 0.6rem;
+	color: var(--muted);
+	overflow-wrap: anywhere;
+}
+.onboarding-intro code {
+	background: var(--panel-2);
+	border-radius: 4px;
+	padding: 0.05rem 0.25rem;
+	color: var(--text);
+}
+.onboarding-map {
+	list-style: none;
+	margin: 0 0 0.7rem;
+	padding: 0;
+	display: grid;
+	gap: 0.45rem;
+}
+.onboarding-map li {
+	display: grid;
+	gap: 0.1rem;
+}
+.onboarding-map span {
+	color: var(--muted);
+	font-size: 0.88rem;
+}
+.onboarding-starters {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.45rem;
+}
+.onboarding-starters button {
+	padding: 0.35rem 0.6rem;
+}
+.onboarding-hint,
+.onboarding-links {
+	margin: 0.45rem 0 0;
+	color: var(--muted);
+	font-size: 0.8rem;
+}
+.onboarding-links button {
+	padding: 0.05rem 0.4rem;
+	font-size: inherit;
+}
+.onboarding .demo-badge {
+	margin-right: 0.25rem;
+}
+.demo-badge {
+	background: color-mix(in srgb, var(--accent) 14%, var(--panel-2));
+	border-color: var(--accent);
+	color: var(--text);
+}
+.panel-note {
+	margin: 0;
+	color: var(--muted);
+	font-size: 0.82rem;
+	overflow-wrap: anywhere;
+}
+.project-next-step {
+	color: var(--text);
 }
 .jobs {
 	display: flex;
@@ -866,18 +945,95 @@ button.primary {
 }
 .notice {
 	font-size: 0.8rem;
-	padding: 0.3rem 0.6rem;
+	padding: 0.3rem 0.3rem 0.3rem 0.6rem;
 	border-radius: 6px;
+	border: 1px solid var(--border);
+	border-left-width: 3px;
 	background: var(--panel-2);
+	color: var(--text);
+	display: flex;
+	align-items: start;
+	gap: 0.4rem;
+}
+.notice-text {
+	flex: 1;
+	overflow-wrap: anywhere;
+}
+.notice-count {
+	font-weight: 600;
+	white-space: nowrap;
+}
+.notice-scope {
+	color: var(--muted);
 }
 .notice-error {
 	color: var(--danger);
+	border-left-color: var(--danger);
+	background: color-mix(in srgb, var(--danger) 8%, var(--panel-2));
 }
 .notice-warning {
-	color: #a15c00;
+	color: var(--warn);
+	border-left-color: var(--warn);
+	background: color-mix(in srgb, var(--warn) 10%, var(--panel-2));
 }
 .notice-success {
 	color: var(--ok);
+	border-left-color: var(--ok);
+}
+.notice-info {
+	color: var(--text);
+	border-left-color: var(--accent);
+}
+.notice-dismiss {
+	flex: 0 0 auto;
+	padding: 0 0.35rem;
+	line-height: 1.2;
+	background: transparent;
+	border-color: transparent;
+	color: var(--muted);
+}
+.notice-dismiss:hover,
+.notice-dismiss:focus-visible {
+	color: var(--text);
+	border-color: var(--border);
+}
+.notice-actions {
+	display: flex;
+	align-items: center;
+	gap: 0.5rem;
+	font-size: 0.75rem;
+}
+.notice-actions > button {
+	padding: 0.1rem 0.45rem;
+}
+.notice-history summary {
+	cursor: pointer;
+	color: var(--muted);
+}
+.notice-history ul {
+	list-style: none;
+	margin: 0.3rem 0 0;
+	padding: 0;
+	display: grid;
+	gap: 0.2rem;
+	max-height: 9rem;
+	overflow: auto;
+}
+.notice-history li {
+	display: flex;
+	gap: 0.4rem;
+	align-items: baseline;
+	color: var(--muted);
+}
+.notice-history li span:nth-child(2) {
+	flex: 1;
+	overflow-wrap: anywhere;
+}
+.notice-history time {
+	white-space: nowrap;
+}
+.notice-history-level {
+	color: var(--text);
 }
 .permission-notice {
 	position: fixed;
@@ -1443,6 +1599,7 @@ button.primary {
 	padding: 0.2rem 0.55rem;
 	border-radius: 999px;
 	background: transparent;
+	white-space: nowrap;
 }
 .panel-tab.active {
 	background: var(--accent);
@@ -1451,6 +1608,16 @@ button.primary {
 }
 .top-tabs {
 	margin-left: 0.25rem;
+}
+.project-panel header .panel-tabs {
+	flex-wrap: nowrap;
+	min-width: 0;
+	overflow-x: auto;
+	scrollbar-width: thin;
+}
+.project-panel header #close-panel {
+	flex: 0 0 auto;
+	white-space: nowrap;
 }
 .side-chat-settings {
 	display: flex;
@@ -1814,23 +1981,121 @@ button.primary {
 	right: min(25rem, 43vw);
 }
 
-@media (min-width: 65rem) {
-	.workbench:has(> .project-panel[data-panel-view="sidechat"]) > .body {
-		margin-right: 412px;
-	}
+/* The workbench chooses the layout from the measured viewport (main.ts).
+   Docked: both surfaces keep the composer in their own column.
+   Drawer: the overlay is modal; the background is inert and the backdrop
+   only closes ordinary panels, never answers an approval. */
+.workbench[data-panel-layout="dock"] > .body {
+	margin-right: 404px;
 }
-
+.workbench[data-panel-layout="dock"][data-open-panels="2"] > .body {
+	margin-right: 808px;
+}
+.workbench[data-panel-layout="dock"] > .preview-overlay {
+	position: fixed;
+	inset: 56px 16px 16px auto;
+	width: 380px;
+	max-height: none;
+	z-index: 20;
+}
+.workbench[data-panel-layout="dock"][data-open-panels="2"] > .preview-overlay {
+	right: 404px;
+}
+.workbench[data-panel-layout="drawer"] > .drawer-backdrop {
+	display: block;
+	position: fixed;
+	inset: 0;
+	z-index: 18;
+	background: rgb(0 0 0 / 38%);
+}
+.workbench[data-panel-layout="drawer"] > .project-panel,
+.workbench[data-panel-layout="drawer"] > .preview-overlay {
+	position: fixed;
+	inset: 0.75rem 0.75rem 0.75rem auto;
+	width: min(24rem, calc(100vw - 1.5rem));
+	max-width: none;
+	max-height: none;
+	z-index: 19;
+	box-shadow: 0 12px 40px rgb(0 0 0 / 35%);
+}
+.workbench[data-panel-layout="drawer"] > .preview-overlay {
+	overflow: auto;
+}
 @media (max-width: 48rem) {
 	.topbar {
-		gap: 0.4rem 0.6rem;
+		gap: 0.35rem 0.4rem;
 		padding: 0.45rem 0.6rem;
 	}
+	.brand {
+		display: none;
+	}
 	.brand .tag {
+		display: none;
+	}
+	.status {
+		display: inline-flex;
+		align-items: center;
+		gap: 0;
+	}
+	.status-dot {
+		display: inline-block;
+		width: 0.6rem;
+		height: 0.6rem;
+		border-radius: 50%;
+		background: var(--muted);
+	}
+	.status-open .status-dot {
+		background: var(--ok);
+	}
+	.status-connecting .status-dot {
+		background: var(--warn);
+	}
+	.status-closed .status-dot {
+		background: var(--danger);
+	}
+	.status-text {
+		display: none;
+	}
+	.workspace-trigger {
+		max-width: 7.5rem;
+	}
+	.capsule-detail {
+		display: none;
+	}
+	.toggle-label {
+		display: none;
+	}
+	.trace-recording-text {
+		display: none;
+	}
+	.trace-recording-short {
+		display: inline;
+	}
+	.top-tabs {
+		order: 10;
+		flex: 1 1 4rem;
+		min-width: 0;
+		flex-wrap: nowrap;
+		overflow-x: auto;
+		overscroll-behavior-inline: contain;
+		scrollbar-width: thin;
+	}
+	.demo-badge {
+		order: 8;
+	}
+	.top-tabs .panel-tab {
+		flex: 0 0 auto;
+	}
+	.workbench[data-has-project="1"] .top-tabs [data-panel="project"],
+	.top-tabs [data-panel="workspaces"] {
 		display: none;
 	}
 	.controls {
 		margin-left: 0;
 		gap: 0.35rem;
+	}
+	.controls #permissions {
+		max-width: 5.5rem;
 	}
 	.controls .meta {
 		max-width: 100%;
@@ -1875,7 +2140,7 @@ button.primary {
 		box-shadow: none;
 	}
 	.project-panel header {
-		flex-wrap: wrap;
+		flex-wrap: nowrap;
 		gap: 0.35rem;
 	}
 	.chat > .transcript,

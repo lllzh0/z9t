@@ -486,6 +486,8 @@ export interface WorkspaceSnapshot {
 	projectRules?: ProjectRulesSnapshot;
 	/** Correct next step when this surface cannot toggle or import a resource. */
 	resourceNotice?: string;
+	/** The worker runs the local simulated model (`--demo`); no paid/real request. */
+	demo?: boolean;
 }
 
 export interface QueuedMessage {

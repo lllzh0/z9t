@@ -58,6 +58,8 @@ export interface WorkspacePort {
 	presets(): GuiSnapshot["workspace"]["presets"];
 	resources(): ResourceSummary[];
 	tracesEnabled(): boolean;
+	/** Local simulated model; the browser badges it instead of implying a paid model. */
+	demo?(): boolean;
 	newSession(): Promise<SessionKey>;
 	forkSession?(session: SessionKey, sourceId?: string): Promise<SessionKey>;
 	activateSession(key: SessionKey): Promise<void>;
@@ -227,6 +229,7 @@ export class GuiController {
 				resources: workspace.resources(),
 				tracesEnabled: workspace.tracesEnabled(),
 				models: workspace.models(),
+				...(workspace.demo?.() ? { demo: true } : {}),
 			},
 			...(runtime
 				? {

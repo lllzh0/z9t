@@ -48,6 +48,8 @@ export interface HostOptions {
 	home: string;
 	cwd: string;
 	demo?: boolean;
+	/** Which surface the demo reply should describe; terminal stays the default. */
+	demoSurface?: "gui" | "tui";
 	light?: boolean;
 	/** Enable the read-only team in a host with an attached workbench. */
 	collaboration?: boolean;
@@ -202,7 +204,7 @@ export async function openHost(options: HostOptions): Promise<Host> {
 		const closed = Promise.withResolvers<void>();
 		state.traces = new ModelTraces(() => state);
 		let models: ProductModels | undefined;
-		const demo = options.demo ? startDemo() : undefined;
+		const demo = options.demo ? startDemo(options.demoSurface) : undefined;
 		let created: CreateAgentSessionResult | undefined;
 		let sessions: ProductSessions | undefined;
 		let nativeAuth: NativeModelHost["authStorage"] | undefined;
