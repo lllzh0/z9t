@@ -13,7 +13,8 @@ import { registerProductGuards } from "../control/extension";
 import { assertSurfaceAccepting, classifyProductInput } from "../control/input";
 import type { ProductNotice } from "../control/interactions";
 import { parseSkillInvocation } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
-import { chooseApproval } from "./operation-preview";
+import { chooseApproval, type ApprovalChoice } from "./operation-preview";
+import { InkApproval, type ApprovalPhase } from "./ink-approval";
 import { InkDocument } from "./ink-document";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { ToolAccessApprover } from "../runtime/temporary-tools";
@@ -110,18 +111,23 @@ export function productExtension(
 					(async request => {
 						const ctx = approvalContext;
 						if (!ctx.hasUI) return "deny";
-						return chooseApproval(
-							request,
-							(title, choices) =>
-								ctx.ui.select(replaceTabs(sanitizeText(title)), choices, { signal: ctx.signal }),
-							async body => {
-								await ctx.ui.custom<void>(
+						const approvalUi = (state.approvalUi ??= { pending: 0, detail: 0 });
+						return chooseApproval(request, async (current, body, onPhase) => {
+							const phase = (next: ApprovalPhase) => {
+								approvalUi.detail = next === "detail" ? 1 : 0;
+								onPhase(next);
+							};
+							approvalUi.pending++;
+							approvalUi.detail = 0;
+							try {
+								return await ctx.ui.custom<ApprovalChoice | undefined>(
 									(tui, _theme, _keys, done) =>
-										new InkDocument(
-											"修改预览 · 返回后仍需批准",
+										new InkApproval(
+											current,
 											body,
+											done,
 											() => Math.max(5, tui.terminal.rows - 2),
-											() => done(),
+											phase,
 										),
 									{
 										overlay: true,
@@ -135,8 +141,15 @@ export function productExtension(
 										signal: ctx.signal,
 									},
 								);
-							},
-						);
+							} catch (error) {
+								// An aborted surface or a failed dialog is a denial, never a grant.
+								if (ctx.signal?.aborted) return undefined;
+								throw error;
+							} finally {
+								approvalUi.pending = Math.max(0, approvalUi.pending - 1);
+								if (approvalUi.pending === 0) approvalUi.detail = 0;
+							}
+						});
 					}),
 			);
 			updateProductStatus(state, ctx);

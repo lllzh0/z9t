@@ -25,6 +25,27 @@ class RunInputHintLine implements Component {
 	}
 }
 
+/** The header owns Esc while a dialog is open; it must not promise a task stop. */
+export function taskStatus(input: {
+	approval?: "confirm" | "detail";
+	switching: boolean;
+	compacting: boolean;
+	streaming: boolean;
+}): string {
+	if (input.approval === "detail") return "查看修改详情 · Esc 返回审批（不会停止任务）";
+	if (input.approval === "confirm") return "等待确认 · Esc 拒绝本次（不会停止任务）";
+	if (input.switching) return "切换会话";
+	if (input.compacting) return "整理上下文";
+	if (input.streaming) return "执行中 · Esc 停止";
+	return "就绪";
+}
+
+export function approvalHint(detail: boolean): string {
+	return detail
+		? "查看详情 · ↑↓ / PgUp PgDn / End 滚动 · Esc 返回审批（不会停止任务）"
+		: "安全确认 · ↑↓ 选择 · Enter 查看详情 · Esc 拒绝本次（不会停止任务）";
+}
+
 /** Product navigation over the existing session and permission controllers. */
 export class InkShell {
 	readonly #lifetime = new AbortController();
@@ -41,16 +62,20 @@ export class InkShell {
 			workspace: `${path.basename(state.cwd)}${state.preset ? ` · ${state.preset.id}` : ""}`,
 			session: mode.sessionName ?? state.sessionId.slice(0, 8),
 			model: mode.session.model?.name ?? "模型未连接",
-			status: state.sessions?.busy
-				? "切换会话"
-				: mode.session.isCompacting
-					? "整理上下文"
-					: mode.session.isStreaming
-						? "执行中 · Esc 停止"
-						: "就绪",
+			status: taskStatus({
+				approval:
+					(state.approvalUi?.pending ?? 0) > 0
+						? (state.approvalUi?.detail ?? 0) > 0
+							? "detail"
+							: "confirm"
+						: undefined,
+				switching: state.sessions?.busy === true,
+				compacting: mode.session.isCompacting,
+				streaming: mode.session.isStreaming,
+			}),
 			permission: `${state.policy.mode === "plan" ? "计划 · " : ""}${permissionLabel(state.policy.approvalMode)}${state.policy.approvalMode === "full" ? " · 仅本会话" : ""}`,
 			fullAccess: state.policy.approvalMode === "full",
-			runHint: mode.session.isStreaming ? this.#runHintText() : undefined,
+			runHint: this.#activeHint(),
 			trace: state.traces?.enabled === true,
 			sessions: this.#sessions.map(info => info.title || info.firstMessage || info.id.slice(0, 8)),
 			skills: (state.skillAccess?.effectiveSkills() ?? state.resources.skills).map(skill => skill.name),
@@ -67,13 +92,20 @@ export class InkShell {
 			queue: appKey(this.mode.keybindings, "app.message.followUp") ?? "Ctrl+Q",
 		});
 	}
+
+	/** An open approval dialog owns Esc; never advertise a task stop beside it. */
+	#activeHint(): string | undefined {
+		if ((this.state.approvalUi?.pending ?? 0) > 0)
+			return approvalHint((this.state.approvalUi?.detail ?? 0) > 0);
+		return this.mode.session.isStreaming ? this.#runHintText() : undefined;
+	}
 	async start(): Promise<void> {
 		cfgComposerShape.override(this.mode.settings, "rule");
 		cfgStatusLinePreset.override(this.mode.settings, "compact");
 		this.mode.syncComposerShape();
 		this.mode.editor.placeholder = () => {
-			if (!this.mode.session.isStreaming) return "输入任务 · / 命令 · $ 技能";
-			return this.#runHintText();
+			const hint = this.#activeHint();
+			return hint ?? "输入任务 · / 命令 · $ 技能";
 		};
 		this.mode.editor.setPromptGutter("› ");
 		this.mode.composer.setPreferences({ quiet: true });
@@ -84,7 +116,7 @@ export class InkShell {
 		if (!isNativeRendering()) this.mode.composer.setFrameDecoration(this.#layout);
 		this.mode.hookWidgetContainerBelow.addChild(new Text("Ctrl+P 操作  F2 会话  F3 资源  / 命令  $ 技能", 0, 0));
 		this.mode.hookWidgetContainerBelow.addChild(
-			new RunInputHintLine(() => (this.mode.session.isStreaming ? this.#runHintText() : undefined)),
+			new RunInputHintLine(() => this.#activeHint()),
 		);
 		this.mode.setToolsExpanded(false);
 		this.#removeInput = this.mode.ui.addInputListener(data => {

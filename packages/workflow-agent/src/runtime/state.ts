@@ -57,6 +57,8 @@ export interface RunState {
 	codeMode?: CodeModeControl;
 	/** Non-terminal interaction surface; absent keeps the original terminal behavior. */
 	ui?: ProductUI;
+	/** Terminal approval overlay phase; the shell header describes Esc from this. */
+	approvalUi?: { pending: number; detail: number };
 	handoff?: PresetHandoff;
 	snapshotWritable?: boolean;
 }

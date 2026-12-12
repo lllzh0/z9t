@@ -3,8 +3,13 @@ import { TUI, visibleWidth } from "@oh-my-pi/pi-tui";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";
-import { InkPicker } from "../src/tui/ink-picker";
+import { changePreview } from "../src/changes/preview";
+import type { Request } from "../src/policy/policy";
+import { InkApproval } from "../src/tui/ink-approval";
 import { InkLayout } from "../src/tui/ink-layout";
+import { InkPicker } from "../src/tui/ink-picker";
+import { approvalHint, taskStatus } from "../src/tui/ink-shell";
+import { formatApprovalBody } from "../src/tui/operation-preview";
 import { SessionDrafts } from "../src/tui/session-drafts";
 
 beforeAll(() => initTheme());
@@ -163,4 +168,165 @@ test("session transition does not display keys that a later draft restore would 
 	expect(reported).toEqual([true]);
 	tui.injectDebugInput("已就绪");
 	expect(editor.getText()).toBe("原草稿已就绪");
+});
+
+const APPROVAL_TARGET =
+	"/work/projects/z9t/packages/workflow-agent/src/tui/approval-target-file-with-a-very-long-name.ts";
+
+function approvalRequest(
+	parameters: Record<string, unknown>,
+	tool = "write",
+	kind: Request["kind"] = "write",
+): Request {
+	return { tool, kind, target: APPROVAL_TARGET, parameters };
+}
+
+function approvalScreen(
+	request: Request,
+	columns: number,
+	rows: number,
+	done: (choice: string | undefined) => void = () => {},
+	phases: string[] = [],
+): InkApproval {
+	const ink = new InkApproval(
+		request,
+		formatApprovalBody(request),
+		done,
+		() => Math.max(5, rows - 2),
+		phase => phases.push(phase),
+	);
+	ink.render(columns);
+	return ink;
+}
+
+test("approval header keeps action, exact target and impact visible at 60x14, 80x24 and wide", () => {
+	const create = approvalRequest(changePreview(APPROVAL_TARGET, null, `${"created line\n".repeat(99)}created line`));
+	const overwrite = approvalRequest(changePreview(APPROVAL_TARGET, "old\n", "new\n"));
+	const replace = {
+		...approvalRequest({ ...changePreview(APPROVAL_TARGET, "old", "new", true), replaceAll: true }, "edit"),
+	};
+	const cases = [
+		{ action: "创建新文件", impact: "新增 100 行", request: create },
+		{ action: "覆盖现有文件", impact: "文件 4 字节 → 4 字节", request: overwrite },
+		{ action: "替换全部匹配", impact: "替换全部匹配", request: replace },
+		{
+			action: "运行命令",
+			impact: "超时 2 分钟",
+			request: approvalRequest({ timeoutMs: 120_000 }, "bash", "execute"),
+		},
+	];
+	for (const { columns, rows } of [
+		{ columns: 60, rows: 14 },
+		{ columns: 80, rows: 24 },
+		{ columns: 140, rows: 30 },
+	]) {
+		for (const item of cases) {
+			const done: (string | undefined)[] = [];
+			const ink = approvalScreen(item.request, columns, rows, value => done.push(value));
+			const rendered = ink.render(columns);
+			const text = rendered.map(row => Bun.stripANSI(row)).join("\n");
+			expect(text).toContain(item.action);
+			expect(text.replace(/\s+/g, "")).toContain(APPROVAL_TARGET.replace(/\s+/g, ""));
+			expect(text).toContain(item.impact);
+			expect(text).toContain("› 查看修改详情");
+			expect(text).not.toContain("› 仅本次允许");
+			expect(text).toContain("Esc 拒绝本次");
+			expect(rendered.every(row => visibleWidth(row) <= columns)).toBe(true);
+			expect(rendered.length).toBeLessThanOrEqual(rows - 2);
+			expect(done).toEqual([]);
+		}
+	}
+});
+
+test("first Enter opens read-only detail, approval needs deliberate navigation, Esc denies only this request", () => {
+	const request = approvalRequest(changePreview(APPROVAL_TARGET, "before", "after", true), "edit");
+	const decisions: (string | undefined)[] = [];
+	const phases: string[] = [];
+	const ink = approvalScreen(request, 80, 24, value => decisions.push(value), phases);
+	ink.handleInput("\r");
+	expect(decisions).toEqual([]);
+	expect(phases).toEqual(["detail"]);
+	const detail = Bun.stripANSI(ink.render(80).join("\n"));
+	expect(detail).toContain("修改详情 · 只读 · 仍未批准");
+	expect(detail).toContain("匹配片段差异");
+	ink.handleInput("\x1b[6~");
+	expect(Bun.stripANSI(ink.render(80).join("\n"))).toContain("-before");
+	ink.handleInput("\x1b[6~");
+	expect(Bun.stripANSI(ink.render(80).join("\n"))).toContain("+after");
+	ink.handleInput("\x1b");
+	expect(decisions).toEqual([]);
+	expect(phases).toEqual(["detail", "confirm"]);
+	// Allowing is only reachable after an explicit arrow press.
+	ink.handleInput("\x1b[B");
+	ink.handleInput("\r");
+	expect(decisions).toEqual(["once"]);
+
+	const denied: (string | undefined)[] = [];
+	const denyInk = approvalScreen(request, 80, 24, value => denied.push(value));
+	denyInk.handleInput("\x1b");
+	expect(denied).toEqual(["deny"]);
+});
+
+test("long diff detail starts at the top, reaches the last line and states the omitted range", () => {
+	const content = Array.from({ length: 400 }, (_, index) => `line ${index + 1}`).join("\n") + "\n";
+	const request: Request = {
+		tool: "write",
+		kind: "write",
+		target: "/work/huge.txt",
+		parameters: changePreview("/work/huge.txt", null, content),
+	};
+	const body = formatApprovalBody(request);
+	expect(body).toContain("+line 1");
+	expect(body).toContain("+line 400");
+	expect(body).toMatch(/第 \d+–\d+ 行未显示，共 \d+ 行；已保留首尾/);
+	const decisions: (string | undefined)[] = [];
+	const ink = approvalScreen(request, 80, 24, value => decisions.push(value));
+	ink.handleInput("\r");
+	const top = Bun.stripANSI(ink.render(80).join("\n"));
+	expect(top).toContain("line 1");
+	expect(top).not.toContain("line 400");
+	ink.handleInput("\x1b[F");
+	const end = Bun.stripANSI(ink.render(80).join("\n"));
+	expect(end).toContain("line 400");
+	expect(end).toMatch(/第 \d+–\d+\/\d+ 行/);
+	expect(decisions).toEqual([]);
+});
+
+test("an open approval replaces the Esc-stop status and hint", () => {
+	const confirm = taskStatus({
+		approval: "confirm",
+		switching: false,
+		compacting: false,
+		streaming: true,
+	});
+	expect(confirm).toContain("Esc 拒绝本次");
+	expect(confirm).not.toContain("Esc 停止");
+	const detail = taskStatus({
+		approval: "detail",
+		switching: false,
+		compacting: false,
+		streaming: true,
+	});
+	expect(detail).toContain("Esc 返回审批");
+	expect(detail).not.toContain("Esc 停止");
+	expect(approvalHint(false)).toContain("Esc 拒绝本次");
+	expect(approvalHint(false)).not.toContain("停止（");
+	const layout = new InkLayout(() => ({
+		workspace: "项目",
+		session: "讨论",
+		model: "demo",
+		status: confirm,
+		permission: "手动授权",
+		trace: false,
+		sessions: [],
+		skills: [],
+		tools: 3,
+		queued: 0,
+		runHint: approvalHint(false),
+	}));
+	const viewport = { columns: 60, rows: 14 };
+	const text = Bun.stripANSI(layout.render(viewport, [], layout.measure(viewport)).join("\n"));
+	expect(text).toContain("Esc 拒绝本次");
+	expect(text).not.toContain("Esc 停止");
+	expect(text).not.toContain("立即中止");
 });

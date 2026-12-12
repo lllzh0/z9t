@@ -250,7 +250,7 @@ test.skipIf(process.platform === "win32")(
 			expect(calls).toEqual([]);
 			ui.send("\r");
 			await ui.wait(() => ui.screen().includes("批准 mcp-connect:library"), "original connection approval");
-			ui.send("\r");
+			ui.send("\x1b[B\r");
 			await ui.wait(
 				() => ui.screen().includes("临时 MCP 申请") && ui.screen().includes("library/lookup"),
 				"scoped MCP tool resource gate",
@@ -259,7 +259,7 @@ test.skipIf(process.platform === "win32")(
 			ui.send("\r");
 			await ui.wait(() => ui.screen().includes("批准 mcp-call:library/lookup"), "original MCP operation approval");
 			expect(calls).toEqual([]);
-			ui.send("\r");
+			ui.send("\x1b[B\r");
 			await ui.wait(() => f.requests.length === 2 && ui.idle(), "MCP single operation complete");
 			expect(calls).toEqual(["lookup"]);
 			expect(closed).toBe(1);
@@ -327,7 +327,7 @@ test.skipIf(process.platform === "win32")(
 				() => ui.screen().includes("创建新文件") && ui.screen().includes("仅本次允许"),
 				"original write approval after once",
 			);
-			ui.send("\r");
+			ui.send("\x1b[B\r");
 			await ui.wait(() => f.requests.length === 2 && ui.idle(), "once write finished");
 			expect(await Bun.file(path.join(f.cwd, "once.txt")).text()).toBe("PTY_ONCE");
 			expect(f.requests.at(-1)?.tools?.some(tool => tool.function.name === "write")).toBe(false);
@@ -341,7 +341,7 @@ test.skipIf(process.platform === "win32")(
 				() => ui.screen().includes("创建新文件") && ui.screen().includes("仅本次允许"),
 				"original write approval after run",
 			);
-			ui.send("\r");
+			ui.send("\x1b[B\r");
 			await ui.wait(() => f.requests.length === 4 && ui.idle(), "run write finished");
 			expect(await Bun.file(path.join(f.cwd, "run.txt")).text()).toBe("PTY_RUN");
 			expect(f.requests.at(-1)?.tools?.some(tool => tool.function.name === "write")).toBe(true);
@@ -350,7 +350,7 @@ test.skipIf(process.platform === "win32")(
 				() => ui.screen().includes("创建新文件") && ui.screen().includes("仅本次允许"),
 				"direct write still needs operation approval",
 			);
-			ui.send("\r");
+			ui.send("\x1b[B\r");
 			await ui.wait(() => f.requests.length === 6 && ui.idle(), "direct run-authorized write finished");
 			expect(await Bun.file(path.join(f.cwd, "direct.txt")).text()).toBe("PTY_DIRECT");
 			ui.send("/tools revoke write\r");
@@ -415,36 +415,44 @@ test.skipIf(process.platform === "win32")(
 				() => ui.screen().includes("创建新文件") && ui.screen().includes("仅本次允许"),
 				"create approval",
 			);
-			ui.send("\x1b[B\x1b[B\x1b[B\r");
-			await ui.wait(() => ui.screen().includes("修改预览 · 返回后仍需批准"), "read-only details");
+			ui.send("\r");
+			await ui.wait(() => ui.screen().includes("修改详情 · 只读 · 仍未批准"), "read-only details");
 			await ui.capture("approval-details");
 			expect(await Bun.file(path.join(f.cwd, "created.txt")).exists()).toBe(false);
 			ui.send("\x1b");
 			await ui.wait(() => ui.screen().includes("仅本次允许"), "return to decision");
 			expect(await Bun.file(path.join(f.cwd, "created.txt")).exists()).toBe(false);
-			ui.send("\x1b[B\x1b[B\r");
+			ui.send("\x1b");
 			await ui.wait(() => f.requests.length === 2 && ui.idle(), "rejected create completes");
 			expect(await Bun.file(path.join(f.cwd, "created.txt")).exists()).toBe(false);
 			ui.send("ALLOW_CREATE\r");
 			await ui.wait(() => ui.screen().includes("创建新文件") && ui.screen().includes("仅本次允许"), "allow create");
-			ui.send("\r");
+			ui.send("\x1b[B\r");
 			await ui.wait(() => f.requests.length === 4 && ui.idle(), "created");
 			expect(await Bun.file(path.join(f.cwd, "created.txt")).text()).toBe("CREATE_NEW\n");
 			ui.send("OVERWRITE\r");
 			await ui.wait(
-				() =>
-					ui.screen().includes("覆盖现有文件") &&
-					ui.screen().includes("-CREATE_NEW") &&
-					ui.screen().includes("+OVERWRITE_NEW"),
+				() => ui.screen().includes("覆盖现有文件") && ui.screen().includes("仅本次允许"),
+				"overwrite approval",
+			);
+			ui.send("\r");
+			await ui.wait(
+				() => ui.screen().includes("-CREATE_NEW") && ui.screen().includes("+OVERWRITE_NEW"),
 				"overwrite diff",
 			);
 			await ui.capture("approval-overwrite");
-			ui.send("\r");
+			ui.send("\x1b");
+			await ui.wait(() => ui.screen().includes("仅本次允许"), "return to overwrite decision");
+			ui.send("\x1b[B\r");
 			await ui.wait(() => f.requests.length === 6 && ui.idle(), "overwritten");
 			expect(await Bun.file(path.join(f.cwd, "created.txt")).text()).toBe("OVERWRITE_NEW\n");
 			ui.send("LATE_EDIT\r");
+			await ui.wait(() => ui.screen().includes("仅本次允许"), "late edit approval");
+			ui.send("\r");
 			await ui.wait(() => ui.screen().includes("-OLD_LATE") && ui.screen().includes("+NEW_LATE"), "late edit diff");
 			await ui.capture("approval-late-edit");
+			ui.send("\x1b");
+			await ui.wait(() => ui.screen().includes("仅本次允许"), "return to late edit decision");
 			ui.send("\x1b");
 			await ui.wait(() => f.requests.length === 8 && ui.idle(), "cancelled edit");
 			expect(await Bun.file(path.join(f.cwd, "long.txt")).text()).toBe(before);
@@ -566,7 +574,7 @@ sandboxTest(
 			await ui.ready();
 			ui.send("LONG_OUTPUT_TASK\r");
 			await ui.wait(() => ui.screen().includes("仅本次允许"), "command approval");
-			ui.send("\r");
+			ui.send("\x1b[B\r");
 			await ui.wait(() => f.requests.length === 2 && ui.idle(), "foreground result");
 			expect(ui.screen()).toContain("退出码 7");
 			expect(ui.screen()).toContain("FINAL_FAILURE");
@@ -578,7 +586,7 @@ sandboxTest(
 			ui.send("\x0f");
 			ui.send("BACKGROUND_TASK\r");
 			await ui.wait(() => ui.screen().includes("仅本次允许"), "background approval");
-			ui.send("\r");
+			ui.send("\x1b[B\r");
 			await ui.wait(() => f.requests.length === 4 && ui.idle(), "background result");
 			const result = JSON.parse(
 				String(f.requests.at(-1)!.messages.findLast(message => message.role === "tool")!.content),
@@ -996,7 +1004,7 @@ macPresetTest(
 			ui.send("\r");
 			await ui.wait(() => ui.screen().includes("仅本次允许"), "explicit local MCP approval");
 			expect(methods).toEqual([]);
-			ui.send("\r");
+			ui.send("\x1b[B\r");
 			await ui.wait(
 				() => methods.includes("tools/list") && ui.screen().includes("MCP 工具及参数"),
 				"MCP connected tools",

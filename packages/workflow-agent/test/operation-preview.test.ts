@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { chooseApproval, formatApproval } from "../src/tui/operation-preview";
+import { changePreview } from "../src/changes/preview";
+import { chooseApproval, formatApproval, formatApprovalBody } from "../src/tui/operation-preview";
 import { formatCommandResult } from "../src/tui/command-result";
 import type { Job } from "../src/processes/supervisor";
 
@@ -55,8 +56,26 @@ test("long replacement and new-file previews disclose incomplete coverage", () =
 		},
 	});
 	expect(write).toContain("不代表完整文件差异");
-	expect(write).toContain("预览已截断");
-	expect(write.split("\n").length).toBeLessThanOrEqual(101);
+	expect(write).toContain("写入内容已截断");
+	// The detail keeps both ends now; it no longer silently cuts at the head.
+	expect(write).toContain("line");
+	expect(write.split("\n").length).toBeLessThanOrEqual(401);
+});
+
+test("the paged detail keeps the complete command even when the header wraps", () => {
+	const command = `printf '%s' '${"x".repeat(300)}'`;
+	const body = formatApprovalBody({ tool: "bash", kind: "execute", target: command, parameters: {} });
+	expect(body).toContain(command);
+});
+
+test("bounded previews keep the first and last line and name the hidden range", () => {
+	const content = Array.from({ length: 400 }, (_, index) => `line ${index + 1}`).join("\n") + "\n";
+	const preview = changePreview("/work/huge.txt", null, content);
+	expect(preview.previewTruncated).toBe(true);
+	const body = formatApprovalBody({ tool: "write", kind: "write", target: "/work/huge.txt", parameters: preview });
+	expect(body).toContain("+line 1\n");
+	expect(body).toContain("+line 400");
+	expect(body).toMatch(/第 \d+–\d+ 行未显示，共 \d+ 行；已保留首尾/);
 });
 
 test("collapsed command output exposes nonzero exit and bounded logs while preserving the result", () => {
@@ -94,25 +113,27 @@ test("running and cancelled commands never manufacture a successful exit code", 
 	expect(formatCommandResult({ ...job, status: "cancelled", exitCode: null })).toContain("已取消 · 退出码 未取得");
 });
 
-test("closing read-only details returns to approval and cancellation denies", async () => {
-	const answers = ["查看修改详情（只读）", undefined];
-	let inspected = 0;
-	let prompts = 0;
-	const decision = await chooseApproval(
-		{ tool: "edit", kind: "write", target: "file", parameters: { before: "a", after: "b" } },
-		async () => {
-			prompts++;
-			return answers.shift();
-		},
-		async body => {
-			inspected++;
-			expect(body).toContain("-a");
-			expect(body).toContain("+b");
-		},
-	);
-	expect(inspected).toBe(1);
-	expect(prompts).toBe(2);
-	expect(decision).toBe("deny");
+test("dismissing the approval dialog returns a denial without aborting the task", async () => {
+	const request = { tool: "edit", kind: "write" as const, target: "file", parameters: { before: "a", after: "b" } };
+	let detailShown = 0;
+	const denial = await chooseApproval(request, async (_request, body, onPhase) => {
+		onPhase("detail");
+		detailShown++;
+		expect(body).toContain("-a");
+		expect(body).toContain("+b");
+		onPhase("confirm");
+		return undefined;
+	});
+	expect(detailShown).toBe(1);
+	expect(denial).toBe("deny");
+});
+
+test("only deliberate allow choices become grants; review still means no decision", async () => {
+	const request = { tool: "write", kind: "write" as const, target: "file", parameters: {} };
+	expect(await chooseApproval(request, async () => "review")).toBe("deny");
+	expect(await chooseApproval(request, async () => "once")).toBe("once");
+	expect(await chooseApproval(request, async () => "session")).toBe("session");
+	expect(await chooseApproval(request, async () => "deny")).toBe("deny");
 });
 
 test("approval details strip terminal escapes before masking visible credentials", () => {
