@@ -291,21 +291,41 @@ export class SideChatService {
 		return path.join(this.#dir, "chat-context", `${chatGroupKey(scope, channelId)}.meta.json`);
 	}
 
-	async #resetAfter(scope: RuntimeScope, channelId: string): Promise<number> {
+	async #writeContext(scope: RuntimeScope, channelId: string, state: ChatContextState): Promise<void> {
+		await fs.mkdir(path.join(this.#dir, "chat-context"), { recursive: true, mode: 0o700 });
+		await atomicJson(this.#contextFile(scope, channelId), state);
+		// The sidecar has no records to enumerate from when a group is reset
+		// before its first ask; it lets a permanent delete find this file.
+		await atomicJson(this.#contextMetaFile(scope, channelId), groupMeta(scope, channelId));
+	}
+
+	async #resetAfter(
+		scope: RuntimeScope,
+		channelId: string,
+		records: readonly SideChatRecord[],
+	): Promise<{ resetAfter: number; migrated: boolean }> {
 		const saved = (await readJson(this.#contextFile(scope, channelId)).catch(() => undefined)) as
 			| Partial<ChatContextState>
 			| { version?: unknown; includeHistory?: unknown }
 			| undefined;
 		if (saved?.version === 2) {
 			const resetAfter = (saved as Partial<ChatContextState>).resetAfter;
-			return typeof resetAfter === "number" && Number.isSafeInteger(resetAfter) && resetAfter > 0
-				? resetAfter
-				: 0;
+			return {
+				resetAfter:
+					typeof resetAfter === "number" && Number.isSafeInteger(resetAfter) && resetAfter > 0
+						? resetAfter
+						: 0,
+				migrated: false,
+			};
 		}
-		// A v1 file only knew "include everything" or "include nothing"; exclude
-		// every existing record so an upgrade cannot silently replay a reset.
-		if (saved?.version === 1 && saved.includeHistory === false) return Number.MAX_SAFE_INTEGER;
-		return 0;
+		if (saved?.version === 1) {
+			// Freeze the old boolean as a watermark over the records that exist at
+			// upgrade time. Only these become display-only; later turns are context.
+			const resetAfter = saved.includeHistory === false ? records.length : 0;
+			await this.#writeContext(scope, channelId, { version: 2, ...(resetAfter > 0 ? { resetAfter } : {}) });
+			return { resetAfter, migrated: true };
+		}
+		return { resetAfter: 0, migrated: false };
 	}
 
 	/** Records after the reset watermark; only these are replayed. */
@@ -385,7 +405,7 @@ export class SideChatService {
 		const records = scoped
 			.filter(record => record.channelId === channelId)
 			.sort((left, right) => left.at - right.at);
-		const resetAfter = await this.#resetAfter(scope, channelId);
+		const { resetAfter, migrated } = await this.#resetAfter(scope, channelId, records);
 		const excludedRecords = Math.min(resetAfter, records.length);
 		const contextRecords = this.#contextRecords(records, resetAfter);
 		const groups = new Map<string, { channelId: string; records: number; lastAt: number }>();
@@ -401,8 +421,10 @@ export class SideChatService {
 		}
 		const channel = this.#channel(scope, channelId);
 		// Hydrate while no request is running so the next submit sends the same
-		// post-reset turns the browser now shows.
-		if (!channel.loaded && !channel.controller) this.#hydrate(channel, contextRecords);
+		// post-reset turns the browser now shows. A one-time v1 migration must
+		// discard a history that was loaded before the watermark existed.
+		if ((!channel.loaded || migrated) && !channel.controller) this.#hydrate(channel, contextRecords);
+		else if (migrated) channel.loaded = false;
 		return {
 			channelId,
 			records: records.map(record => ({
@@ -433,12 +455,8 @@ export class SideChatService {
 		const records = (await this.#scopedRecords(scope))
 			.filter(record => record.channelId === channelId)
 			.sort((left, right) => left.at - right.at);
-		await fs.mkdir(path.join(this.#dir, "chat-context"), { recursive: true, mode: 0o700 });
 		const state: ChatContextState = includeHistory ? { version: 2 } : { version: 2, resetAfter: records.length };
-		await atomicJson(this.#contextFile(scope, channelId), state);
-		// The sidecar has no records to enumerate from when a group is reset
-		// before its first ask; it lets a permanent delete find this file.
-		await atomicJson(this.#contextMetaFile(scope, channelId), groupMeta(scope, channelId));
+		await this.#writeContext(scope, channelId, state);
 		this.#hydrate(channel, includeHistory ? records : []);
 		// Never resume the previous provider lineage after the visible context
 		// was reset or replaced.
@@ -531,10 +549,10 @@ export class SideChatService {
 		this.#active = { channelKey, scope, controller, settled };
 		try {
 			if (!channel.loaded) {
-				const resetAfter = await this.#resetAfter(scope, channelId);
 				const records = (await this.#scopedRecords(scope))
 					.filter(record => record.channelId === channelId)
 					.sort((left, right) => left.at - right.at);
+				const { resetAfter } = await this.#resetAfter(scope, channelId, records);
 				this.#hydrate(channel, this.#contextRecords(records, resetAfter));
 			}
 			const history = [...channel.history];

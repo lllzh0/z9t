@@ -32,13 +32,14 @@ export async function resumeFromCommand(
 	const words = args.trim().split(/\s+/).filter(Boolean);
 	const includeArchived = words.includes("--archived");
 	const query = words.find(word => word !== "--archived") ?? "";
-	const mode = includeArchived ? "show" : "hide";
+	// Keep the flag consistent with F2: --archived shows the archived view only.
+	const mode = includeArchived ? "only" : "hide";
 	const hasDraft = (sessionId: string): boolean => state.sessionDrafts?.hasDraft(sessionId) === true;
 	const decorate = (info: PresetSessionInfo): PresetSessionInfo => ({
 		...info,
 		title: `${info.pinned ? "置顶 · " : ""}${info.archived ? "已归档 · " : ""}${sessionDisplayTitle(info)}`,
 	});
-	const collect = async (archived: "hide" | "show", includeAll: boolean): Promise<PresetSessionInfo[]> => {
+	const collect = async (archived: "hide" | "show" | "only", includeAll: boolean): Promise<PresetSessionInfo[]> => {
 		const result = (await controller.list({ archived })).map(info =>
 			decorate({ ...info, preset: state.preset?.id ?? "legacy" }),
 		);
@@ -49,12 +50,14 @@ export async function resumeFromCommand(
 				...(await presetHistory(state.home, state.cwd, item.id, state.sessionId, {
 					includeArchived: includeAll,
 					hasDraft,
-				})).map(info =>
-					decorate({
-						...info,
-						title: `[${item.id}] ${sessionDisplayTitle(info)}`,
-					}),
-				),
+				}))
+					.filter(info => archived !== "only" || info.archived)
+					.map(info =>
+						decorate({
+							...info,
+							title: `[${item.id}] ${sessionDisplayTitle(info)}`,
+						}),
+					),
 			);
 		}
 		return result;
@@ -62,7 +65,7 @@ export async function resumeFromCommand(
 	const sessions = await collect(mode, includeArchived);
 	// An explicit ID is a deliberate lookup: it may name a session that the
 	// default picker hides (archived, unused, or outside the current filters).
-	const lookupSessions = includeArchived ? sessions : await collect("show", true);
+	const lookupSessions = await collect("show", true);
 	// Archived sessions stay out of the default list; name the explicit path
 	// instead of silently hiding organized work.
 	if (!includeArchived && !query) {

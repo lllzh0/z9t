@@ -1336,11 +1336,11 @@ button.primary {
 	flex-wrap: wrap;
 	gap: 0.4rem;
 }
-.side-history-only .side-msg {
+.side-msg.side-history-only {
 	opacity: 0.62;
 }
-.side-history-only .side-user,
-.side-history-only .side-assistant {
+.side-msg.side-history-only.side-user,
+.side-msg.side-history-only.side-assistant {
 	background: var(--panel-2);
 }
 .side-messages {

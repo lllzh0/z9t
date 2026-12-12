@@ -824,6 +824,13 @@ test("a chat window reloads the visible channel after reconnect and can jump to 
 	expect(gui.select<HTMLTextAreaElement>("#side-input").value).toBe("稍后继续");
 });
 
+test("history-only styling targets the message class itself", async () => {
+	const css = await Bun.file(resolve(import.meta.dir, "../../workflow-web/src/styles.css")).text();
+	expect(css).toContain(".side-msg.side-history-only");
+	expect(css).toContain(".side-msg.side-history-only.side-user");
+	expect(css).not.toContain(".side-history-only .side-msg");
+});
+
 test("the chat window loads persisted group history and makes the next context explicit", async () => {
 	const gui = await workbench();
 	gui.control(true);
@@ -1695,6 +1702,29 @@ test("continuing a linked conversation requests its exact preset and session", a
 	gui.select("#preview-activate").click();
 	await Bun.sleep(0);
 	expect(gui.commands.at(-1)).toMatchObject({ type: "presets.select", presetId: "other", sessionId: "old-session" });
+});
+
+test("a cross-preset switch without a local title names the target clearly", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	gui.emit("snapshot", {
+		...snapshot,
+		cursor: 2,
+		pending: [],
+		project: projectFixture,
+		workspace: { ...snapshot.workspace, presets: [{ id: "other", label: "联调预设", light: false }] },
+		runtime: { ...snapshot.runtime!, status: "idle", permissions: "auto", jobs: [] },
+	});
+	gui.select("#project-capsule").click();
+	gui.select('[data-task-session="old-session"]').click();
+	const read = gui.commands.at(-1)!;
+	gui.reply({ commandId: read.commandId, ok: true, data: { page: { session: linkedSession, entries: [] } } });
+	gui.select("#preview-activate").click();
+	await Bun.sleep(0);
+	expect(gui.commands.some(command => command.type === "presets.select")).toBe(false);
+	const review = gui.select(".preset-switch-review");
+	expect(review.textContent).toContain("目标会话：联调预设 中的会话");
+	expect(review.textContent).toContain("old-session");
 });
 
 test("a rejected acceptance keeps the evidence and can retry after refreshing the task", async () => {

@@ -2748,9 +2748,14 @@ const presetSwitchSteps: PresetSwitchProgressWire["phase"][] = [
 	"ready",
 ];
 
-function presetSwitchSessionTitle(sessionId: string | undefined): string {
+function presetSwitchSessionTitle(sessionId: string | undefined, presetId?: string): string {
 	if (!sessionId) return "未指定";
-	return state.sessions.find(item => item.key.sessionId === sessionId)?.title ?? sessionId;
+	const known = state.sessions.find(item => item.key.sessionId === sessionId);
+	if (known) return known.title;
+	// A cross-preset session may not be in the current list; never present a raw
+	// ID as if it were a title.
+	const short = sessionId.length > 12 ? `${sessionId.slice(0, 8)}…` : sessionId;
+	return presetId ? `${presetLabel(presetId)} 中的会话（${short}）` : `会话（${short}）`;
 }
 
 /** Pre-switch summary; only risky/unsaved switches stop for an extra confirmation. */
@@ -2764,8 +2769,8 @@ function renderPresetSwitchReview(): string {
 		<h2 id="preset-switch-review-title">切换到预设「${esc(review.label)}」？</h2>
 		<div id="preset-switch-review-body" class="preset-switch-summary">
 			<p>目标预设：${esc(review.label)}（${esc(review.presetId)}）</p>
-			${review.targetSessionId ? `<p>目标会话：${esc(presetSwitchSessionTitle(review.targetSessionId))}（${esc(review.targetSessionId)}）</p>` : ""}
-			<p>当前：${esc(review.previousPresetId ? presetLabel(review.previousPresetId) : "无")} · 会话 ${esc(presetSwitchSessionTitle(review.previousSessionId))} · 授权 ${esc(review.permissions)}</p>
+			${review.targetSessionId ? `<p>目标会话：${esc(presetSwitchSessionTitle(review.targetSessionId, review.presetId))}</p>` : ""}
+			<p>当前：${esc(review.previousPresetId ? presetLabel(review.previousPresetId) : "无")} · 会话 ${esc(presetSwitchSessionTitle(review.previousSessionId, review.previousPresetId))} · 授权 ${esc(review.permissions)}</p>
 			<p>工作进程会重启；当前授权结束，由新预设配置重新开始。</p>
 			<p class="hint">${esc(
 				state.presets.find(item => item.id === review.presetId)?.capabilities
@@ -2788,7 +2793,7 @@ function renderPresetSwitchStatus(): string {
 	if (unknown) {
 		return `<section class="preset-switch-progress unresolved" role="status">
 			<strong>切换预设的结果未确认</strong>
-			<p>目标「${esc(presetLabel(unknown.presetId))}」是否已生效未知；核对前不会重复切换。当前显示：${esc(state.session?.presetId ?? state.runtime?.scope.presetId ?? "未知")} · 会话 ${esc(presetSwitchSessionTitle(state.session?.sessionId ?? state.runtime?.session?.sessionId))}</p>
+			<p>目标「${esc(presetLabel(unknown.presetId))}」是否已生效未知；核对前不会重复切换。当前显示：${esc(state.session?.presetId ?? state.runtime?.scope.presetId ?? "未知")} · 会话 ${esc(presetSwitchSessionTitle(state.session?.sessionId ?? state.runtime?.session?.sessionId, state.session?.presetId))}</p>
 			<div class="task-actions"><button type="button" id="preset-switch-reconcile" ${presetSwitchChecking ? "disabled" : ""}>${presetSwitchChecking ? "正在核对当前状态…" : "核对当前预设"}</button></div>
 		</section>`;
 	}
@@ -2811,7 +2816,7 @@ function renderPresetSwitchStatus(): string {
 		.join("");
 	const summary =
 		progress.phase === "ready"
-			? `<p>已切换到「${esc(presetLabel(progress.presetId))}」 · 当前会话 ${esc(presetSwitchSessionTitle(progress.sessionId ?? state.session?.sessionId))}${progress.message ? ` · ${esc(progress.message)}` : ""}</p>`
+			? `<p>已切换到「${esc(presetLabel(progress.presetId))}」 · 当前会话 ${esc(presetSwitchSessionTitle(progress.sessionId ?? state.session?.sessionId, progress.presetId))}${progress.message ? ` · ${esc(progress.message)}` : ""}</p>`
 			: failed
 				? `<p>${esc(progress.message ?? "切换失败，仍在原预设。")}</p>`
 				: `<p>正在切换到「${esc(presetLabel(progress.presetId))}」 · ${esc(presetSwitchPhaseLabels[progress.phase])}…${progress.phase === "preparing" ? "不会重复激活同一个预设。" : ""}</p>`;

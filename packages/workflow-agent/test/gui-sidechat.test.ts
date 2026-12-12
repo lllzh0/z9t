@@ -561,3 +561,49 @@ test("purge serializes with a concurrent submit from another worker", async () =
 		await fs.rm(dir, { recursive: true, force: true });
 	}
 });
+
+test("a v1 reset upgrades once so later turns enter the context", async () => {
+	const { dir, session, service, cleanup } = await fixture();
+	try {
+		await service.submit(scope, "main", "Q1", new AbortController().signal);
+		// Simulate the previous release's boolean file, which has no watermark.
+		const contextFile = path.join(dir, "chat-context", `${chatGroupKey(scope, "main")}.json`);
+		await fs.mkdir(path.dirname(contextFile), { recursive: true });
+		await Bun.write(contextFile, JSON.stringify({ version: 1, includeHistory: false }));
+
+		const refreshed = await service.history(scope, "main");
+		expect(refreshed).toMatchObject({ includeHistory: false, excludedRecords: 1 });
+		expect(refreshed.records.map(record => record.prompt)).toEqual(["Q1"]);
+		expect(JSON.parse(await Bun.file(contextFile).text())).toEqual({ version: 2, resetAfter: 1 });
+
+		session.calls.length = 0;
+		await service.submit(scope, "main", "Q2", new AbortController().signal);
+		expect(session.calls.at(-1)?.history).toEqual([]);
+		const afterQ2 = await service.history(scope, "main");
+		// The pre-upgrade record stays excluded; Q2 is context, not a new exclusion.
+		expect(afterQ2).toMatchObject({ includeHistory: false, excludedRecords: 1 });
+		expect(afterQ2.records.map(record => record.prompt)).toEqual(["Q1", "Q2"]);
+
+		session.calls.length = 0;
+		await service.submit(scope, "main", "Q3", new AbortController().signal);
+		const q3History = session.calls.at(-1)?.history as { role: string; content: unknown }[];
+		expect(q3History).toHaveLength(2);
+		expect(JSON.stringify(q3History)).toContain("Q2");
+		expect(JSON.stringify(q3History)).not.toContain("Q1");
+
+		// Restarting after the migration keeps Q2/Q3 as context instead of
+		// collapsing back to "exclude everything".
+		const restarted = new SideChatService({ session, scope: () => scope, dir });
+		const restartedHistory = await restarted.history(scope, "main");
+		expect(restartedHistory).toMatchObject({ includeHistory: false, excludedRecords: 1 });
+		session.calls.length = 0;
+		await restarted.submit(scope, "main", "Q4", new AbortController().signal);
+		const q4History = session.calls.at(-1)?.history as { content: unknown }[];
+		expect(q4History).toHaveLength(4);
+		expect(JSON.stringify(q4History)).toContain("Q2");
+		expect(JSON.stringify(q4History)).toContain("Q3");
+		expect(JSON.stringify(q4History)).not.toContain("Q1");
+	} finally {
+		await cleanup();
+	}
+});
