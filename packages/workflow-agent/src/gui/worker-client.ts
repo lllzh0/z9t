@@ -11,6 +11,7 @@ import type {
 } from "@z9t/workflow-ui-protocol";
 import { GUI_WORKER_TOKEN_ENV, parseWorkerReply, type WorkerReply, type WorkerScopeInfo } from "./worker-protocol";
 import { productPathEnv } from "../config/paths";
+import { MODEL_LOGIN_REQUIRED_EXIT, ModelLoginRequiredError } from "../models/login-required";
 
 /** The worker imports the SDK, so its cold start is the dominant cost (about 46s on Windows). */
 export const GUI_WORKER_DEFAULT_READY_TIMEOUT = process.platform === "win32" ? 240_000 : 60_000;
@@ -96,6 +97,7 @@ export class GuiWorkerClient {
 	#pending = new Map<number, Pending>();
 	#stderrTail = "";
 	#closed = false;
+	#exitError?: Error;
 
 	private constructor(options: WorkerSpawnOptions, emit: (event: GuiEvent) => void) {
 		this.#token = Bun.randomUUIDv7();
@@ -138,7 +140,11 @@ export class GuiWorkerClient {
 			this.#closed = true;
 			// The tail stays local: the browser receives a stable message without
 			// paths, credentials or model errors that stdout/stderr may carry.
-			this.#failAll(new Error(`GUI worker 已退出（${code}）`));
+			this.#exitError =
+				code === MODEL_LOGIN_REQUIRED_EXIT
+					? new ModelLoginRequiredError()
+					: new Error(`GUI worker 已退出（${code}）`);
+			this.#failAll(this.#exitError);
 			for (const listener of this.#exitListeners) listener(code);
 		});
 	}
@@ -205,6 +211,7 @@ export class GuiWorkerClient {
 	}
 
 	waitReady(): Promise<WorkerScopeInfo> {
+		if (this.#exitError) return Promise.reject(this.#exitError);
 		if (this.#scope) return Promise.resolve(this.#scope);
 		this.#ready ??= new Promise<WorkerScopeInfo>((resolve, reject) => {
 			this.#readyResolve = resolve;

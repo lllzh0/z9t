@@ -73,6 +73,33 @@ describe("AuthStorage.oauth.login default manual-code prompt gating", () => {
 		expect(forwarded?.onManualCodeInput).toBe(explicit);
 	});
 
+	it("discards credentials when authorization is cancelled before a provider returns", async () => {
+		const provider = "fixture-cancelled-login";
+		const started = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		registerOAuthProvider({
+			id: provider,
+			name: "Delayed provider",
+			sourceId: TEST_SOURCE,
+			async login() {
+				started.resolve();
+				await finish.promise;
+				return { access: "fixture-access", refresh: "fixture-refresh", expires: Date.now() + 60_000 };
+			},
+		});
+		const abort = new AbortController();
+		const login = storage.oauth.login(provider, {
+			signal: abort.signal,
+			onAuth: () => {},
+			onPrompt: async () => "",
+		});
+		await started.promise;
+		abort.abort();
+		finish.resolve();
+		await expect(login).rejects.toThrow();
+		expect(storage.credentials.has(provider)).toBe(false);
+	});
+
 	it("synthesizes a default manual-code prompt for a paste-code provider when the caller omits one", async () => {
 		let authUrl = "";
 		let promptMessage = "";

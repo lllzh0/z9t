@@ -8,6 +8,7 @@ import { fixture } from "./helpers";
 import { JournalStore } from "../src/changes/store";
 import { Database } from "bun:sqlite";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { defaultConfig, saveConfig } from "../src/config/config";
 
 function openTerminal(home: string, cwd: string, args: string[] = []) {
 	const terminal = new VirtualTerminal(120, 42);
@@ -61,6 +62,7 @@ function openTerminal(home: string, cwd: string, args: string[] = []) {
 		screen,
 		wait,
 		send: (text: string) => child.terminal!.write(text),
+		exited: child.exited,
 		ready: () => wait(() => output.includes("输入已就绪"), "input ready"),
 		idle: () => terminal.getViewport()[0]?.includes("就绪") === true,
 		async capture(name: string) {
@@ -79,6 +81,24 @@ function openTerminal(home: string, cwd: string, args: string[] = []) {
 		},
 	};
 }
+
+test.skipIf(process.platform === "win32")(
+	"an empty native profile opens the terminal login picker",
+	async () => {
+		const f = await fixture();
+		await saveConfig(f.home, defaultConfig());
+		const ui = openTerminal(f.home, f.cwd);
+		try {
+			await ui.wait(() => ui.screen().includes("登录模型供应商"), "first-run login picker");
+			ui.send("\x1b");
+			expect(await Promise.race([ui.exited, Bun.sleep(5_000).then(() => "timeout")])).toBe(0);
+		} finally {
+			await ui.close();
+			await f.close();
+		}
+	},
+	25_000,
+);
 
 test.skipIf(process.platform === "win32")(
 	"real terminal temporarily loads a preset-excluded dollar skill and revokes it across new conversations",

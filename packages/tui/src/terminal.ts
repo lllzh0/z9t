@@ -107,14 +107,11 @@ const OSC52_CLIPBOARD_WRITE = /\x1b\]52;([^;\x07\x1b]*);([^\x07\x1b]*)(\x07|\x1b
 
 /**
  * Split `data` into chunks whose encoded UTF-8 byte length is no greater than
- * `maxChunkBytes`, preferring a line boundary (`\n`) as the cut point so
- * escape sequences (which never contain `\n`) stay intact. The TUI's
- * full-paint buffers are line-structured (`buffer += "\r\n"` between rows),
- * so a newline almost always exists within the window. The fallback for a
- * buffer with no newline in range is a hard cut at the last UTF-8 code-point
- * boundary that still fits — the ConPTY viewport bug from a single oversized
- * write is strictly worse than a one-frame escape-sequence glitch on a
- * buffer the renderer effectively never produces.
+ * `maxChunkBytes`, preferring complete rows so row text and its control
+ * sequences stay together. Full paints separate rows with `\r\n`, while
+ * differential paints position each changed row and end it with a bare `\r`.
+ * When no row boundary fits, cut at a UTF-8 code-point boundary to avoid
+ * the viewport-tracking bug caused by oversized writes.
  *
  * UTF-16 code units are walked manually rather than measuring with
  * `Buffer.byteLength` per slice candidate: each code unit's UTF-8 width is
@@ -133,9 +130,7 @@ export function chunkForConPTY(data: string, maxChunkBytes: number = MAX_CONPTY_
 	let pos = 0;
 	while (pos < len) {
 		let bytes = 0;
-		// Index just past the most recent `\n` we've consumed inside [pos, i):
-		// the natural cut point that leaves escape sequences intact.
-		let lastNewlineEnd = -1;
+		let lastRowEnd = pos;
 		let i = pos;
 		while (i < len) {
 			const cu = data.charCodeAt(i);
@@ -161,16 +156,18 @@ export function chunkForConPTY(data: string, maxChunkBytes: number = MAX_CONPTY_
 				cuBytes = 3;
 			}
 			if (bytes + cuBytes > maxChunkBytes && i > pos) {
-				// Would overflow the cap. Cut at the last newline if we found one,
-				// otherwise hard-cut at the current code-point boundary.
-				const cut = lastNewlineEnd > pos ? lastNewlineEnd : i;
-				chunks.push(data.slice(pos, cut));
-				pos = cut;
+				let end = lastRowEnd > pos ? lastRowEnd : i;
+				// If the fallback lands inside CRLF, move the pair to the next write.
+				if (end > pos + 1 && data.charCodeAt(end - 1) === 0x0d && data.charCodeAt(end) === 0x0a) {
+					end--;
+				}
+				chunks.push(data.slice(pos, end));
+				pos = end;
 				break;
 			}
 			bytes += cuBytes;
 			i += cuLen;
-			if (cu === 0x0a) lastNewlineEnd = i;
+			if (cu === 0x0a || (cu === 0x0d && data.charCodeAt(i) !== 0x0a)) lastRowEnd = i;
 		}
 		if (i >= len) {
 			chunks.push(data.slice(pos));
@@ -2482,7 +2479,7 @@ export class ProcessTerminal implements Terminal {
 			// Windows ConPTY drops viewport tracking when a single write exceeds
 			// ~32-64 KB: the host UI's scroll position stays parked at wherever
 			// the write began, even though every byte landed in scrollback. Split
-			// large paints into newline-aligned chunks so each underlying
+			// large paints at row boundaries so each underlying
 			// `WriteFile` stays well below the threshold. The gate also covers
 			// WSL — `process.platform === "linux"` there, but stdout still
 			// crosses into ConPTY at the `wslhost` boundary, so the same per-

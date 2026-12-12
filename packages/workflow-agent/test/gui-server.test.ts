@@ -608,6 +608,96 @@ test("the built workbench is served from the configured web root", async () => {
 	}
 });
 
+test("serves the in-memory workbench even when an older build exists on disk", async () => {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gui-stale-web-"));
+	await Bun.write(path.join(dir, "index.html"), "old page");
+	await Bun.write(path.join(dir, "old.js"), "old script");
+	const index = '<script type="module" src="./fresh.js"></script>';
+	const script = 'console.log("fresh script")';
+	const webAssets = new Map([
+		["index.html", new Blob([index], { type: "text/html" })],
+		["fresh.js", new Blob([script], { type: "text/javascript" })],
+	]);
+	const server = await startGuiServer({ worker: new FakeWorker(), webRoot: dir, webAssets });
+	try {
+		const page = await fetch(server.url);
+		expect(await page.text()).toBe(index);
+		expect(page.headers.get("cache-control")).toBe("no-store");
+		const asset = await fetch(new URL("fresh.js", server.url));
+		expect(await asset.text()).toBe(script);
+		expect(asset.headers.get("content-type")).toContain("text/javascript");
+		expect((await fetch(new URL("old.js", server.url))).status).toBe(404);
+	} finally {
+		await server.stop();
+		await fs.rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("first login is available before the worker and resumes the same workbench after authorization", async () => {
+	const worker = new FakeWorker();
+	let authorizations = 0;
+	let startups = 0;
+	const server = await startGuiServer({
+		modelLogin: {
+			providers: [{ id: "fixture", name: "Fixture Subscription" }],
+			async signIn(provider, flow) {
+				authorizations++;
+				expect(provider).toBe("fixture");
+				flow.onAuth({ url: "https://example.test/authorize" });
+				expect(await flow.onPrompt({ message: "Authorization code", secret: true })).toBe("local-fixture-code");
+				flow.onStored?.();
+			},
+			async startWorker() {
+				if (++startups === 1) throw new Error("fixture worker boot failure");
+				return worker;
+			},
+		},
+	});
+	const signIn = async () => {
+		const response = await fetch(new URL("api/session", server.url), {
+			method: "POST",
+			headers: { "content-type": "application/json", origin: originOf(server) },
+			body: JSON.stringify({ mode: "local" }),
+		});
+		return (await response.json()) as { token: string; modelLoginRequired?: boolean };
+	};
+	const request = (token: string, body: object, origin = originOf(server)) =>
+		fetch(new URL("api/model-login", server.url), {
+			method: "POST",
+			headers: { "content-type": "application/json", origin, authorization: `Bearer ${token}` },
+			body: JSON.stringify(body),
+		});
+	try {
+		const first = await signIn();
+		const second = await signIn();
+		expect(first.modelLoginRequired).toBe(true);
+		const start = { action: "start", provider: "fixture" };
+		expect((await request(first.token, start, "https://foreign.test")).status).toBe(403);
+		expect((await request("invalid", start)).status).toBe(401);
+		const response = await request(first.token, start);
+		expect(response.status).toBe(200);
+		const login = (await response.json()) as { url: string; prompt: { id: string; secret: boolean } };
+		expect(login.url).toBe("https://example.test/authorize");
+		expect(login.prompt.secret).toBe(true);
+		const answer = { action: "answer", id: login.prompt.id, value: "local-fixture-code" };
+		expect((await request(second.token, answer)).status).toBe(409);
+		const progress = await request(second.token, { action: "read" });
+		expect(await progress.text()).not.toContain("example.test");
+		expect((await request(first.token, answer)).status).toBe(200);
+		const retryView = (await (await request(first.token, { action: "read" })).json()) as { canRetry: boolean };
+		expect(retryView.canRetry).toBe(true);
+		expect((await request(first.token, { action: "retry" })).status).toBe(200);
+		const connected = await signIn();
+		expect(connected.modelLoginRequired).toBeFalsy();
+		expect(authorizations).toBe(1);
+		expect(startups).toBe(2);
+		const client = await connect(`ws://127.0.0.1:${server.port}/ws`, ["gui.v1", connected.token]);
+		client.close();
+	} finally {
+		await server.stop();
+	}
+});
+
 test("an unbuilt workbench gives the user the command to prepare the frontend", async () => {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gui-empty-"));
 	const worker = new FakeWorker();

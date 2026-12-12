@@ -7,7 +7,7 @@ export function permissionLabel(mode: ApprovalMode): string {
 	return mode === "full" ? "完整授权 · 无沙箱" : mode === "auto" ? "自动授权" : "手动授权";
 }
 
-export function updateProductStatus(state: RunState, ctx: ExtensionContext): void {
+export function updateProductStatus(state: RunState, ctx: Pick<ExtensionContext, "ui">): void {
 	ctx.ui.setStatus(
 		"my-agent",
 		`z9t${state.preset ? ` · 预设 ${state.preset.id}` : ""} · ${state.light ? "轻量 · " : ""}${state.policy.mode === "plan" ? "计划" : "执行"} · ${permissionLabel(state.policy.approvalMode)}${state.models ? ` · ${state.models.current().key}` : ""}`,

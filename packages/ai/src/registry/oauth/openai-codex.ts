@@ -3,6 +3,7 @@
  */
 
 import { OPENAI_HEADER_VALUES } from "@oh-my-pi/pi-catalog/wire/codex";
+import { setTimeout as delay } from "node:timers/promises";
 import * as AIError from "../../error";
 import type { FetchImpl } from "../../types";
 import { isRecord } from "../../utils";
@@ -156,6 +157,7 @@ async function exchangeCodeForToken(
 	verifier: string,
 	redirectUri: string,
 	fetchImpl: FetchImpl = fetch,
+	signal = AbortSignal.timeout(TOKEN_REQUEST_TIMEOUT_MS),
 ): Promise<OAuthCredentials> {
 	const tokenResponse = await fetchImpl(TOKEN_URL, {
 		method: "POST",
@@ -167,7 +169,7 @@ async function exchangeCodeForToken(
 			code_verifier: verifier,
 			redirect_uri: redirectUri,
 		}),
-		signal: AbortSignal.timeout(TOKEN_REQUEST_TIMEOUT_MS),
+		signal,
 	});
 
 	if (!tokenResponse.ok) {
@@ -211,13 +213,18 @@ async function exchangeCodeForToken(
  * or when the browser callback flow fails with 403 (e.g. network/proxy issues).
  */
 export async function loginOpenAICodexDevice(ctrl: OAuthController): Promise<OAuthCredentials> {
+	const request = ctrl.fetch ?? fetch;
+	const requestSignal = () => {
+		const timeout = AbortSignal.timeout(TOKEN_REQUEST_TIMEOUT_MS);
+		return ctrl.signal ? AbortSignal.any([ctrl.signal, timeout]) : timeout;
+	};
 	ctrl.onProgress?.("Initiating device authorization…");
 
-	const initResponse = await fetch(DEVICE_USERCODE_URL, {
+	const initResponse = await request(DEVICE_USERCODE_URL, {
 		method: "POST",
 		headers: { "Content-Type": "application/json" },
 		body: JSON.stringify({ client_id: CLIENT_ID }),
-		signal: AbortSignal.timeout(TOKEN_REQUEST_TIMEOUT_MS),
+		signal: requestSignal(),
 	});
 
 	if (!initResponse.ok) {
@@ -253,20 +260,22 @@ export async function loginOpenAICodexDevice(ctrl: OAuthController): Promise<OAu
 	ctrl.onProgress?.(`Waiting for browser authorization (code: ${userCode})…`);
 
 	for (let poll = 0; poll < DEVICE_MAX_POLLS; poll++) {
-		await Bun.sleep(poll === 0 ? Math.min(pollIntervalMs, DEVICE_POLL_INTERVAL_MS) : pollIntervalMs);
+		await delay(poll === 0 ? Math.min(pollIntervalMs, DEVICE_POLL_INTERVAL_MS) : pollIntervalMs, undefined, {
+			signal: ctrl.signal,
+		});
 
 		if (ctrl.signal?.aborted) {
 			throw new AIError.LoginCancelledError("Device authorization cancelled");
 		}
 
-		const pollResponse = await fetch(DEVICE_TOKEN_URL, {
+		const pollResponse = await request(DEVICE_TOKEN_URL, {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({
 				device_auth_id: initData.device_auth_id,
 				user_code: userCode,
 			}),
-			signal: AbortSignal.timeout(TOKEN_REQUEST_TIMEOUT_MS),
+			signal: requestSignal(),
 		});
 
 		// 403/404 = authorization pending, keep polling
@@ -293,7 +302,13 @@ export async function loginOpenAICodexDevice(ctrl: OAuthController): Promise<OAu
 		}
 
 		ctrl.onProgress?.("Exchanging authorization code for tokens…");
-		return exchangeCodeForToken(pollData.authorization_code, pollData.code_verifier, DEVICE_REDIRECT_URI);
+		return exchangeCodeForToken(
+			pollData.authorization_code,
+			pollData.code_verifier,
+			DEVICE_REDIRECT_URI,
+			request,
+			requestSignal(),
+		);
 	}
 
 	throw new AIError.OAuthError("Device authorization timed out — user did not complete login in time", {

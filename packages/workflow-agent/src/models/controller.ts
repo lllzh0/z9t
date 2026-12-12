@@ -4,6 +4,7 @@ import { AuthStorage, SqliteAuthCredentialStore, type AuthApiKeyOptions } from "
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel, isGeneratedProvider } from "@oh-my-pi/pi-catalog/models";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
+import { ModelLoginRequiredError } from "./login-required";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { modelKind, type ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry, type ContextWindowTiers } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -59,10 +60,6 @@ export interface ProductModelsOptions {
 	native?: NativeModelHost;
 	preference?: { key?: string; save(key: string): Promise<void> };
 }
-
-/** Shown whenever no usable model is configured, instead of a product-specific provider. */
-const NO_MODEL_MESSAGE =
-	"未配置可用模型。请用与启动相同的 --home 运行 z9t login（或 bun run z9t login），登录后重新启动。--demo 可离线试用。";
 
 /** Demo binding metadata: the mock server reuses the bundled model descriptor with a local baseUrl. */
 const DEMO_MODEL: ModelConfig = { provider: "opencode-go", id: "deepseek-v4.1-flash", apiKeyEnv: "Z9T_DEMO_API_KEY" };
@@ -394,7 +391,7 @@ export class ProductModels {
 		);
 		if (pick) return `${pick.provider}/${pick.id}`;
 		const first = choices[0];
-		if (!first) throw new Error(NO_MODEL_MESSAGE);
+		if (!first) throw new ModelLoginRequiredError();
 		return first.key;
 	}
 	#nativeBinding(model: Model, effort?: ConfiguredThinkingLevel): ModelBinding {
@@ -436,7 +433,7 @@ export class ProductModels {
 	#bindNative(selection?: ModelSelection): ModelBinding {
 		const choices = this.#nativeChoices();
 		const key = selection?.model ?? choices[0]?.key;
-		if (!key) throw new Error(NO_MODEL_MESSAGE);
+		if (!key) throw new ModelLoginRequiredError();
 		// Accept the full `provider/id` key, a unique bare model id, or a unique
 		// substring so `/model deepseek-v4-flash` works without the provider prefix.
 		const wanted = key.toLowerCase();

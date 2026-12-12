@@ -546,3 +546,18 @@ export interface GuiBootstrap {
 	url: string;
 	serverEpoch: string;
 }
+
+export interface ModelLoginView {
+	providers: readonly { id: string; name: string }[];
+	status: "choose" | "waiting" | "starting" | "ready";
+	message?: string;
+	canRetry?: boolean;
+	url?: string;
+	instructions?: string;
+	prompt?: { id: string; message: string; placeholder?: string; secret?: boolean; allowEmpty?: boolean };
+}
+
+export type ModelLoginRequest =
+	| { action: "read" | "cancel" | "retry" }
+	| { action: "start"; provider: string }
+	| { action: "answer"; id: string; value: string };

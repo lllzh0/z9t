@@ -98,6 +98,17 @@ describe("issue #2034: chunk large terminal writes on Windows ConPTY", () => {
 			expect(chunks.join("")).toBe(data);
 		});
 
+		it("keeps CRLF together when the carriage return lands at the byte cap", () => {
+			const data = `${"a".repeat(9)}\r\n${"b".repeat(9)}\r\n`;
+			const chunks = chunkForConPTY(data, 10);
+			expect(chunks.join("")).toBe(data);
+			for (const chunk of chunks) {
+				expect(chunk.length).toBeLessThanOrEqual(10);
+				expect(chunk.startsWith("\n")).toBe(false);
+				expect(chunk.endsWith("\r")).toBe(false);
+			}
+		});
+
 		it("falls back to a raw split when the buffer contains no newlines", () => {
 			const data = "x".repeat(20_000);
 			const chunks = chunkForConPTY(data, 4 * 1024);
@@ -215,6 +226,31 @@ describe("issue #2034: chunk large terminal writes on Windows ConPTY", () => {
 				expect(Buffer.byteLength(chunk, "utf8")).toBeLessThanOrEqual(16 * 1024);
 			}
 			expect(conptyChunks.join("")).toBe(payload);
+		});
+
+		it("writes large Windows transcript updates as whole rows", () => {
+			const writes = captureStdoutWrites();
+			const terminal = new ProcessTerminal({ conpty: true });
+			// Differential paints address each changed row and return to column one, with no LF.
+			const rows = Array.from(
+				{ length: 80 },
+				(_, i) => `${ESC}[${i + 1};1H${ESC}[35m${"正文和状态".repeat(18)}${ESC}[0m\r`,
+			);
+			const payload = rows.join("");
+
+			try {
+				terminal.write(payload);
+
+				expect(writes.length).toBeGreaterThan(1);
+				expect(writes.join("")).toBe(payload);
+				for (const chunk of writes) {
+					expect(Buffer.byteLength(chunk, "utf8")).toBeLessThanOrEqual(16 * 1024);
+					expect(rows.some(row => chunk.startsWith(row))).toBe(true);
+					expect(chunk.endsWith("\r")).toBe(true);
+				}
+			} finally {
+				terminal.stop();
+			}
 		});
 
 		it("splits >16 KiB writes inside WSL because stdout still crosses ConPTY at wslhost", () => {

@@ -12,6 +12,7 @@ import { parseGuiAnswerFrame, parseGuiCommand } from "@z9t/workflow-ui-protocol"
 import { GuiAuth, tokenFromProtocols } from "./auth";
 import { GuiEventStream, type StreamedEvent } from "./event-stream";
 import type { WorkerScopeInfo } from "./worker-protocol";
+import { GuiModelLogin, type GuiModelLoginOptions } from "./model-login";
 
 /** The transport-facing subset of the worker; the real client and tests both implement it. */
 export interface GuiWorkerHandle {
@@ -26,12 +27,14 @@ export interface GuiWorkerHandle {
 }
 
 export interface GuiServerOptions {
-	worker: GuiWorkerHandle;
+	worker?: GuiWorkerHandle;
+	modelLogin?: GuiModelLoginOptions & { startWorker(): Promise<GuiWorkerHandle> };
 	port?: number;
 	ticketTtlMs?: number;
 	title?: string;
-	/** Directory with the built workbench (index.html + hashed assets). */
+	/** Prebuilt workbench directory, used when no in-memory assets are supplied. */
 	webRoot?: string;
+	webAssets?: ReadonlyMap<string, Blob>;
 }
 
 export interface GuiServer {
@@ -122,22 +125,29 @@ const SECURITY_HEADERS: Record<string, string> = {
 };
 
 export async function startGuiServer(options: GuiServerOptions): Promise<GuiServer> {
+	const webRoot = path.resolve(options.webRoot ?? path.join(import.meta.dir, "../../../workflow-web/dist"));
+	const webIndex = path.join(webRoot, "index.html");
+	const webAssets = options.webAssets;
+	const hasWeb = webAssets?.has("index.html") ?? (await Bun.file(webIndex).exists());
+
 	const auth = new GuiAuth();
 	const ticket = auth.issueTicket(options.ticketTtlMs);
 	const events = new GuiEventStream(Bun.randomUUIDv7());
 	const title = options.title ?? "z9t";
 	const pendingInteractions = new Set<string>();
-	const unsubscribeWorker = options.worker.onEvent(event => {
-		if (event.type === "interaction") pendingInteractions.add(event.payload.requestId);
-		else if (event.type === "interaction.settled") pendingInteractions.delete(event.payload.requestId);
-		events.publish(event);
-	});
-	// A replaced worker carries none of the old child's state: its pending
-	// interactions died with it, its events belong to a new epoch, and every
-	// connected browser must rebuild from a fresh snapshot instead of a stale
-	// cursor into the wiped event log.
-	const unsubscribeRecovered =
-		options.worker.onRecovered?.(scope => {
+	let worker: GuiWorkerHandle | undefined;
+	let unsubscribeWorker: (() => void) | undefined;
+	let unsubscribeRecovered: (() => void) | undefined;
+	let stopping = false;
+	function attachWorker(next: GuiWorkerHandle): void {
+		worker = next;
+		unsubscribeWorker = next.onEvent(event => {
+			if (event.type === "interaction") pendingInteractions.add(event.payload.requestId);
+			else if (event.type === "interaction.settled") pendingInteractions.delete(event.payload.requestId);
+			events.publish(event);
+		});
+		// A worker replacement resets the event cursor and pending interactions.
+		unsubscribeRecovered = next.onRecovered?.(scope => {
 			pendingInteractions.clear();
 			events.reset(Bun.randomUUIDv7());
 			events.publish({
@@ -149,29 +159,43 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 				payload: { level: "info", message: "GUI worker 已重新启动，会话状态已重建。" },
 			});
 			for (const socket of sockets) void sendSnapshot(socket);
-		}) ?? (() => {});
-	const webRoot = path.resolve(options.webRoot ?? path.join(import.meta.dir, "../../../workflow-web/dist"));
-	const webIndex = path.join(webRoot, "index.html");
-	const hasWeb = await Bun.file(webIndex).exists();
-
+		});
+	}
+	function sessionWorker(): GuiWorkerHandle {
+		if (!worker) throw new Error("请先登录模型供应商。");
+		return worker;
+	}
+	const loginOptions = options.modelLogin;
+	const modelLogin =
+		loginOptions &&
+		new GuiModelLogin(loginOptions, async () => {
+			const next = await loginOptions.startWorker();
+			if (stopping) {
+				await next.close();
+				throw new Error("工作台正在关闭。");
+			}
+			attachWorker(next);
+		});
 	const json = (body: unknown, status = 200): Response =>
 		Response.json(body, { status, headers: { "cache-control": "no-store", ...SECURITY_HEADERS } });
 
-	const staticFile = (urlPath: string): Promise<Response> => {
+	const staticFile = async (urlPath: string): Promise<Response> => {
 		const relative = urlPath === "/" ? "index.html" : decodeURIComponent(urlPath.replace(/^\/+/, ""));
 		const candidate = path.resolve(webRoot, relative);
 		if (candidate !== webRoot && !candidate.startsWith(webRoot + path.sep))
-			return Promise.resolve(new Response("forbidden", { status: 403 }));
-		const type = CONTENT_TYPES[path.extname(candidate).toLowerCase()] ?? "application/octet-stream";
-		return Bun.file(candidate)
-			.exists()
-			.then(exists =>
-				exists
-					? new Response(Bun.file(candidate), {
-							headers: { "content-type": type, "cache-control": "no-store", ...SECURITY_HEADERS },
-						})
-					: new Response("not found", { status: 404 }),
-			);
+			return new Response("forbidden", { status: 403 });
+		const diskFile = webAssets ? undefined : Bun.file(candidate);
+		const file =
+			webAssets?.get(path.normalize(relative)) ?? (diskFile && (await diskFile.exists()) ? diskFile : undefined);
+		if (!file) return new Response("not found", { status: 404 });
+		const type = webAssets ? file.type : CONTENT_TYPES[path.extname(candidate).toLowerCase()];
+		return new Response(file, {
+			headers: {
+				"content-type": type || "application/octet-stream",
+				"cache-control": "no-store",
+				...SECURITY_HEADERS,
+			},
+		});
 	};
 	const pageResponse = (): Promise<Response> | Response =>
 		hasWeb
@@ -230,7 +254,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 			for (let attempt = 0; attempt < 2; attempt++) {
 				const cursor = events.cursor;
 				const epoch = events.epoch;
-				const snapshot = await options.worker.snapshot();
+				const snapshot = await sessionWorker().snapshot();
 				if (!sockets.has(socket)) return;
 				if (epoch !== events.epoch) continue;
 				const replay = events.resume(cursor);
@@ -275,8 +299,28 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 			expiresAt: credential.expiresAt,
 			epoch: events.epoch,
 			cursor: events.cursor,
+			...(!worker && modelLogin ? { modelLoginRequired: true } : {}),
 		});
 	};
+	const handleModelLogin = async (req: Request, origin: string | null, host: string): Promise<Response> => {
+		if (!modelLogin) return json({ error: "无需首次登录。" }, 404);
+		if (origin !== `http://${host.toLowerCase()}`) return new Response("forbidden", { status: 403 });
+		const token = bearer(req);
+		if (!token || !auth.authorize(token)) return json({ error: "页面连接已过期，请刷新。" }, 401);
+		if (req.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json")
+			return json({ error: "需要 JSON 登录请求。" }, 415);
+		const raw = await req.text();
+		if (raw.length > 32_768) return json({ error: "登录输入过长。" }, 413);
+		let body: unknown;
+		try {
+			body = JSON.parse(raw);
+		} catch {
+			return json({ error: "无效的登录请求。" }, 400);
+		}
+		const result = modelLogin.request(token, body);
+		return json(result.body, result.status);
+	};
+	if (options.worker) attachWorker(options.worker);
 
 	const port = options.port ?? 0;
 	const actualPortNow = (): number => server.port ?? port;
@@ -293,6 +337,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 					return new Response("forbidden", { status: 403 });
 				const token = tokenFromProtocols(req.headers.get("sec-websocket-protocol"));
 				if (!auth.authorize(token)) return new Response("unauthorized", { status: 401 });
+				if (!worker) return json({ error: "请先登录模型供应商。" }, 503);
 				const epoch = url.searchParams.get("epoch");
 				const cursor = url.searchParams.get("cursor");
 				const upgraded = bunServer.upgrade(req, {
@@ -307,6 +352,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 			}
 			if (url.pathname === "/healthz") return new Response("ok");
 			if (url.pathname === "/api/session" && req.method === "POST") return openSession(req, origin, host);
+			if (url.pathname === "/api/model-login" && req.method === "POST") return handleModelLogin(req, origin, host);
 			if (url.pathname === "/api/ticket" && req.method === "POST") {
 				if (!auth.authorize(bearer(req))) return json({ error: "unauthorized" }, 401);
 				if (!auth.originAllowed(origin, actualPortNow())) return new Response("forbidden", { status: 403 });
@@ -370,7 +416,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 						}
 						try {
 							const parsed = parseGuiAnswerFrame(message);
-							options.worker.answerInteraction(parsed.requestId, parsed.scope, parsed.answer);
+							sessionWorker().answerInteraction(parsed.requestId, parsed.scope, parsed.answer);
 						} catch (error) {
 							socket.send(
 								JSON.stringify({
@@ -412,12 +458,14 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 							socket.send(JSON.stringify({ type: "result", result }));
 							return;
 						}
-						const pending = options.worker.execute(command).catch((error): CommandResult => ({
-							commandId: command.commandId,
-							ok: false,
-							code: "unconfirmed",
-							message: error instanceof Error ? error.message : String(error),
-						}));
+						const pending = sessionWorker()
+							.execute(command)
+							.catch((error): CommandResult => ({
+								commandId: command.commandId,
+								ok: false,
+								code: "unconfirmed",
+								message: error instanceof Error ? error.message : String(error),
+							}));
 						inFlightCommands.set(cacheKey, pending);
 						try {
 							const result = await pending;
@@ -449,7 +497,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 				// approvable, and a late click from another window must not land.
 				for (const requestId of pendingInteractions) {
 					try {
-						options.worker.cancelInteraction(requestId);
+						sessionWorker().cancelInteraction(requestId);
 					} catch {
 						// Already settled; cancellation is best effort.
 					}
@@ -467,9 +515,11 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 		auth,
 		events,
 		async stop() {
+			stopping = true;
+			const loginClosed = modelLogin?.close();
 			unsubscribeStream();
-			unsubscribeWorker();
-			unsubscribeRecovered();
+			unsubscribeWorker?.();
+			unsubscribeRecovered?.();
 			controller = undefined;
 			pendingInteractions.clear();
 			commandResults.clear();
@@ -479,7 +529,8 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 			// terminated sockets are already dead, so cap the wait and continue.
 			await Bun.sleep(20);
 			await Promise.race([server.stop(true).then(() => undefined), Bun.sleep(500)]);
-			await options.worker.close();
+			await worker?.close();
+			await loginClosed;
 		},
 	};
 }

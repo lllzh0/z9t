@@ -3,7 +3,11 @@ import { CLI_THINKING_LEVELS } from "@oh-my-pi/pi-tui/thinking";
 import type { RunState } from "../runtime/state";
 import { updateProductStatus } from "./permissions";
 
-export async function selectModel(state: RunState, ctx: ExtensionContext, args: string): Promise<void> {
+export async function selectModel(
+	state: RunState,
+	ctx: Pick<ExtensionContext, "ui" | "signal">,
+	args: string,
+): Promise<void> {
 	const models = state.models;
 	if (!models) throw new Error("模型连接尚未初始化");
 	const [requested, effort, ...extra] = args.trim().split(/\s+/);

@@ -26,6 +26,8 @@ import { postmortem } from "@oh-my-pi/pi-utils";
 import { runLoginCommand } from "@oh-my-pi/pi-coding-agent/cli/login-cli";
 import { registerWorkspaceMove, validateWorkspaceMove } from "./workspace-moves";
 import { relocateWorkspaceSessions } from "./runtime/workspace-relocation";
+import { ModelLoginRequiredError } from "./models/login-required";
+import { selectModel } from "./tui/model";
 
 const launcherToken = process.env.MY_AGENT_HANDOFF_TOKEN;
 
@@ -36,7 +38,7 @@ async function run(): Promise<void> {
 	});
 	if (values.help) {
 		process.stdout.write(
-			"z9t 0.2.0 · OMP\n编程与资料研究\n\n用法：bun run z9t [setup|doctor|diagnose|restore-config|login] [选项]\n  setup --defaults       保存默认资源与搜索配置，不发送请求\n  doctor                 离线检查配置、本地凭据和运行依赖\n  diagnose               预览脱敏诊断 JSON，不发送请求\n  diagnose --output 文件 保存诊断到新文件，不覆盖已有文件\n  login [provider]       登录模型供应商，同一 --home 下的预设共享原生登录\n  --demo                 本地模拟回答，不调用真实服务\n  --preset ID            按命名清单启动独立预设\n  preset list/create/copy/show/check/bind/unbind/default  管理预设\n  preset default --clear  清除全局默认\n  /preset                终端内创建、编辑和选择资源；下次启动生效\n  --light                不加载工作流资源和工具\n  --ui ink|classic       墨线界面（默认）或经典界面\n  --print --prompt 文本  输出一次回答；副作用默认拒绝\n  --home 路径            独立配置和会话目录\n  --cwd 路径             工作目录\n  --resume 会话文件      恢复当前配置目录内的 OMP 产品会话\n  --permissions 模式     manual 手动、auto 自动、full 完整授权；仅本次启动\n\n终端主菜单 /agent；计划模式 /agent-plan。配置修改在重启后生效。\n模型默认使用 z9t login；显式模型连接按 config.json 的 apiKeyEnv 读取密钥。搜索凭据为 TAVILY_API_KEY。\n",
+			"z9t 0.2.0 · OMP\n编程与资料研究\n\n用法：bun run z9t [setup|doctor|diagnose|restore-config|login] [选项]\n  setup --defaults       保存默认资源与搜索配置，不发送请求\n  doctor                 离线检查配置、本地凭据和运行依赖\n  diagnose               预览脱敏诊断 JSON，不发送请求\n  diagnose --output 文件 保存诊断到新文件，不覆盖已有文件\n  login [provider]       登录模型供应商，同一 --home 下的预设共享原生登录\n  --demo                 本地模拟回答，不调用真实服务\n  --preset ID            按命名清单启动独立预设\n  preset list/create/copy/show/check/bind/unbind/default  管理预设\n  preset default --clear  清除全局默认\n  /preset                终端内创建、编辑和选择资源；下次启动生效\n  --light                不加载工作流资源和工具\n  --ui ink|classic       墨线界面（默认）或经典界面\n  --print --prompt 文本  输出一次回答；副作用默认拒绝\n  --home 路径            独立配置和会话目录\n  --cwd 路径             工作目录\n  --resume 会话文件      恢复当前配置目录内的 OMP 产品会话\n  --permissions 模式     manual 手动、auto 自动、full 完整授权；仅本次启动\n\n终端主菜单 /agent；计划模式 /agent-plan。配置修改在重启后生效。\n终端和浏览器工作台会引导首次登录。显式模型连接按 config.json 的 apiKeyEnv 读取密钥。搜索凭据为 TAVILY_API_KEY。\n",
 		);
 		process.stdout.write(
 			"预设交接：/preset use ID [--new]；/resume 可跨预设选择历史。忙碌时拒绝，准备时 Esc 取消。\n",
@@ -197,23 +199,45 @@ async function run(): Promise<void> {
 	delete process.env.MY_AGENT_HANDOFF_PREPARE;
 	delete process.env.MY_AGENT_HANDOFF_PLAN;
 	const handoff = handoffToken && process.send ? new HandoffConnection(handoffToken) : undefined;
-	const host = await openHost({
-		home,
-		cwd,
-		demo: values.demo,
-		light: values.light,
-		resume: values.resume,
-		interactive: !values.print,
-		permissions,
-		preset: values.preset,
-		plan: startPlan,
-		prepared: preparing,
-		onAllocated:
-			handoff && preparing
-				? (id, file) =>
-						handoff.send({ type: "allocated", session: { id, resume: file, preset: values.preset ?? "legacy" } })
-				: undefined,
-	});
+	const open = () =>
+		openHost({
+			home,
+			cwd,
+			demo: values.demo,
+			light: values.light,
+			resume: values.resume,
+			interactive: !values.print,
+			permissions,
+			preset: values.preset,
+			plan: startPlan,
+			prepared: preparing,
+			onAllocated:
+				handoff && preparing
+					? (id, file) =>
+							handoff.send({
+								type: "allocated",
+								session: { id, resume: file, preset: values.preset ?? "legacy" },
+							})
+					: undefined,
+		});
+	let signedIn = false;
+	let host: Awaited<ReturnType<typeof openHost>>;
+	while (true) {
+		try {
+			host = await open();
+			break;
+		} catch (error) {
+			if (!(error instanceof ModelLoginRequiredError) || values.print || preparing) throw error;
+			if (!signedIn) handoff?.send({ type: "onboarding" });
+			const { firstTerminalLogin } = await import("./tui/first-login");
+			if (!(await firstTerminalLogin(home, signedIn ? "已保存登录，但这个供应商还没有可用模型。" : undefined))) {
+				handoff?.send({ type: "closed" });
+				handoff?.finish();
+				return;
+			}
+			signedIn = true;
+		}
+	}
 	// CLI prompts enter the SDK directly rather than passing the TUI input hook.
 	if (values.prompt) host.state.policy.setUserTask(values.prompt);
 	if (values.print) {
@@ -316,6 +340,7 @@ async function run(): Promise<void> {
 				host.closed,
 			);
 			host.state.snapshotWritable = true;
+			if (signedIn) mode.showStatus("登录完成 · 输入 /model 选择模型");
 			handoff?.attach(
 				host,
 				cancel => {
@@ -332,6 +357,14 @@ async function run(): Promise<void> {
 				},
 				() => handoffClosed.resolve(),
 			);
+			const selectionUi = signedIn ? mode.getToolUIContext() : undefined;
+			if (selectionUi) {
+				try {
+					await selectModel(host.state, { ui: selectionUi }, "");
+				} catch (error) {
+					mode.showWarning(error instanceof Error ? error.message : "无法切换模型，请用 /model 重试。");
+				}
+			}
 			if (values.prompt) await host.session.prompt(values.prompt);
 			await runProductInputLoop(mode, host.session, Promise.race([host.closed, handoffClosed.promise]));
 		} finally {

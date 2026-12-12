@@ -13,7 +13,17 @@ export interface HandoffSession extends PresetTarget {
 export interface HandoffMessage {
 	version: 1;
 	token: string;
-	type: "online" | "request" | "cancel" | "allocated" | "prepared" | "activate" | "close" | "closed" | "failed";
+	type:
+		| "online"
+		| "onboarding"
+		| "request"
+		| "cancel"
+		| "allocated"
+		| "prepared"
+		| "activate"
+		| "close"
+		| "closed"
+		| "failed";
 	requestId?: string;
 	target?: PresetTarget;
 	session?: HandoffSession;
@@ -32,9 +42,18 @@ export function handoffMessage(input: unknown, token: string): HandoffMessage | 
 	const value = input as Record<string, unknown>;
 	if (value.version !== 1 || value.token !== token || typeof value.type !== "string") return;
 	if (
-		!["online", "request", "cancel", "allocated", "prepared", "activate", "close", "closed", "failed"].includes(
-			value.type,
-		)
+		![
+			"online",
+			"onboarding",
+			"request",
+			"cancel",
+			"allocated",
+			"prepared",
+			"activate",
+			"close",
+			"closed",
+			"failed",
+		].includes(value.type)
 	)
 		return;
 	if (

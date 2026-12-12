@@ -76,6 +76,7 @@ import {
 } from "./state";
 import { sessionBadge, skillOptions, tasksForSession } from "./navigation";
 import { escapeHtml as esc, renderMarkdown } from "./markdown";
+import { showFirstLogin } from "./first-login";
 import { ModelPicker, modelSelectionKey, shortModelName, thinkingLabel } from "./model-picker";
 import {
 	folderName,
@@ -245,6 +246,8 @@ let fragmentFeedback: { text: string; error?: boolean } | undefined;
 const pendingResults = new Map<string, (result: CommandResult | undefined) => void>();
 const WORKBENCH_TITLE = "z9t · 本地工作台";
 const modelPicker = new ModelPicker(model => void chooseModel(model));
+let pickModelAfterLogin = false;
+let firstLoginVisible = false;
 
 function nextCommandId(): string {
 	return `web-${++commandSeq}`;
@@ -293,7 +296,17 @@ async function connect(): Promise<void> {
 			body: JSON.stringify({ mode: "local" }),
 		});
 		if (!response.ok) throw new Error(`无法建立本地连接（HTTP ${response.status}）`);
-		({ token } = (await response.json()) as { token: string });
+		const bootstrap = (await response.json()) as { token: string; modelLoginRequired?: boolean };
+		token = bootstrap.token;
+		if (bootstrap.modelLoginRequired) {
+			firstLoginVisible = true;
+			showFirstLogin(appRoot, token, () => {
+				firstLoginVisible = false;
+				pickModelAfterLogin = true;
+				void connect();
+			});
+			return;
+		}
 	} catch (error) {
 		if (!reconnectAttempts) {
 			fatal(error instanceof Error ? error.message : String(error));
@@ -456,6 +469,10 @@ function receive(raw: unknown): void {
 			if (draftDirty) scheduleDraftSave();
 		}
 		render();
+		if (pickModelAfterLogin && canChangeModel()) {
+			pickModelAfterLogin = false;
+			openModelPicker("choose-model");
+		}
 		return;
 	}
 	if (frame.type === "result") {
@@ -1044,6 +1061,7 @@ function jumpToReplyActivity(): void {
 }
 
 function render(): void {
+	if (firstLoginVisible) return;
 	// Rebuilding the shell while an IME composition is open would discard the
 	// candidate window; batch those updates until composition ends.
 	if (composing) {
@@ -2356,7 +2374,7 @@ function renderRuntimePanel(): string {
 		<section class="settings-section" aria-label="模型">
 			<h3>模型</h3>
 			<button type="button" id="settings-model" aria-haspopup="dialog" ${canChangeModel() ? "" : "disabled"}>切换模型</button>
-			<p class="hint">切换的模型会作为当前预设下次启动时的默认模型。供应商登录使用 <code>z9t login</code>。</p>
+			<p class="hint">切换的模型会作为当前预设下次启动时的默认模型。已有会话可在终端输入 <code>/login</code> 添加供应商。</p>
 		</section>
 		<h3>当前运行</h3>
 		${

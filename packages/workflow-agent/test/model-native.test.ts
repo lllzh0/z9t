@@ -10,6 +10,10 @@ import { discoverAuthStorage } from "@oh-my-pi/pi-coding-agent/sdk";
 import { getModelDbPath } from "@oh-my-pi/pi-utils/dirs";
 import { defaultConfig } from "../src/config/config";
 import { ProductModels } from "../src/models/controller";
+import { ModelLoginRequiredError } from "../src/models/login-required";
+import { loginModel } from "../src/models/login";
+import { productAgentDir, productAuthDbPath } from "../src/config/paths";
+import { registerOAuthProvider, unregisterOAuthProvider } from "@oh-my-pi/pi-ai/registry/oauth";
 import type { RunState } from "../src/runtime/state";
 
 // Ambient provider keys belong to other tools on the machine; the product must
@@ -28,6 +32,7 @@ afterEach(async () => {
 });
 
 interface NativeOwnerOptions {
+	agentDir?: string;
 	ambient?: Partial<Record<(typeof AMBIENT_KEYS)[number], string>>;
 	/** Simulates `z9t login`: an API key stored in this product's own agent.db. */
 	stored?: { provider: string; key: string };
@@ -35,8 +40,8 @@ interface NativeOwnerOptions {
 }
 
 async function nativeOwner(options: NativeOwnerOptions = {}) {
-	const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "z9t-native-models-"));
-	tempDirs.push(agentDir);
+	const agentDir = options.agentDir ?? (await fs.mkdtemp(path.join(os.tmpdir(), "z9t-native-models-")));
+	if (!options.agentDir) tempDirs.push(agentDir);
 	for (const key of AMBIENT_KEYS) {
 		const value = options.ambient?.[key];
 		if (value === undefined) delete process.env[key];
@@ -101,8 +106,48 @@ test("native model mode lists only models whose credentials this product stored"
 
 test("an ambient provider key alone cannot create a native model choice", async () => {
 	await expect(nativeOwner({ ambient: { OPENAI_API_KEY: "ambient-openai-key-from-another-tool" } })).rejects.toThrow(
-		"z9t login",
+		ModelLoginRequiredError,
 	);
+});
+
+test("first login runs an OMP provider and saves its grant in the product database", async () => {
+	const home = await fs.mkdtemp(path.join(os.tmpdir(), "z9t-first-login-test-"));
+	tempDirs.push(home);
+	const id = "fixture-first-model-login";
+	registerOAuthProvider({
+		id,
+		name: "Fixture Subscription",
+		storeCredentialsAs: "openai",
+		async login(callbacks) {
+			callbacks.onAuth({ url: "https://example.test/authorize" });
+			expect(await callbacks.onPrompt({ message: "Fixture authorization code" })).toBe("fixture-code");
+			return { access: "fixture-access", refresh: "fixture-refresh", expires: Date.now() + 60_000 };
+		},
+	});
+	try {
+		let stored = false;
+		await loginModel(home, id, {
+			onAuth: info => expect(info.url).toBe("https://example.test/authorize"),
+			async onPrompt(prompt) {
+				expect(prompt.secret).toBe(true);
+				return "fixture-code";
+			},
+			onStored: () => {
+				stored = true;
+			},
+		});
+		expect(stored).toBe(true);
+		expect(SqliteAuthCredentialStore.hasActiveCredentials(productAuthDbPath(home))).toBe(true);
+		const { models, authStorage } = await nativeOwner({ agentDir: productAgentDir(home) });
+		try {
+			expect(models.list().some(choice => choice.provider === "openai")).toBe(true);
+		} finally {
+			await models.dispose();
+			authStorage.close();
+		}
+	} finally {
+		unregisterOAuthProvider(id);
+	}
 });
 
 test("logging out stops an active model from using a key exported for another tool", async () => {

@@ -1559,8 +1559,12 @@ async function runWorkbench(modelConfig: Config): Promise<void> {
 		pass("启动 --gui 实例", instance.url);
 
 		const page = await (await fetch(`${instance.base}/`)).text();
-		if (page.includes("index-") && page.includes(".js")) pass("托管构建后的工作台页面");
-		else fail("托管构建后的工作台页面", "页面没有引用打包资源");
+		const script = page.match(/<script\b[^>]*\bsrc="([^"]+\.js)"/)?.[1];
+		if (!script) throw new Error("工作台页面没有引用打包后的脚本");
+		const asset = await fetch(new URL(script, instance.url));
+		if (!asset.ok || !asset.headers.get("content-type")?.includes("javascript"))
+			throw new Error(`工作台脚本无法加载（HTTP ${asset.status}）`);
+		pass("托管构建后的工作台页面");
 
 		const exchange = await fetch(`${instance.base}/api/session`, {
 			method: "POST",

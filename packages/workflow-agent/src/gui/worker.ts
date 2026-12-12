@@ -20,6 +20,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { setSessionArchived, setSessionPinned } from "@oh-my-pi/pi-coding-agent/session/session-pins";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { MODEL_LOGIN_REQUIRED_EXIT, ModelLoginRequiredError } from "../models/login-required";
 import type {
 	ChatSoul,
 	CommandResult,
@@ -1585,6 +1586,6 @@ export { GUI_WORKER_READY_TIMEOUT_MS as WORKER_READY_TIMEOUT };
 if (import.meta.main) {
 	void startGuiWorker().catch(error => {
 		process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-		process.exit(1);
+		process.exit(error instanceof ModelLoginRequiredError ? MODEL_LOGIN_REQUIRED_EXIT : 1);
 	});
 }

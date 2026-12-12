@@ -190,11 +190,11 @@ export class LoginDialogComponent extends OverlayPanel {
 	/**
 	 * Show input for manual code/URL entry (for callback server providers)
 	 */
-	showManualInput(prompt: string, signal?: AbortSignal): Promise<string> {
+	showManualInput(prompt: string, signal?: AbortSignal, options?: { secret?: boolean }): Promise<string> {
 		// Keep retry chrome in place, but discard prior prompt undo/kill history.
 		const mounted = this.#contentContainer.children.indexOf(this.#input);
 		const previousInput = this.#input;
-		this.#input = this.#createInput();
+		this.#input = this.#createInput(options?.secret);
 		const nativeMounted = this.#nativeSteps.find(step => step.kind === "input" && step.field === previousInput);
 		if (mounted !== -1) {
 			// The flow asks again only when the last paste carried no usable code.

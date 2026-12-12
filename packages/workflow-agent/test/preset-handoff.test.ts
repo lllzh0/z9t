@@ -19,6 +19,30 @@ import { ProductSessions } from "../src/runtime/sessions";
 import { PreparedTranscript } from "../src/presets/prepared-transcript";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
+test("first login can outlast startup and then exit cleanly", async () => {
+	const token = Bun.randomUUIDv7();
+	const inbox = new HandoffInbox();
+	const exit = Promise.withResolvers<number>();
+	const status = superviseHandoffs(
+		{
+			home: os.tmpdir(),
+			cwd: os.tmpdir(),
+			timeoutMs: 20,
+			spawn() {
+				inbox.put({ version: 1, token, type: "onboarding" });
+				return { done: exit.promise, inbox, send() {}, async stop() {} };
+			},
+			recoverCommand: () => "unused",
+			notify: () => {},
+		},
+		{ preset: "legacy" },
+	);
+	await Bun.sleep(40);
+	inbox.put({ version: 1, token, type: "closed" });
+	exit.resolve(0);
+	await expect(status).resolves.toBe(0);
+});
+
 for (const changed of [false, true])
 	test(`prepared transcript buffers startup entries, preserves ownership and ${changed ? "rejects outside changes" : "publishes before later appends"}`, async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "prepared-transcript-"));

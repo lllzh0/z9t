@@ -60,6 +60,21 @@ body {
 .fatal h1 {
 	font-size: 1.2rem;
 }
+.model-login-form {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.6rem;
+	align-items: end;
+	margin-block: 1rem;
+}
+.model-login-form label {
+	display: grid;
+	gap: 0.25rem;
+}
+.model-login-instructions {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
 .hint {
 	color: var(--muted);
 }

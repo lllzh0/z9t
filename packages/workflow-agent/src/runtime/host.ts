@@ -215,12 +215,9 @@ export async function openHost(options: HostOptions): Promise<Host> {
 					cwd,
 					authStorageOptions: { allowEnvFallback: false },
 				});
-				nativeHost = {
-					authStorage: nativeAuth,
-					registry: new ModelRegistry(nativeAuth, path.join(sharedAgentDir, "models.yml"), {
-						settings,
-					}),
-				};
+				const registry = new ModelRegistry(nativeAuth, path.join(sharedAgentDir, "models.yml"), { settings });
+				await registry.hydrateCredentialScopedModelCaches();
+				nativeHost = { authStorage: nativeAuth, registry };
 			}
 			const preferenceFile = path.join(agentDir, "model-default.json");
 			const configuredDefault = config.model

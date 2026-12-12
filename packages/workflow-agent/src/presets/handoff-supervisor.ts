@@ -54,7 +54,7 @@ export async function superviseHandoffs(options: HandoffLaunch, initial: PresetT
 		peers.add(peer);
 		return peer;
 	};
-	const wait = async (peer: HandoffPeer, expected: string, signal?: AbortSignal) => {
+	const wait = async (peer: HandoffPeer, expected: string | readonly string[], signal?: AbortSignal) => {
 		const deadline = handoffDeadline(timeout, [
 			...(signal ? [signal] : []),
 			...(options.signal ? [options.signal] : []),
@@ -63,7 +63,8 @@ export async function superviseHandoffs(options: HandoffLaunch, initial: PresetT
 			for (;;) {
 				const message = await peer.inbox.next(deadline.signal);
 				if (message.type === "failed") throw new Error(message.error ?? "子进程交接失败。");
-				if (message.type === expected) return message;
+				if (typeof expected === "string" ? message.type === expected : expected.includes(message.type))
+					return message;
 			}
 		} finally {
 			deadline.dispose();
@@ -102,7 +103,17 @@ export async function superviseHandoffs(options: HandoffLaunch, initial: PresetT
 	const seen = new Set<string>();
 	try {
 		active = spawn(initial, false);
-		await wait(active, "online");
+		const startup = await wait(active, ["online", "onboarding"]);
+		if (startup.type === "onboarding") {
+			// Browser authorization is attended and can outlast machine startup.
+			const signal = options.signal ?? new AbortController().signal;
+			for (;;) {
+				const message = await active.inbox.next(signal);
+				if (message.type === "closed") return await active.done;
+				if (message.type === "failed") throw new Error(message.error ?? "首登后启动失败。");
+				if (message.type === "online") break;
+			}
+		}
 		for (;;) {
 			let request: HandoffMessage;
 			try {
