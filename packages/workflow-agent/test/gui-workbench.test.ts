@@ -1335,10 +1335,14 @@ test("a fast preset switch shows each phase and activates exactly once", async (
 	gui.select("[data-panel=runtime]").click();
 	choose(gui, "beta");
 	await Bun.sleep(0);
+	// The integrated capability preview always precedes a preset switch.
+	const preview = gui.select(".preset-preview");
+	expect(preview.textContent).toContain("Beta");
+	expect(preview.textContent).toContain("确认切换");
+	gui.select("#preset-preview-confirm").click();
+	await Bun.sleep(0);
 	const command = gui.commands.findLast(item => item.type === "presets.select")!;
 	expect(command).toMatchObject({ presetId: "beta" });
-	// A clean switch with default permissions does not demand an extra dialog.
-	expect(gui.document.querySelector(".preset-switch-review")).toBeNull();
 	expect(gui.select(".preset-switch-progress").textContent).toContain("准备新工作进程");
 
 	gui.emit("preset.switch", { phase: "activating", presetId: "beta", previousPresetId: "fixture" });
@@ -1378,16 +1382,15 @@ test("risky preset content requires confirmation while a clean switch does not",
 	choose(gui, "beta");
 	await Bun.sleep(0);
 	expect(gui.commands.some(item => item.type === "presets.select")).toBe(false);
-	const review = gui.select(".preset-switch-review");
-	expect(review.textContent).toContain("Beta");
-	expect(review.textContent).toContain("Fixture");
-	expect(review.textContent).toContain("自动授权");
-	gui.select("#preset-switch-cancel").click();
-	expect(gui.document.querySelector(".preset-switch-review")).toBeNull();
+	const preview = gui.select(".preset-preview");
+	expect(preview.textContent).toContain("Beta");
+	expect(preview.textContent).toContain("自动授权");
+	gui.select("#preset-preview-cancel").click();
+	expect(gui.document.querySelector(".preset-preview")).toBeNull();
 	expect(gui.commands.some(item => item.type === "presets.select")).toBe(false);
 	choose(gui, "beta");
 	await Bun.sleep(0);
-	gui.select("#preset-switch-confirm").click();
+	gui.select("#preset-preview-confirm").click();
 	await Bun.sleep(0);
 	expect(gui.commands.findLast(item => item.type === "presets.select")).toMatchObject({ presetId: "beta" });
 });
@@ -1401,8 +1404,8 @@ test("a failed draft save stops a preset switch and keeps the text", async () =>
 	gui.dispatch(draft, "input");
 	choose(gui, "beta");
 	await Bun.sleep(0);
-	expect(gui.select(".preset-switch-review").textContent).toContain("未发送草稿");
-	gui.select("#preset-switch-confirm").click();
+	expect(gui.select(".preset-preview").textContent).toContain("未发送草稿");
+	gui.select("#preset-preview-confirm").click();
 	await Bun.sleep(0);
 	const save = gui.commands.findLast(command => command.type === "ui.save")!;
 	expect(JSON.stringify(save)).toContain("切换前必须保存");
@@ -1418,6 +1421,8 @@ test("a timed-out preset switch waits for reconciliation before retrying", async
 	gui.control(true);
 	gui.select("[data-panel=runtime]").click();
 	choose(gui, "beta");
+	await Bun.sleep(0);
+	gui.select("#preset-preview-confirm").click();
 	await Bun.sleep(0);
 	const command = gui.commands.findLast(item => item.type === "presets.select")!;
 	gui.runTimer(260_000);
@@ -1468,6 +1473,8 @@ test("a disconnect leaves the preset unconfirmed and reconnect reconciles before
 	gui.select("[data-panel=runtime]").click();
 	choose(gui, "beta");
 	await Bun.sleep(0);
+	gui.select("#preset-preview-confirm").click();
+	await Bun.sleep(0);
 	gui.disconnect();
 	await Bun.sleep(0);
 	expect(gui.select(".preset-switch-progress.unresolved").textContent).toContain("结果未确认");
@@ -1493,7 +1500,7 @@ test("a successful switch restores the saved draft under the new preset session"
 	gui.dispatch(draft, "input");
 	choose(gui, "beta");
 	await Bun.sleep(0);
-	gui.select("#preset-switch-confirm").click();
+	gui.select("#preset-preview-confirm").click();
 	await Bun.sleep(0);
 	const save = gui.commands.findLast(command => command.type === "ui.save")!;
 	expect(JSON.stringify(save)).toContain("切换后应恢复");

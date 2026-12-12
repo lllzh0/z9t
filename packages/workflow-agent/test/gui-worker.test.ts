@@ -2056,6 +2056,14 @@ test(
 				await client.close();
 			}
 		} finally {
+			if (keyBefore === undefined) delete process.env.PRODUCT_TEST_KEY;
+			else process.env.PRODUCT_TEST_KEY = keyBefore;
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
 test(
 	"sidechat history and context stay aligned with the mock model across a worker restart",
 	async () => {
