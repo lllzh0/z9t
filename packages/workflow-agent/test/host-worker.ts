@@ -40,6 +40,7 @@ const options = JSON.parse(process.argv[2]) as {
 	promptAfterCommands?: string;
 	promptsBefore?: string[];
 	resumeSelection?: string;
+	agentMenuSelection?: string;
 	resumeScenario?:
 		| "busy"
 		| "switch-failure"
@@ -118,6 +119,10 @@ try {
 		ui.notify = message => {
 			notifications.push(message);
 		};
+		if (options.agentMenuSelection) {
+			ui.select = async (title: string) =>
+				title === "z9t" ? options.agentMenuSelection : undefined;
+		}
 		if (options.resumeSelection) {
 			const interactiveUI: ExtensionUIContext = Object.create(ui);
 			interactiveUI.custom = async <T>() => {

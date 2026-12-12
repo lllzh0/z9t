@@ -40,6 +40,7 @@ test("model-origin guarded commands stay handled and never reach the model", () 
 		"/goal 继续",
 		"/permissions full",
 		"/code-mode on",
+		"/project resume 1",
 	]) {
 		const decision = classifyProductInput({ text, source: "extension" }, NO_CAPABILITIES);
 		expect(decision.kind).toBe("handled");
