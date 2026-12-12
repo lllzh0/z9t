@@ -321,6 +321,32 @@ test("permanent delete purges only that session's records, souls and work receip
 	}
 });
 
+test("a warmed cache in another worker cannot resurrect a purged record", async () => {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gui-sidechat-cache-"));
+	const serviceA = new SideChatService({ session: new FakeSession(), scope: () => scope, dir });
+	const otherSession = { ...scope, sessionId: "session-2" };
+	const serviceB = new SideChatService({ session: new FakeSession(), scope: () => otherSession, dir });
+	try {
+		await serviceA.submit(scope, "main", "A_MUST_STAY_DELETED", new AbortController().signal);
+		// Warm its cache with A's record before the other worker purges it.
+		expect(await serviceB.list()).toHaveLength(1);
+		await serviceA.purgeSession({
+			projectId: scope.projectId,
+			presetId: scope.presetId,
+			sessionId: scope.sessionId,
+		});
+		await serviceB.submit(otherSession, "main", "B_AFTER_PURGE", new AbortController().signal);
+		const stored = await Bun.file(serviceA.file).text();
+		expect(stored).not.toContain("A_MUST_STAY_DELETED");
+		expect(stored).toContain("B_AFTER_PURGE");
+		const reopened = new SideChatService({ session: new FakeSession(), scope: () => scope, dir });
+		expect(await reopened.list(undefined, scope)).toEqual([]);
+		expect(await reopened.list(undefined, otherSession)).toHaveLength(1);
+	} finally {
+		await fs.rm(dir, { recursive: true, force: true });
+	}
+});
+
 test("purge serializes with a concurrent submit from another worker", async () => {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gui-sidechat-lock-"));
 	const serviceA = new SideChatService({ session: new FakeSession(), scope: () => scope, dir });

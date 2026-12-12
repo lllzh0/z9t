@@ -223,9 +223,25 @@ function uiUpdateOf(update: UiStateUpdateWire): UiStateUpdate {
 }
 
 /**
+ * True only when the session file is absent. Permission errors are treated as
+ * "still present": without proof the file is gone, deleting companion copies
+ * would claim a session was removed while it can still be opened.
+ */
+async function sessionFileRemoved(file: string): Promise<boolean> {
+	try {
+		await fs.lstat(file);
+		return false;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "ENOENT";
+	}
+}
+
+/**
  * Removes the per-session runtime state directory (jobs, traces, collaboration
  * data, journal members, etc.) after its session file was deleted. A manifest
- * that names another preset/session is treated as foreign and left alone.
+ * that names another preset/session is treated as foreign and left alone; a
+ * missing manifest is treated as owned because the directory path is keyed by
+ * the globally unique session ID.
  */
 export async function removeSessionStateDirectory(home: string, key: SessionKey): Promise<void> {
 	const directory = sessionStateDirectory(home, key.sessionId);
@@ -1190,16 +1206,18 @@ class WorkerWorkspace implements WorkspacePort {
 				this.#assertNoPausedMessages(key);
 				await storage.deleteSessionWithArtifacts(file);
 			} catch (error) {
-				// deleteSessionWithArtifacts unlinks the session file before removing
-				// the artifacts directory. A failure here can therefore leave the
-				// session already gone while drafts/side chats/state still exist;
-				// those copies must be attempted anyway and the residue reported.
+				// A refusal (paused messages, unlink permission) must leave every
+				// companion copy untouched while the session file still exists.
+				// deleteSessionWithArtifacts only throws after removal for artifacts
+				// cleanup, which is safe to follow with the companion cleanup below.
+				if (!(await sessionFileRemoved(file))) throw error;
 				storageFailure = `会话文件或附件：${error instanceof Error ? error.message : String(error)}`;
 			} finally {
 				release();
 			}
-			// Remove the copies the UI can surface later (drafts, side-chat
-			// records, state/artifacts) even when the storage step partially failed.
+			// Companion cleanup only ever runs once the session file is gone. This
+			// keeps a failed unlink from destroying drafts/side chats/state/.bak
+			// while the session can still be opened.
 			const failures = await this.#cleanupDeletedSessionCopies(key, file);
 			this.#changed();
 			const all = [...(storageFailure ? [storageFailure] : []), ...failures];

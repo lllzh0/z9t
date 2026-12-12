@@ -407,6 +407,7 @@ async function connect(): Promise<void> {
 		finishReplay();
 		clearPermissionNotice();
 		control = undefined;
+		traceConsent = false;
 		delete appRoot.dataset.readonly;
 		for (const resolve of pendingResults.values()) resolve(undefined);
 		pendingResults.clear();

@@ -62,9 +62,19 @@ function recordIdentity(record: SideChatRecord): string {
 	]);
 }
 
-function mergeRecords(onDisk: readonly SideChatRecord[], cached: readonly SideChatRecord[] | undefined): SideChatRecord[] {
-	const seen = new Set(onDisk.map(recordIdentity));
-	return [...onDisk, ...(cached ?? []).filter(record => !seen.has(recordIdentity(record)))];
+function addUniqueRecords(
+	base: readonly SideChatRecord[],
+	additions: readonly SideChatRecord[],
+): SideChatRecord[] {
+	const seen = new Set(base.map(recordIdentity));
+	const merged = [...base];
+	for (const record of additions) {
+		const key = recordIdentity(record);
+		if (seen.has(key)) continue;
+		seen.add(key);
+		merged.push(record);
+	}
+	return merged;
 }
 
 function isGroupMeta(value: unknown): value is ChatGroupMeta {
@@ -125,6 +135,8 @@ export class SideChatService {
 	#active?: { channelKey: string; scope: RuntimeScope; controller: AbortController; settled: Promise<void> };
 	#records?: SideChatRecord[];
 	#loadError?: string;
+	/** Records whose disk write failed; only these may be retried by a later append. */
+	#pendingWrites: SideChatRecord[] = [];
 
 	constructor(options: {
 		session: SideChatSession;
@@ -240,24 +252,35 @@ export class SideChatService {
 		return soul;
 	}
 
-	/** Serialized read-modify-write of the shared side-chat record store. */
+	/**
+	 * Serialized append against the durable store. The process cache is never
+	 * written back wholesale: another worker may have purged this session after
+	 * this process last read the file. Only records whose own write failed are
+	 * retried, together with the new record.
+	 */
 	async #appendRecord(record: SideChatRecord): Promise<void> {
 		await fs.mkdir(this.#dir, { recursive: true, mode: 0o700 });
 		await withFileLock(this.file, async () => {
-			const cached = this.#records;
+			const failed = this.#pendingWrites;
 			this.#records = undefined;
 			this.#loadError = undefined;
 			const onDisk = await this.#loadRecords();
-			const merged = mergeRecords(onDisk, cached);
-			merged.push(record);
 			if (this.#loadError) {
 				// Never overwrite a corrupt file; keep the new record in memory so the
 				// current window can still show it.
-				this.#records = merged;
+				this.#pendingWrites = addUniqueRecords(failed, [record]);
+				this.#records = addUniqueRecords(onDisk, this.#pendingWrites);
 				return;
 			}
-			this.#records = merged;
-			await atomicJson(this.file, { schemaVersion: SIDE_CHAT_SCHEMA_VERSION, records: merged }).catch(() => {});
+			const merged = addUniqueRecords(onDisk, [...failed, record]);
+			try {
+				await atomicJson(this.file, { schemaVersion: SIDE_CHAT_SCHEMA_VERSION, records: merged });
+				this.#pendingWrites = [];
+				this.#records = merged;
+			} catch {
+				this.#pendingWrites = addUniqueRecords(failed, [record]);
+				this.#records = addUniqueRecords(onDisk, this.#pendingWrites);
+			}
 		});
 	}
 
@@ -355,19 +378,22 @@ export class SideChatService {
 		// between the read and the write.
 		await fs.mkdir(this.#dir, { recursive: true, mode: 0o700 });
 		const matching = await withFileLock(this.file, async () => {
-			const cached = this.#records;
+			const pending = this.#pendingWrites;
 			this.#records = undefined;
 			this.#loadError = undefined;
 			const onDisk = await this.#loadRecords();
 			if (this.#loadError)
 				throw new Error(`侧聊记录不可读，无法确认已清理这个会话的副本：${this.#loadError}`);
-			const records = mergeRecords(onDisk, cached);
-			const matched = records.filter(record => matches(record.scope));
+			const matched = onDisk.filter(record => matches(record.scope));
+			let kept = onDisk;
 			if (matched.length) {
-				const kept = records.filter(record => !matches(record.scope));
+				kept = onDisk.filter(record => !matches(record.scope));
 				await atomicJson(this.file, { schemaVersion: SIDE_CHAT_SCHEMA_VERSION, records: kept });
-				this.#records = kept;
-			} else this.#records = records;
+			}
+			// Stale cache rows are never written back. Unsaved rows for other
+			// sessions stay in memory so a later successful append can retry them.
+			this.#pendingWrites = pending.filter(record => !matches(record.scope));
+			this.#records = addUniqueRecords(kept, this.#pendingWrites);
 			return matched;
 		});
 		const channels = new Set(matching.map(record => record.channelId));

@@ -1558,6 +1558,204 @@ test(
 	HOST_TEST_TIMEOUT * 2,
 );
 
+test(
+	"an unlink failure keeps the session file and every companion copy",
+	async () => {
+		const f = await fixture();
+		const keyBefore = process.env.PRODUCT_TEST_KEY;
+		process.env.PRODUCT_TEST_KEY = "local-fixture-key";
+		await fs.mkdir(f.home, { recursive: true });
+		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		let sessionDir: string | undefined;
+		try {
+			const scope = await client.waitReady();
+			const projectId = scope.workspace.projectId;
+			const presetId = scope.runtime.presetId;
+			const source = { presetId, sessionId: scope.runtime.sessionId };
+			const base = { v: GUI_PROTOCOL_VERSION, controllerId: "delete-unlink", target: scope.workspace } as const;
+			const command = async (body: Record<string, unknown>) =>
+				client.execute({ ...base, commandId: Bun.randomUUIDv7(), ...body } as GuiCommand);
+			const read = (await command({ type: "ui.read" })).data as { ui: { revision: number } };
+			await command({
+				type: "ui.save",
+				expectedRevision: read.ui.revision,
+				update: { drafts: [{ key: { ...source, channelId: "main" }, text: "DRAFT_UNLINK_FAIL" }] },
+			});
+			const stateMarker = path.join(sessionStateDirectory(f.home, source.sessionId), "STATE_UNLINK_SECRET");
+			await Bun.write(stateMarker, "STATE_UNLINK_SECRET");
+			const projectDir = (await ProjectStore.open(f.home, f.cwd)).dir;
+			const sidechatFile = path.join(projectDir, "sidechats.json");
+			await Bun.write(
+				sidechatFile,
+				JSON.stringify({
+					schemaVersion: 1,
+					records: [
+						{
+							channelId: "main",
+							scope: { kind: "runtime", projectId, presetId, sessionId: source.sessionId, generation: 1 },
+							prompt: "SIDECHAT_UNLINK_FAIL",
+							replyText: "reply",
+							at: 1,
+						},
+					],
+				}),
+			);
+			expect((await command({ type: "sessions.new" })).ok).toBe(true);
+			sessionDir = workspaceSessionRoot(f.home, f.cwd, presetId).sessionDir;
+			const sourceFile = (await fs.readdir(sessionDir)).find(name =>
+				name.endsWith(`${source.sessionId}.jsonl`),
+			)!;
+			const sourcePath = path.join(sessionDir, sourceFile);
+			const staleBackup = path.join(sessionDir, `${sourceFile}.123456.bak`);
+			await Bun.write(staleBackup, "STALE_BACKUP");
+			await fs.chmod(sessionDir, 0o500);
+
+			const deleted = await command({
+				type: "sessions.organize",
+				session: source,
+				action: { kind: "delete", confirmed: true },
+			});
+			expect(deleted.ok).toBe(false);
+			expect(await Bun.file(sourcePath).exists()).toBe(true);
+			expect(await Bun.file(staleBackup).exists()).toBe(true);
+			const ui = await command({ type: "ui.read" });
+			const drafts = (ui.data as { ui: { drafts: { key: SessionKey }[] } }).ui.drafts;
+			expect(drafts.some(entry => entry.key.sessionId === source.sessionId)).toBe(true);
+			expect(await Bun.file(sidechatFile).text()).toContain("SIDECHAT_UNLINK_FAIL");
+			expect(await Bun.file(stateMarker).exists()).toBe(true);
+		} finally {
+			if (sessionDir) await fs.chmod(sessionDir, 0o700).catch(() => {});
+			await client.close();
+			if (keyBefore === undefined) delete process.env.PRODUCT_TEST_KEY;
+			else process.env.PRODUCT_TEST_KEY = keyBefore;
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT * 2,
+);
+
+test(
+	"a paused-message refusal leaves the session file and all companion copies intact",
+	async () => {
+		const f = await fixture();
+		const keyBefore = process.env.PRODUCT_TEST_KEY;
+		process.env.PRODUCT_TEST_KEY = "local-fixture-key";
+		await fs.mkdir(f.home, { recursive: true });
+		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+		const first = "PAUSE_DELETE_START";
+		const follow = "PAUSE_DELETE_FOLLOW";
+		const latest = (request: (typeof f.requests)[number]) => {
+			const content = request.messages.findLast(message => message.role === "user")?.content;
+			const text =
+				typeof content === "string"
+					? content
+					: Array.isArray(content)
+						? content.map(part => part.text ?? "").join("\n")
+						: undefined;
+			return text?.split("\n").at(-1);
+		};
+		f.respond(request =>
+			latest(request) === first
+				? { timedStream: [{ delayMs: 0, delta: { role: "assistant", content: "正在处理" } }], finishDelayMs: 2_000 }
+				: { text: "已收到" },
+		);
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		try {
+			const scope = await client.waitReady();
+			const projectId = scope.workspace.projectId;
+			const presetId = scope.runtime.presetId;
+			const source = { presetId, sessionId: scope.runtime.sessionId };
+			const base = {
+				v: GUI_PROTOCOL_VERSION,
+				controllerId: "delete-paused",
+				target: scope.workspace,
+			} as const;
+			const runtime = { ...base, target: scope.runtime };
+			const submit = (text: string) =>
+				client.execute({ ...runtime, commandId: Bun.randomUUIDv7(), type: "chat.submit", text });
+			expect((await submit(first)).ok).toBe(true);
+			for (let n = 0; n < 300 && !f.requests.length; n++) await Bun.sleep(10);
+			expect((await submit(follow)).ok).toBe(true);
+			for (let n = 0; n < 300; n++) {
+				const queued = (await client.snapshot()).runtime?.queuedMessages ?? [];
+				if (queued.some(message => message.text === follow)) break;
+				await Bun.sleep(10);
+			}
+			// Companion copies exist before the stop/delete race. Neither a refusal
+			// nor a pause captured mid-delete may purge them.
+			const read = (await client.execute({ ...base, commandId: Bun.randomUUIDv7(), type: "ui.read" } as GuiCommand))
+				.data as { ui: { revision: number } };
+			await client.execute({
+				...base,
+				commandId: Bun.randomUUIDv7(),
+				type: "ui.save",
+				expectedRevision: read.ui.revision,
+				update: { drafts: [{ key: { ...source, channelId: "main" }, text: "DRAFT_PAUSED_DELETE" }] },
+			} as GuiCommand);
+			const stateMarker = sessionStateDirectory(f.home, source.sessionId);
+			await Bun.write(path.join(stateMarker, "PAUSED_STATE_SECRET"), "state");
+			const projectDir = (await ProjectStore.open(f.home, f.cwd)).dir;
+			const sidechatFile = path.join(projectDir, "sidechats.json");
+			await Bun.write(
+				sidechatFile,
+				JSON.stringify({
+					schemaVersion: 1,
+					records: [
+						{
+							channelId: "main",
+							scope: { kind: "runtime", projectId, presetId, sessionId: source.sessionId, generation: 1 },
+							prompt: "SIDECHAT_PAUSED_DELETE",
+							replyText: "reply",
+							at: 1,
+						},
+					],
+				}),
+			);
+
+			const [stopped, racedDelete] = await Promise.all([
+				client.execute({ ...runtime, commandId: Bun.randomUUIDv7(), type: "chat.stop" }),
+				client.execute({
+					...base,
+					commandId: Bun.randomUUIDv7(),
+					type: "sessions.organize",
+					session: source,
+					action: { kind: "delete", confirmed: true },
+				} as GuiCommand),
+			]);
+			expect(stopped.ok, stopped.message).toBe(true);
+			expect(racedDelete.ok).toBe(false);
+			for (let n = 0; n < 300; n++) {
+				const snapshot = await client.snapshot();
+				if (snapshot.runtime?.status === "idle" && snapshot.runtime.pausedMessages?.length) break;
+				await Bun.sleep(10);
+			}
+			expect((await client.snapshot()).runtime?.pausedMessages?.map(message => message.text)).toContain(follow);
+
+			const deleted = await client.execute({
+				...base,
+				commandId: Bun.randomUUIDv7(),
+				type: "sessions.organize",
+				session: source,
+				action: { kind: "delete", confirmed: true },
+			} as GuiCommand);
+			expect(deleted.ok).toBe(false);
+			expect(deleted.message).toContain("已暂停");
+			const ui = await client.execute({ ...base, commandId: Bun.randomUUIDv7(), type: "ui.read" } as GuiCommand);
+			const drafts = (ui.data as { ui: { drafts: { key: SessionKey }[] } }).ui.drafts;
+			expect(drafts.some(entry => entry.key.sessionId === source.sessionId)).toBe(true);
+			expect(await Bun.file(sidechatFile).text()).toContain("SIDECHAT_PAUSED_DELETE");
+			expect(await Bun.file(path.join(stateMarker, "PAUSED_STATE_SECRET")).exists()).toBe(true);
+		} finally {
+			await client.close();
+			if (keyBefore === undefined) delete process.env.PRODUCT_TEST_KEY;
+			else process.env.PRODUCT_TEST_KEY = keyBefore;
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT * 2,
+);
+
 test("state directory removal refuses a foreign manifest and leaves its files intact", async () => {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gui-state-foreign-"));
 	try {
