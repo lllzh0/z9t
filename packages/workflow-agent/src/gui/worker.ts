@@ -1160,8 +1160,11 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 		const detailedSummary = approvalSummary(request, approvalContext);
 		const summary = filePreview ? withoutApprovalParameters(detailedSummary) : detailedSummary;
 		const exactTarget = String(redact(request.target));
+		// Only label this "complete" when the detail itself is not truncated.
 		const targetDetail =
-			exactTarget !== summary.target ? exactTarget.slice(0, MAX_INTERACTION_DETAIL_CHARS) : undefined;
+			exactTarget !== summary.target && exactTarget.length <= MAX_INTERACTION_DETAIL_CHARS
+				? exactTarget
+				: undefined;
 		const title =
 			request.kind === "execute"
 				? "允许运行命令？"
@@ -1203,7 +1206,7 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 				kind: "resource-access",
 				sideChannelId: chatWorkOrigin.getStore(),
 				title: `临时授权 ${request.label}？`,
-				detail: request.reason || request.kind,
+				detail: temporaryToolDetail(request.reason, { kind: request.kind, label: request.label }),
 			},
 			signal,
 		);

@@ -123,7 +123,8 @@ export function approvalFallbackDetail(request: Request): string {
 
 /** Temporary tool access has no structured summary; keep its detail display-safe. */
 export function temporaryToolDetail(reason: string, args: Record<string, unknown>): string {
-	return reason ? String(redact(reason)) : truncateJson(redactApprovalParameters(args));
+	const text = reason ? String(redact(reason)) : truncateJson(redactApprovalParameters(args));
+	return truncateText(text.replaceAll("\0", ""), MAX_INTERACTION_DETAIL_CHARS);
 }
 
 /** Normalizes the browser answer into the policy's one-shot approval shape. */

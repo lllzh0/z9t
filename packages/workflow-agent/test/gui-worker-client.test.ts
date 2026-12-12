@@ -59,3 +59,30 @@ test("a malformed snapshot rejects its pending request promptly and emits a noti
 	});
 	expect((events[0] as { payload: { message: string } }).payload.message).toContain("交互请求");
 });
+
+test("a rejected reply still emits a notice when the worker scope is unknown", () => {
+	const events: GuiEvent[] = [];
+	const pending: RejectedReplyHost["pending"] = new Map();
+	const rejected = Promise.withResolvers<void>();
+	const timer = setTimeout(() => {}, 60_000);
+	timer.unref?.();
+	pending.set(12, { reject: error => rejected.reject(error), timer });
+	settleRejectedWorkerReply(
+		{ v: 1, token: "token", type: "snapshot", id: "12", snapshot: { pending: [] } },
+		new Error("interaction.title"),
+		{
+			pending,
+			cancel: () => {},
+			emit: event => events.push(event),
+		},
+	);
+	clearTimeout(timer);
+	rejected.promise.catch(() => {});
+	expect(pending.has(12)).toBe(false);
+	expect(events).toHaveLength(1);
+	expect(events[0]).toMatchObject({
+		type: "notice",
+		target: { kind: "workspace", projectId: "" },
+		payload: { level: "error" },
+	});
+});

@@ -186,6 +186,9 @@ export interface RejectedReplyRecovery {
 	error: string;
 }
 
+/** Notice routing fallback when the worker has not reported its scope yet. */
+const UNKNOWN_NOTICE_TARGET: GuiTarget = { kind: "workspace", projectId: "" };
+
 /**
  * Works out how to recover a reply that failed protocol validation. Interaction
  * payloads yield request ids to cancel and an envelope for a visible notice;
@@ -212,7 +215,7 @@ export function recoverRejectedWorkerReply(
 		recovery.notices.push({
 			serverEpoch: envelope?.serverEpoch ?? "",
 			seq: envelope?.seq ?? 0,
-			target: envelope?.target ?? fallbackTarget,
+			target: envelope?.target ?? fallbackTarget ?? UNKNOWN_NOTICE_TARGET,
 		});
 		return recovery;
 	}
@@ -239,10 +242,10 @@ export function recoverRejectedWorkerReply(
 			recovery.notices.push({
 				serverEpoch: typeof typed.serverEpoch === "string" ? typed.serverEpoch : "",
 				seq: 0,
-				target: snapshotTarget(typed) ?? fallbackTarget,
+				target: snapshotTarget(typed) ?? fallbackTarget ?? UNKNOWN_NOTICE_TARGET,
 			});
 		} else {
-			recovery.notices.push({ serverEpoch: "", seq: 0, target: fallbackTarget });
+			recovery.notices.push({ serverEpoch: "", seq: 0, target: fallbackTarget ?? UNKNOWN_NOTICE_TARGET });
 		}
 		return recovery;
 	}
@@ -258,7 +261,13 @@ function addCancel(recovery: RejectedReplyRecovery, requestId: string): void {
 }
 
 function requestIdNumber(value: unknown): number | undefined {
-	return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+	if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return value;
+	// A numeric string still identifies the in-flight request; do not strand it.
+	if (typeof value === "string" && /^\d+$/.test(value)) {
+		const id = Number(value);
+		return Number.isSafeInteger(id) && id > 0 ? id : undefined;
+	}
+	return undefined;
 }
 
 function interactionRequestId(value: unknown): string | undefined {

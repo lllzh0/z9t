@@ -230,4 +230,16 @@ test("invalid interaction replies expose request ids and notice envelopes", () =
 		cancelRequestIds: [],
 		notices: [],
 	});
+	// A numeric string id still identifies the in-flight request; no scope still
+	// yields a routable notice instead of silently dropping it.
+	expect(
+		recoverRejectedWorkerReply(
+			{ v: 1, token, type: "snapshot", id: "12", snapshot: { pending: [] } },
+			undefined,
+			"bad",
+		),
+	).toMatchObject({
+		rejectRequestId: 12,
+		notices: [{ target: { kind: "workspace", projectId: "" } }],
+	});
 });

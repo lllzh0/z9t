@@ -5,6 +5,7 @@ import * as path from "node:path";
 import {
 	MAX_APPROVAL_TARGET_CHARS,
 	MAX_APPROVAL_TOOL_CHARS,
+	MAX_INTERACTION_DETAIL_CHARS,
 	parsePendingInteraction,
 } from "@z9t/workflow-ui-protocol";
 import {
@@ -149,6 +150,10 @@ test("temporary tool details redact reasons and arguments", () => {
 	expect(args).toContain("[REDACTED]");
 	expect(args).not.toContain("plain-token");
 	expect(args).not.toContain("HOME");
+	const huge = temporaryToolDetail("x".repeat(MAX_INTERACTION_DETAIL_CHARS + 100), {});
+	expect(huge.length).toBeLessThanOrEqual(MAX_INTERACTION_DETAIL_CHARS);
+	expect(huge.endsWith("…")).toBe(true);
+	expect(temporaryToolDetail("secret\0tail", {})).not.toContain("\0");
 });
 
 test("long MCP display names are truncated while the exact target is preserved", () => {
