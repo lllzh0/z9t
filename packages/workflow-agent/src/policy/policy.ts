@@ -111,6 +111,10 @@ export class Policy {
 	get revision(): number {
 		return this.#revision;
 	}
+	/** Cached "session" approvals; they expire when the next user message starts. */
+	get grantCount(): number {
+		return this.#grants.size;
+	}
 	setApprovalMode(mode: ApprovalMode): void {
 		if (!["manual", "auto", "full"].includes(mode)) throw new Error("未知授权方式");
 		this.#approvalMode = mode;

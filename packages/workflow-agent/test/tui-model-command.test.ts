@@ -52,9 +52,11 @@ function harness(choices: ModelChoice[], pickedIndex?: number): Harness {
 		},
 	};
 	const state = {
+		cwd: "/fixture/workspace",
 		light: false,
 		preset: undefined,
-		policy: { mode: "execution", approvalMode: "manual" },
+		policy: { mode: "execution", approvalMode: "manual", grantCount: 0 },
+		resources: { entries: [], instructions: [], skills: [] },
 		models,
 	} as unknown as RunState;
 	return {
@@ -93,7 +95,11 @@ test("/model without arguments opens a selector and switches only the session mo
 	expect(h.title()).toContain("当前 opencode-go/deepseek-v4.1-flash");
 	expect(h.selected).toEqual(["deepseek/deepseek-v4-flash"]);
 	expect(h.notified.join(" ")).toContain("deepseek/deepseek-v4-flash");
+	expect(h.notified.join(" ")).toContain("临时授权");
+	expect(h.notified.join(" ")).toContain("操作许可");
+	expect(h.notified.join(" ")).not.toContain("旧会话授权已清除");
 	expect(h.statuses.length).toBe(1);
+	expect(h.statuses[0]).toContain("工具0/临时0/许可0");
 });
 
 test("/model selecting the active model reports it without switching", async () => {

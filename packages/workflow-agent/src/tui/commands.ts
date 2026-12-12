@@ -23,7 +23,10 @@ import { codeMode, setCodeMode } from "../code-mode/control";
 import { traceFromCommand } from "./trace";
 import { presetFromCommand } from "./presets";
 import { toolsFromCommand } from "./tool-access";
-import { skillsFromCommand, temporaryMcpMenu } from "./resource-access";
+import { skillsFromCommand, showResourceDocument, temporaryMcpMenu } from "./resource-access";
+import { authorizationSnapshot, authorizationTransition } from "../runtime/authorization";
+import { projectRulesSnapshot } from "../project/rules";
+import { formatAuthorizationLayers, formatProjectRules } from "@z9t/workflow-ui-protocol";
 
 const commands: SlashCommand[] = [
 	{ name: "help", description: "显示当前产品支持的命令" },
@@ -41,6 +44,8 @@ const commands: SlashCommand[] = [
 		allowArgs: true,
 	},
 	{ name: "context", description: "查看上下文用量和已加载资源" },
+	{ name: "access", aliases: ["authorization"], description: "查看可用工具、临时授权和操作许可三层状态" },
+	{ name: "rules", description: "查看工作目录、项目规则来源和跳过原因" },
 	{
 		name: "btw",
 		description: "并行问旁支问题，或查看独立保存的旁支历史",
@@ -349,6 +354,18 @@ export async function handleProductCommand(
 			case "resources":
 				await resourcesFromCommand(state, ctx, args);
 				break;
+			case "access":
+				if (args) return usage();
+				await showResourceDocument(
+					ctx,
+					"授权分层 · 只读",
+					formatAuthorizationLayers(authorizationSnapshot(state, session)),
+				);
+				break;
+			case "rules":
+				if (args) return usage();
+				await showResourceDocument(ctx, "项目规则来源 · 只读", formatProjectRules(projectRulesSnapshot(state)));
+				break;
 			case "model":
 				await selectModel(state, ctx, args);
 				break;
@@ -358,14 +375,18 @@ export async function handleProductCommand(
 			case "new": {
 				ensureIdle();
 				if (!state.sessions) throw new Error("会话管理尚未初始化。");
+				const before = authorizationSnapshot(state, session);
 				const result = await state.sessions.startNew(ctx.signal);
 				updateProductStatus(state, ctx);
-				ctx.ui.notify(
+				const transition = authorizationTransition(
+					"new",
+					before,
+					authorizationSnapshot(state, session),
 					result.refreshFailed
-						? "新会话已创建，旧聊天和记录已保存、授权已重置；界面刷新失败，请退出后用 --resume 重新打开当前会话。"
-						: "已开始空白会话；旧聊天和记录可通过 /resume 恢复，授权已按配置重置。",
-					result.refreshFailed ? "warning" : "info",
+						? "旧聊天和记录已保存，但界面刷新失败；请退出后用 --resume 重新打开当前会话。"
+						: "旧聊天和记录可通过 /resume 恢复。",
 				);
+				ctx.ui.notify(transition, result.refreshFailed ? "warning" : "info");
 				break;
 			}
 			case "help":

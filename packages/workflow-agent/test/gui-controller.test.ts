@@ -108,6 +108,7 @@ function fixture(overrides: { allows?: boolean; goal?: boolean; withRuntime?: bo
 		answer: async () => undefined,
 		revokeResource: async (kind, key) => {
 			calls.refused.push(`revoke:${kind}:${key}`);
+			return [];
 		},
 		project: async () => project,
 		applyProject: async (command, expectedRevision) => {

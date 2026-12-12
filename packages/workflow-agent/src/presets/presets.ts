@@ -17,6 +17,8 @@ export interface PresetDefinition {
 	version: 1;
 	id: string;
 	name: string;
+	/** Optional user-facing description, including a capability summary. */
+	description?: string;
 	mode: "agent" | "chat";
 	model?: { default: string; allowed: string[] };
 	resources: { instructions: PresetPath[]; skills: PresetPath[]; appendSystem: PresetPath[] };
@@ -63,13 +65,30 @@ export function validatePreset(input: unknown): PresetDefinition {
 	const value = record(input, "预设");
 	keys(
 		value,
-		["version", "id", "name", "mode", "model", "resources", "tools", "mcpServers", "permissions", "codeMode"],
+		[
+			"version",
+			"id",
+			"name",
+			"description",
+			"mode",
+			"model",
+			"resources",
+			"tools",
+			"mcpServers",
+			"permissions",
+			"codeMode",
+		],
 		"预设",
 	);
 	if (value.version !== 1 || typeof value.id !== "string") throw new Error("预设 version 或 ID 无效");
 	presetId(value.id);
 	if (typeof value.name !== "string" || !value.name.trim() || value.name.length > 80)
 		throw new Error("预设显示名称须为 1–80 字");
+	if (
+		value.description !== undefined &&
+		(typeof value.description !== "string" || value.description.length > 500)
+	)
+		throw new Error("预设说明须为不超过 500 字的文本");
 	if (value.mode !== "chat" && value.mode !== "agent") throw new Error("预设 mode 须为 agent 或 chat");
 	const resources = record(value.resources, "resources");
 	keys(resources, ["instructions", "skills", "appendSystem"], "resources");
@@ -128,15 +147,20 @@ export function validatePreset(input: unknown): PresetDefinition {
 	return value as unknown as PresetDefinition;
 }
 
+/** Names and descriptions state capabilities accurately; “空白工具” was misleading. */
 export function builtinPreset(id: string): PresetDefinition {
 	if (!["chat", "bare"].includes(id)) throw new Error(`未知内置预设：${id}`);
+	const chat = id === "chat";
 	return {
 		version: 1,
 		id,
-		name: id === "chat" ? "纯聊天" : "空白工具",
-		mode: id === "chat" ? "chat" : "agent",
+		name: chat ? "纯聊天" : "基础产品工具",
+		description: chat
+			? "不提供工具、文件读写、命令或联网；只进行对话，也不加载技能、指令或项目规则。"
+			: "仍包含读、写、编辑、命令执行和联网等产品工具（goal 仅在目标模式生效）；不含 MCP、技能、项目指令或项目规则。写入和命令仍需逐项审批。",
+		mode: chat ? "chat" : "agent",
 		resources: { instructions: [], skills: [], appendSystem: [] },
-		tools: id === "chat" ? [] : [...BARE_TOOL_NAMES],
+		tools: chat ? [] : [...BARE_TOOL_NAMES],
 		mcpServers: [],
 	};
 }
@@ -234,7 +258,9 @@ export async function compilePreset(
 		identity: {
 			version: 1,
 			id,
-			signature: digest(JSON.stringify({ ...definition, name: undefined, codeMode: undefined })),
+			signature: digest(
+				JSON.stringify({ ...definition, name: undefined, description: undefined, codeMode: undefined }),
+			),
 		},
 		agentDir: path.join(home, "omp", "presets", id, "agent"),
 		sessionDir: path.join(home, "presets", id, "sessions"),

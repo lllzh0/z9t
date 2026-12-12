@@ -734,7 +734,7 @@ macPresetTest(
 		try {
 			await ui.ready();
 			ui.send("/model review max\r");
-			await ui.wait(() => ui.screen().includes("已切换到 review") && ui.idle(), "A connection and effort changed");
+			await ui.wait(() => ui.screen().includes("当前模型 review") && ui.idle(), "A connection and effort changed");
 			ui.send("/permissions full\r");
 			// Wait for the dialog body and its selector options, not only the
 			// title: the Ink render can paint the title before the rest.
@@ -758,7 +758,9 @@ macPresetTest(
 			ui.send("/plan\r");
 			await ui.wait(() => ui.screen().includes("计划模式：禁止写入"), "A plan on");
 			ui.send("/preset use b --new\r");
-			await ui.wait(() => ui.screen().includes("预设 b ·") && ui.idle(), "same terminal B activated");
+			await ui.wait(() => ui.screen().includes("继续切换") && ui.screen().includes("运行命令"), "preset preview");
+			ui.send("\r");
+			await ui.wait(() => ui.screen().includes("z9t · 预设 b ·") && ui.idle(), "same terminal B activated");
 			expect(ui.screen()).toContain("手动授权");
 			expect(ui.screen()).toContain("计划");
 			ui.send("MAC_B PRIVATE_B_HISTORY\r");
@@ -1022,7 +1024,12 @@ macPresetTest(
 			ui.send("\x1b");
 			await ui.wait(() => !ui.screen().includes("MCP 工具及参数"), "MCP tool view closed");
 			ui.send("/preset use chat --new\r");
-			await ui.wait(() => ui.screen().includes("预设 chat ·") && ui.idle(), "MCP-free chat active");
+			await ui.wait(
+				() => ui.screen().includes("继续切换") && ui.screen().includes("写入文件：不可用"),
+				"chat preset preview",
+			);
+			ui.send("\r");
+			await ui.wait(() => ui.screen().includes("z9t · 预设 chat ·") && ui.idle(), "MCP-free chat active");
 			expect(closed).toBe(1);
 			expect(f.requests).toEqual([]);
 			await ui.capture("mac-mcp-closed-on-handoff");

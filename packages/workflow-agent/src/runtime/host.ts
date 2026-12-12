@@ -27,7 +27,7 @@ import { ProductSessions, type ResumeUI } from "./sessions";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import { ModelTraces } from "../diagnostics/model-trace";
 import { ProjectMemoryStore } from "../project/memory";
-import { loadProjectRules } from "../project/rules";
+import { inspectProjectRules } from "../project/rules";
 import { resolvePreset, samePreset } from "../presets/presets";
 import { PRODUCT_TOOL_NAMES, CONTROL_TOOL_NAMES, PROJECT_MEMORY_TOOL } from "./tool-catalog";
 import type { ToolAccessApprover } from "./temporary-tools";
@@ -143,6 +143,34 @@ export async function openHost(options: HostOptions): Promise<Host> {
 			policy,
 			options.collaboration,
 		);
+		// Project rules are a workbench-only startup input. Record the inspection
+		// even when the file is missing or skipped so every surface can explain the
+		// difference instead of silently assuming the rules were read.
+		const projectRulesInfo: NonNullable<RunState["projectRulesInfo"]> = light
+			? {
+					path: path.join(cwd, "AGENTS.md"),
+					loaded: false,
+					reason: "轻量/纯聊天模式不加载项目规则和指令文件",
+					surface: options.ui ? ("workbench" as const) : ("terminal" as const),
+				}
+			: options.ui
+				? {
+						path: path.join(cwd, "AGENTS.md"),
+						loaded: false,
+						reason: undefined as string | undefined,
+						surface: "workbench" as const,
+					}
+				: {
+						path: path.join(cwd, "AGENTS.md"),
+						loaded: false,
+						reason: "终端入口不会自动读取 AGENTS.md；浏览器工作台执行任务时会读取",
+						surface: "terminal" as const,
+					};
+		const inspected = options.ui && !light ? await inspectProjectRules(cwd) : undefined;
+		if (inspected) {
+			projectRulesInfo.loaded = inspected.loaded;
+			projectRulesInfo.reason = inspected.reason;
+		}
 		const state: RunState = {
 			home,
 			cwd,
@@ -157,7 +185,8 @@ export async function openHost(options: HostOptions): Promise<Host> {
 			projectMemory,
 			// The workbench provides an interaction surface. Keep these rules out
 			// of the explicit resource signature used to reopen existing sessions.
-			projectRules: options.ui && !light ? await loadProjectRules(cwd) : undefined,
+			projectRules: inspected?.content,
+			projectRulesInfo,
 			sandbox: activeRuntime.sandbox,
 			jobs: activeRuntime.jobs,
 			mcp: activeRuntime.mcp,

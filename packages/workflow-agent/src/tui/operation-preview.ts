@@ -28,7 +28,7 @@ export interface ApprovalChoiceOption {
 export const APPROVAL_CHOICES: readonly ApprovalChoiceOption[] = [
 	{ value: "review", label: "查看修改详情（只读）", description: "先核对完整差异，仍不批准" },
 	{ value: "once", label: "仅本次允许", description: "本次操作完成后失效" },
-	{ value: "session", label: "本会话允许完全相同的请求", description: "开始处理下一条消息前有效" },
+	{ value: "session", label: "直到下一条消息：允许完全相同的请求", description: "开始处理下一条消息（含引导）前有效" },
 	{ value: "deny", label: "拒绝本次操作", description: "只拒绝本次，不停止任务" },
 ];
 

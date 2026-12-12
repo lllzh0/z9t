@@ -13,6 +13,9 @@ import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import type { TUI } from "@oh-my-pi/pi-tui";
 import { resourceScenario } from "./resource-scenarios";
 import { traceScenario } from "./trace-scenarios";
+import { authorizationSnapshot, authorizationTransition } from "../src/runtime/authorization";
+import { projectRulesSnapshot } from "../src/project/rules";
+import { resourceSummaries, revokeResource } from "../src/gui/resources";
 import type { AccessRequest } from "../src/runtime/temporary-access";
 import { quoteCommand } from "../src/processes/quote";
 
@@ -289,6 +292,56 @@ try {
 			};
 			if (!submissionBlocked && options.promptAfterCommands) await host.session.prompt(options.promptAfterCommands);
 		} else if (options.action === "resources") actionResult = await resourceScenario(host, options.command!);
+		else if (options.action === "authorization-state") {
+			const access = host.state.toolAccess!;
+			access.grant("write");
+			host.state.policy.setApprover(async () => "session");
+			await host.state.policy.authorize({
+				tool: "write",
+				kind: "write",
+				target: `${options.cwd}/authorization-fixture.txt`,
+			});
+			const before = authorizationSnapshot(host.state, host.session);
+			const activeBefore = host.session.getEnabledToolNames();
+			await host.state.sessions!.startNew();
+			const afterNew = authorizationSnapshot(host.state, host.session);
+			const noticeNew = authorizationTransition("new", before, afterNew, "旧聊天仍可恢复。");
+			await host.session.prompt("AUTHORIZATION_AFTER_NEW");
+			const afterPrompt = authorizationSnapshot(host.state, host.session);
+			actionResult = {
+				before,
+				afterNew,
+				afterPrompt,
+				noticeNew,
+				activeBefore,
+				activeAfterPrompt: host.session.getEnabledToolNames(),
+				temporaryTools: access.list().filter(tool => tool.temporary).map(tool => tool.name),
+				policyGrants: host.state.policy.grantCount,
+			};
+		} else if (options.action === "mcp-grants-in-resources") {
+			const access = host.state.mcpAccess!;
+			await access.grant("fixture", "read_record");
+			await access.grant("fixture", "update_record");
+			// A real approved call is what keeps the granted connection open.
+			await access.call("fixture", "update_record", { query: "warm" }, "warm granted connection");
+			const active = host.session.getEnabledToolNames();
+			const grantsBefore = access.grants();
+			const resourcesBefore = resourceSummaries(host.state, active);
+			const target = grantsBefore.find(grant => grant.tool === "read_record");
+			if (!target) throw new Error("fixture did not grant read_record");
+			await revokeResource(host.state, "mcp", target.key, active);
+			actionResult = {
+				grantsBefore,
+				grantsAfter: access.grants(),
+				resourcesBefore,
+				resourcesAfter: resourceSummaries(host.state, active),
+				temporaryTools: access.list().map(entry => ({
+					name: entry.name,
+					tools: entry.tools.map(tool => ({ name: tool.name, temporary: tool.temporary })),
+				})),
+				status: host.state.mcp.status(),
+			};
+		}
 		else if (options.action === "user-bash")
 			actionResult = await host.session.executeBash(options.command ?? "printf unsafe");
 		else if (options.action === "user-python")
@@ -728,7 +781,11 @@ try {
 				temporaryResources: {
 					skills: host.state.skillAccess?.list() ?? [],
 					mcp: host.state.mcpAccess?.list() ?? [],
+					grants: host.state.mcpAccess?.grants() ?? [],
 				},
+				authorization: authorizationSnapshot(host.state, host.session),
+				projectRules: projectRulesSnapshot(host.state),
+				resourceStates: resourceSummaries(host.state, host.session.getEnabledToolNames()),
 				shellPath: cfgShellPath.get(host.session.settings) ?? null,
 				modelName: host.session.model?.name,
 				mcp: host.state.mcp.status(),

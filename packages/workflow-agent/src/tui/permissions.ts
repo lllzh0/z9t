@@ -1,17 +1,21 @@
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent/sdk";
-import { approvalModeLabel } from "@z9t/workflow-ui-protocol";
+import { approvalModeLabel, projectRulesStatusLabel } from "@z9t/workflow-ui-protocol";
 import type { RunState } from "../runtime/state";
 import type { ApprovalMode } from "../policy/policy";
 import { applyApprovalMode } from "../control/permissions";
+import { authorizationSnapshot } from "../runtime/authorization";
+import { projectRulesSnapshot } from "../project/rules";
 
 export function permissionLabel(mode: ApprovalMode): string {
 	return approvalModeLabel(mode);
 }
 
 export function updateProductStatus(state: RunState, ctx: Pick<ExtensionContext, "ui">): void {
+	const authorization = authorizationSnapshot(state);
+	const rules = projectRulesSnapshot(state);
 	ctx.ui.setStatus(
 		"my-agent",
-		`z9t${state.preset ? ` · 预设 ${state.preset.id}` : ""} · ${state.light ? "轻量 · " : ""}${state.policy.mode === "plan" ? "计划" : "执行"} · ${permissionLabel(state.policy.approvalMode)}${state.models ? ` · ${state.models.current().key}` : ""}`,
+		`z9t${state.preset ? ` · 预设 ${state.preset.id}` : ""} · ${state.light ? "轻量 · " : ""}${state.policy.mode === "plan" ? "计划" : "执行"} · ${permissionLabel(state.policy.approvalMode)} · 工具${authorization.activeTools.length}/临时${authorization.temporaryGrants.length}/许可${authorization.operationGrants} · 规则 ${projectRulesStatusLabel(rules)}${state.models ? ` · ${state.models.current().key}` : ""}`,
 	);
 }
 

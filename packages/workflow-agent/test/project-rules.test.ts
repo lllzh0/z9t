@@ -128,6 +128,83 @@ test(
 );
 
 test(
+	"both surfaces report the same project-rule sources the host actually loaded",
+	async () => {
+		const f = await fixture();
+		try {
+			const rule = "VISIBLE_PROJECT_RULE";
+			const instruction = "SELECTED_INSTRUCTION_MARKER";
+			const instructionFile = path.join(f.cwd, "fixture-instructions.md");
+			await Bun.write(path.join(f.cwd, "AGENTS.md"), rule);
+			await Bun.write(instructionFile, instruction);
+			f.config.resources.instructions = [instructionFile];
+			const gui = await f.run({ workbench: true });
+			expect(gui.code, gui.stderr).toBe(0);
+			expect(gui.result.projectRules).toMatchObject({
+				surface: "workbench",
+				mode: "agent",
+				loaded: true,
+			});
+			expect(
+				gui.result.projectRules.sources.find((source: { kind: string }) => source.kind === "agents"),
+			).toMatchObject({ loaded: true });
+			expect(
+				gui.result.projectRules.sources.find((source: { kind: string }) => source.kind === "instruction"),
+			).toMatchObject({ path: instructionFile, loaded: true });
+			expect(instructions(f.requests.at(-1)!)).toContain(rule);
+			expect(instructions(f.requests.at(-1)!)).toContain(instruction);
+
+			const terminal = await f.run();
+			expect(terminal.code, terminal.stderr).toBe(0);
+			expect(terminal.result.projectRules).toMatchObject({ surface: "terminal", loaded: true });
+			expect(
+				terminal.result.projectRules.sources.find((source: { kind: string }) => source.kind === "agents"),
+			).toMatchObject({ loaded: false, reason: expect.stringContaining("终端入口") });
+			expect(instructions(f.requests.at(-1)!)).not.toContain(rule);
+			expect(instructions(f.requests.at(-1)!)).toContain(instruction);
+
+			const light = await f.run({ light: true });
+			expect(light.code, light.stderr).toBe(0);
+			expect(light.result.projectRules).toMatchObject({ mode: "light", loaded: false });
+			expect(
+				light.result.projectRules.sources.find((source: { kind: string }) => source.kind === "agents"),
+			).toMatchObject({ loaded: false, reason: expect.stringContaining("轻量/纯聊天") });
+			expect(light.result.projectRules.sources).toContainEqual(
+				expect.objectContaining({
+					kind: "instruction",
+					path: instructionFile,
+					loaded: false,
+					reason: expect.stringContaining("轻量/纯聊天"),
+				}),
+			);
+			expect(instructions(f.requests.at(-1)!)).not.toContain(rule);
+			expect(instructions(f.requests.at(-1)!)).not.toContain(instruction);
+		} finally {
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
+	"a missing AGENTS.md is reported as a skip reason instead of implying rules were loaded",
+	async () => {
+		const f = await fixture();
+		try {
+			const run = await f.run({ workbench: true });
+			expect(run.code, run.stderr).toBe(0);
+			expect(run.result.projectRules).toMatchObject({ loaded: false });
+			expect(
+				run.result.projectRules.sources.find((source: { kind: string }) => source.kind === "agents"),
+			).toMatchObject({ loaded: false, reason: expect.stringContaining("没有 AGENTS.md") });
+		} finally {
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
 	"outside links and oversized rules are skipped without stalling or truncating the workbench prompt",
 	async () => {
 		const f = await fixture();

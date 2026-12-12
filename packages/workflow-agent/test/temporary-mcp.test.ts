@@ -348,6 +348,76 @@ test("plan and disabled networking prevent temporary connections before approval
 	}
 });
 
+test("grants list connection and each tool separately; revoking one tool keeps the other and its connection", async () => {
+	const f = await fixture();
+	try {
+		f.access.setApprover(async request => {
+			f.requests.push(request);
+			return "run";
+		});
+		await f.temporary.grant("fixture", "read_record");
+		await f.temporary.grant("fixture", "update_record");
+		// An actual approved call leaves the granted connection open; a bare
+		// grant does not, so this makes the connection-status assertion meaningful.
+		await f.temporary.call("fixture", "update_record", { value: "warm" }, "warm granted connection");
+		const before = f.temporary.grants();
+		expect(before.map(grant => grant.scope)).toEqual(["connection", "tool", "tool"]);
+		expect(before.find(grant => grant.tool === "read_record")).toMatchObject({
+			server: "fixture",
+			scope: "tool",
+			expires: "本次Agent运行结束",
+			connected: true,
+			stale: false,
+		});
+		const target = before.find(grant => grant.tool === "read_record");
+		if (!target) throw new Error("missing read_record grant");
+		const closedBeforeRevoke = f.server.closed;
+		await f.temporary.revokeGrant(target.key);
+		const after = f.temporary.grants();
+		expect(after.some(grant => grant.tool === "read_record")).toBe(false);
+		expect(after.some(grant => grant.tool === "update_record")).toBe(true);
+		expect(after.some(grant => grant.scope === "connection")).toBe(true);
+		// The background connection is a separate grant and stays connected.
+		expect(f.server.closed).toBe(closedBeforeRevoke);
+		expect(f.manager.status()[0]?.status).toBe("connected");
+		expect(f.temporary.list()[0]?.tools).toMatchObject([
+			{ name: "read_record", temporary: false },
+			{ name: "update_record", temporary: true },
+		]);
+		// The remaining tool still runs without a new approval.
+		const approved = f.requests.length;
+		await f.manager.call("fixture", "update_record", { value: "still-approved" });
+		expect(f.server.calls.at(-1)).toEqual({ name: "update_record", arguments: { value: "still-approved" } });
+		expect(f.requests).toHaveLength(approved);
+		// The revoked tool asks for a fresh tool grant and can be denied.
+		f.access.setApprover(async request => {
+			f.requests.push(request);
+			return "deny";
+		});
+		await expect(f.manager.call("fixture", "read_record", { value: "revoked" })).rejects.toThrow(/拒绝/);
+		expect(f.requests.at(-1)).toMatchObject({ kind: "mcp", details: { scope: "tool", tool: "read_record" } });
+		expect(f.server.calls.filter(call => call.name === "read_record")).toHaveLength(0);
+	} finally {
+		await f.close();
+	}
+});
+
+test("revoking the connection keeps tool grants but requires a fresh connection approval", async () => {
+	const f = await fixture();
+	try {
+		f.access.setApprover(async () => "run");
+		await f.temporary.call("fixture", "read_record", { value: "first" }, "read once");
+		const connection = f.temporary.grants().find(grant => grant.scope === "connection");
+		if (!connection) throw new Error("missing connection grant");
+		await f.temporary.revokeGrant(connection.key);
+		expect(f.temporary.grants().some(grant => grant.scope === "tool")).toBe(true);
+		expect(f.temporary.grants().some(grant => grant.scope === "connection")).toBe(false);
+		expect(f.server.closed).toBeGreaterThan(0);
+	} finally {
+		await f.close();
+	}
+});
+
 test("revoke cancels pending resource approval and close preserves baseline connection", async () => {
 	const f = await fixture();
 	const entered = Promise.withResolvers<void>();
@@ -394,6 +464,10 @@ test("rebind retains Host run scope but starts a cold session connection and can
 		await f.manager.close();
 		f.state.mcp = new ManagedMcp({}, f.policy, f.sandbox, f.root, f.root, false);
 		f.temporary.rebind();
+		// The run-scoped grant survives the session switch and its tool schema
+		// remains known, so the resource list does not turn it into "unavailable".
+		expect(f.temporary.grants().length).toBeGreaterThan(0);
+		expect(f.temporary.grants().every(grant => !grant.stale)).toBe(true);
 		const count = f.requests.length;
 		await f.temporary.call("fixture", "read_record", { value: "second" }, "read again");
 		expect(f.requests).toHaveLength(count);

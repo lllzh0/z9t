@@ -11,6 +11,7 @@ import type {
 	ModelSummaryWire,
 	PresetSummary,
 	ProjectApplyCommandWire,
+	ProjectRulesSnapshot,
 	ProjectSnapshotWire,
 	ProjectTaskWire,
 	ResourceSummary,
@@ -46,8 +47,10 @@ export interface WorkbenchState {
 	sessions: SessionSummary[];
 	presets: PresetSummary[];
 	resources: ResourceSummary[];
+	resourceNotice?: string;
 	resourcesEnabled: boolean;
 	models: ModelSummaryWire[];
+	projectRules?: ProjectRulesSnapshot;
 	session?: SessionKey;
 	runtime?: RuntimeSnapshot;
 	transcript: TranscriptEntry[];
@@ -96,9 +99,11 @@ function fromSnapshot(previous: WorkbenchState, snapshot: GuiSnapshot): Workbenc
 		recentWorkspaces: snapshot.workspace.recentWorkspaces ?? [],
 		sessions: snapshot.workspace.sessions,
 		presets: snapshot.workspace.presets,
-		resources: snapshot.workspace.resources,
-		resourcesEnabled: snapshot.workspace.tracesEnabled,
-		models: snapshot.workspace.models ?? [],
+			resources: snapshot.workspace.resources,
+			resourceNotice: snapshot.workspace.resourceNotice,
+			resourcesEnabled: snapshot.workspace.tracesEnabled,
+			models: snapshot.workspace.models ?? [],
+			projectRules: snapshot.workspace.projectRules,
 		runtime,
 		session: runtime?.session,
 		transcript: snapshot.transcript ?? (sessionChanged ? [] : previous.transcript),
@@ -136,12 +141,13 @@ export function applyEvent(state: WorkbenchState, event: GuiEvent): WorkbenchSta
 			return fromSnapshot(state, event.payload);
 		case "sessions":
 			return { ...next, sessions: event.payload.sessions };
-		case "resources":
-			return {
-				...next,
-				resources: event.payload.resources,
-				resourcesEnabled: event.payload.tracesEnabled,
-			};
+			case "resources":
+				return {
+					...next,
+					resources: event.payload.resources,
+					resourceNotice: event.payload.resourceNotice,
+					resourcesEnabled: event.payload.tracesEnabled,
+				};
 		case "transcript.append": {
 			if (state.session && !sameSession(state.session, event.payload.session)) return next;
 			// A finalized message updates the streamed entry with the same id.

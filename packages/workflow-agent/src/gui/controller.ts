@@ -58,7 +58,7 @@ export interface WorkspacePort {
 	stopJob(jobId: string): Promise<void>;
 	pending(): PendingInteraction[];
 	answer(requestId: string, scope: RuntimeScope, answer: GuiInteractionAnswer): Promise<void>;
-	revokeResource(kind: "tool" | "skill" | "mcp", key: string): Promise<void>;
+	revokeResource(kind: "tool" | "skill" | "mcp", key: string): Promise<ResourceSummary[]>;
 	project(): Promise<ProjectSnapshotWire>;
 	applyProject(command: ProjectApplyCommandWire, expectedRevision: number): Promise<ProjectSnapshotWire>;
 	memory(): Promise<ProjectMemorySnapshot>;
@@ -283,8 +283,9 @@ export class GuiController {
 			case "resources.read":
 				return { resources: workspace.resources() };
 			case "resources.revoke":
-				await workspace.revokeResource(command.kind, command.key);
-				return undefined;
+				// Returning the updated list lets the sender keep the true state
+				// even when another event is delayed.
+				return { resources: await workspace.revokeResource(command.kind, command.key) };
 			case "jobs.list":
 				return { jobs: workspace.jobs() };
 			case "jobs.output": {

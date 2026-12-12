@@ -9,11 +9,13 @@ import { InkDocument } from "./ink-document";
 import { formatPreviewText } from "./operation-preview";
 
 const limits = "目录、联网和计划模式仍受原规则限制；具体操作仍照原有规则审批。";
-const lifetime = "临时授权只保留在本次Agent运行中；退出、重启或切换预设后清空。";
+const lifetime =
+	"临时授权只保留在本次Agent运行中；退出、重启或切换预设后清空，同一预设内切换模型、新建或恢复会话时保留。";
 const cleanup = "撤销运行期授权不影响已有任务收尾；收尾权限仅限关联任务。";
 
 function toolStatus(entry: { enabled: boolean; temporary: boolean; scoped?: boolean }): string {
-	return entry.enabled ? "基线启用" : entry.temporary ? "临时启用" : entry.scoped ? "任务收尾（仅关联任务）" : "关闭";
+	if (entry.enabled) return entry.temporary ? "基线启用 · 另有临时授权" : "基线启用";
+	return entry.temporary ? "临时启用" : entry.scoped ? "任务收尾（仅关联任务）" : "关闭";
 }
 
 function singleLine(value: string): string {

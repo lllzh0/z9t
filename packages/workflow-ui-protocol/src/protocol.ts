@@ -69,10 +69,28 @@ export interface SessionSummary {
 
 export type SessionOutcome = "complete" | "interrupted" | "aborted" | "error" | "pending" | "unknown";
 
+/**
+ * Capability preview shown before a preset switch. `network` and `search` mean
+ * the preset exposes the tools; the saved policy can still disable networking.
+ */
+export interface PresetCapabilities {
+	read: boolean;
+	write: boolean;
+	execute: boolean;
+	network: boolean;
+	search: boolean;
+	mcp: boolean;
+	tools: number;
+	skills: number;
+	instructions: number;
+}
+
 export interface PresetSummary {
 	id: string;
 	label: string;
 	light: boolean;
+	description?: string;
+	capabilities?: PresetCapabilities;
 }
 
 export interface WorkspaceFolderWire {
@@ -97,6 +115,20 @@ export interface WorkbenchSettingsWire extends WorkbenchSettingsValues {
 	revision: string;
 }
 
+/**
+ * What the resource list is actually telling the user:
+ * - `active`: enabled and in the next request's tool/skill set;
+ * - `enabled-inactive`: selected but not currently active (for example `goal`
+ *   outside goal mode);
+ * - `disabled`: not selected and no temporary grant;
+ * - `temporary`: available only through a run-scoped grant;
+ * - `unavailable`: cannot be used because configuration or the surface is missing.
+ */
+export type ResourceState = "active" | "enabled-inactive" | "disabled" | "temporary" | "unavailable";
+
+/** MCP grants are per connection or per tool; operations still ask separately. */
+export type McpGrantScope = "connection" | "tool";
+
 export interface ResourceSummary {
 	kind: "tool" | "skill" | "mcp";
 	key: string;
@@ -104,6 +136,14 @@ export interface ResourceSummary {
 	temporary: boolean;
 	label: string;
 	description?: string;
+	state?: ResourceState;
+	/** Why this state holds, especially for unavailable or temporary resources. */
+	stateReason?: string;
+	server?: string;
+	tool?: string;
+	scope?: McpGrantScope;
+	/** Human-readable lifetime for a temporary grant. */
+	expires?: string;
 }
 
 export interface JobSummary {
@@ -265,6 +305,25 @@ export interface PendingInteraction {
 	createdAt: number;
 }
 
+export interface ProjectRuleSourceWire {
+	kind: "agents" | "instruction";
+	path: string;
+	loaded: boolean;
+	reason?: string;
+}
+
+/** Read-only view of what the host actually loaded for project rules. */
+export interface ProjectRulesSnapshot {
+	cwd: string;
+	surface: "workbench" | "terminal";
+	mode: "agent" | "light";
+	preset?: string;
+	loaded: boolean;
+	sources: ProjectRuleSourceWire[];
+	/** Why AGENTS.md or selected instructions were skipped; absent when all loaded. */
+	skipped?: string;
+}
+
 export interface WorkspaceSnapshot {
 	projectId: string;
 	cwd: string;
@@ -275,6 +334,9 @@ export interface WorkspaceSnapshot {
 	recentWorkspaces?: WorkspaceFolderWire[];
 	/** Configured model connections; selecting one is still a runtime command. */
 	models?: ModelSummaryWire[];
+	projectRules?: ProjectRulesSnapshot;
+	/** Correct next step when this surface cannot toggle or import a resource. */
+	resourceNotice?: string;
 }
 
 export interface QueuedMessage {
@@ -311,6 +373,31 @@ export type RuntimeActivity =
 	| { kind: "thinking" | "reply" | "retry"; since: number }
 	| { kind: "tool"; since: number; toolName: string; toolCallId: string };
 
+/** One run-scoped capability grant; it is not an operation approval. */
+export interface AuthorizationGrantSnapshot {
+	kind: "tool" | "skill" | "mcp";
+	key: string;
+	label: string;
+	/** `connection` and `tool` distinguish background MCP connections from tool grants. */
+	scope?: McpGrantScope | "run";
+	expires: string;
+}
+
+/**
+ * The three authorization layers the user must be able to tell apart:
+ * tools available to the run, temporary capability grants, and the approval
+ * mode plus operation-level "session" grants (which expire at the next message).
+ */
+export interface AuthorizationSnapshot {
+	/** Tools actually enabled for the next request, not every registered tool. */
+	activeTools: string[];
+	temporaryGrants: AuthorizationGrantSnapshot[];
+	approvalMode: ApprovalMode;
+	operationGrants: number;
+	plan: boolean;
+	light?: boolean;
+}
+
 export interface RuntimeSnapshot {
 	scope: RuntimeScope;
 	session: SessionKey;
@@ -323,6 +410,8 @@ export interface RuntimeSnapshot {
 	plan: boolean;
 	codeMode?: CodeMode;
 	permissions: ApprovalMode;
+	/** Display-only state; it never changes policy by itself. */
+	authorization?: AuthorizationSnapshot;
 	jobs: JobSummary[];
 	queuedMessages?: QueuedMessage[];
 	/** Stopped but undelivered messages; they never run until explicitly resumed. */
@@ -601,7 +690,7 @@ export interface GuiEventEnvelope<T extends string = string, P = unknown> {
 export type GuiEvent =
 	| GuiEventEnvelope<"snapshot", GuiSnapshot>
 	| GuiEventEnvelope<"sessions", { sessions: SessionSummary[] }>
-	| GuiEventEnvelope<"resources", { resources: ResourceSummary[]; tracesEnabled: boolean }>
+	| GuiEventEnvelope<"resources", { resources: ResourceSummary[]; tracesEnabled: boolean; resourceNotice?: string }>
 	| GuiEventEnvelope<"transcript.replace", TranscriptPage>
 	| GuiEventEnvelope<"transcript.delta", { session: SessionKey; entries: TranscriptEntry[] }>
 	| GuiEventEnvelope<"transcript.append", { session: SessionKey; entries: TranscriptEntry[] }>

@@ -4,7 +4,12 @@ import {
 	GuiProtocolError,
 	MAX_APPROVAL_REASON_CHARS,
 	RUN_INPUT_EFFECTS,
+	approvalDurationLabel,
 	approvalModeLabel,
+	authorizationTransitionNotice,
+	formatAuthorizationLayers,
+	formatPresetCapabilities,
+	formatProjectRules,
 	fullAccessConfirmation,
 	isGuiEventPayload,
 	parseApprovalSummary,
@@ -14,8 +19,12 @@ import {
 	parsePendingInteraction,
 	parseProjectApplyCommand,
 	parseUiStateUpdate,
+	projectRulesStatusLabel,
 	runInputHint,
+	steeringAuthorizationNotice,
+	type AuthorizationSnapshot,
 	type GuiCommand,
+	type ProjectRulesSnapshot,
 	type WorkspaceScope,
 	type RuntimeScope,
 } from "../src";
@@ -406,6 +415,134 @@ test("the same authorization names are shared by both surfaces", () => {
 	expect(approvalModeLabel("manual")).toBe("手动授权");
 	expect(approvalModeLabel("auto")).toBe("自动授权");
 	expect(approvalModeLabel("full")).toBe("完整授权（无沙箱）");
+});
+
+test("authorization layers separate tools, temporary grants and operation permits with real lifetimes", () => {
+	const authorization: AuthorizationSnapshot = {
+		activeTools: ["read", "write", "bash"],
+		temporaryGrants: [
+			{ kind: "tool", key: "write", label: "写入文件 (write)", scope: "run", expires: "本次Agent运行结束" },
+			{
+				kind: "mcp",
+				key: '["fixture","tool","lookup"]',
+				label: "fixture/lookup",
+				scope: "tool",
+				expires: "本次Agent运行结束",
+			},
+		],
+		approvalMode: "manual",
+		operationGrants: 2,
+		plan: false,
+	};
+	const text = formatAuthorizationLayers(authorization);
+	for (const marker of [
+		"可用工具（本次运行）：3 项",
+		"read、write、bash",
+		"临时授权（本次Agent运行）：2 项",
+		"fixture/lookup（单工具授权，不等于操作批准）",
+		"退出、重启或切换预设后清空",
+		"操作许可（逐项审批）：手动授权，当前 2 条仍有效",
+		"发送下一条消息（含运行中引导）",
+		"计划模式：关",
+	])
+		expect(text).toContain(marker);
+	expect(approvalDurationLabel("session")).toContain("直到下一条消息");
+	expect(approvalDurationLabel("session")).not.toContain("本会话");
+});
+
+test("a model/new/resume transition reports what was kept and cleared instead of vague reset copy", () => {
+	const before: AuthorizationSnapshot = {
+		activeTools: ["read", "write"],
+		temporaryGrants: [
+			{ kind: "tool", key: "write", label: "write", scope: "run", expires: "本次Agent运行结束" },
+			{
+				kind: "mcp",
+				key: '["fixture","tool","lookup"]',
+				label: "fixture/lookup",
+				scope: "tool",
+				expires: "本次Agent运行结束",
+			},
+		],
+		approvalMode: "manual",
+		operationGrants: 2,
+		plan: false,
+	};
+	const after: AuthorizationSnapshot = {
+		...before,
+		temporaryGrants: [{ kind: "tool", key: "write", label: "write", scope: "run", expires: "本次Agent运行结束" }],
+		operationGrants: 0,
+	};
+	const text = authorizationTransitionNotice("new", before, after, "旧聊天仍可恢复。");
+	for (const marker of [
+		"已开始空白会话。旧聊天仍可恢复。",
+		"保留：可用工具 2 项",
+		"保留临时授权 1 项：write",
+		"清除临时授权 1 项：fixture/lookup",
+		"清除操作许可 2 条",
+		"下一次写入或命令会重新询问",
+		"本次Agent运行结束",
+		"审批档位：手动授权",
+	])
+		expect(text).toContain(marker);
+	expect(text).not.toContain("授权已重置");
+});
+
+test("steering reports which permits will expire without implying the capability grants do", () => {
+	const text = steeringAuthorizationNotice({
+		activeTools: ["read", "write"],
+		temporaryGrants: [
+			{ kind: "tool", key: "write", label: "write", scope: "run", expires: "本次Agent运行结束" },
+		],
+		approvalMode: "manual",
+		operationGrants: 2,
+		plan: false,
+	});
+	for (const marker of [
+		"运行中引导会在下一次可接收步骤生效",
+		"可用工具 2 项和临时授权 1 项保留",
+		"届时将清空 2 条操作许可",
+		"重新询问",
+		"本次Agent运行结束",
+	])
+		expect(text).toContain(marker);
+});
+
+test("preset and project-rule previews state capability and skip reasons", () => {
+	const preview = formatPresetCapabilities({
+		read: true,
+		write: true,
+		execute: true,
+		network: true,
+		search: true,
+		mcp: false,
+		tools: 18,
+		skills: 0,
+		instructions: 0,
+	});
+	for (const marker of ["写入文件：可用", "运行命令：可用", "联网：可用", "MCP 外部工具：不可用", "工具 18 个"])
+		expect(preview).toContain(marker);
+	const rules: ProjectRulesSnapshot = {
+		cwd: "/work/project",
+		surface: "terminal",
+		mode: "agent",
+		loaded: true,
+		sources: [
+			{ kind: "agents", path: "/work/project/AGENTS.md", loaded: false, reason: "终端入口不会自动读取" },
+			{ kind: "instruction", path: "/work/project/rules.md", loaded: true },
+		],
+		skipped: "终端入口不会自动读取",
+	};
+	expect(projectRulesStatusLabel(rules)).toBe("未加载·指令1");
+	const text = formatProjectRules(rules);
+	for (const marker of [
+		"工作目录：/work/project",
+		"入口：终端",
+		"AGENTS.md：未加载 — 终端入口不会自动读取",
+		"/work/project/rules.md：已加载",
+		"终端入口、轻量/纯聊天模式和聊天窗人设不会自动读取项目规则",
+		"项目规则不是权限",
+	])
+		expect(text).toContain(marker);
 });
 
 test("the pre-decision full-access explanation names scope, isolation, connections and lifetime", () => {

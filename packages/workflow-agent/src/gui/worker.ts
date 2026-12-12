@@ -21,7 +21,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { setSessionArchived, setSessionPinned } from "@oh-my-pi/pi-coding-agent/session/session-pins";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
-import { MAX_INTERACTION_DETAIL_CHARS } from "@z9t/workflow-ui-protocol";
+import { MAX_INTERACTION_DETAIL_CHARS, steeringAuthorizationNotice } from "@z9t/workflow-ui-protocol";
 import { MODEL_LOGIN_REQUIRED_EXIT, ModelLoginRequiredError } from "../models/login-required";
 import type {
 	ApprovalSummary,
@@ -37,6 +37,7 @@ import type {
 	ProjectApplyCommandWire,
 	ProjectMemoryCommand,
 	PersonalMemoryKind,
+	PresetSummary,
 	ProjectSnapshotWire,
 	QueuedMessage,
 	ResourceSummary,
@@ -68,7 +69,12 @@ import { authorizedPersonalMemory, personalMemoryView, setPersonalMemoryAccess }
 import { runTeamHumanCommand } from "../collaboration/human-command";
 import { TraceService } from "./trace";
 import { listPresets } from "../presets/store";
-import { presetId as validatePresetId } from "../presets/presets";
+import { builtinPreset, presetId as validatePresetId, readPreset } from "../presets/presets";
+import { presetCapabilities } from "../presets/capabilities";
+import { PRODUCT_TOOL_NAMES } from "../runtime/tool-catalog";
+import { authorizationSnapshot, authorizationTransition } from "../runtime/authorization";
+import { projectRulesSnapshot } from "../project/rules";
+import { resourceNotice, resourceSummaries, revokeResource as revokeResourceState } from "./resources";
 import { ProductActions } from "../control/actions";
 import { assertSurfaceAccepting, classifyProductInput } from "../control/input";
 import { applyApprovalMode, approvalModeNotice } from "../control/permissions";
@@ -557,6 +563,8 @@ class WorkerRuntime implements RuntimePort {
 				});
 				// A deliberate new run resets the last stop's unconfirmed banner.
 				if (receipt.admitted) this.#clearStopUnconfirmed();
+				if (receipt.admitted && isSteerTargetCurrent)
+					this.#notify("info", steeringAuthorizationNotice(authorizationSnapshot(this.#host.state, this.#host.session)));
 				return receipt;
 			}
 		}
@@ -852,11 +860,21 @@ class WorkerRuntime implements RuntimePort {
 			const choice = models.list().find(item => item.key === key);
 			if (!choice || choice.provider !== model.provider || choice.id !== model.id)
 				throw new Error("模型连接已变化，请重新选择");
+			const before = authorizationSnapshot(this.#host.state, this.#host.session);
 			try {
 				await models.select(key, undefined, { remember: true });
 			} finally {
 				this.#changed();
 			}
+			this.#notify(
+				"info",
+				authorizationTransition(
+					"model",
+					before,
+					authorizationSnapshot(this.#host.state, this.#host.session),
+					`当前模型 ${models.current().key}。`,
+				),
+			);
 			return;
 		}
 		this.#changed();
@@ -924,6 +942,9 @@ class WorkerWorkspace implements WorkspacePort {
 	#storesReady?: Promise<{ project: ProjectStore; ui: UiStateStore }>;
 	#generation = 0;
 	#changed: () => void = () => {};
+	#notifyWorkspace(level: "info" | "warning" | "error", message: string): void {
+		this.#channel.event(this.workspaceScope(), "notice", { message, level });
+	}
 	/** Installed once the runtime exists; paused messages pin their session. */
 	pausedMessagesPending: (key?: SessionKey) => number = () => 0;
 	/** Installed once the runtime exists; warns when a switch stranded old-session pauses. */
@@ -1031,46 +1052,9 @@ class WorkerWorkspace implements WorkspacePort {
 	}
 
 	resources(): ResourceSummary[] {
-		const summaries: ResourceSummary[] = [];
-		for (const tool of this.#host.state.toolAccess?.list() ?? [])
-			summaries.push({
-				kind: "tool",
-				key: tool.name,
-				enabled: tool.enabled,
-				temporary: tool.temporary,
-				label: tool.label,
-			});
-		for (const entry of this.#host.state.resources.entries) {
-			if (entry.kind !== "skill") continue;
-			const name = entry.name ?? path.basename(entry.path, path.extname(entry.path));
-			summaries.push({ kind: "skill", key: name, enabled: entry.selected, temporary: false, label: name });
-		}
-		const state = this.#host.state;
-		const skills = new Map(
-			(state.skillAccess?.list() ?? [])
-				.filter(item => !item.error && !item.hidden)
-				.map(item => [item.name, { description: item.description, temporary: item.temporary }]),
-		);
-		for (const skill of state.resources.skills) {
-			if (!skill.hide) skills.set(skill.name, { description: skill.description, temporary: false });
-		}
-		for (const [name, skill] of skills) {
-			const previous = summaries.find(item => item.kind === "skill" && item.key === name);
-			if (previous) {
-				previous.description = String(redact(skill.description)).slice(0, 12_000);
-				previous.temporary = skill.temporary;
-			} else {
-				summaries.push({
-					kind: "skill",
-					key: name,
-					label: name,
-					enabled: false,
-					temporary: skill.temporary,
-					description: String(redact(skill.description)).slice(0, 12_000),
-				});
-			}
-		}
-		return summaries;
+		// Use the same live objects as the next request so "可用" cannot mean
+		// merely "saved in config".
+		return resourceSummaries(this.#host.state, this.#host.session.getEnabledToolNames());
 	}
 
 	tracesEnabled(): boolean {
@@ -1081,6 +1065,7 @@ class WorkerWorkspace implements WorkspacePort {
 		this.#assertNoPausedMessages();
 		const sessions = this.#host.state.sessions;
 		if (!sessions) throw new Error("当前运行没有会话控制器");
+		const before = authorizationSnapshot(this.#host.state, this.#host.session);
 		await this.#sidechat().cancelActive();
 		await sessions.startNew();
 		// A new session owns no paused entries. Pauses captured while the switch
@@ -1088,6 +1073,15 @@ class WorkerWorkspace implements WorkspacePort {
 		// onSessionActivated instead of failing this already-committed switch.
 		this.#activateGeneration();
 		this.#changed();
+		this.#notifyWorkspace(
+			"info",
+			authorizationTransition(
+				"new",
+				before,
+				authorizationSnapshot(this.#host.state, this.#host.session),
+				"旧聊天和记录仍可通过会话列表恢复。",
+			),
+		);
 		return { presetId: this.#presetId(), sessionId: this.#host.state.sessionId };
 	}
 
@@ -1112,6 +1106,7 @@ class WorkerWorkspace implements WorkspacePort {
 		if (!states) throw new Error("当前运行没有会话控制器");
 		const target = this.#root();
 		const file = await resolveSessionFile(target, key.sessionId);
+		const before = authorizationSnapshot(this.#host.state, this.#host.session);
 		await this.#sidechat().cancelActive();
 		await states.resume(file);
 		// The target may own paused entries (the recovery path for a stop that
@@ -1120,6 +1115,15 @@ class WorkerWorkspace implements WorkspacePort {
 		// generation/snapshot.
 		this.#activateGeneration();
 		this.#changed();
+		this.#notifyWorkspace(
+			"info",
+			authorizationTransition(
+				"resume",
+				before,
+				authorizationSnapshot(this.#host.state, this.#host.session),
+				"聊天、任务、来源和文件修改记录已切换。",
+			),
+		);
 	}
 
 	async #readableSessionRoot(presetId: string): Promise<SessionRoot> {
@@ -1366,11 +1370,23 @@ class WorkerWorkspace implements WorkspacePort {
 		broker.cancel(requestId);
 	}
 
-	async revokeResource(kind: "tool" | "skill" | "mcp", key: string): Promise<void> {
-		if (kind === "tool") this.#host.state.toolAccess?.revoke(key);
-		else if (kind === "skill") this.#host.state.skillAccess?.revoke(key);
-		else throw new Error("MCP 临时授权撤销尚未接入本地 GUI");
+	async revokeResource(kind: "tool" | "skill" | "mcp", key: string): Promise<ResourceSummary[]> {
+		let next: ResourceSummary[];
+		try {
+			next = await revokeResourceState(
+				this.#host.state,
+				kind,
+				key,
+				this.#host.session.getEnabledToolNames(),
+			);
+		} catch (error) {
+			// The grant may already be gone even when disconnecting the server
+			// failed. Publish the true list before surfacing the explanation.
+			this.#changed();
+			throw error;
+		}
 		this.#changed();
+		return next;
 	}
 
 	async #stores(): Promise<{
@@ -1444,9 +1460,42 @@ class WorkerWorkspace implements WorkspacePort {
 		return state;
 	}
 
-	async presetsAvailable(): Promise<{ id: string; label: string; light: boolean }[]> {
-		const items = await listPresets(this.#host.state.home);
-		return items.map(item => ({ id: item.id, label: item.name ?? item.id, light: false }));
+	async presetsAvailable(): Promise<PresetSummary[]> {
+		const state = this.#host.state;
+		const items = await listPresets(state.home);
+		return Promise.all(
+			items.map(async item => {
+				const label = item.name ?? item.id;
+				if (item.status === "invalid")
+					return { id: item.id, label, light: false, description: "预设定义无效；请先在终端修复或删除。" };
+				try {
+					const definition =
+						item.id === "legacy"
+							? undefined
+							: item.id === "chat" || item.id === "bare"
+								? builtinPreset(item.id)
+								: await readPreset(state.home, item.id);
+					const capabilities = definition
+						? presetCapabilities(definition.tools, definition.mcpServers, definition.resources)
+						: presetCapabilities(
+								PRODUCT_TOOL_NAMES.filter(name => !state.config.resources.disabled?.includes(`tool:${name}`)),
+								Object.keys(state.config.mcpServers),
+								state.config.resources,
+							);
+					return {
+						id: item.id,
+						label,
+						light: definition?.mode === "chat",
+						...(item.description ?? definition?.description
+							? { description: item.description ?? definition?.description }
+							: {}),
+						capabilities,
+					};
+				} catch {
+					return { id: item.id, label, light: false, description: "无法读取预设能力；切换前请先在终端检查。" };
+				}
+			}),
+		);
 	}
 }
 
@@ -1710,6 +1759,7 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 		plan: runtime.plan(),
 		codeMode: runtime.codeMode(),
 		permissions: runtime.permissions(),
+		authorization: authorizationSnapshot(host.state, host.session),
 		jobs: workspace.jobs(),
 		queuedMessages: runtime.queuedMessages(),
 		pausedMessages: runtime.pausedMessages(),
@@ -1719,11 +1769,14 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 	emitRuntime = () => channel.event(workspace.scope(), "runtime", runtimeSnapshot());
 	emitSessions = async () =>
 		channel.event(workspace.workspaceScope(), "sessions", { sessions: await workspace.sessions() });
-	emitResources = () =>
+	emitResources = () => {
+		const notice = resourceNotice(host.state);
 		channel.event(workspace.workspaceScope(), "resources", {
 			resources: workspace.resources(),
 			tracesEnabled: host.state.traces?.enabled ?? false,
+			...(notice ? { resourceNotice: notice } : {}),
 		});
+	};
 	const emitAll = () => {
 		emitRuntime();
 		emitResources();
@@ -1902,12 +1955,18 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 				const presets = availablePresets.some(item => item.id === current.id)
 					? availablePresets
 					: [current, ...availablePresets];
+				const resourceStateNotice = resourceNotice(host.state);
 				channel.send({
 					type: "snapshot",
 					id: message.id,
 					snapshot: {
 						...snapshot,
-						workspace: { ...snapshot.workspace, presets },
+						workspace: {
+							...snapshot.workspace,
+							presets,
+							projectRules: projectRulesSnapshot(host.state),
+							...(resourceStateNotice ? { resourceNotice: resourceStateNotice } : {}),
+						},
 						runtime: runtimeSnapshot(),
 						pending: workspace.pending(),
 						transcript: liveTranscript(),

@@ -13,6 +13,12 @@ import {
 	MAX_TASK_NEXT_STEP_CHARS,
 	PERSONAL_MEMORY_KINDS,
 	PROJECT_MEMORY_MODES,
+	PRESET_SWITCH_LIFETIME,
+	formatAuthorizationLayers,
+	formatPresetCapabilities,
+	formatProjectRules,
+	projectRulesStatusLabel,
+	resourceStateLabel,
 	runInputHint,
 } from "@z9t/workflow-ui-protocol";
 import type {
@@ -36,6 +42,7 @@ import type {
 	ProjectMemoryMode,
 	ProjectMemorySnapshot,
 	ProjectTaskWire,
+	ResourceSummary,
 	RuntimeScope,
 	SessionKey,
 	SessionOrganizationAction,
@@ -203,6 +210,8 @@ let settings: WorkbenchSettingsWire | undefined;
 let settingsDraft: WorkbenchSettingsValues | undefined;
 let settingsBusy = false;
 let settingsFeedback: { text: string; error?: boolean } | undefined;
+/** Capability preview selected from the preset dropdown but not yet switched. */
+let presetPreview: string | undefined;
 let filesView: WorkspaceFilesView = {};
 let fileRequest = 0;
 let unconfirmedSession: SessionKey | undefined;
@@ -464,6 +473,7 @@ function receive(raw: unknown): void {
 			clearPermissionNotice();
 			// A confirmation belongs to the runtime it described.
 			permissionConfirm = undefined;
+			presetPreview = undefined;
 			if (searchSession && !sameSession(searchSession, next.session)) closeSearch();
 			jobLog = undefined;
 			stoppingJobs.clear();
@@ -2156,6 +2166,7 @@ function closeSidebar(): void {
 function closePanel(): void {
 	cancelTaskFragmentRead();
 	if (activePanel === "jobs") jobLog = undefined;
+	if (activePanel === "runtime") presetPreview = undefined;
 	activePanel = undefined;
 	render();
 	if (panelOpener) document.getElementById(panelOpener)?.focus({ preventScroll: true });
@@ -2164,6 +2175,7 @@ function closePanel(): void {
 function openWorkbenchPanel(panel: PanelId, opener?: string): void {
 	cancelTaskFragmentRead();
 	if (opener) panelOpener = opener;
+	if (panel !== "runtime") presetPreview = undefined;
 	activePanel = panel;
 	if (panel === "jobs") jobLog = undefined;
 	if (panel === "trace" && !traceList.length) void loadTraces();
@@ -2419,6 +2431,7 @@ function shell(): string {
 		<div class="brand">z9t<span class="tag">本地工作台</span></div>
 		<div class="status status-${state.status}">${replay ? "正在恢复消息" : state.status === "open" ? "已连接" : state.status === "connecting" ? "连接中" : "已断开"}</div>
 		<button type="button" id="choose-workspace" class="workspace-trigger" aria-label="切换工作区" title="${esc(state.cwd ?? "切换工作区")}" aria-expanded="${activePanel === "workspaces"}" ${canSend() && !switchingSession ? "" : "disabled"}>${esc(state.cwd ? folderName(state.cwd) : "切换工作区")} <span aria-hidden="true">▾</span></button>
+		${state.projectRules ? `<button type="button" id="project-rules-badge" class="badge" data-panel="runtime" title="${esc(formatProjectRules(state.projectRules))}" aria-label="项目规则来源">规则 · ${esc(projectRulesStatusLabel(state.projectRules))}</button>` : ""}
 		${state.project ? `<button id="project-capsule" class="project-capsule ${activePanel === "project" ? "active" : ""}">项目 · 已完成 ${progress.done}/${progress.total} · 关注 ${progress.focused} · 等你 ${progress.waiting}</button>` : ""}
 		<div class="panel-tabs top-tabs">${panelTabs()}</div>
 		${control === false ? `<span class="badge readonly-badge">只读</span><button id="take-control">接管控制</button>` : ""}
@@ -3421,19 +3434,67 @@ function renderModelControls(): string {
 	</div>`;
 }
 
+function resourceKindLabel(kind: ResourceSummary["kind"]): string {
+	return kind === "tool" ? "工具" : kind === "skill" ? "技能" : "MCP";
+}
+
+function renderResourceSummary(resource: ResourceSummary): string {
+	const scope =
+		resource.kind === "mcp" ? ` · ${resource.scope === "connection" ? "后台连接" : "单工具授权"}` : "";
+	const rawDetail = resource.stateReason ?? resource.description;
+	const detail = rawDetail ? (rawDetail.length > 400 ? `${rawDetail.slice(0, 400)}…` : rawDetail) : undefined;
+	const revoke = resource.temporary
+		? ` <button data-revoke-kind="${resource.kind}" data-revoke-key="${esc(resource.key)}" title="${canSend() ? `撤销此临时授权${resource.expires ? `；${esc(resource.expires)}` : ""}` : "撤销临时授权需要先接管控制"}" ${canSend() ? "" : "disabled"}>撤销</button>`
+		: "";
+	return `<li class="resource-state-${esc(resource.state ?? "unknown")}">${esc(resource.label)} <span class="badge">${resourceKindLabel(resource.kind)} · ${esc(resourceStateLabel(resource.state))}${scope}${resource.temporary ? " · 临时" : ""}</span>${revoke}${detail ? `<small>${esc(detail)}</small>` : ""}</li>`;
+}
+
+function renderPresetPreview(): string {
+	if (!presetPreview) return "";
+	const preset = state.presets.find(item => item.id === presetPreview);
+	if (!preset) return "";
+	const capabilities = preset.capabilities
+		? `<p class="hint">${esc(formatPresetCapabilities(preset.capabilities))}</p>`
+		: `<p class="hint">未提供能力摘要；请以切换后的实际工具清单为准。</p>`;
+	return `<section class="preset-preview" aria-label="切换预设前的能力预览">
+		<h4>切换到 ${esc(preset.label || preset.id)} 前请确认</h4>
+		${preset.description ? `<p>${esc(preset.description)}</p>` : ""}
+		${capabilities}
+		<p class="hint">${esc(PRESET_SWITCH_LIFETIME)}</p>
+		<div class="task-actions">
+			<button type="button" class="primary" id="preset-preview-confirm" ${canSend() && !switchingSession && !presetSwitchBlocked() ? "" : "disabled"}>确认切换</button>
+			<button type="button" id="preset-preview-cancel">取消</button>
+		</div>
+	</section>`;
+}
+
+function renderProjectRulesSection(): string {
+	const rules = state.projectRules;
+	if (!rules)
+		return `<section class="settings-section" aria-label="项目规则"><h3>项目规则</h3><p class="hint">尚未收到工作进程的项目规则来源；连接恢复后刷新。</p></section>`;
+	return `<section class="settings-section" aria-label="项目规则">
+		<h3>项目规则</h3>
+		<pre class="hint project-rules-view">${esc(formatProjectRules(rules))}</pre>
+	</section>`;
+}
+
+function renderAuthorizationSection(): string {
+	const authorization = state.runtime?.authorization;
+	return `<section class="settings-section" aria-label="授权分层">
+		<h3>授权分层</h3>
+		${
+			authorization
+				? `<pre class="hint authorization-layers">${esc(formatAuthorizationLayers(authorization))}</pre>`
+				: `<p class="hint">工作进程尚未返回授权分层；请刷新后核对工具、临时授权和操作许可。</p>`
+		}
+	</section>`;
+}
+
 function renderRuntimePanel(): string {
 	const runtime = state.runtime;
 	const resources =
-		state.resources
-			.map(
-				resource =>
-					`<li>${esc(resource.label)} <span class="badge">${resource.kind}${resource.temporary ? " · 临时" : ""}</span>${
-							resource.temporary
-								? ` <button data-revoke-kind="${resource.kind}" data-revoke-key="${esc(resource.key)}" ${canSend() ? "" : 'disabled title="撤销临时资源需要接管控制"'}>撤销</button>`
-								: ""
-					}</li>`,
-			)
-			.join("") || `<li class="empty">无临时资源</li>`;
+		state.resources.map(renderResourceSummary).join("") ||
+		`<li class="empty">${state.runtime && state.projectRules?.mode === "light" ? "当前预设不加载资源" : "无资源"}</li>`;
 	return `<h2>设置</h2>
 		${!canSend() ? '<p class="task-meta">只读窗口：设置读取和修改需要先接管控制。<button type="button" data-take-control>接管控制</button></p>' : ""}
 		<section class="settings-section" aria-label="启动默认值">
@@ -3495,9 +3556,13 @@ function renderRuntimePanel(): string {
 			)
 			.join(
 				"",
-			)}</select>（${presetSwitchBlocked() ? (pausedMessageCount() ? "还有已暂停消息：先「继续」或「丢弃」，再切换" : "当前会话忙，结束后可切换") : "切换会重启工作进程并载入新预设"}）</div>
+			)}</select>（${presetSwitchBlocked() ? (pausedMessageCount() ? "还有已暂停消息：先「继续」或「丢弃」，再切换" : "当前会话忙，结束后可切换") : "选择后先预览能力，再确认切换"}）</div>
+		${renderPresetPreview()}
+		${renderAuthorizationSection()}
+		${renderProjectRulesSection()}
 		<h3>资源</h3>
-		<ul class="resource-list">${resources}</ul>`;
+		<ul class="resource-list">${resources}</ul>
+		${state.resourceNotice ? `<p class="hint">${esc(state.resourceNotice)}</p>` : ""}`;
 }
 
 function renderTraceConsent(): string {
@@ -3987,7 +4052,10 @@ function renderInteraction(pending: WorkbenchState["pending"][number]): string {
 		pending.kind === "approval"
 			? [
 					{ value: "once", label: "仅本次" },
-					{ value: "session", label: filePreview ? "本会话允许完全相同的请求" : "本会话（仅相同请求）" },
+					{
+						value: "session",
+						label: filePreview ? "直到下一条消息：允许完全相同的请求" : "直到下一条消息（仅相同请求）",
+					},
 					{ value: "deny", label: "拒绝" },
 				]
 			: [
@@ -5303,15 +5371,27 @@ function bind(): void {
 	}
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-revoke-kind]")) {
 		button.addEventListener("click", () => {
-			if (!state.projectId) return;
-			send(
-				manualCommand({
-					type: "resources.revoke",
-					target: { kind: "workspace", projectId: state.projectId },
-					kind: button.dataset.revokeKind,
-					key: button.dataset.revokeKey,
-				}),
-			);
+			if (!state.projectId || !canSend()) return;
+			const command = manualCommand({
+				type: "resources.revoke",
+				target: { kind: "workspace", projectId: state.projectId },
+				kind: button.dataset.revokeKind as ResourceSummary["kind"],
+				key: button.dataset.revokeKey ?? "",
+			});
+			void awaitCommand(command).then(result => {
+				if (!result) {
+					pushNotice("warning", "撤销结果未确认；资源列表保持真实状态，请重新连接后核对。");
+					return;
+				}
+				// Failures are explained by the generic command-result handler;
+				// the worker also publishes the true list before reporting them.
+				if (!result.ok) return;
+				const resources = (result.data as { resources?: ResourceSummary[] } | undefined)?.resources;
+				if (resources) {
+					state = { ...state, resources };
+					render();
+				}
+			});
 		});
 	}
 	appRoot.querySelector("#side-form")?.addEventListener("submit", event => {
@@ -5490,7 +5570,25 @@ function bind(): void {
 	});
 	appRoot.querySelector("#preset-select")?.addEventListener("change", event => {
 		const select = event.currentTarget as HTMLSelectElement;
-		if (select.value && select.value !== state.session?.presetId) void switchSession(undefined, select.value);
+		const target = select.value;
+		const current = state.session?.presetId;
+		// The dropdown only chooses a preview. Switching restarts the worker, so
+		// capabilities and the authorization lifetime are shown first.
+		presetPreview = target && target !== current ? target : undefined;
+		select.value = current ?? target;
+		render();
+		appRoot.querySelector<HTMLElement>("#preset-preview-confirm")?.focus({ preventScroll: true });
+	});
+	appRoot.querySelector("#preset-preview-cancel")?.addEventListener("click", () => {
+		presetPreview = undefined;
+		render();
+		appRoot.querySelector<HTMLElement>("#preset-select")?.focus({ preventScroll: true });
+	});
+	appRoot.querySelector("#preset-preview-confirm")?.addEventListener("click", () => {
+		const target = presetPreview;
+		if (!target) return;
+		presetPreview = undefined;
+		void switchSession(undefined, target);
 	});
 	appRoot.querySelector("#permissions")?.addEventListener("change", event => {
 		const select = event.currentTarget as HTMLSelectElement;

@@ -37,6 +37,13 @@ export interface RunState {
 	policy: Policy;
 	projectMemory: ProjectMemoryStore;
 	projectRules?: string;
+	/** What the host actually inspected; missing file and skip reasons stay visible. */
+	projectRulesInfo?: {
+		path: string;
+		loaded: boolean;
+		reason?: string;
+		surface: "workbench" | "terminal";
+	};
 	journal: ChangeJournal;
 	workflow: Workflow;
 	research: Research;

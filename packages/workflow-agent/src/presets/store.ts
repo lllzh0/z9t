@@ -22,6 +22,7 @@ export interface PresetDraft {
 export interface PresetListItem {
 	id: string;
 	name?: string;
+	description?: string;
 	status: "builtin" | "configured" | "invalid";
 }
 
@@ -29,7 +30,12 @@ export function newPresetDraft(id: string, template = "coding"): PresetDraft {
 	presetId(id);
 	if (["legacy", "chat", "bare"].includes(id)) throw new Error("内置预设只读，请复制到新的 ID");
 	if (!["coding", "research", "chat", "bare"].includes(template)) throw new Error("未知预设模板");
-	const definition = { ...builtinPreset(template === "chat" ? "chat" : "bare"), id, name: id };
+	const definition = {
+		...builtinPreset(template === "chat" ? "chat" : "bare"),
+		id,
+		name: id,
+		description: "自定义预设；实际能力以工具、技能、指令和 MCP 清单为准。",
+	};
 	if (template === "research")
 		definition.tools = BARE_TOOL_NAMES.filter(
 			name => !["bash", "job_output", "job_stop", "write", "edit", "goal"].includes(name),
@@ -151,17 +157,25 @@ export async function listPresets(home: string): Promise<PresetListItem[]> {
 			if (error.code !== "ENOENT") throw error;
 			return [];
 		});
+	const chat = builtinPreset("chat");
+	const bare = builtinPreset("bare");
 	const items: PresetListItem[] = [
-		{ id: "legacy", name: "原配置入口", status: "builtin" },
-		{ id: "chat", name: "纯聊天", status: "builtin" },
-		{ id: "bare", name: "空白工具", status: "builtin" },
+		{
+			id: "legacy",
+			name: "原配置入口",
+			description: "沿用共享 config.json 的资源、工具和权限；能力以当前配置和实际加载结果为准。",
+			status: "builtin",
+		},
+		{ id: "chat", name: chat.name, description: chat.description, status: "builtin" },
+		{ id: "bare", name: bare.name, description: bare.description, status: "builtin" },
 	];
 	for (const entry of entries
 		.filter(item => item.isDirectory() && !["chat", "bare", "legacy"].includes(item.name))
 		.sort((a, b) => a.name.localeCompare(b.name))) {
-		try {
-			items.push({ id: entry.name, name: (await readPreset(home, entry.name)).name, status: "configured" });
-		} catch {
+			try {
+				const preset = await readPreset(home, entry.name);
+				items.push({ id: entry.name, name: preset.name, description: preset.description, status: "configured" });
+			} catch {
 			items.push({ id: entry.name, status: "invalid" });
 		}
 	}

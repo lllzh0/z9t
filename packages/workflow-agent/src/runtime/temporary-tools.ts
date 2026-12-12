@@ -13,6 +13,22 @@ import { PRODUCT_TOOL_NAMES } from "./tool-catalog";
 
 export type ToolAccessDecision = AccessDecision;
 
+export interface ToolResourceState {
+	name: string;
+	label: string;
+	/** Saved selection: the preset or config enables this tool. */
+	enabled: boolean;
+	/** Available only through a run-scoped grant. */
+	temporary: boolean;
+	/** Temporary cleanup access for a specific background job. */
+	scoped: boolean;
+	/** Present in the next request's active tool list. */
+	active: boolean;
+	/** Registered for this run; false explains why it is missing. */
+	available: boolean;
+	reason?: string;
+}
+
 export interface ToolAccessRequest {
 	tool: string;
 	reason: string;
@@ -81,6 +97,30 @@ export class TemporaryTools {
 				description: tool.description,
 				parameters: tool.parameters,
 			}));
+	}
+
+	/** Every registered product tool, including those missing configuration. */
+	states(active: readonly string[]): ToolResourceState[] {
+		const activeNames = new Set(active);
+		return [...this.#tools.values()].map(tool => {
+			const available = this.#available(tool.name);
+			const enabled = !resourceDisabled(this.#state.config, `tool:${tool.name}`);
+			const temporary = this.#hasGrant(tool.name);
+			return {
+				name: tool.name,
+				label: tool.label,
+				enabled,
+				temporary,
+				scoped:
+					jobTools.has(tool.name) &&
+					this.#jobs.size > 0 &&
+					!enabled &&
+					!temporary,
+				active: available && (enabled || temporary) && activeNames.has(tool.name),
+				available,
+				...(available ? {} : { reason: this.#unavailableReason(tool.name) }),
+			};
+		});
 	}
 
 	allows(name: string, input?: unknown): boolean {
@@ -218,6 +258,13 @@ export class TemporaryTools {
 				Object.keys(this.#state.config.mcpServers).length > 0 ||
 				(this.#state.mcpAccess?.list().length ?? 0) > 0)
 		);
+	}
+
+	#unavailableReason(name: string): string {
+		if (this.#closed) return "本次运行已结束";
+		if (this.#state.light) return "轻量/纯聊天模式不加载工具";
+		if (mcpTools.has(name)) return "未配置或未选择 MCP 服务；先在终端 /mcp 或预设中登记服务";
+		return "当前运行未注册此工具";
 	}
 
 	#hasGrant(name: string): boolean {
