@@ -26,8 +26,12 @@ function breadcrumbs(path: string, disabled: string): string {
 		.join("")}</ol></nav>`;
 }
 
-export function renderWorkspaceFiles({ listing, preview, loading, error, opened }: WorkspaceFilesView): string {
+export function renderWorkspaceFiles(
+	{ listing, preview, loading, error, opened }: WorkspaceFilesView,
+	options: { openDisabled?: boolean } = {},
+): string {
 	const disabled = loading ? "disabled" : "";
+	const openDisabled = options.openDisabled ? "disabled" : "";
 	const rows = listing?.entries
 		.map(entry => {
 			const name = esc(entry.name);
@@ -49,7 +53,7 @@ export function renderWorkspaceFiles({ listing, preview, loading, error, opened 
 			preview
 				? `<section class="files-preview" aria-label="只读文件预览">
 			<div class="files-preview-head"><div><h2 dir="auto">${esc(preview.path)}</h2><p class="files-note">${preview.size.toLocaleString("zh-CN")} 字节</p></div>
-				<button type="button" data-files-open="${esc(preview.path)}" ${disabled}>在编辑器中打开</button></div>
+				<button type="button" data-files-open="${esc(preview.path)}" ${disabled || openDisabled} title="${options.openDisabled ? "在编辑器中打开文件需要接管控制" : "在编辑器中打开"}">在编辑器中打开</button></div>
 			${
 				preview.content === undefined
 					? '<p class="empty">仅支持预览 UTF-8 文本文件。</p>'

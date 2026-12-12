@@ -518,47 +518,241 @@ test("healthz is served without credentials but unknown paths are not", async ()
 	});
 });
 
-test("only the control window may command and another window can take over", async () => {
+test("read-only windows may issue workspace reads but no mutation; takeover restores control", async () => {
 	await withServer(async (server, worker) => {
 		const session = (await (await redeem(server, originOf(server))).json()) as { token: string };
 		const first = await connect(`ws://127.0.0.1:${server.port}/ws`, ["gui.v1", session.token]);
 		const second = await connect(`ws://127.0.0.1:${server.port}/ws`, ["gui.v1", session.token]);
-		const command: GuiCommand = {
+		const read: GuiCommand = {
 			v: 1,
-			commandId: "command-readonly",
-			controllerId: "controller-readonly",
+			commandId: "command-read",
+			controllerId: "controller-read",
 			type: "sessions.list",
+			target: { kind: "workspace", projectId: "project-1" },
+		};
+		const mutation: GuiCommand = {
+			v: 1,
+			commandId: "command-mutation",
+			controllerId: "controller-mutation",
+			type: "sessions.new",
 			target: { kind: "workspace", projectId: "project-1" },
 		};
 		try {
 			expect((await first.next(frame => frame.type === "hello")).control).toBe(true);
 			expect((await second.next(frame => frame.type === "hello")).control).toBe(false);
 
-			second.socket.send(JSON.stringify({ type: "command", command }));
+			// A project read is allowed from the read-only window and still runs
+			// through the worker's normal target/scope checks.
+			second.socket.send(JSON.stringify({ type: "command", command: read }));
+			expect((await second.next(frame => frame.type === "result")).result).toMatchObject({ ok: true });
+			expect(worker.commands).toHaveLength(1);
+
+			second.socket.send(JSON.stringify({ type: "command", command: mutation }));
 			expect(await second.next(frame => frame.type === "error")).toMatchObject({
 				code: "read_only",
-				commandId: command.commandId,
+				commandId: mutation.commandId,
 			});
-			expect(worker.commands).toHaveLength(0);
+			expect(worker.commands).toHaveLength(1);
 
 			second.socket.send(JSON.stringify({ type: "takeControl" }));
 			expect((await second.next(frame => frame.type === "hello" && frame.control === true)).control).toBe(true);
 			expect((await first.next(frame => frame.type === "hello")).control).toBe(false);
 
-			first.socket.send(JSON.stringify({ type: "command", command }));
+			// Losing the lease does not revoke workspace reads, but it revokes
+			// every mutation on the former controller.
+			first.socket.send(JSON.stringify({ type: "command", command: { ...read, commandId: "command-read-2" } }));
+			expect((await first.next(frame => frame.type === "result")).result).toMatchObject({ ok: true });
+			first.socket.send(JSON.stringify({ type: "command", command: { ...mutation, commandId: "mutation-2" } }));
 			expect((await first.next(frame => frame.type === "error")).code).toBe("read_only");
 
-			second.socket.send(JSON.stringify({ type: "command", command: { ...command, type: "unknown" } }));
+			second.socket.send(JSON.stringify({ type: "command", command: { ...mutation, commandId: "mutation-3" } }));
+			expect((await second.next(frame => frame.type === "result")).result).toMatchObject({ ok: true });
+			expect(worker.commands.map(command => command.type)).toEqual(["sessions.list", "sessions.list", "sessions.new"]);
+
+			second.socket.send(JSON.stringify({ type: "command", command: { ...read, type: "unknown" } }));
 			expect(await second.next(frame => frame.type === "error")).toMatchObject({
 				code: "bad_command",
-				commandId: command.commandId,
+				commandId: read.commandId,
 			});
-			second.socket.send(JSON.stringify({ type: "command", command }));
-			expect((await second.next(frame => frame.type === "result")).result).toMatchObject({ ok: true });
-			expect(worker.commands).toHaveLength(1);
 		} finally {
 			first.close();
 			second.close();
+		}
+	});
+});
+
+test("every mutation and runtime command from a non-controller is rejected before execution", async () => {
+	await withServer(async (server, worker) => {
+		const session = (await (await redeem(server, originOf(server))).json()) as { token: string };
+		const controller = await connect(`ws://127.0.0.1:${server.port}/ws`, ["gui.v1", session.token]);
+		const readOnly = await connect(`ws://127.0.0.1:${server.port}/ws`, ["gui.v1", session.token]);
+		const workspace = { kind: "workspace", projectId: "project-1" } as const;
+		const runtime = {
+			kind: "runtime",
+			projectId: "project-1",
+			presetId: "default",
+			sessionId: "session-1",
+			generation: 0,
+		} as const;
+		const rejected: GuiCommand[] = [
+			{ v: 1, commandId: "m-1", controllerId: "c", type: "sessions.new", target: workspace },
+			{
+				v: 1,
+				commandId: "m-2",
+				controllerId: "c",
+				type: "sessions.activate",
+				target: workspace,
+				session: { presetId: "default", sessionId: "session-1" },
+			},
+			{
+				v: 1,
+				commandId: "m-3",
+				controllerId: "c",
+				type: "sessions.organize",
+				target: workspace,
+				session: { presetId: "default", sessionId: "session-1" },
+				action: { kind: "pin", pinned: true },
+			},
+			{ v: 1, commandId: "m-4", controllerId: "c", type: "resources.revoke", target: workspace, kind: "tool", key: "bash" },
+			{
+				v: 1,
+				commandId: "m-5",
+				controllerId: "c",
+				type: "project.apply",
+				target: workspace,
+				expectedRevision: 0,
+				command: { type: "create", title: "任务" },
+			},
+			{
+				v: 1,
+				commandId: "m-6",
+				controllerId: "c",
+				type: "ui.save",
+				target: workspace,
+				expectedRevision: 0,
+				update: { drafts: [] },
+			},
+			{ v: 1, commandId: "m-7", controllerId: "c", type: "settings.read", target: workspace },
+			{ v: 1, commandId: "m-8", controllerId: "c", type: "traces.list", target: workspace },
+			{ v: 1, commandId: "m-9", controllerId: "c", type: "jobs.list", target: workspace },
+			{ v: 1, commandId: "m-10", controllerId: "c", type: "workspaces.browse", target: workspace },
+			{ v: 1, commandId: "m-11", controllerId: "c", type: "files.open", target: workspace, path: "a.txt" },
+			{ v: 1, commandId: "m-12", controllerId: "c", type: "chat.submit", target: runtime, text: "hello" },
+			{ v: 1, commandId: "m-13", controllerId: "c", type: "chat.stop", target: runtime },
+			{ v: 1, commandId: "m-14", controllerId: "c", type: "permissions.set", target: runtime, mode: "full", confirmed: true },
+			{ v: 1, commandId: "m-15", controllerId: "c", type: "goal.read", target: runtime },
+			{ v: 1, commandId: "m-16", controllerId: "c", type: "personal.read", target: runtime },
+			{ v: 1, commandId: "m-17", controllerId: "c", type: "presets.select", target: workspace, presetId: "default" },
+		];
+		try {
+			expect((await controller.next(frame => frame.type === "hello")).control).toBe(true);
+			expect((await readOnly.next(frame => frame.type === "hello")).control).toBe(false);
+			for (const command of rejected) {
+				readOnly.socket.send(JSON.stringify({ type: "command", command }));
+				expect(await readOnly.next(frame => frame.type === "error")).toMatchObject({
+					code: "read_only",
+					commandId: command.commandId,
+				});
+			}
+			expect(worker.commands).toHaveLength(0);
+		} finally {
+			controller.close();
+			readOnly.close();
+		}
+	});
+});
+
+test("only the whitelisted workspace reads pass the lease without changing the target project", async () => {
+	await withServer(async (server, worker) => {
+		const session = (await (await redeem(server, originOf(server))).json()) as { token: string };
+		const controller = await connect(`ws://127.0.0.1:${server.port}/ws`, ["gui.v1", session.token]);
+		const readOnly = await connect(`ws://127.0.0.1:${server.port}/ws`, ["gui.v1", session.token]);
+		const target = { kind: "workspace", projectId: "project-1" } as const;
+		const reads: GuiCommand[] = [
+			{ v: 1, commandId: "r-1", controllerId: "c", type: "sessions.list", target },
+			{
+				v: 1,
+				commandId: "r-2",
+				controllerId: "c",
+				type: "sessions.read",
+				target,
+				session: { presetId: "default", sessionId: "session-1" },
+			},
+			{ v: 1, commandId: "r-3", controllerId: "c", type: "sessions.search", target, query: "fixture" },
+			{ v: 1, commandId: "r-4", controllerId: "c", type: "resources.read", target },
+			{ v: 1, commandId: "r-5", controllerId: "c", type: "project.read", target },
+			{ v: 1, commandId: "r-6", controllerId: "c", type: "memory.read", target },
+			{ v: 1, commandId: "r-7", controllerId: "c", type: "ui.read", target },
+			{ v: 1, commandId: "r-8", controllerId: "c", type: "files.list", target },
+			{ v: 1, commandId: "r-9", controllerId: "c", type: "files.preview", target, path: "a.txt" },
+		];
+		try {
+			expect((await controller.next(frame => frame.type === "hello")).control).toBe(true);
+			expect((await readOnly.next(frame => frame.type === "hello")).control).toBe(false);
+			for (const command of reads) {
+				readOnly.socket.send(JSON.stringify({ type: "command", command }));
+				expect((await readOnly.next(frame => frame.type === "result")).result).toMatchObject({
+					commandId: command.commandId,
+					ok: true,
+				});
+			}
+			// The lease gate only checks the command type; the parsed target is
+			// forwarded unchanged so the controller's own project/revision check
+			// can reject a cross-project read with stale_scope (covered in
+			// gui-controller.test.ts). The server must never rewrite the scope.
+			readOnly.socket.send(
+				JSON.stringify({
+					type: "command",
+					command: {
+						v: 1,
+						commandId: "r-other-project",
+						controllerId: "c",
+						type: "sessions.list",
+						target: { kind: "workspace", projectId: "other-project" },
+					},
+				}),
+			);
+			expect((await readOnly.next(frame => frame.type === "result")).result).toMatchObject({
+				commandId: "r-other-project",
+				ok: true,
+			});
+			expect(worker.commands).toHaveLength(10);
+			expect(worker.commands.at(-1)?.target).toEqual({ kind: "workspace", projectId: "other-project" });
+		} finally {
+			controller.close();
+			readOnly.close();
+		}
+	});
+});
+
+test("answer frames from a non-controller window are still rejected", async () => {
+	await withServer(async (server, worker) => {
+		const session = (await (await redeem(server, originOf(server))).json()) as { token: string };
+		const controller = await connect(`ws://127.0.0.1:${server.port}/ws`, ["gui.v1", session.token]);
+		const readOnly = await connect(`ws://127.0.0.1:${server.port}/ws`, ["gui.v1", session.token]);
+		const scope = {
+			kind: "runtime" as const,
+			projectId: "project-1",
+			presetId: "default",
+			sessionId: "session-1",
+			generation: 0,
+		};
+		try {
+			expect((await controller.next(frame => frame.type === "hello")).control).toBe(true);
+			expect((await readOnly.next(frame => frame.type === "hello")).control).toBe(false);
+			readOnly.socket.send(
+				JSON.stringify({
+					type: "answer",
+					requestId: "interaction-1",
+					scope,
+					answer: { kind: "approval", decision: "deny" },
+				}),
+			);
+			expect(await readOnly.next(frame => frame.type === "error")).toMatchObject({ code: "read_only" });
+			expect(worker.answers).toHaveLength(0);
+		} finally {
+			controller.close();
+			readOnly.close();
 		}
 	});
 });

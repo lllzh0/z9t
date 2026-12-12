@@ -262,7 +262,39 @@ test("a runtime command before activation is refused", async () => {
 
 test("a command from a released control lease is refused", async () => {
 	const { controller } = fixture({ allows: false });
-	expect(await refusedCode(controller, command({ type: "sessions.list", target: workspaceScope }))).toBe("lease_lost");
+	expect(await refusedCode(controller, command({ type: "sessions.new", target: workspaceScope }))).toBe("lease_lost");
+});
+
+test("workspace reads stay available without the control lease but still enforce the project scope", async () => {
+	const { controller } = fixture({ allows: false });
+	const listed = await controller.execute(command({ type: "sessions.list", target: workspaceScope }));
+	expect(listed.ok).toBe(true);
+	const read = await controller.execute(
+		command({
+			type: "sessions.read",
+			target: workspaceScope,
+			session: { presetId: "default", sessionId: "session-1" },
+		}),
+	);
+	expect(read.ok).toBe(true);
+	// A read for a different project is not a lease bypass: the controller
+	// still refuses it with stale_scope.
+	expect(
+		await refusedCode(
+			controller,
+			command({ type: "sessions.list", target: { kind: "workspace", projectId: "other-project" } }),
+		),
+	).toBe("stale_scope");
+	// Mutation and runtime commands keep the lease requirement.
+	expect(
+		await refusedCode(
+			controller,
+			command({ type: "ui.save", target: workspaceScope, expectedRevision: 0, update: { drafts: [] } }),
+		),
+	).toBe("lease_lost");
+	expect(await refusedCode(controller, command({ type: "chat.submit", target: scope, text: "hello" }))).toBe(
+		"lease_lost",
+	);
 });
 
 test("chat.submit reports explicit admission and keeps the refusal reason", async () => {
