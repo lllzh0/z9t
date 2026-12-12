@@ -100,7 +100,30 @@ describe("focused subagent view slash commands", () => {
 		}
 	});
 
-	it("continues an interrupted focused session with a visible prompt", async () => {
+	it("continues a focused session only after a same-run user interrupt", async () => {
+		const { ctx, editor, prompt, raw } = createFocusedContext();
+		raw.viewSession.getLastAssistantMessage = vi.fn(() => ({
+			role: "assistant",
+			stopReason: "aborted",
+			errorMessage: USER_INTERRUPT_LABEL,
+		}));
+		const view = raw.viewSession as unknown as { isStreaming: boolean; hasInterruptibleInput: boolean };
+		const controller = new InputController(ctx);
+		controller.setupEditorSubmitHandler();
+		view.isStreaming = true;
+		view.hasInterruptibleInput = true;
+		await ctx.editor.onSubmit?.("");
+		view.isStreaming = false;
+		await ctx.editor.onSubmit?.("c");
+
+		expect(editor.clearDraft).toHaveBeenCalledWith("c");
+		expect(prompt).toHaveBeenCalledWith(manualContinuePrompt, {
+			streamingBehavior: "steer",
+			images: undefined,
+		});
+	});
+
+	it("keeps a focused resume from turning c into a continue", async () => {
 		const { ctx, editor, prompt, raw } = createFocusedContext();
 		raw.viewSession.getLastAssistantMessage = vi.fn(() => ({
 			role: "assistant",
@@ -112,10 +135,7 @@ describe("focused subagent view slash commands", () => {
 		await ctx.editor.onSubmit?.("c");
 
 		expect(editor.clearDraft).toHaveBeenCalledWith("c");
-		expect(prompt).toHaveBeenCalledWith(manualContinuePrompt, {
-			streamingBehavior: "steer",
-			images: undefined,
-		});
+		expect(prompt).toHaveBeenCalledWith("c", { streamingBehavior: "steer", images: undefined });
 	});
 
 	it("restores a focused shortcut when the target is busy", async () => {

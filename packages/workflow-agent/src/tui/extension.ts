@@ -211,6 +211,9 @@ export function productExtension(
 					await openAgentMenu(ctx);
 					return { handled: true };
 				case "prompt":
+					// A visible continue turn is not a new task: automatic review must
+					// keep seeing the interrupted request, not the continuation text.
+					if (event.continueAction) state.preserveUserTaskForNextMessage = true;
 					return;
 				case "command":
 					return handleProductCommand(decision.text, state, ctx, api, getSession);

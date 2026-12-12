@@ -279,6 +279,7 @@ export class ProductSessions {
 			this.#session.sessionManager.requireExclusiveWriter();
 			state.policy.setApprovalMode(state.config.permissions.approval ?? "manual");
 			state.policy.setUserTask("");
+			state.preserveUserTaskForNextMessage = false;
 			state.policy.audit.length = 0;
 			Object.assign(state.policy.reviewUsage, { requests: 0, tokens: 0, cost: 0 });
 			staged.sandbox.fullAccess = false;

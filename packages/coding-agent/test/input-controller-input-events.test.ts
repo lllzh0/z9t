@@ -661,6 +661,63 @@ describe("interactive native input ingress", () => {
 		expect(h.editor.pendingImageLinks).toEqual(["local://original.png"]);
 	});
 
+	it("restores a rejected prompt before newer text and attachments typed while the handler ran", async () => {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const h = await createHarness(pi => {
+			pi.on("input", async () => {
+				started.resolve();
+				await release.promise;
+				return { handled: true, restoreText: "$missing UNKNOWN [Image #1]" };
+			});
+		});
+		h.draftWithImage("$missing UNKNOWN [Image #1]");
+		const pending = h.pressSubmit(ENTER);
+		await started.promise;
+
+		h.editor.pendingImages = [originalImage, newerImage];
+		h.editor.pendingImageLinks = ["local://original.png", "local://newer.png"];
+		h.editor.imageLinks = h.editor.pendingImageLinks;
+		h.editor.setText("later [Image #2]");
+		release.resolve();
+		await pending;
+
+		expect(h.prompt).not.toHaveBeenCalled();
+		expect(h.editor.pendingImages).toEqual([originalImage, newerImage]);
+		expect(h.editor.pendingImageLinks).toEqual(["local://original.png", "local://newer.png"]);
+		const laterLine = h.editor.getText().split("\n").find(line => line.includes("later"));
+		expect(laterLine).toContain("#2");
+	});
+
+	it("shifts newer image markers when the rejected prompt's attachments are re-added", async () => {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const h = await createHarness(pi => {
+			pi.on("input", async () => {
+				started.resolve();
+				await release.promise;
+				return { handled: true, restoreText: "$missing UNKNOWN [Image #1]" };
+			});
+		});
+		h.draftWithImage("$missing UNKNOWN [Image #1]");
+		const pending = h.pressSubmit(ENTER);
+		await started.promise;
+
+		// The user deleted the submitted chip and pasted a different image, so the
+		// later draft's marker is local to that image (#1).
+		h.editor.pendingImages = [newerImage];
+		h.editor.pendingImageLinks = ["local://newer.png"];
+		h.editor.imageLinks = h.editor.pendingImageLinks;
+		h.editor.setText("later [Image #1]");
+		release.resolve();
+		await pending;
+
+		expect(h.editor.pendingImages).toEqual([originalImage, newerImage]);
+		expect(h.editor.pendingImageLinks).toEqual(["local://original.png", "local://newer.png"]);
+		const laterLine = h.editor.getText().split("\n").find(line => line.includes("later"));
+		expect(laterLine).toContain("#2");
+	});
+
 	it("Ctrl+Enter transforms before compacting a skill-shaped input without expanding it", async () => {
 		const seen: InputEvent[] = [];
 		const h = await createHarness(pi => {

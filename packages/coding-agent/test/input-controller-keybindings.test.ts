@@ -227,6 +227,12 @@ async function createContext() {
 		startPendingSubmission(input: { text: string }) {
 			return { ...input, cancelled: false, started: false };
 		},
+		mcpTestEscapeHandlers: new Set(),
+		hasActiveOmfg: () => false,
+		handleOmfgEscape: () => false,
+		hasActiveCleanse: () => false,
+		handleCleanseEscape: () => false,
+		dismissCommandReport: () => false,
 		isBashMode: false,
 		isPythonMode: false,
 		hideToolActivity: false,
@@ -727,9 +733,10 @@ describe("InputController keybinding setup", () => {
 		}
 	});
 
-	it("continues . and c after a deliberate interrupt with a visible prompt instead of a hidden directive", async () => {
+	it("continues . and c after a same-run user interrupt with a visible prompt", async () => {
 		for (const shortcut of [".", "c"]) {
 			const { InputController, ctx, editor, spies } = await createContext();
+			const session = ctx.session as unknown as { isStreaming: boolean };
 			spies.getLastAssistantMessage.mockReturnValue({
 				role: "assistant",
 				stopReason: "aborted",
@@ -738,8 +745,15 @@ describe("InputController keybinding setup", () => {
 			const onInput = vi.fn();
 			ctx.onInputCallback = onInput;
 			const controller = new InputController(ctx);
-
+			controller.setupKeyHandlers();
 			controller.setupEditorSubmitHandler();
+
+			// Esc while streaming records a user interrupt in this controller run.
+			session.isStreaming = true;
+			editor.onEscape?.();
+			expect(spies.abort).toHaveBeenCalledWith({ reason: USER_INTERRUPT_LABEL });
+			session.isStreaming = false;
+
 			await editor.onSubmit?.(shortcut);
 
 			expect(onInput).toHaveBeenCalledTimes(1);
@@ -751,6 +765,33 @@ describe("InputController keybinding setup", () => {
 			expect(onInput.mock.calls[0][0].synthetic).not.toBe(true);
 			expect(onInput.mock.calls[0][0].userInitiated).not.toBe(true);
 			expect(editor.addToHistory).toHaveBeenCalledWith(shortcut);
+		}
+	});
+
+	it("does not continue a resumed session that merely retains an interrupted turn", async () => {
+		for (const shortcut of [".", "c"]) {
+			const { InputController, ctx, editor, spies } = await createContext();
+			// A cold resume keeps the aborted assistant (and interrupted-thinking
+			// continuity) from a previous process, with no same-run marker.
+			spies.getLastAssistantMessage.mockReturnValue({
+				role: "assistant",
+				stopReason: "aborted",
+				errorMessage: USER_INTERRUPT_LABEL,
+			});
+			(ctx.session as unknown as { messages: unknown[] }).messages = [
+				{ role: "user", content: "previous request" },
+				{ role: "assistant", stopReason: "aborted", errorMessage: USER_INTERRUPT_LABEL, content: [] },
+				{ role: "custom", customType: "interrupted-thinking", content: "continuity", display: false },
+			];
+			const onInput = vi.fn();
+			ctx.onInputCallback = onInput;
+			const controller = new InputController(ctx);
+
+			controller.setupEditorSubmitHandler();
+			await editor.onSubmit?.(shortcut);
+
+			expect(onInput.mock.calls[0][0], shortcut).toMatchObject({ text: shortcut });
+			expect(onInput.mock.calls[0][0].text).not.toBe(manualContinuePrompt);
 		}
 	});
 
@@ -785,7 +826,12 @@ describe("InputController keybinding setup", () => {
 		const questionInput = vi.fn();
 		pendingQuestion.ctx.onInputCallback = questionInput;
 		const questionController = new pendingQuestion.InputController(pendingQuestion.ctx);
+		questionController.setupKeyHandlers();
 		questionController.setupEditorSubmitHandler();
+		const questionSession = pendingQuestion.ctx.session as unknown as { isStreaming: boolean };
+		questionSession.isStreaming = true;
+		pendingQuestion.editor.onEscape?.();
+		questionSession.isStreaming = false;
 		await pendingQuestion.editor.onSubmit?.("c");
 		expect(questionInput.mock.calls[0][0]).toMatchObject({ text: "c" });
 
@@ -800,7 +846,12 @@ describe("InputController keybinding setup", () => {
 		withImage.editor.pendingImages = [{ type: "image", mimeType: "image/png", data: "aGVsbG8=" }];
 		withImage.editor.pendingImageLinks = [undefined];
 		const imageController = new withImage.InputController(withImage.ctx);
+		imageController.setupKeyHandlers();
 		imageController.setupEditorSubmitHandler();
+		const imageSession = withImage.ctx.session as unknown as { isStreaming: boolean };
+		imageSession.isStreaming = true;
+		withImage.editor.onEscape?.();
+		imageSession.isStreaming = false;
 		await withImage.editor.onSubmit?.("c [Image #1]");
 		expect(imageInput.mock.calls[0][0].text).toContain("c");
 		expect(imageInput.mock.calls[0][0].text).not.toBe(manualContinuePrompt);

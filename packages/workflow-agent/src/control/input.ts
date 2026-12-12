@@ -101,13 +101,30 @@ const SHELL_VARIABLES = new Set([
 	"XDG_DATA_HOME",
 	"XDG_CACHE_HOME",
 	"XDG_STATE_HOME",
+	// Shell-local variables are rarely exported but still common prose.
+	"RANDOM",
+	"SECONDS",
+	"LINENO",
+	"IFS",
+	"PS1",
+	"PS2",
+	"PS3",
+	"PS4",
+	"BASH_VERSION",
+	"BASH_SOURCE",
+	"FUNCNAME",
+	"PIPESTATUS",
+	"ZSH_VERSION",
+	"ZSH_NAME",
+	"argv",
+	"status",
 ]);
 
 /** True for `$HOME`, `$HOME/project`, `$PATH/bin`: a shell reference, not a skill token. */
 function looksLikeShellVariable(name: string): boolean {
 	const head = name.split(/[/.:-]/, 1)[0] ?? "";
 	if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(head)) return false;
-	return head in process.env || SHELL_VARIABLES.has(head);
+	return Object.hasOwn(process.env, head) || SHELL_VARIABLES.has(head);
 }
 
 /**

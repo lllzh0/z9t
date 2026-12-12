@@ -521,7 +521,9 @@ export async function openHost(options: HostOptions): Promise<Host> {
 									.map(item => item.text)
 									.join("\n");
 					if (text.trim() && !event.message.synthetic) {
-						if (event.message.steering) state.policy.steerUserTask(text);
+						if (state.preserveUserTaskForNextMessage) {
+							state.preserveUserTaskForNextMessage = false;
+						} else if (event.message.steering) state.policy.steerUserTask(text);
 						else state.policy.setUserTask(text);
 					}
 				}

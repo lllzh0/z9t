@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
 import * as path from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { RunState } from "../src/runtime/state";
+import { handleProductCommand } from "../src/tui/commands";
 import { fixture, HOST_TEST_TIMEOUT } from "./helpers";
 
 for (const scenario of [
@@ -80,3 +83,16 @@ test(
 	},
 	HOST_TEST_TIMEOUT,
 );
+
+test("legacy skill syntax keeps a draft in the shared command handler", async () => {
+	const notices: string[] = [];
+	const result = await handleProductCommand(
+		"/skill:missing 需求",
+		{} as RunState,
+		{ ui: { notify: (message: string) => notices.push(message) } } as unknown as ExtensionContext,
+		{} as ExtensionAPI,
+		() => undefined,
+	);
+	expect(result).toMatchObject({ handled: true, restoreText: "/skill:missing 需求" });
+	expect(notices[0]).toContain("$missing");
+});

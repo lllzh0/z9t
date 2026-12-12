@@ -238,7 +238,7 @@ export async function handleProductCommand(
 			`技能已改用 $ 调用；请输入 $${legacySkill.name}${legacySkill.args ? ` ${legacySkill.args}` : ""}。`,
 			"info",
 		);
-		return { handled: true };
+		return { handled: true, restoreText: text };
 	}
 	const parsed = parseProductCommand(text);
 	if (!parsed) return;

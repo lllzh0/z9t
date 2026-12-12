@@ -1210,6 +1210,8 @@ export interface InputEvent {
 	text: string;
 	images?: ImageContent[];
 	source: "interactive" | "rpc" | "extension";
+	/** True when the submission is the user's explicit continue shortcut. */
+	continueAction?: boolean;
 }
 
 // ============================================================================

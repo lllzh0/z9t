@@ -6,6 +6,7 @@ import type { Resources } from "../src/runtime/resources";
 import { productCommandCatalog } from "../src/tui/commands";
 import { fixture, HOST_TEST_TIMEOUT } from "./helpers";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
+import { INTERRUPTED_THINKING_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { createSkillAutocompleteProvider } from "../src/tui/skill-input";
 import { defaultEditorTheme } from "../../tui/test/test-themes";
 
@@ -24,7 +25,8 @@ function messageText(content: unknown): string {
 
 async function runSkillWorker(
 	f: Awaited<ReturnType<typeof fixture>>,
-	scenario?: "restore" | "continue",
+	scenario?: "restore" | "continue" | "interrupt-thinking" | "resume-continue" | "resume-continue-c",
+	resume?: string,
 ) {
 	await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
 	const resultFile = path.join(f.home, `skill-input-${scenario ?? "default"}.json`);
@@ -32,7 +34,7 @@ async function runSkillWorker(
 		[
 			process.execPath,
 			path.join(import.meta.dir, "skill-input-worker.ts"),
-			JSON.stringify({ home: f.home, cwd: f.cwd, resultFile, scenario }),
+			JSON.stringify({ home: f.home, cwd: f.cwd, resultFile, scenario, resume }),
 		],
 		{
 			cwd: f.cwd,
@@ -62,7 +64,11 @@ async function runSkillWorker(
 		messages: { role: string; content: unknown; customType?: string }[];
 		notifications: string[];
 		userTask: string;
-		drafts: { text: string; draft: string; images: number }[];
+		drafts: { text: string; draft: string; images: number; task: string }[];
+		sessionFile?: string;
+		interruptedStop?: string;
+		initialStop?: string;
+		initialMessages?: { role: string; stopReason?: string; customType?: string }[];
 	};
 }
 
@@ -246,7 +252,7 @@ test(
 	async () => {
 		const f = await fixture();
 		try {
-			const commands = ["$HOME 的作用", "$HOME/project", "$PATH/bin"];
+			const commands = ["$HOME 的作用", "$HOME/project", "$PATH/bin", "$RANDOM 是什么", "$PS1 怎么设置"];
 			const run = await f.run({ action: "commands", commands });
 			expect(run.code, run.stderr).toBe(0);
 			for (const result of run.result.actionResult) {
@@ -281,7 +287,8 @@ test(
 			});
 			expect(disabled.draft).toContain("$brainstorming DISABLED_MUST_NOT_SEND");
 			expect(legacy).toMatchObject({
-				text: "/skill:brainstorming LEGACY_MUST_NOT_SEND",
+				text: "/skill:brainstorming LEGACY_MUST_NOT_SEND [Image #1]",
+				images: 1,
 			});
 			expect(legacy.draft).toContain("LEGACY_MUST_NOT_SEND");
 			// `$HOME ...` is prose: it reaches the model and clears the editor normally.
@@ -291,14 +298,19 @@ test(
 			expect(result.notifications.some(text => text.includes("$brainstorming"))).toBe(true);
 			expect(f.requests).toHaveLength(2);
 			const allText = JSON.stringify(f.requests);
+			expect(allText).not.toContain("UNKNOWN_MUST_NOT_SEND");
 			expect(allText).not.toContain("DISABLED_MUST_NOT_SEND");
 			expect(allText).not.toContain("LEGACY_MUST_NOT_SEND");
 			expect(allText).toContain("$HOME 的作用");
-			expect(allText).toContain("请处理 $missing UNKNOWN_MUST_NOT_SEND");
+			expect(allText).toContain("请处理 $missing RESEND_AS_TEXT");
 			expect(
 				result.messages.filter(message => message.role === "user").map(message => messageText(message.content)),
-			).toEqual(expect.arrayContaining(["$HOME 的作用", "请处理 $missing UNKNOWN_MUST_NOT_SEND"]));
-			expect(result.userTask).toBe("请处理 $missing UNKNOWN_MUST_NOT_SEND");
+			).toEqual(expect.arrayContaining(["$HOME 的作用", "请处理 $missing RESEND_AS_TEXT"]));
+			const transcript = JSON.stringify(result.messages);
+			expect(transcript).not.toContain("UNKNOWN_MUST_NOT_SEND");
+			expect(transcript).not.toContain("DISABLED_MUST_NOT_SEND");
+			expect(transcript).not.toContain("LEGACY_MUST_NOT_SEND");
+			expect(result.userTask).toBe("请处理 $missing RESEND_AS_TEXT");
 		} finally {
 			await f.close();
 		}
@@ -351,6 +363,61 @@ test(
 						message.role === "developer" && messageText(message.content).includes("MUST resume most recent intent"),
 				),
 			).toBe(false);
+			// The visible continuation did not replace the real task used by review.
+			expect(result.drafts[5]?.task).toBe("INTERRUPT_ME");
+			expect(result.drafts[6]?.task).toBe("INTERRUPT_ME");
+		} finally {
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
+	"resuming an interrupted thinking turn does not turn a period or c into continue",
+	async () => {
+		const f = await fixture();
+		try {
+			f.respond(request => {
+				const last = request.messages.findLast(message => message.role === "user");
+				return JSON.stringify(last?.content).includes("INTERRUPT_THINKING")
+					? { pendingStream: [{ reasoning_content: "..." }] }
+					: undefined;
+			});
+			const first = await runSkillWorker(f, "interrupt-thinking");
+			expect({
+				stop: first.interruptedStop,
+				messages: first.messages.map(message => ({ role: message.role })),
+			}).toMatchObject({ stop: "aborted" });
+			expect(first.messages.some(message => message.role === "assistant")).toBe(true);
+			expect(first.sessionFile).toBeTruthy();
+			const copyFile = first.sessionFile!.replace(/\.jsonl$/, "-copy.jsonl");
+			await Bun.write(copyFile, await Bun.file(first.sessionFile!).bytes());
+			// The cold resume still carries the interrupted assistant and its
+			// continuity marker, but neither run interrupted anything, so the
+			// shortcuts must stay literal.
+			for (const [scenario, shortcut] of [
+				["resume-continue", "."],
+				["resume-continue-c", "c"],
+			] as const) {
+				const resumed = await runSkillWorker(
+					f,
+					scenario,
+					scenario === "resume-continue" ? first.sessionFile : copyFile,
+				);
+				expect(resumed.initialStop, shortcut).toBe("aborted");
+				expect(resumed.initialMessages?.some(message => message.role === "assistant"), shortcut).toBe(true);
+				expect(
+					resumed.initialMessages?.some(
+						message => message.role === "custom" && message.customType === INTERRUPTED_THINKING_MESSAGE_TYPE,
+					),
+					shortcut,
+				).toBe(true);
+				expect(resumed.drafts[0], shortcut).toMatchObject({ text: shortcut, draft: "" });
+				const lastUser = f.requests.at(-1)?.messages.findLast(message => message.role === "user");
+				expect(messageText(lastUser?.content), shortcut).toBe(shortcut);
+			}
+			expect(JSON.stringify(f.requests)).not.toContain("MUST resume most recent intent");
 		} finally {
 			await f.close();
 		}

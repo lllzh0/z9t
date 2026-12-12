@@ -303,6 +303,13 @@ export class InputController {
 	// submission disarms it; a session switch invalidates it, so a word armed in
 	// one session can never run on a single Enter in another.
 	#armedBareCommand: { text: string; sessionId: string } | undefined;
+	/**
+	 * A user interrupt raised by this controller instance. The continue shortcut
+	 * must not rely on the last assistant message alone: a resumed session keeps
+	 * its aborted turn (and interrupted-thinking marker), which is not a
+	 * same-run interruption. Bound to the session id so a switch invalidates it.
+	 */
+	#userInterrupt: { sessionId: string | undefined } | undefined;
 	/** Main-editor destination: images become pending attachments. */
 	readonly #editorImageSink: ImagePasteSink = {
 		attach: (image, unsupportedMessage, sourcePath) =>
@@ -314,7 +321,18 @@ export class InputController {
 		attachVideo: path => this.#insertPendingVideoPreview(path),
 	};
 
+	#markUserInterrupt(): void {
+		this.#userInterrupt = { sessionId: this.ctx.sessionManager?.getSessionId?.() };
+	}
+
+	#takeUserInterrupt(): { sessionId: string | undefined } | undefined {
+		const pending = this.#userInterrupt;
+		this.#userInterrupt = undefined;
+		return pending;
+	}
+
 	#abortStreamingTurn(): void {
+		this.#markUserInterrupt();
 		void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL });
 	}
 
@@ -954,10 +972,13 @@ export class InputController {
 		text: string,
 		images?: ImageContent[],
 		imageLinks?: (string | undefined)[],
+		continueAction = false,
 	): Promise<{ text: string; images?: ImageContent[]; imageLinks?: (string | undefined)[] } | undefined> {
 		const submittedImages = images;
 		const submittedLinks = imageLinks;
-		const result = await this.ctx.session.extensionRunner?.emitInput(text, images, "interactive");
+		const result = await this.ctx.session.extensionRunner?.emitInput(text, images, "interactive", {
+			continueAction,
+		});
 		if (result?.handled) {
 			if (result.restoreText !== undefined) {
 				this.#restoreRejectedSubmission(result.restoreText, submittedImages, submittedLinks);
@@ -987,9 +1008,11 @@ export class InputController {
 		text: string,
 		hasPendingImages: boolean,
 		session: InteractiveModeContext["session"],
+		userInterrupt: { sessionId: string | undefined } | undefined,
 	): boolean {
 		if (hasPendingImages || (text !== "." && text !== "c")) return false;
 		if (this.ctx.isGuidedGoalInterviewActive() || session.isStreaming) return false;
+		if (!userInterrupt || userInterrupt.sessionId !== this.ctx.sessionManager?.getSessionId?.()) return false;
 		const last = session.getLastAssistantMessage?.();
 		return last?.role === "assistant" && last.stopReason === "aborted" && isUserInterruptAbort(last);
 	}
@@ -1004,12 +1027,13 @@ export class InputController {
 			text = this.#compactDraftImages(text.trim());
 			const hasPendingImages = this.ctx.editor.pendingImages.length > 0;
 			if ((!isSettingsInitialized() || cfgEmojiAutocomplete.get(settings)) && text) text = expandEmoticons(text);
+			const userInterrupt = this.#takeUserInterrupt();
 
 			// Focused subagent session: the editor is a plain chat box for it.
 			// Everything below (slash/bash/python, loop,
 			// compaction queueing) is main-session-only.
 			if (this.ctx.focusedAgentId) {
-				await this.#submitToFocusedSession(text, "steer");
+				await this.#submitToFocusedSession(text, "steer", userInterrupt);
 				return;
 			}
 
@@ -1018,6 +1042,7 @@ export class InputController {
 			// agent-core queue.
 			if (!text && !hasPendingImages && this.ctx.session.isStreaming) {
 				if (this.ctx.session.hasInterruptibleInput) {
+					this.#markUserInterrupt();
 					const aborting = this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL });
 					await aborting;
 					this.ctx.updatePendingMessagesDisplay();
@@ -1033,7 +1058,12 @@ export class InputController {
 			// message (not a hidden synthetic developer directive), so the transcript
 			// shows what happened. In every other context — ordinary Q&A, a pending
 			// question, a draft with attachments — the text reaches the model as typed.
-			const continueShortcut = this.#isContinueShortcut(text, hasPendingImages, this.ctx.session);
+			const continueShortcut = this.#isContinueShortcut(
+				text,
+				hasPendingImages,
+				this.ctx.session,
+				userInterrupt,
+			);
 			if (continueShortcut) text = manualContinuePrompt;
 
 			const runner = this.ctx.session.extensionRunner;
@@ -1044,7 +1074,12 @@ export class InputController {
 			const submittedImages = inputImages;
 
 			if (runner?.hasHandlers("input")) {
-				const input = await this.#runInputHandlers(text, inputImages, inputImageLinks);
+				const input = await this.#runInputHandlers(
+					text,
+					inputImages,
+					inputImageLinks,
+					continueShortcut,
+				);
 				if (!input) {
 					// The handler consumed the submission and already decided whether the
 					// submitted attachments belong back in the editor.
@@ -1454,13 +1489,18 @@ export class InputController {
 	}
 
 	/** Submit editor text to the focused subagent session (chat and continue shortcuts only). */
-	async #submitToFocusedSession(text: string, streamingBehavior: "steer" | "followUp"): Promise<void> {
+	async #submitToFocusedSession(
+		text: string,
+		streamingBehavior: "steer" | "followUp",
+		userInterrupt?: { sessionId: string | undefined },
+	): Promise<void> {
 		const target = this.ctx.viewSession;
 		const images = this.ctx.editor.pendingImages.length > 0 ? [...this.ctx.editor.pendingImages] : undefined;
 		const imageLinks =
 			images && this.ctx.editor.pendingImageLinks.length > 0 ? [...this.ctx.editor.pendingImageLinks] : undefined;
 		if (!text && !images) {
 			if (target.isStreaming && target.hasInterruptibleInput) {
+				this.#markUserInterrupt();
 				const aborting = target.abort({ reason: USER_INTERRUPT_LABEL });
 				await aborting;
 				this.ctx.updatePendingMessagesDisplay();
@@ -1489,7 +1529,8 @@ export class InputController {
 		// Only a deliberate interrupt in the focused session turns "."/"c" into a
 		// continued turn, and the continuation stays visible in that transcript.
 		const continueShortcut =
-			streamingBehavior === "steer" && this.#isContinueShortcut(text, (images?.length ?? 0) > 0, target);
+			streamingBehavior === "steer" &&
+			this.#isContinueShortcut(text, (images?.length ?? 0) > 0, target, userInterrupt);
 		const promptText = continueShortcut ? manualContinuePrompt : text;
 		this.ctx.editor.clearDraft(text);
 		try {
@@ -1895,6 +1936,9 @@ export class InputController {
 
 	/** Send editor text as a follow-up message (queued behind current stream). */
 	async handleFollowUp(): Promise<void> {
+		// A follow-up submission is a new instruction; it consumes a pending
+		// continue eligibility rather than inheriting it.
+		this.#takeUserInterrupt();
 		let text = this.#compactDraftImages(this.ctx.editor.getExpandedText().trim());
 		let images = this.ctx.editor.pendingImages.length > 0 ? [...this.ctx.editor.pendingImages] : undefined;
 		let imageLinks =
@@ -2017,6 +2061,7 @@ export class InputController {
 		];
 		const restored = this.#restoreEntriesToEditor(allQueued, options?.currentText);
 		if (options?.abort) {
+			this.#markUserInterrupt();
 			void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL });
 		}
 		return restored;

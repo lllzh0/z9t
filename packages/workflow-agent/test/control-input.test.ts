@@ -85,7 +85,17 @@ test("a bare dollar sign explains the skill syntax without sending anything", ()
 });
 
 test("shell variables and currency stay ordinary prompts", () => {
-	for (const text of ["$HOME", "$HOME 的作用", "$HOME/project", "$PATH/bin", "$50 是价格"]) {
+	for (const text of [
+		"$HOME",
+		"$HOME 的作用",
+		"$HOME/project",
+		"$PATH/bin",
+		"$RANDOM",
+		"$IFS 是什么意思",
+		"$PS1 怎么设置",
+		"$ZSH_VERSION",
+		"$50 是价格",
+	]) {
 		const decision = classifyProductInput({ text, source: "interactive" }, NO_CAPABILITIES);
 		expect(decision.kind, text).toBe("prompt");
 	}
