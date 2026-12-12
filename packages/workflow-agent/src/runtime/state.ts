@@ -24,6 +24,13 @@ import type { ProductUI } from "../control/interactions";
 import type { Collaboration } from "../collaboration/controller";
 import type { ProjectMemoryStore } from "../project/memory";
 
+export interface ProjectRulesInfo {
+	path: string;
+	loaded: boolean;
+	reason?: string;
+	surface: "workbench" | "terminal";
+}
+
 export interface RunState {
 	home: string;
 	cwd: string;
@@ -38,12 +45,7 @@ export interface RunState {
 	projectMemory: ProjectMemoryStore;
 	projectRules?: string;
 	/** What the host actually inspected; missing file and skip reasons stay visible. */
-	projectRulesInfo?: {
-		path: string;
-		loaded: boolean;
-		reason?: string;
-		surface: "workbench" | "terminal";
-	};
+	projectRulesInfo?: ProjectRulesInfo;
 	journal: ChangeJournal;
 	workflow: Workflow;
 	research: Research;

@@ -9,6 +9,7 @@ import {
 	type GuiEvent,
 	type PersonalMemoryView,
 	type ProjectSnapshotWire,
+	type ResourceSummary,
 	type SessionKey,
 	type SessionOrganizationAction,
 	type SideChatReplyWire,
@@ -169,7 +170,9 @@ test(
 			expect(resumed.ok, resumed.message).toBe(true);
 			const restored = await client.snapshot();
 			expect(restored.runtime?.session).toEqual(draftSession);
-			expect(restored.ui?.drafts).toContainEqual(expect.objectContaining({ key: draftKey, text: "这条草稿还没发" }));
+			expect(restored.ui?.drafts).toContainEqual(
+				expect.objectContaining({ key: draftKey, text: "这条草稿还没发" }),
+			);
 		} finally {
 			await client.close();
 			await f.close();
@@ -981,7 +984,8 @@ test(
 		f.respond(request => {
 			const messages = JSON.stringify(request.messages);
 			const latest = JSON.stringify(request.messages.findLast(message => message.role === "user")?.content ?? "");
-			if (latest.includes("这是一条已完成的后台任务回执")) return { text: "写好了，文件已经保存。" };
+			if (latest.includes("这是一条已完成的后台任务回执"))
+				return { text: "写好了，文件已经保存。" };
 			if (latest.includes("继续闲聊")) return { text: "好，我们接着聊。" };
 			if (latest.includes("测试个性化历史")) return { text: "SYNTHETIC_CHAT_USER" };
 			if (latest.includes("测试风格前文")) return { text: "SYNTHETIC_STYLED_HISTORY" };
@@ -1780,3 +1784,225 @@ test("state directory removal refuses a foreign manifest and leaves its files in
 		await fs.rm(root, { recursive: true, force: true });
 	}
 });
+
+function resourceGrantFixture() {
+	const calls: string[] = [];
+	let closed = 0;
+	const server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			if (request.method === "DELETE") {
+				closed++;
+				return new Response(null, { status: 200 });
+			}
+			if (request.method !== "POST") return new Response(null, { status: 405 });
+			const body = (await request.json()) as { id?: string; method: string; params?: { name?: string } };
+			if (body.id === undefined) return new Response(null, { status: 202 });
+			let result: unknown = {};
+			if (body.method === "initialize")
+				result = {
+					protocolVersion: "2025-11-25",
+					serverInfo: { name: "worker-grant-fixture", version: "1" },
+					capabilities: { tools: {} },
+				};
+			if (body.method === "tools/list")
+				result = {
+					tools: ["read_record", "update_record"].map(name => ({
+						name,
+						inputSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
+					})),
+				};
+			if (body.method === "tools/call") {
+				calls.push(body.params?.name ?? "");
+				result = { content: [{ type: "text", text: "WORKER_MCP_RESULT" }] };
+			}
+			return Response.json(
+				{ jsonrpc: "2.0", id: body.id, result },
+				{ headers: { "Mcp-Session-Id": "worker-grant-session" } },
+			);
+		},
+	});
+	return {
+		url: `http://127.0.0.1:${server.port}/mcp`,
+		calls,
+		get closed() {
+			return closed;
+		},
+		stop() {
+			server.stop(true);
+		},
+	};
+}
+
+test(
+	"temporary MCP grants publish resource rows and revoke them without a snapshot or reconnect",
+	async () => {
+		const f = await fixture();
+		const server = resourceGrantFixture();
+		const keyBefore = process.env.PRODUCT_TEST_KEY;
+		process.env.PRODUCT_TEST_KEY = "local-fixture-key";
+		let client: GuiWorkerClient | undefined;
+		let off: (() => void) | undefined;
+		try {
+			f.config.permissions.allowNetwork = true;
+			f.config.mcpServers = { fixture: { url: server.url } };
+			await fs.mkdir(f.home, { recursive: true });
+			await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+			f.callTool("request_mcp", {
+				server: "fixture",
+				tool: "read_record",
+				arguments: { query: "first" },
+				reason: "worker fixture grant",
+			});
+			client = GuiWorkerClient.spawn({
+				home: f.home,
+				cwd: f.cwd,
+				preset: "bare",
+				readyTimeoutMs: HOST_TEST_TIMEOUT,
+			});
+			const events: GuiEvent[] = [];
+			off = client.onEvent(event => {
+				events.push(event);
+				if (event.type !== "interaction") return;
+				const pending = event.payload;
+				if (pending.kind === "approval")
+					client!.answerInteraction(pending.requestId, pending.scope, { kind: "approval", decision: "once" });
+				else if (pending.kind === "resource-access")
+					client!.answerInteraction(pending.requestId, pending.scope, {
+						kind: "resource-access",
+						decision: "run",
+					});
+				else if (pending.kind === "tool-access")
+					client!.answerInteraction(pending.requestId, pending.scope, {
+						kind: "tool-access",
+						decision: "run",
+					});
+			});
+			const scope = await client.waitReady();
+			const submitted = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "grant-test",
+				type: "chat.submit",
+				target: scope.runtime,
+				text: "USE_WORKER_MCP_FIXTURE",
+			});
+			expect(submitted.ok, submitted.message).toBe(true);
+			const resourcesEvents = () =>
+				events
+					.filter((event): event is Extract<GuiEvent, { type: "resources" }> => event.type === "resources")
+					.map(event => event.payload.resources);
+			let grant: ResourceSummary | undefined;
+			for (let attempt = 0; attempt < 750 && !grant; attempt++) {
+				await Bun.sleep(20);
+				grant = resourcesEvents()
+					.at(-1)
+					?.find(resource => resource.kind === "mcp" && resource.tool === "read_record");
+			}
+			expect(grant, client.stderrTail).toMatchObject({
+				kind: "mcp",
+				server: "fixture",
+				tool: "read_record",
+				scope: "tool",
+				temporary: true,
+				state: "temporary",
+			});
+			// The row arrived through an event; no snapshot or reconnect occurred.
+			expect(events.some(event => event.type === "snapshot")).toBe(false);
+			for (let attempt = 0; attempt < 500 && f.requests.length < 2; attempt++) await Bun.sleep(20);
+			expect(server.calls).toEqual(["read_record"]);
+
+			const beforeRevoke = resourcesEvents().length;
+			const revoked = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "grant-test",
+				type: "resources.revoke",
+				target: { kind: "workspace", projectId: scope.workspace.projectId },
+				kind: "mcp",
+				key: grant!.key,
+			});
+			expect(revoked.ok, revoked.message).toBe(true);
+			expect(
+				(revoked.data as { resources?: ResourceSummary[] } | undefined)?.resources?.some(
+					resource => resource.kind === "mcp" && resource.tool === "read_record",
+				),
+			).toBe(false);
+			let after: ResourceSummary[] | undefined;
+			for (let attempt = 0; attempt < 300; attempt++) {
+				await Bun.sleep(20);
+				after = resourcesEvents().at(-1);
+				if (resourcesEvents().length > beforeRevoke && !after?.some(resource => resource.tool === "read_record"))
+					break;
+			}
+			expect(resourcesEvents().length).toBeGreaterThan(beforeRevoke);
+			expect(after?.some(resource => resource.kind === "mcp" && resource.tool === "read_record")).toBe(false);
+			// The separately granted background connection remains visible.
+			expect(after?.some(resource => resource.kind === "mcp" && resource.scope === "connection")).toBe(true);
+		} finally {
+			off?.();
+			await client?.close();
+			server.stop();
+			if (keyBefore === undefined) delete process.env.PRODUCT_TEST_KEY;
+			else process.env.PRODUCT_TEST_KEY = keyBefore;
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
+	"legacy preset capabilities come from shared config rather than the active preset",
+	async () => {
+		const f = await fixture();
+		const keyBefore = process.env.PRODUCT_TEST_KEY;
+		process.env.PRODUCT_TEST_KEY = "local-fixture-key";
+		try {
+			await fs.mkdir(f.home, { recursive: true });
+			await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+			await Bun.write(
+				path.join(f.home, "presets/limited/preset.json"),
+				JSON.stringify({
+					version: 1,
+					id: "limited",
+					name: "limited",
+					mode: "agent",
+					resources: { instructions: [], skills: [], appendSystem: [] },
+					tools: ["read"],
+					mcpServers: [],
+				}),
+			);
+			const client = GuiWorkerClient.spawn({
+				home: f.home,
+				cwd: f.cwd,
+				preset: "limited",
+				readyTimeoutMs: HOST_TEST_TIMEOUT,
+			});
+			try {
+				const presets = (await client.snapshot()).workspace.presets;
+				expect(presets.find(preset => preset.id === "limited")?.capabilities).toMatchObject({
+					read: true,
+					write: false,
+					execute: false,
+					network: false,
+					search: false,
+				});
+				expect(presets.find(preset => preset.id === "legacy")?.capabilities).toMatchObject({
+					read: true,
+					write: true,
+					execute: true,
+					network: true,
+					search: true,
+				});
+			} finally {
+				await client.close();
+			}
+		} finally {
+			if (keyBefore === undefined) delete process.env.PRODUCT_TEST_KEY;
+			else process.env.PRODUCT_TEST_KEY = keyBefore;
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);

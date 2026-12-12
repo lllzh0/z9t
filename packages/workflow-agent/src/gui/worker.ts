@@ -68,7 +68,7 @@ import { savePersonalMemory } from "./personal-memory";
 import { authorizedPersonalMemory, personalMemoryView, setPersonalMemoryAccess } from "./personal-memory-access";
 import { runTeamHumanCommand } from "../collaboration/human-command";
 import { TraceService } from "./trace";
-import { listPresets } from "../presets/store";
+import { listPresets, presetBaseConfig } from "../presets/store";
 import { builtinPreset, presetId as validatePresetId, readPreset } from "../presets/presets";
 import { presetCapabilities } from "../presets/capabilities";
 import { PRODUCT_TOOL_NAMES } from "../runtime/tool-catalog";
@@ -1475,12 +1475,22 @@ class WorkerWorkspace implements WorkspacePort {
 							: item.id === "chat" || item.id === "bare"
 								? builtinPreset(item.id)
 								: await readPreset(state.home, item.id);
+					// legacy is the shared config.json entry, not the active preset's
+					// frozen config. Reading state.config here would preview the current
+					// preset's capabilities under legacy's name.
+					const legacyConfig = definition
+						? undefined
+						: state.preset
+							? await presetBaseConfig(state.home)
+							: state.config;
 					const capabilities = definition
 						? presetCapabilities(definition.tools, definition.mcpServers, definition.resources)
 						: presetCapabilities(
-								PRODUCT_TOOL_NAMES.filter(name => !state.config.resources.disabled?.includes(`tool:${name}`)),
-								Object.keys(state.config.mcpServers),
-								state.config.resources,
+								PRODUCT_TOOL_NAMES.filter(
+									name => !legacyConfig!.resources.disabled?.includes(`tool:${name}`),
+								),
+								Object.keys(legacyConfig!.mcpServers),
+								legacyConfig!.resources,
 							);
 					return {
 						id: item.id,
@@ -1777,6 +1787,13 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 			...(notice ? { resourceNotice: notice } : {}),
 		});
 	};
+	// Grants can change while a turn runs (request_tool/request_skill/
+	// request_mcp) without a session/runtime mutation. The shared access store
+	// notifies every grant/revoke so the browser sees the new rows and buttons.
+	host.state.access?.subscribe(() => {
+		emitRuntime();
+		emitResources();
+	});
 	const emitAll = () => {
 		emitRuntime();
 		emitResources();

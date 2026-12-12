@@ -17,7 +17,7 @@ import { createReviewer } from "../policy/reviewer";
 import { atomicJson, readJson, record } from "../storage";
 import { loadResources, matchesResumeResources } from "./resources";
 import { LiveResources } from "./live-resources";
-import type { RunState } from "./state";
+import type { ProjectRulesInfo, RunState } from "./state";
 import { CODE_RUN_TOOL, CodeModeControl } from "../code-mode/control";
 import { productTools } from "./tools";
 import { productExtension } from "../tui/extension";
@@ -146,7 +146,7 @@ export async function openHost(options: HostOptions): Promise<Host> {
 		// Project rules are a workbench-only startup input. Record the inspection
 		// even when the file is missing or skipped so every surface can explain the
 		// difference instead of silently assuming the rules were read.
-		const projectRulesInfo: NonNullable<RunState["projectRulesInfo"]> = light
+		const projectRulesInfo: ProjectRulesInfo = light
 			? {
 					path: path.join(cwd, "AGENTS.md"),
 					loaded: false,

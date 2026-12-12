@@ -21,6 +21,10 @@ test(
 				expect.objectContaining({ kind: "tool", key: "write", expires: "本次Agent运行结束" }),
 			);
 			expect(before.operationGrants).toBe(1);
+			// The effective next-request slate includes a grant even before the
+			// native session has been synced by a prompt.
+			expect(before.activeTools).toContain("write");
+			expect(result.effectiveBefore).toContain("write");
 			expect(result.afterNew.operationGrants).toBe(0);
 			expect(result.afterNew.temporaryGrants).toContainEqual(
 				expect.objectContaining({ kind: "tool", key: "write" }),
@@ -30,7 +34,8 @@ test(
 			expect(result.noticeNew).toContain("清除操作许可 1 条");
 			expect(result.noticeNew).toContain("下一次写入或命令会重新询问");
 			expect(result.noticeNew).toContain("本次Agent运行结束");
-			expect(result.temporaryTools).toEqual(["write"]);
+			expect(result.afterNew.activeTools).toContain("write");
+			expect(result.temporaryToolsBefore).toEqual(["write"]);
 			// The next request still offers the temporarily enabled tool, and the
 			// displayed active list exactly matches the tools sent to the model.
 			expect(result.afterPrompt.operationGrants).toBe(0);
@@ -38,9 +43,19 @@ test(
 				expect.objectContaining({ kind: "tool", key: "write" }),
 			);
 			expect(result.activeAfterPrompt.slice().sort()).toEqual(
+				(f.requests[0]?.tools ?? []).map(tool => tool.function.name).sort(),
+			);
+			expect((f.requests[0]?.tools ?? []).some(tool => tool.function.name === "write")).toBe(true);
+			// Revoking before the next prompt removes it from the effective slate
+			// immediately, and that prompt no longer offers it.
+			expect(result.afterRevoke.activeTools).not.toContain("write");
+			expect(result.afterRevoke.temporaryGrants).toEqual([]);
+			expect(result.temporaryTools).toEqual([]);
+			expect(result.activeAfterRevoke).not.toContain("write");
+			expect(result.activeAfterRevoke.slice().sort()).toEqual(
 				(f.requests.at(-1)?.tools ?? []).map(tool => tool.function.name).sort(),
 			);
-			expect((f.requests.at(-1)?.tools ?? []).some(tool => tool.function.name === "write")).toBe(true);
+			expect((f.requests.at(-1)?.tools ?? []).some(tool => tool.function.name === "write")).toBe(false);
 		} finally {
 			await f.close();
 		}

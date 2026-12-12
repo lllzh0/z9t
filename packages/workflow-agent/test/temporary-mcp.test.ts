@@ -262,7 +262,7 @@ test("once is bound to one call, disconnects, and direct manager calls cannot by
 	}
 });
 
-test("discovery approves metadata only and invalid arguments never reach capability or business execution", async () => {
+test("discovery approves metadata only and invalid arguments never reach execution", async () => {
 	const f = await fixture();
 	try {
 		await f.temporary.discover("fixture", "inspect tool directory");
@@ -348,7 +348,7 @@ test("plan and disabled networking prevent temporary connections before approval
 	}
 });
 
-test("grants list connection and each tool separately; revoking one tool keeps the other and its connection", async () => {
+test("grants list connection and each tool; revoking one keeps the other and its connection", async () => {
 	const f = await fixture();
 	try {
 		f.access.setApprover(async request => {
@@ -405,7 +405,10 @@ test("grants list connection and each tool separately; revoking one tool keeps t
 test("revoking the connection keeps tool grants but requires a fresh connection approval", async () => {
 	const f = await fixture();
 	try {
-		f.access.setApprover(async () => "run");
+		f.access.setApprover(async request => {
+			f.requests.push(request);
+			return "run";
+		});
 		await f.temporary.call("fixture", "read_record", { value: "first" }, "read once");
 		const connection = f.temporary.grants().find(grant => grant.scope === "connection");
 		if (!connection) throw new Error("missing connection grant");
@@ -413,6 +416,14 @@ test("revoking the connection keeps tool grants but requires a fresh connection 
 		expect(f.temporary.grants().some(grant => grant.scope === "tool")).toBe(true);
 		expect(f.temporary.grants().some(grant => grant.scope === "connection")).toBe(false);
 		expect(f.server.closed).toBeGreaterThan(0);
+		// The tool grant survives, but the next call must ask for a new
+		// connection grant instead of silently reconnecting.
+		const approvals = f.requests.length;
+		await f.temporary.call("fixture", "read_record", { value: "second" }, "reconnect");
+		expect(f.requests).toHaveLength(approvals + 1);
+		expect(f.requests.at(-1)).toMatchObject({ kind: "mcp", details: { scope: "connection" } });
+		expect(f.server.calls.at(-1)).toEqual({ name: "read_record", arguments: { value: "second" } });
+		expect(f.temporary.grants().some(grant => grant.scope === "connection")).toBe(true);
 	} finally {
 		await f.close();
 	}

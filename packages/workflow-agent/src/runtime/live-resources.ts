@@ -141,6 +141,22 @@ export class LiveResources {
 		const goal = session.getGoalModeState();
 		if (goal?.enabled || goal?.mode === "exiting") throw new Error("请先 /goal pause 暂停目标，再切换资源。");
 	}
+	/**
+	 * The tool slate the next request will send. It includes temporary grants
+	 * immediately, even before `syncTools` writes them to the native session.
+	 */
+	effectiveTools(): string[] {
+		const state = this.#state;
+		const mode = codeMode(state);
+		const current = this.#session.getEnabledToolNames();
+		return this.#toolNames.filter(name => {
+			if (name === CODE_RUN_TOOL)
+				return mode === "on" || (mode === "auto" && state.codeMode?.canAutoRun(state.sessionId));
+			if (resourceDisabled(state.config, `tool:${name}`) && !state.toolAccess?.isEnabled(name)) return false;
+			// Goal owns activation of its lifecycle tool.
+			return name !== "goal" || current.includes("goal");
+		});
+	}
 	/** Reapply the selection after native goal/session tool snapshots are restored. */
 	async syncTools(messages?: readonly AgentMessage[]): Promise<void> {
 		const session = this.#session;
@@ -148,13 +164,7 @@ export class LiveResources {
 		const mode = codeMode(state);
 		if (mode === "auto" && messages) state.codeMode?.prepareAuto(state.sessionId, messages);
 		const current = session.getEnabledToolNames();
-		const next = this.#toolNames.filter(name => {
-			if (name === CODE_RUN_TOOL)
-				return mode === "on" || (mode === "auto" && state.codeMode?.canAutoRun(state.sessionId));
-			if (resourceDisabled(state.config, `tool:${name}`) && !state.toolAccess?.isEnabled(name)) return false;
-			// Goal owns activation of its lifecycle tool.
-			return name !== "goal" || current.includes("goal");
-		});
+		const next = this.effectiveTools();
 		if (current.length !== next.length || current.some(name => !next.includes(name)))
 			await session.setActiveToolsByName(next);
 	}

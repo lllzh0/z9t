@@ -1324,6 +1324,38 @@ button.primary {
 	gap: 0.3rem;
 	font-size: 0.85rem;
 }
+.resource-list small {
+	display: block;
+	color: var(--muted);
+	overflow-wrap: anywhere;
+}
+.resource-state-unavailable {
+	opacity: 0.85;
+}
+.resource-state-temporary {
+	border-left: 2px solid var(--border);
+	padding-left: 0.4rem;
+}
+.authorization-layers,
+.project-rules-view {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	font-size: 0.8rem;
+	line-height: 1.45;
+	margin: 0.35rem 0;
+}
+.preset-preview {
+	border: 1px solid var(--border);
+	border-radius: 0.5rem;
+	padding: 0.6rem;
+	margin: 0.5rem 0;
+}
+.preset-preview h4 {
+	margin: 0 0 0.4rem;
+}
+#project-rules-badge {
+	cursor: pointer;
+}
 .preview-overlay {
 	position: fixed;
 	inset: 4rem 8vw auto 8vw;

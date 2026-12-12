@@ -110,6 +110,7 @@ export const RESOURCE_STATE_LABELS: Record<ResourceState, string> = {
 	"enabled-inactive": "已启用 · 当前未生效",
 	disabled: "已关闭",
 	temporary: "临时授权",
+	scoped: "任务收尾（仅关联任务）",
 	unavailable: "不可用",
 };
 
@@ -126,7 +127,7 @@ export const TEMPORARY_GRANT_LIFETIME =
  * for exactly identical requests and are cleared on the next user message.
  */
 export const OPERATION_GRANT_LIFETIME =
-	"操作许可只对完全相同的请求生效；发送下一条消息（含运行中引导）、切换授权方式、新建或恢复会话、切换预设时清空。";
+	"操作许可只对完全相同的请求生效；发送下一条消息（含运行中引导）、切换授权方式、切换模型（重新绑定审核器时）、新建或恢复会话、切换预设时清空。";
 
 /**
  * Renders the three layers with the same wording in the terminal and browser.
@@ -151,7 +152,7 @@ export function formatAuthorizationLayers(authorization: AuthorizationSnapshot):
 	return [
 		"授权分三层，互不替代：",
 		`1. 可用工具（本次运行）：${tools.length} 项 — ${toolLine}`,
-		"   切换模型、新建/恢复会话和运行中引导不改变工具清单；切换预设或修改资源后重启才会改变。",
+		"   切换模型、新建/恢复会话和运行中引导不改变工具清单；修改资源会更新工具清单（命名预设需重启，旧入口热切换立即生效）。",
 		`2. 临时授权（本次Agent运行）：${grants.length} 项`,
 		...grantLines,
 		`   ${TEMPORARY_GRANT_LIFETIME}`,

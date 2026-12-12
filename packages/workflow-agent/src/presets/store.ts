@@ -172,10 +172,10 @@ export async function listPresets(home: string): Promise<PresetListItem[]> {
 	for (const entry of entries
 		.filter(item => item.isDirectory() && !["chat", "bare", "legacy"].includes(item.name))
 		.sort((a, b) => a.name.localeCompare(b.name))) {
-			try {
-				const preset = await readPreset(home, entry.name);
-				items.push({ id: entry.name, name: preset.name, description: preset.description, status: "configured" });
-			} catch {
+		try {
+			const preset = await readPreset(home, entry.name);
+			items.push({ id: entry.name, name: preset.name, description: preset.description, status: "configured" });
+		} catch {
 			items.push({ id: entry.name, status: "invalid" });
 		}
 	}

@@ -7,7 +7,9 @@ function requestToolNames(request: WireRequest | undefined): string[] {
 	return (request?.tools ?? []).map(tool => tool.function.name).sort();
 }
 
-function toolStates(run: { result?: { resourceStates?: { kind: string; key: string; state?: string; stateReason?: string }[] } }) {
+function toolStates(run: {
+	result?: { resourceStates?: { kind: string; key: string; state?: string; stateReason?: string }[] };
+}) {
 	return new Map(
 		(run.result?.resourceStates ?? [])
 			.filter(resource => resource.kind === "tool")

@@ -124,7 +124,13 @@ export interface WorkbenchSettingsWire extends WorkbenchSettingsValues {
  * - `temporary`: available only through a run-scoped grant;
  * - `unavailable`: cannot be used because configuration or the surface is missing.
  */
-export type ResourceState = "active" | "enabled-inactive" | "disabled" | "temporary" | "unavailable";
+export type ResourceState =
+	| "active"
+	| "enabled-inactive"
+	| "disabled"
+	| "temporary"
+	| "scoped"
+	| "unavailable";
 
 /** MCP grants are per connection or per tool; operations still ask separately. */
 export type McpGrantScope = "connection" | "tool";

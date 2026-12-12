@@ -1,5 +1,9 @@
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent/sdk";
-import { approvalModeLabel, projectRulesStatusLabel } from "@z9t/workflow-ui-protocol";
+import {
+	approvalModeLabel,
+	formatAuthorizationLayers,
+	projectRulesStatusLabel,
+} from "@z9t/workflow-ui-protocol";
 import type { RunState } from "../runtime/state";
 import type { ApprovalMode } from "../policy/policy";
 import { applyApprovalMode } from "../control/permissions";
@@ -17,6 +21,20 @@ export function updateProductStatus(state: RunState, ctx: Pick<ExtensionContext,
 		"my-agent",
 		`z9t${state.preset ? ` · 预设 ${state.preset.id}` : ""} · ${state.light ? "轻量 · " : ""}${state.policy.mode === "plan" ? "计划" : "执行"} · ${permissionLabel(state.policy.approvalMode)} · 工具${authorization.activeTools.length}/临时${authorization.temporaryGrants.length}/许可${authorization.operationGrants} · 规则 ${projectRulesStatusLabel(rules)}${state.models ? ` · ${state.models.current().key}` : ""}`,
 	);
+}
+
+/** Layer state plus the policy facts the previous JSON permission view showed. */
+export function authorizationStatusText(
+	state: RunState,
+	session?: { getEnabledToolNames(): string[] },
+): string {
+	const domains = state.config?.sandbox?.allowedDomains ?? [];
+	return [
+		formatAuthorizationLayers(authorizationSnapshot(state, session)),
+		"",
+		`命令沙箱：${state.sandbox?.status ?? "未知"}`,
+		`允许联网域名：${domains.length ? domains.join("、") : "未允许（完整授权除外）"}`,
+	].join("\n");
 }
 
 export async function selectPermissions(

@@ -12,7 +12,7 @@ import { latestFileTurn, describeRestore, restoreFileChanges } from "../changes/
 import { redact } from "../storage";
 import undoneMessage from "../prompts/files-undone.md" with { type: "text" };
 import { mcpMenu } from "./mcp-menu";
-import { selectPermissions, updateProductStatus } from "./permissions";
+import { authorizationStatusText, selectPermissions, updateProductStatus } from "./permissions";
 import { selectModel } from "./model";
 import { resumeFromCommand } from "./resume";
 import { collectProductDiff } from "../review/diff";
@@ -26,7 +26,7 @@ import { toolsFromCommand } from "./tool-access";
 import { skillsFromCommand, showResourceDocument, temporaryMcpMenu } from "./resource-access";
 import { authorizationSnapshot, authorizationTransition } from "../runtime/authorization";
 import { projectRulesSnapshot } from "../project/rules";
-import { formatAuthorizationLayers, formatProjectRules } from "@z9t/workflow-ui-protocol";
+import { formatProjectRules } from "@z9t/workflow-ui-protocol";
 
 const commands: SlashCommand[] = [
 	{ name: "help", description: "显示当前产品支持的命令" },
@@ -356,11 +356,7 @@ export async function handleProductCommand(
 				break;
 			case "access":
 				if (args) return usage();
-				await showResourceDocument(
-					ctx,
-					"授权分层 · 只读",
-					formatAuthorizationLayers(authorizationSnapshot(state, session)),
-				);
+				await showResourceDocument(ctx, "授权分层 · 只读", authorizationStatusText(state, session));
 				break;
 			case "rules":
 				if (args) return usage();

@@ -303,18 +303,28 @@ try {
 			});
 			const before = authorizationSnapshot(host.state, host.session);
 			const activeBefore = host.session.getEnabledToolNames();
+			const effectiveBefore = host.state.liveResources!.effectiveTools();
 			await host.state.sessions!.startNew();
 			const afterNew = authorizationSnapshot(host.state, host.session);
 			const noticeNew = authorizationTransition("new", before, afterNew, "旧聊天仍可恢复。");
 			await host.session.prompt("AUTHORIZATION_AFTER_NEW");
 			const afterPrompt = authorizationSnapshot(host.state, host.session);
+			const activeAfterPrompt = host.session.getEnabledToolNames();
+			const temporaryToolsBefore = access.list().filter(tool => tool.temporary).map(tool => tool.name);
+			access.revoke("write");
+			const afterRevoke = authorizationSnapshot(host.state, host.session);
+			await host.session.prompt("AUTHORIZATION_AFTER_REVOKE");
 			actionResult = {
 				before,
 				afterNew,
 				afterPrompt,
+				afterRevoke,
 				noticeNew,
 				activeBefore,
-				activeAfterPrompt: host.session.getEnabledToolNames(),
+				effectiveBefore,
+				activeAfterPrompt,
+				activeAfterRevoke: host.session.getEnabledToolNames(),
+				temporaryToolsBefore,
 				temporaryTools: access.list().filter(tool => tool.temporary).map(tool => tool.name),
 				policyGrants: host.state.policy.grantCount,
 			};

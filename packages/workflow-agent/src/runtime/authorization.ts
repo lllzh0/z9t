@@ -3,7 +3,11 @@ import type {
 	AuthorizationSnapshot,
 	AuthorizationTrigger,
 } from "@z9t/workflow-ui-protocol";
-import { OPERATION_GRANT_LIFETIME, TEMPORARY_GRANT_LIFETIME, authorizationTransitionNotice } from "@z9t/workflow-ui-protocol";
+import {
+	OPERATION_GRANT_LIFETIME,
+	TEMPORARY_GRANT_LIFETIME,
+	authorizationTransitionNotice,
+} from "@z9t/workflow-ui-protocol";
 import { parseMcpGrantKey } from "../mcp/temporary";
 import type { RunState } from "./state";
 
@@ -11,8 +15,10 @@ interface ToolSession {
 	getEnabledToolNames(): string[];
 }
 
-/** The actual next-request tool set, with a read-only fallback before a session exists. */
+/** The actual next-request tool set, including grants not yet synced to the session. */
 function activeToolNames(state: RunState, session?: ToolSession): string[] {
+	const effective = state.liveResources?.effectiveTools();
+	if (effective) return effective;
 	if (session) return [...session.getEnabledToolNames()];
 	return (state.liveResources?.list() ?? []).filter(item => item.kind === "tool" && item.active).map(item => item.name);
 }

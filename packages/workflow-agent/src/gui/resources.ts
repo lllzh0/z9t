@@ -11,11 +11,13 @@ function skillDescription(value: string | undefined): string | undefined {
 function toolState(
 	enabled: boolean,
 	temporary: boolean,
+	scoped: boolean,
 	active: boolean,
 	available: boolean,
 ): ResourceState {
 	if (!available) return "unavailable";
 	if (!enabled && temporary) return "temporary";
+	if (!enabled && scoped) return "scoped";
 	if (!enabled) return "disabled";
 	return active ? "active" : "enabled-inactive";
 }
@@ -32,7 +34,7 @@ export function resourceSummaries(
 	if (state.light) return [];
 	const summaries: ResourceSummary[] = [];
 	for (const tool of state.toolAccess?.states(activeTools) ?? []) {
-		const resourceState = toolState(tool.enabled, tool.temporary, tool.active, tool.available);
+		const resourceState = toolState(tool.enabled, tool.temporary, tool.scoped, tool.active, tool.available);
 		summaries.push({
 			kind: "tool",
 			key: tool.name,
@@ -123,6 +125,7 @@ export function resourceSummaries(
 	for (const grant of state.mcpAccess?.grants() ?? []) {
 		const service = statuses.find(entry => entry.name === grant.server);
 		const connection = service?.status ?? "未连接";
+		const scope = grant.scope === "connection" ? "后台连接" : "单工具授权";
 		const reason = grant.stale
 			? "配置或工具目录已变化，授权不再匹配；请撤销后重新申请"
 			: service?.error
@@ -134,7 +137,7 @@ export function resourceSummaries(
 			enabled: grant.baseline,
 			temporary: true,
 			label: grant.label,
-			description: `${grant.scope === "connection" ? "后台连接" : "单工具授权"} · 服务状态：${connection} · 到期：${grant.expires}`,
+			description: `${scope} · 服务状态：${connection} · 到期：${grant.expires}`,
 			state: grant.stale ? "unavailable" : "temporary",
 			...(reason ? { stateReason: reason } : {}),
 			server: grant.server,
@@ -149,8 +152,14 @@ export function resourceSummaries(
 /** The GUI can show state and revoke temporary grants; it cannot toggle selection. */
 export function resourceNotice(state: RunState): string | undefined {
 	if (state.light)
-		return "当前预设为轻量/纯聊天模式：未加载工具、技能、MCP 或指令文件。要使用资源，请切换到常规预设并重启。";
-	return "普通工具/技能的启用或停用、技能导入和 MCP 服务登记保存在配置或预设定义中；此面板只显示实际状态并允许撤销临时授权。终端可用 /resources 与 /mcp temporary 管理。";
+		return (
+			"当前预设为轻量/纯聊天模式：未加载工具、技能、MCP 或指令文件。" +
+			"要使用资源，请切换到常规预设并重启。"
+		);
+	return [
+		"普通工具/技能的启用或停用、技能导入和 MCP 服务登记保存在配置或预设定义中；",
+		"此面板只显示实际状态并允许撤销临时授权。终端可用 /resources 与 /mcp temporary 管理。",
+	].join("");
 }
 
 /**
