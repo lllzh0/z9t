@@ -244,7 +244,7 @@ button.primary {
 }
 .session-row {
 	display: grid;
-	grid-template-columns: minmax(0, 1fr) auto;
+	grid-template-columns: minmax(0, 1fr) auto auto;
 	align-items: start;
 	gap: 0.25rem;
 }
@@ -256,6 +256,9 @@ button.primary {
 	max-width: 100%;
 }
 .session-menu-button {
+	padding: 0.25rem 0.5rem;
+}
+.session-continue {
 	padding: 0.25rem 0.5rem;
 }
 .session-filters,
@@ -765,6 +768,61 @@ button.primary {
 	font: inherit;
 	font-size: 0.85rem;
 }
+.preset-switch-review,
+.preset-switch-progress {
+	margin: 0.75rem 1.25rem 0;
+	padding: 0.7rem 0.9rem;
+	border: 1px solid var(--border);
+	border-radius: 10px;
+	background: var(--panel-2);
+}
+.preset-switch-review {
+	border-color: var(--accent);
+}
+.preset-switch-progress.failed,
+.preset-switch-progress.unresolved {
+	border-color: var(--danger);
+}
+.preset-switch-progress.ready {
+	border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+}
+.preset-switch-review h2 {
+	margin: 0 0 0.4rem;
+	font-size: 1rem;
+}
+.preset-switch-review p,
+.preset-switch-progress p {
+	margin: 0.2rem 0;
+}
+.preset-switch-risks {
+	margin: 0.35rem 0;
+	padding-left: 1.2rem;
+}
+.preset-switch-steps {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.35rem;
+	margin: 0.35rem 0;
+	padding: 0;
+	list-style: none;
+}
+.preset-switch-step {
+	padding: 0.1rem 0.45rem;
+	border: 1px solid var(--border);
+	border-radius: 999px;
+	font-size: 0.78rem;
+	color: var(--muted);
+}
+.preset-switch-step.done {
+	border-color: color-mix(in srgb, var(--accent) 50%, var(--border));
+	color: var(--text);
+}
+.preset-switch-step.current {
+	border-color: var(--accent);
+	background: color-mix(in srgb, var(--accent) 14%, var(--panel));
+	color: var(--text);
+	font-weight: 600;
+}
 .run-input-hint {
 	margin: 0;
 	padding: 0.4rem 1.25rem;
@@ -1256,6 +1314,34 @@ button.primary {
 #side-channel {
 	flex: 1;
 	min-width: 0;
+}
+.side-new-group {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.4rem;
+	align-items: center;
+}
+.side-context {
+	margin: 0;
+	font-size: 0.9em;
+	color: var(--muted, #666);
+}
+.side-context-reset {
+	padding: 0.25rem 0.45rem;
+	border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
+	border-radius: 6px;
+}
+.side-context-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.4rem;
+}
+.side-history-only .side-msg {
+	opacity: 0.62;
+}
+.side-history-only .side-user,
+.side-history-only .side-assistant {
+	background: var(--panel-2);
 }
 .side-messages {
 	display: flex;

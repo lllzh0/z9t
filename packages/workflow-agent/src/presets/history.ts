@@ -2,18 +2,32 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { listSessionsReadOnly, type SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	isUnusedSession,
+	loadSessionOrganization,
+	orderSessions,
+	sessionAgentDirectory,
+} from "../runtime/session-organization";
 import { presetId } from "./presets";
 import { contained } from "../policy/paths";
 import { readJson, record } from "../storage";
 
 export interface PresetSessionInfo extends SessionInfo {
 	preset: string;
+	pinned?: boolean;
+	archived?: boolean;
 }
+
+export interface PresetHistoryOptions {
+	includeArchived?: boolean;
+}
+
 export async function presetHistory(
 	home: string,
 	cwd: string,
 	id: string,
 	exclude?: string,
+	options: PresetHistoryOptions = {},
 ): Promise<PresetSessionInfo[]> {
 	presetId(id);
 	const directory = path.join(home, ...(id === "legacy" ? ["sessions"] : ["presets", id, "sessions"]));
@@ -25,6 +39,7 @@ export async function presetHistory(
 		throw error;
 	}
 	if (!contained(await fs.realpath(home), root)) throw new Error("会话目录超出当前配置目录。");
+	const organization = await loadSessionOrganization(sessionAgentDirectory(home, id));
 	const result: PresetSessionInfo[] = [];
 	for (const info of await listSessionsReadOnly(root, new FileSessionStorage())) {
 		try {
@@ -41,10 +56,20 @@ export async function presetHistory(
 				((manifest.preset as { id?: string } | undefined)?.id ?? "legacy") !== id
 			)
 				continue;
-			result.push({ ...info, preset: id });
+			const pinned = organization.pinned.has(info.id);
+			const archived = organization.archived.has(info.id);
+			// Same visibility rule as the browser: archived sessions only appear when
+			// asked for, and unused stubs need an explicit pin/archive.
+			if ((archived && !options.includeArchived) || (isUnusedSession(info) && !pinned && !archived)) continue;
+			result.push({
+				...info,
+				preset: id,
+				...(pinned ? { pinned: true } : {}),
+				...(archived ? { archived: true } : {}),
+			});
 		} catch {
 			/* Foreign or incomplete histories never become handoff targets. */
 		}
 	}
-	return result.sort((a, b) => b.modified.getTime() - a.modified.getTime());
+	return orderSessions(result, organization.pinned);
 }

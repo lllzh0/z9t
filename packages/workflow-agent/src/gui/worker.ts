@@ -912,6 +912,14 @@ class WorkerRuntime implements RuntimePort {
 		return this.#sidechat.work(this.#scope(), channelId);
 	}
 
+	sidechatHistory(channelId: string) {
+		return this.#sidechat.history(this.#scope(), channelId);
+	}
+
+	sidechatSetContext(channelId: string, includeHistory: boolean) {
+		return this.#sidechat.setContext(this.#scope(), channelId, includeHistory);
+	}
+
 	sidechatSoul(channelId: string) {
 		return this.#sidechat.soul(this.#scope(), channelId);
 	}

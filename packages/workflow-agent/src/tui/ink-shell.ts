@@ -1,13 +1,14 @@
 import * as path from "node:path";
 import type { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { cfgComposerShape, cfgStatusLinePreset } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { matchesKey, Text, truncateToWidth, type Component } from "@oh-my-pi/pi-tui";
 import { theme } from "@oh-my-pi/pi-tui/theme";
 import { appKey, editorKey } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
 import { isNativeRendering } from "@oh-my-pi/pi-tui/native/state";
 import { runInputHint } from "@z9t/workflow-ui-protocol";
 import type { RunState } from "../runtime/state";
+import type { ProductSessionInfo, SessionArchiveMode } from "../runtime/sessions";
+import { formatSessionTime, sessionDisplayTitle } from "../runtime/session-organization";
 import { collectProductDiff } from "../review/diff";
 import { permissionLabel } from "./permissions";
 import { InkLayout } from "./ink-layout";
@@ -107,7 +108,8 @@ export class InkShell {
 	readonly #lifetime = new AbortController();
 	readonly #layout: InkLayout;
 	readonly #header = new HistoryHeaderLine(() => this.#headerText());
-	#sessions: SessionInfo[] = [];
+	#sessions: ProductSessionInfo[] = [];
+	#archiveMode: SessionArchiveMode = "hide";
 	#removeInput?: () => void;
 	#busy = false;
 	#disposed = false;
@@ -134,7 +136,7 @@ export class InkShell {
 			fullAccess: state.policy.approvalMode === "full",
 			runHint: this.#activeHint(),
 			trace: state.traces?.enabled === true,
-			sessions: this.#sessions.map(info => info.title || info.firstMessage || info.id.slice(0, 8)),
+			sessions: this.#sessions.map(info => `${info.pinned ? "置顶 · " : ""}${sessionDisplayTitle(info)}`),
 			skills: (state.skillAccess?.effectiveSkills() ?? state.resources.skills).map(skill => skill.name),
 			tools: mode.session.getActiveToolNames().length,
 			queued: mode.session.queuedMessageCount,
@@ -215,9 +217,9 @@ export class InkShell {
 	}
 	async refreshSessions(): Promise<void> {
 		try {
-			this.#sessions = ((await this.state.sessions?.list()) ?? []).sort(
-				(a, b) => b.modified.getTime() - a.modified.getTime(),
-			);
+			// The controller already applies archived/empty/pin rules and ordering;
+			// re-sorting here would silently undo the shared pinned-first rule.
+			this.#sessions = (await this.state.sessions?.list({ archived: this.#archiveMode })) ?? [];
 		} catch (error) {
 			if (!this.#disposed)
 				this.mode.showWarning(`读取会话列表失败：${error instanceof Error ? error.message : String(error)}`);
@@ -295,15 +297,35 @@ export class InkShell {
 			if (!action || this.#disposed) return;
 			switch (action) {
 				case "sessions": {
-					await this.refreshSessions();
-					const id = await this.#choose("会话 · 当前工作区", [
-						{ value: "new", label: "+ 新建会话", description: "保存当前聊天与草稿" },
-						...this.#sessions.map(info => ({
-							value: info.id,
-							label: info.title || info.firstMessage || info.id.slice(0, 8),
-							description: `${info.messageCount} 条消息 · ${info.modified.toLocaleDateString()}`,
-						})),
-					]);
+					let id: string | undefined;
+					for (;;) {
+						await this.refreshSessions();
+						const archivedCount =
+							this.#archiveMode === "show"
+								? this.#sessions.filter(info => info.archived).length
+								: ((await this.state.sessions?.list({ archived: "only" })) ?? []).length;
+						const toggleLabel = this.#archiveMode === "hide" ? "查看已归档会话" : "隐藏已归档会话";
+						id = await this.#choose("会话 · 当前工作区", [
+							{ value: "new", label: "+ 新建会话", description: "保存当前聊天与草稿" },
+							...this.#sessions.map(info => ({
+								value: info.id,
+								label: `${info.pinned ? "置顶 · " : ""}${sessionDisplayTitle(info)}`,
+								description: `${info.archived ? "已归档 · " : ""}${info.messageCount} 条消息 · ${formatSessionTime(info.modified)}`,
+							})),
+							{
+								value: "toggle-archived",
+								label: toggleLabel,
+								description:
+									this.#archiveMode === "hide"
+										? archivedCount
+											? `当前列出 ${archivedCount} 个已归档会话`
+											: "没有隐藏的已归档会话"
+										: "回到未归档列表",
+							},
+						]);
+						if (id !== "toggle-archived") break;
+						this.#archiveMode = this.#archiveMode === "hide" ? "show" : "hide";
+					}
 					if (id) await this.#dispatch(id === "new" ? "/new" : `/resume ${id}`);
 					await this.refreshSessions();
 					break;

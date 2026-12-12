@@ -75,6 +75,57 @@ test("read-only history lists seeded sessions and marks the active one", async (
 	}
 });
 
+test("GUI history reads the same pin/archive metadata and hides unused stubs", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gui-history-organization-"));
+	const cwd = path.join(root, "workspace");
+	const sessionDir = path.join(root, "sessions");
+	await fs.mkdir(cwd, { recursive: true });
+	await fs.mkdir(sessionDir, { recursive: true });
+	const seed = async (messages: Message[]) => {
+		const manager = SessionManager.create(cwd, sessionDir);
+		for (const message of messages) manager.appendMessage(message);
+		await manager.ensureOnDisk();
+		const id = manager.getSessionId();
+		if (!manager.getSessionFile()) throw new Error("fixture session file was not created");
+		await manager.close();
+		const stateDirectory = path.join(root, "state", id);
+		await fs.mkdir(stateDirectory, { recursive: true });
+		await fs.writeFile(
+			path.join(stateDirectory, "manifest.json"),
+			JSON.stringify({ cwd: await fs.realpath(cwd), sessionId: id, preset: { id: "chat" } }),
+		);
+		return id;
+	};
+	try {
+		const pinned = await seed([userMessage("置顶会话", 1), assistantMessage("回答", 2)]);
+		const archived = await seed([userMessage("归档会话", 3), assistantMessage("回答", 4)]);
+		const unused = await seed([]);
+		const agentDir = path.join(root, "omp", "presets", "chat", "agent");
+		await fs.mkdir(agentDir, { recursive: true });
+		await fs.writeFile(path.join(agentDir, "session-pins.json"), JSON.stringify([pinned]));
+		await fs.writeFile(path.join(agentDir, "session-archives.json"), JSON.stringify([archived]));
+
+		const scope = { home: root, cwd: await fs.realpath(cwd), presetId: "chat" };
+		const sessions = await listSessions({ sessionDir, blobRoots: [], scope }, "chat");
+		// The browser keeps archived sessions (its own filter hides them by
+		// default), marks both states, and drops the unused stub.
+		expect(sessions.map(session => session.key.sessionId)).toEqual([pinned, archived]);
+		expect(sessions[0]).toMatchObject({ pinned: true, title: "置顶会话" });
+		expect(sessions[1]).toMatchObject({ archived: true, title: "归档会话" });
+		expect(sessions.some(session => session.key.sessionId === unused)).toBe(false);
+
+		// Pinning the unused session makes it visible with the shared fallback.
+		await fs.writeFile(path.join(agentDir, "session-pins.json"), JSON.stringify([pinned, unused]));
+		const withPinnedEmpty = await listSessions({ sessionDir, blobRoots: [], scope }, "chat");
+		expect(withPinnedEmpty.find(session => session.key.sessionId === unused)).toMatchObject({
+			pinned: true,
+			title: "未命名会话",
+		});
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});
+
 test("a transcript page follows the persisted leaf and matches the pure projection", async () => {
 	const seeded = await seedSession(() => [userMessage("第一个问题", 10), assistantMessage("第一个回答", 20)]);
 	try {

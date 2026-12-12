@@ -321,6 +321,138 @@ test("permanent delete purges only that session's records, souls and work receip
 	}
 });
 
+test("a restarted or re-activated service replays exactly the visible group records", async () => {
+	const { dir, session, service, cleanup } = await fixture();
+	try {
+		await service.submit(scope, "main", "第一问", new AbortController().signal);
+		await service.submit(scope, "main", "第二问", new AbortController().signal);
+		const visible = await service.history(scope, "main");
+		expect(visible.includeHistory).toBe(true);
+		expect(visible.records.map(record => [record.prompt, record.replyText])).toEqual([
+			["第一问", "侧聊回答"],
+			["第二问", "侧聊回答"],
+		]);
+		// A restart (as after the worker is replaced) sees the same records and
+		// sends them as the mock model's history on the next ask.
+		const restarted = new SideChatService({ session, scope: () => scope, dir });
+		const reloaded = await restarted.history(scope, "main");
+		expect(reloaded.records).toEqual(visible.records);
+		session.calls.length = 0;
+		await restarted.submit(scope, "main", "第三问", new AbortController().signal);
+		const sent = session.calls.at(-1)?.history as { role: string; content: unknown }[];
+		expect(sent).toHaveLength(4);
+		expect(sent[0]).toMatchObject({ role: "user", content: "第一问" });
+		expect(sent[1]).toMatchObject({ role: "assistant" });
+		expect(JSON.stringify(sent)).toContain("侧聊回答");
+		expect(JSON.stringify(sent)).toContain("第二问");
+
+		// A new activation generation (switch away and back) keeps this session's
+		// own group history without inheriting another session's.
+		const reactivated = { ...scope, generation: scope.generation + 1 };
+		const switched = new SideChatService({ session, scope: () => reactivated, dir });
+		const afterSwitch = await switched.history(reactivated, "main");
+		expect(afterSwitch.records).toHaveLength(3);
+		session.calls.length = 0;
+		await switched.submit(reactivated, "main", "回来继续", new AbortController().signal);
+		const afterHistory = session.calls.at(-1)?.history as { content: unknown }[];
+		expect(afterHistory).toHaveLength(6);
+		expect(JSON.stringify(afterHistory)).toContain("第三问");
+	} finally {
+		await cleanup();
+	}
+});
+
+test("resetting the context keeps old turns readable but sends none of them", async () => {
+	const { dir, session, service, cleanup } = await fixture();
+	try {
+		await service.submit(scope, "main", "旧问题", new AbortController().signal);
+		const reset = await service.setContext(scope, "main", false);
+		expect(reset.includeHistory).toBe(false);
+		expect(reset.records.map(record => record.prompt)).toEqual(["旧问题"]);
+		// The reset is persistent: a restarted service starts from the same place.
+		const restarted = new SideChatService({ session, scope: () => scope, dir });
+		expect((await restarted.history(scope, "main")).includeHistory).toBe(false);
+		session.calls.length = 0;
+		await restarted.submit(scope, "main", "新上下文", new AbortController().signal);
+		expect(session.calls.at(-1)?.history).toEqual([]);
+
+		// The old turn is still shown, and choosing to include it replays both
+		// recorded turns exactly once.
+		const included = await restarted.setContext(scope, "main", true);
+		expect(included.includeHistory).toBe(true);
+		expect(included.records.map(record => record.prompt)).toEqual(["旧问题", "新上下文"]);
+		session.calls.length = 0;
+		await restarted.submit(scope, "main", "带入后继续", new AbortController().signal);
+		const history = session.calls.at(-1)?.history as { role: string; content: unknown }[];
+		expect(history).toHaveLength(4);
+		expect(JSON.stringify(history)).toContain("旧问题");
+		expect(JSON.stringify(history)).toContain("新上下文");
+	} finally {
+		await cleanup();
+	}
+});
+
+test("groups are scoped by project, preset and session, and a purged session leaves none", async () => {
+	const ref = { current: scope };
+	const { dir, session, service, cleanup } = await fixture({ scopeRef: ref });
+	try {
+		await service.submit(scope, "alpha", "A 组", new AbortController().signal);
+		await service.submit(scope, "beta", "B 组", new AbortController().signal);
+		const groups = await service.history(scope, "alpha");
+		expect(groups.groups.map(group => group.channelId).sort()).toEqual(["alpha", "beta"]);
+		expect(groups.groups.find(group => group.channelId === "beta")?.records).toBe(1);
+
+		const otherPreset = { ...scope, presetId: "other" };
+		ref.current = otherPreset;
+		const other = new SideChatService({ session, scope: () => otherPreset, dir });
+		expect((await other.history(otherPreset, "alpha")).groups).toEqual([]);
+		expect((await other.history(otherPreset, "alpha")).records).toEqual([]);
+
+		ref.current = scope;
+		await service.purgeSession({
+			projectId: scope.projectId,
+			presetId: scope.presetId,
+			sessionId: scope.sessionId,
+		});
+		const reopened = new SideChatService({ session: new FakeSession(), scope: () => scope, dir });
+		const purged = await reopened.history(scope, "alpha");
+		expect(purged.records).toEqual([]);
+		expect(purged.groups).toEqual([]);
+	} finally {
+		await cleanup();
+	}
+});
+
+test("a group list reflects each session separately and never resurrects deleted records", async () => {
+	const ref = { current: scope };
+	const { dir, session, service, cleanup } = await fixture({ scopeRef: ref });
+	try {
+		await service.submit(scope, "main", "保留的会话", new AbortController().signal);
+		await service.setContext(scope, "reset-only", false);
+		const otherSession = { ...scope, sessionId: "session-2" };
+		ref.current = otherSession;
+		await service.submit(otherSession, "main", "另一个会话", new AbortController().signal);
+		ref.current = scope;
+		const first = await service.history(scope, "reset-only");
+		expect(first.includeHistory).toBe(false);
+		expect(first.records).toEqual([]);
+		expect(first.groups.map(group => group.channelId)).toEqual(["main"]);
+		// Purging the first session also removes the context decision and the
+		// reset-only group that had no records.
+		await service.purgeSession({
+			projectId: scope.projectId,
+			presetId: scope.presetId,
+			sessionId: scope.sessionId,
+		});
+		const purged = new SideChatService({ session, scope: () => otherSession, dir });
+		const after = await purged.history(otherSession, "main");
+		expect(after.records.map(record => record.prompt)).toEqual(["另一个会话"]);
+		expect(after.groups.map(group => group.channelId)).toEqual(["main"]);
+		expect((await purged.history(otherSession, "reset-only")).includeHistory).toBe(true);
+	} finally {
+		await cleanup();
+	}
+});
 test("a warmed cache in another worker cannot resurrect a purged record", async () => {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gui-sidechat-cache-"));
 	const serviceA = new SideChatService({ session: new FakeSession(), scope: () => scope, dir });

@@ -10,6 +10,7 @@ import type {
 	ModelSelection,
 	ModelSummaryWire,
 	PresetSummary,
+	PresetSwitchProgressWire,
 	ProjectApplyCommandWire,
 	ProjectRulesSnapshot,
 	ProjectSnapshotWire,
@@ -60,6 +61,8 @@ export interface WorkbenchState {
 	project?: ProjectSnapshotWire;
 	ui?: WorkspaceUiStateWire;
 	projectError?: { code: string; message: string };
+	/** Latest visible phase of a preset switch, including ready/failed. */
+	presetSwitch?: PresetSwitchProgressWire;
 	/** Command awaiting a result, used to keep or clear the composer. */
 	fanout: string[];
 }
@@ -213,6 +216,8 @@ export function applyEvent(state: WorkbenchState, event: GuiEvent): WorkbenchSta
 			return { ...next, ui: event.payload };
 		case "notice":
 			return notice(next, event.payload.level, event.payload.message);
+		case "preset.switch":
+			return { ...next, presetSwitch: event.payload };
 		case "error":
 			return notice(next, "error", event.payload.message);
 	}

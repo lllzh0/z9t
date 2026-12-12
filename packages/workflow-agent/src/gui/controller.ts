@@ -28,6 +28,7 @@ import type {
 	TranscriptMatch,
 	SessionSummary,
 	SideChatReplyWire,
+	SideChatHistoryWire,
 	SideChatWorkWire,
 	TraceCompareWire,
 	TraceDetailWire,
@@ -108,6 +109,8 @@ export interface RuntimePort {
 	sidechatSubmit(channelId: string, prompt: string): Promise<SideChatReplyWire>;
 	sidechatStop(channelId: string): Promise<void>;
 	sidechatWork?(channelId: string): Promise<SideChatWorkWire[]>;
+	sidechatHistory?(channelId: string): Promise<SideChatHistoryWire>;
+	sidechatSetContext?(channelId: string, includeHistory: boolean): Promise<SideChatHistoryWire>;
 	sidechatSoul?(channelId: string): Promise<ChatSoul>;
 	setSidechatSoul?(channelId: string, soul: ChatSoul): Promise<ChatSoul>;
 	personalMemory?(): Promise<PersonalMemoryView>;
@@ -387,6 +390,16 @@ export class GuiController {
 					runtime.sidechatSoul?.(command.channelId),
 				]);
 				return { sidechatWork: sidechatWork ?? [], ...(sidechatSoul ? { sidechatSoul } : {}) };
+			}
+			case "sidechat.history": {
+				if (!runtime.sidechatHistory) fail("unsupported", "当前运行不支持读取聊天窗历史");
+				return { sidechatHistory: await runtime.sidechatHistory(command.channelId) };
+			}
+			case "sidechat.context": {
+				if (!runtime.sidechatSetContext) fail("unsupported", "当前运行不支持调整聊天窗上下文");
+				return {
+					sidechatHistory: await runtime.sidechatSetContext(command.channelId, command.includeHistory),
+				};
 			}
 			case "sidechat.soul.set":
 				if (!runtime.setSidechatSoul) fail("unsupported", "当前运行不支持聊天风格切换");

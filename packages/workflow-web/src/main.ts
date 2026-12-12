@@ -35,6 +35,7 @@ import type {
 	PausedMessage,
 	PersonalMemoryKind,
 	PersonalMemoryView,
+	PresetSwitchProgressWire,
 	ProjectApplyCommandWire,
 	ProjectFragmentWire,
 	ProjectMemoryCommand,
@@ -49,6 +50,9 @@ import type {
 	SessionSearchHit,
 	SessionSearchPage,
 	TranscriptMatch,
+	SideChatGroupWire,
+	SideChatHistoryWire,
+	SideChatRecordWire,
 	SideChatReplyWire,
 	SideChatWorkWire,
 	TraceCompareWire,
@@ -150,6 +154,13 @@ interface SideChatView {
 	soul?: ChatSoul;
 	soulWrite?: { pending: boolean };
 	soulError?: string;
+	/** Persisted turns for this group; `items` mirrors them plus work receipts. */
+	records?: SideChatRecordWire[];
+	includeHistory?: boolean;
+	historyKey?: string;
+	historyState?: "loading" | "ready" | "failed";
+	historyError?: string;
+	contextPending?: boolean;
 }
 
 interface SideChatPoll {
@@ -228,6 +239,12 @@ let sidebarOpen = false;
 let panelOpener: string | undefined;
 let previewOpener: string | undefined;
 let sideChannelId = "main";
+let sideNewChannelOpen = false;
+let sideNewChannelDraft = "";
+/** Groups with persisted records in the current project/preset/session. */
+let sideGroups: SideChatGroupWire[] = [];
+let sideGroupsScope: string | undefined;
+let sideHistoryRequest = 0;
 const sideChats = new Map<string, SideChatView>();
 let sideRequest: { scope: RuntimeScope; channelId: string; view: SideChatView; stopping: boolean } | undefined;
 let sidePoll: SideChatPoll | undefined;
@@ -282,6 +299,25 @@ let previewPage: TranscriptPage | undefined;
 let previewTitle: string | undefined;
 let navigationVersion = 0;
 let switchingSession = false;
+/** Pre-switch summary; non-empty `risks` requires the explicit confirm step. */
+let presetSwitchReview:
+	| {
+			presetId: string;
+			label: string;
+			previousPresetId?: string;
+			previousSessionId?: string;
+			permissions: string;
+			risks: string[];
+	  }
+	| undefined;
+/**
+ * A preset switch whose command result never arrived. Retrying before the
+ * actual worker state is reconciled could activate a second time.
+ */
+let presetSwitchUnknown:
+	| { presetId: string; previousPresetId?: string; previousSessionId?: string }
+	| undefined;
+let presetSwitchChecking = false;
 let taskStartPending = false;
 const unlinkedTaskSessions = new Map<string, SessionKey>();
 const unclearTaskStarts = new Set<string>();
@@ -564,13 +600,30 @@ function receive(raw: unknown): void {
 		}
 		state = next;
 		for (const taskId of externallyClosed) forgetTaskDraft(taskId);
+		if (
+			presetSwitchUnknown &&
+			event.type === "preset.switch" &&
+			(event.payload.phase === "ready" || event.payload.phase === "failed") &&
+			event.payload.presetId === presetSwitchUnknown.presetId
+		) {
+			// The worker reported the outcome itself, so a late success/failure is
+			// not a reason to retry an in-flight activation anymore.
+			presetSwitchUnknown = undefined;
+			presetSwitchChecking = false;
+		} else if (presetSwitchUnknown && event.type === "snapshot") reconcilePresetSwitch();
 		if (traceScopeChanged) {
 			resetTraceScope();
 			// The panel may stay open across a session switch; its old list/detail
 			// is gone, so fetch the new scope explicitly instead of showing A's.
 			if (activePanel === "trace" && canSend()) void loadTraces();
 		}
-		if (projectChanged) taskForms.switchProject(next.projectId);
+		if (projectChanged) {
+			presetSwitchReview = undefined;
+			presetSwitchUnknown = undefined;
+			presetSwitchChecking = false;
+			state = { ...state, presetSwitch: undefined };
+			taskForms.switchProject(next.projectId);
+		}
 		if (!changed) return;
 		if (recovered && draftDirty && canSend()) resumeOwnDraftSafely();
 		if (event.type === "interaction.settled") {
@@ -2373,6 +2426,7 @@ function render(): void {
 		newQuestion.querySelector<HTMLInputElement>("input.free-answer")?.focus({ preventScroll: true });
 	syncDrawerFocus();
 	syncSideWorkPoll();
+	syncSideHistoryPoll();
 	if (modelPicker.visible && !canChangeModel()) modelPicker.close();
 }
 
@@ -2661,6 +2715,104 @@ function renderPermissionConfirm(): string {
 	</section>`;
 }
 
+const presetSwitchPhaseLabels: Record<PresetSwitchProgressWire["phase"], string> = {
+	saving: "保存草稿",
+	preparing: "准备新工作进程",
+	activating: "激活预设",
+	restoring: "恢复会话与草稿",
+	ready: "就绪",
+	failed: "失败",
+};
+const presetSwitchSteps: PresetSwitchProgressWire["phase"][] = [
+	"saving",
+	"preparing",
+	"activating",
+	"restoring",
+	"ready",
+];
+
+function presetSwitchSessionTitle(sessionId: string | undefined): string {
+	if (!sessionId) return "未指定";
+	return state.sessions.find(item => item.key.sessionId === sessionId)?.title ?? sessionId;
+}
+
+/** Pre-switch summary; only risky/unsaved switches stop for an extra confirmation. */
+function renderPresetSwitchReview(): string {
+	const review = presetSwitchReview;
+	if (!review) return "";
+	const risks = review.risks.length
+		? `<ul class="preset-switch-risks">${review.risks.map(risk => `<li>${esc(risk)}</li>`).join("")}</ul>`
+		: "";
+	return `<section class="preset-switch-review" role="alertdialog" aria-labelledby="preset-switch-review-title" aria-describedby="preset-switch-review-body">
+		<h2 id="preset-switch-review-title">切换到预设「${esc(review.label)}」？</h2>
+		<div id="preset-switch-review-body" class="preset-switch-summary">
+			<p>目标预设：${esc(review.label)}（${esc(review.presetId)}）</p>
+			<p>当前：${esc(review.previousPresetId ? presetLabel(review.previousPresetId) : "无")} · 会话 ${esc(presetSwitchSessionTitle(review.previousSessionId))} · 授权 ${esc(review.permissions)}</p>
+			<p>工作进程会重启；当前授权结束，由新预设配置重新开始。</p>
+			<p class="hint">${esc(
+				state.presets.find(item => item.id === review.presetId)?.capabilities
+					? formatPresetCapabilities(state.presets.find(item => item.id === review.presetId)!.capabilities!)
+					: "未提供目标预设能力摘要；切换后请核对实际工具与临时授权。",
+			)}</p>
+			<p class="hint">${esc(PRESET_SWITCH_LIFETIME)}</p>
+		</div>
+		${risks}
+		<div class="task-actions">
+			<button type="button" id="preset-switch-cancel">取消，保持当前预设</button>
+			<button type="button" class="primary" id="preset-switch-confirm">确认切换</button>
+		</div>
+	</section>`;
+}
+
+/** Always-visible phase timeline so a long worker restart never looks hung. */
+function renderPresetSwitchStatus(): string {
+	const unknown = presetSwitchUnknown;
+	if (unknown) {
+		return `<section class="preset-switch-progress unresolved" role="status">
+			<strong>切换预设的结果未确认</strong>
+			<p>目标「${esc(presetLabel(unknown.presetId))}」是否已生效未知；核对前不会重复切换。当前显示：${esc(state.session?.presetId ?? state.runtime?.scope.presetId ?? "未知")} · 会话 ${esc(presetSwitchSessionTitle(state.session?.sessionId ?? state.runtime?.session?.sessionId))}</p>
+			<div class="task-actions"><button type="button" id="preset-switch-reconcile" ${presetSwitchChecking ? "disabled" : ""}>${presetSwitchChecking ? "正在核对当前状态…" : "核对当前预设"}</button></div>
+		</section>`;
+	}
+	const progress = state.presetSwitch;
+	if (!progress) return "";
+	const failed = progress.phase === "failed";
+	const activeIndex = failed ? -1 : presetSwitchSteps.indexOf(progress.phase);
+	const steps = presetSwitchSteps
+		.filter(step => step !== "ready")
+		.map((step, index) => {
+			const stateLabel = failed
+				? "pending"
+				: index < activeIndex
+					? "done"
+					: index === activeIndex
+						? "current"
+						: "pending";
+			return `<li class="preset-switch-step ${stateLabel}">${esc(presetSwitchPhaseLabels[step])}</li>`;
+		})
+		.join("");
+	const summary =
+		progress.phase === "ready"
+			? `<p>已切换到「${esc(presetLabel(progress.presetId))}」 · 当前会话 ${esc(presetSwitchSessionTitle(progress.sessionId ?? state.session?.sessionId))}${progress.message ? ` · ${esc(progress.message)}` : ""}</p>`
+			: failed
+				? `<p>${esc(progress.message ?? "切换失败，仍在原预设。")}</p>`
+				: `<p>正在切换到「${esc(presetLabel(progress.presetId))}」 · ${esc(presetSwitchPhaseLabels[progress.phase])}…${progress.phase === "preparing" ? "不会重复激活同一个预设。" : ""}</p>`;
+	const hasStarted = progress.phase !== "ready" && !failed;
+	const summaryRow = hasStarted
+		? `<p class="preset-switch-summary">目标：${esc(presetLabel(progress.presetId))} · 之前：${esc(progress.previousPresetId ? presetLabel(progress.previousPresetId) : "无")} · 授权：${esc(state.runtime ? approvalModeLabel(state.runtime.permissions) : "未知")}（切换后按新预设配置重新开始）· 工具与资源由新预设重新载入</p>`
+		: "";
+	return `<section class="preset-switch-progress ${failed ? "failed" : progress.phase === "ready" ? "ready" : "running"}" role="status" aria-live="polite">
+		<strong>切换预设 · ${esc(presetSwitchPhaseLabels[progress.phase])}</strong>
+		${summaryRow}
+		${summary}
+		<ol class="preset-switch-steps">${steps}</ol>
+		<div class="task-actions">
+			${failed && !presetSwitchUnknown ? `<button type="button" id="preset-switch-retry">重试切换</button>` : ""}
+			<button type="button" id="preset-switch-dismiss" ${switchingSession ? "disabled" : ""}>${progress.phase === "ready" ? "关闭" : "收起"}</button>
+		</div>
+	</section>`;
+}
+
 function shell(): string {
 	const runtime = state.runtime;
 	const running = isRunning(state);
@@ -2721,6 +2873,8 @@ function shell(): string {
 			${renderWorkspaceGroups(state.recentWorkspaces, state.cwd, openWorkspaceGroups, workspaceSessionGroups, !canSend() || switchingSession || presetSwitchBlocked())}
 		</aside>
 		<main class="chat" aria-label="工作区">
+			${renderPresetSwitchReview()}
+			${renderPresetSwitchStatus()}
 			${control === false ? `<p class="readonly-note" role="note">只读窗口：可查阅当前项目的会话历史、搜索、文件预览和项目/记忆；输入、审批和修改需先<button type="button" data-take-control>接管控制</button>。</p>` : ""}
 			${permissionConfirm ? renderPermissionConfirm() : ""}
 			${previewSession ? "" : renderSessionTasks(state.session)}
@@ -2814,12 +2968,17 @@ function renderSession(item: WorkbenchState["sessions"][number]): string {
 	const active = sameSession(item.key, state.runtime?.session);
 	const menuOpen = sameSession(item.key, sessionMenu);
 	const id = `session-${encodeURIComponent(item.key.presetId)}-${encodeURIComponent(item.key.sessionId)}`;
+	const cannotContinue = !canSend() || switchingSession || presetSwitchBlocked();
 	return `<li class="session-item"><div class="session-row"><button id="${esc(id)}" class="session ${active ? "active" : ""}" data-preset="${esc(item.key.presetId)}" data-session="${esc(item.key.sessionId)}" ${active ? 'aria-current="true"' : ""}>
 		<span class="title">${esc(item.title)}</span>
 		<span class="session-badge status-${badge.kind}"><span aria-hidden="true"></span>${badge.label}</span>
 		${item.pinned ? '<span class="when">已置顶</span>' : ""}
 		${item.updatedAt ? `<span class="when">${new Date(item.updatedAt).toLocaleString()}</span>` : ""}
-	</button><button type="button" class="session-menu-button" id="${esc(id)}-menu" data-manage-preset="${esc(item.key.presetId)}" data-manage-session="${esc(item.key.sessionId)}" aria-label="管理会话 ${esc(item.title)}" aria-expanded="${menuOpen}" ${canSend() ? "" : "disabled"}>⋯</button></div>
+	</button>${
+		active
+			? ""
+			: `<button type="button" class="session-continue" data-continue-preset="${esc(item.key.presetId)}" data-continue-session="${esc(item.key.sessionId)}" aria-label="继续会话 ${esc(item.title)}" title="${cannotContinue ? "当前会话忙；点标题可先预览历史" : "继续这个会话"}" ${cannotContinue ? "disabled" : ""}>继续</button>`
+	}<button type="button" class="session-menu-button" id="${esc(id)}-menu" data-manage-preset="${esc(item.key.presetId)}" data-manage-session="${esc(item.key.sessionId)}" aria-label="管理会话 ${esc(item.title)}" aria-expanded="${menuOpen}" ${canSend() ? "" : "disabled"}>⋯</button></div>
 	${menuOpen ? renderSessionActions(item, active) : ""}</li>`;
 }
 
@@ -2902,11 +3061,14 @@ function forgetLocalSessionCopies(key: SessionKey): void {
 		}
 		if (
 			Array.isArray(parsed) &&
-			parsed[0] === state.projectId &&
-			parsed[1] === key.presetId &&
-			parsed[2] === key.sessionId
+			typeof parsed[0] === "string" &&
+			parsed[0] === JSON.stringify([state.projectId, key.presetId, key.sessionId])
 		)
 			sideChats.delete(sideKey);
+	}
+	if (sideGroupsScope === JSON.stringify([state.projectId, key.presetId, key.sessionId])) {
+		sideGroups = [];
+		sideGroupsScope = undefined;
 	}
 	if (draftKey && draftKey.presetId === key.presetId && draftKey.sessionId === key.sessionId) {
 		draft = "";
@@ -3608,15 +3770,54 @@ function renderSideChatPanel(): string {
 			`<option value="${soul}" ${soul === (view?.soul ?? "default") ? "selected" : ""}>${sideSoulLabels[soul]}</option>`,
 	).join("");
 	const soulDisabled = !view?.soul || view.soulWrite?.pending || !canSend() || !!sideRequest || switchingSession;
+	const historyRecords = view?.records?.length ?? 0;
+	const includeHistory = view?.includeHistory !== false;
+	const contextDisabled = !canSend() || !!sideRequest || switchingSession || !view || view.contextPending === true;
+	const contextNote =
+		view?.historyState === "loading"
+			? '<p class="side-context" role="status">正在读取本组本地历史…</p>'
+			: historyRecords
+				? includeHistory
+					? `<p class="side-context" role="note">本组 ${historyRecords} 条历史会带入下一次提问。</p>`
+					: `<p class="side-context side-context-reset" role="note">已从新上下文开始：以上 ${historyRecords} 条仅作本机历史，不会发送给模型。</p>`
+				: '<p class="side-context" role="note">新分组：下一次提问不会带入旧上下文。</p>';
+	const groupOptions = sideGroupList()
+		.map(
+			group =>
+				`<option value="${esc(group.channelId)}" ${group.channelId === sideChannelId ? "selected" : ""}>${esc(group.channelId)}${group.records ? ` · ${group.records} 条` : ""}</option>`,
+		)
+		.join("");
 	return `<p class="project-summary">来源会话 · ${state.session ? esc(current?.title ?? state.session.sessionId) : "无活动会话"}</p>
 		<div class="side-chat-settings">
-			<label class="runtime-row">聊天分组 <input class="free-answer" id="side-channel" value="${esc(sideChannelId)}" ${sideRequest ? "disabled" : ""}/></label>
+			<label class="runtime-row">聊天分组 <select id="side-channel" ${sideRequest ? "disabled" : ""}>${groupOptions}</select></label>
+			<button type="button" id="side-new-group" ${sideRequest ? "disabled" : ""} aria-expanded="${sideNewChannelOpen}">＋ 新分组</button>
 			<label class="runtime-row">说话风格 <select id="side-soul" ${soulDisabled ? "disabled" : ""}>${soulOptions}</select></label>
+		</div>
+		${
+			sideNewChannelOpen
+				? `<form id="side-new-group-form" class="side-new-group" aria-label="新建聊天分组">
+					<input id="side-new-channel" aria-label="新分组名称" maxlength="80" value="${esc(sideNewChannelDraft)}" placeholder="例如：方案讨论" />
+					<button type="submit" ${sideRequest ? "disabled" : ""}>创建</button>
+					<button type="button" id="side-new-channel-cancel" ${sideRequest ? "disabled" : ""}>取消</button>
+				</form>`
+				: ""
+		}
+		${contextNote}
+		${
+			view?.historyState === "failed"
+				? `<p role="alert">${esc(view.historyError ?? "聊天历史未确认")}<button type="button" id="side-history-retry" ${contextDisabled ? "disabled" : ""}>重新读取</button></p>`
+				: view?.historyState === "ready" && view.historyError
+					? `<p class="hint" role="alert">${esc(view.historyError)}</p>`
+					: ""
+		}
+		<div class="side-context-actions">
+			<button type="button" id="side-context-include" ${contextDisabled || (includeHistory && historyRecords > 0)}>带入历史</button>
+			<button type="button" id="side-context-reset" ${contextDisabled || (!includeHistory && historyRecords > 0)}>从新上下文开始</button>
 		</div>
 		${view?.soulError ? `<p role="alert">${esc(view.soulError)}</p>` : ""}
 		${workApprovals ? `<button type="button" id="side-check-interactions">工作区有 ${workApprovals} 项待处理 · 前往查看</button>` : ""}
 		${chatApprovals.map(renderInteraction).join("")}
-		<div class="side-messages" data-scope="${esc(sideChatKey() ?? "")}" role="region" aria-label="聊天窗消息">${messages}</div>
+		<div class="side-messages${includeHistory ? "" : " side-history-only"}" data-scope="${esc(sideChatKey() ?? "")}" role="region" aria-label="聊天窗消息">${messages}</div>
 		${view?.error ? `<p role="alert">${esc(view.error)}</p>` : ""}
 		<form class="side-form" id="side-form">
 			<textarea id="side-input" rows="2" aria-label="聊天消息" placeholder="输入聊天消息"></textarea>
@@ -3747,17 +3948,36 @@ function renderResourceSummary(resource: ResourceSummary): string {
 	return `<li class="resource-state-${esc(resource.state ?? "unknown")}">${esc(resource.label)} <span class="badge">${resourceKindLabel(resource.kind)} · ${esc(resourceStateLabel(resource.state))}${scope}${resource.temporary ? " · 临时" : ""}</span>${revoke}${detail ? `<small>${esc(detail)}</small>` : ""}</li>`;
 }
 
+/** Shared pre-switch risks for both the capability preview and the review panel. */
+function presetSwitchRisks(presetId: string): string[] {
+	const preset = state.presets.find(item => item.id === presetId);
+	const risks: string[] = [];
+	if (draftDirty && draft.trim()) risks.push("有未发送草稿：切换前会保存，切换后按原会话恢复。");
+	if (state.runtime && state.runtime.permissions !== "manual")
+		risks.push(
+			`当前授权为「${approvalModeLabel(state.runtime.permissions)}」，切换后由新预设的配置重新开始，不会继承本次授权。`,
+		);
+	if (preset?.light) risks.push("目标预设为轻量模式：可能不载入工具与资源。");
+	if (!preset) risks.push("页面没有目标预设的说明，只能按 ID 切换；切换后请核对实际资源。");
+	return risks;
+}
+
 function renderPresetPreview(): string {
 	if (!presetPreview) return "";
 	const preset = state.presets.find(item => item.id === presetPreview);
-	if (!preset) return "";
-	const capabilities = preset.capabilities
+	const label = preset?.label || presetPreview;
+	const capabilities = preset?.capabilities
 		? `<p class="hint">${esc(formatPresetCapabilities(preset.capabilities))}</p>`
 		: `<p class="hint">未提供能力摘要；请以切换后的实际工具清单为准。</p>`;
+	const risks = presetSwitchRisks(presetPreview);
+	const riskList = risks.length
+		? `<ul class="preset-switch-risks">${risks.map(risk => `<li>${esc(risk)}</li>`).join("")}</ul>`
+		: "";
 	return `<section class="preset-preview" aria-label="切换预设前的能力预览">
-		<h4>切换到 ${esc(preset.label || preset.id)} 前请确认</h4>
-		${preset.description ? `<p>${esc(preset.description)}</p>` : ""}
+		<h4>切换到 ${esc(label)} 前请确认</h4>
+		${preset?.description ? `<p>${esc(preset.description)}</p>` : ""}
 		${capabilities}
+		${riskList}
 		<p class="hint">${esc(PRESET_SWITCH_LIFETIME)}</p>
 		<div class="task-actions">
 			<button type="button" class="primary" id="preset-preview-confirm" ${canSend() && !switchingSession && !presetSwitchBlocked() ? "" : "disabled"}>确认切换</button>
@@ -4883,13 +5103,18 @@ async function compareTraces(): Promise<void> {
 	render();
 }
 
-function sideChatKey(): string | undefined {
+function sideChatScopeKey(): string | undefined {
 	if (!state.session) return;
-	return JSON.stringify([state.projectId, state.session.presetId, state.session.sessionId, sideChannelId]);
+	return JSON.stringify([state.projectId, state.session.presetId, state.session.sessionId]);
 }
 
-function sideChatView(): SideChatView | undefined {
-	const key = sideChatKey();
+function sideChatKey(channelId = sideChannelId): string | undefined {
+	const scope = sideChatScopeKey();
+	return scope ? JSON.stringify([scope, channelId]) : undefined;
+}
+
+function sideChatView(channelId = sideChannelId): SideChatView | undefined {
+	const key = sideChatKey(channelId);
 	if (!key) return;
 	let view = sideChats.get(key);
 	if (!view) {
@@ -4897,6 +5122,116 @@ function sideChatView(): SideChatView | undefined {
 		sideChats.set(key, view);
 	}
 	return view;
+}
+
+/** The generation/epoch the visible history was read for; a change re-reads it. */
+function sideHistoryKey(): string | undefined {
+	const key = sideChatKey();
+	const scope = state.runtime?.scope;
+	if (!key || !scope) return;
+	return JSON.stringify([key, scope.generation, state.epoch]);
+}
+
+/**
+ * Groups with persisted turns in this session, plus the current label even
+ * when it has none yet. Never includes another session's groups.
+ */
+function sideGroupList(): SideChatGroupWire[] {
+	const groups = sideGroupsScope === sideChatScopeKey() ? sideGroups : [];
+	return groups.some(group => group.channelId === sideChannelId)
+		? groups
+		: [{ channelId: sideChannelId, records: 0, lastAt: 0 }, ...groups];
+}
+
+/** Replaces visible turns with the persisted records the next ask will replay. */
+function applySideHistory(view: SideChatView, history: SideChatHistoryWire): void {
+	view.records = history.records;
+	view.includeHistory = history.includeHistory;
+	view.historyState = "ready";
+	// A corrupt record file degrades to an empty list; keep that warning visible
+	// instead of claiming the context is empty by design.
+	view.historyError = history.warning;
+	sideGroupsScope = sideChatScopeKey();
+	sideGroups = history.groups;
+	const work = view.items.filter(item => item.role === "work");
+	view.items = [
+		...history.records.flatMap(
+			record =>
+				[
+					{ role: "user" as const, text: record.prompt },
+					{ role: "assistant" as const, text: record.replyText },
+				] satisfies SideChatItem[],
+		),
+		...work,
+	];
+}
+
+async function readSideHistory(view: SideChatView, key: string): Promise<void> {
+	const scope = state.runtime?.scope;
+	if (!scope) return;
+	const channelId = sideChannelId;
+	const request = ++sideHistoryRequest;
+	view.historyState = "loading";
+	const result = await awaitCommand(
+		manualCommand({ type: "sidechat.history", target: scope, channelId }, "sidechat-"),
+	);
+	if (request !== sideHistoryRequest || view !== sideChatView(channelId) || sideHistoryKey() !== key) {
+		// A late reply belongs to a scope that is no longer on screen. Clearing
+		// the loading flag lets the next render read the current group.
+		if (view.historyState === "loading") view.historyState = undefined;
+		return;
+	}
+	if (!result?.ok) {
+		view.historyState = "failed";
+		view.historyError = result?.message ?? "聊天历史未确认；屏幕内容可能不是模型将收到的上下文。";
+		render();
+		return;
+	}
+	const history = (result.data as { sidechatHistory?: SideChatHistoryWire } | undefined)?.sidechatHistory;
+	if (!history) {
+		view.historyState = "failed";
+		view.historyError = "聊天历史未确认；屏幕内容可能不是模型将收到的上下文。";
+		render();
+		return;
+	}
+	applySideHistory(view, history);
+	render();
+}
+
+/** Driven from render: opening the panel, reload, switch or reconnect re-reads. */
+function syncSideHistoryPoll(): void {
+	if (activePanel !== "sidechat" || !canSend() || switchingSession || sideRequest) return;
+	const view = sideChatView();
+	if (!view || view.historyState === "loading") return;
+	const key = sideHistoryKey();
+	if (!key || view.historyKey === key) return;
+	view.historyKey = key;
+	void readSideHistory(view, key);
+}
+
+async function setSideContext(includeHistory: boolean): Promise<void> {
+	const view = sideChatView();
+	const scope = state.runtime?.scope;
+	if (!view || !scope || !canSend() || switchingSession || sideRequest || view.contextPending) return;
+	if (view.includeHistory === includeHistory && view.historyState === "ready") return;
+	view.contextPending = true;
+	render();
+	const result = await awaitCommand(
+		manualCommand(
+			{ type: "sidechat.context", target: scope, channelId: sideChannelId, includeHistory },
+			"sidechat-",
+		),
+	);
+	view.contextPending = false;
+	const history = result?.ok
+		? (result.data as { sidechatHistory?: SideChatHistoryWire } | undefined)?.sidechatHistory
+		: undefined;
+	if (history) applySideHistory(view, history);
+	else {
+		view.historyState = "failed";
+		view.historyError = result?.message ?? "上下文设置未确认；下一次提问仍按原设置。";
+	}
+	render();
 }
 
 function updateSideWork(view: SideChatView, channelId: string, work: SideChatWorkWire): boolean {
@@ -5016,6 +5351,19 @@ async function sendSideChat(text: string): Promise<void> {
 	if (reply) {
 		view.items.push({ role: "user", text }, { role: "assistant", text: reply.replyText });
 		if (reply.work) updateSideWork(view, request.channelId, reply.work);
+		// Keep the visible records in sync with what the server just persisted;
+		// the next submit replays exactly these turns.
+		view.records = [
+			...(view.records ?? []),
+			{ channelId: request.channelId, prompt: text, replyText: reply.replyText, at: reply.at },
+		];
+		if (sideGroupsScope === sideChatScopeKey()) {
+			const group = sideGroups.find(item => item.channelId === request.channelId);
+			if (group) {
+				group.records++;
+				group.lastAt = Math.max(group.lastAt, reply.at);
+			} else sideGroups = [{ channelId: request.channelId, records: 1, lastAt: reply.at }, ...sideGroups];
+		}
 		if (view.draft === original) view.draft = "";
 	} else {
 		view.error = result?.message ?? "聊天结果未确认，原文已保留。";
@@ -5234,6 +5582,7 @@ function pausedSwitchNotice(): string {
 function presetSwitchBlocked(): boolean {
 	const runtime = state.runtime;
 	return !!(
+		presetSwitchUnknown ||
 		submitPending ||
 		modelChangePending ||
 		sideRequest ||
@@ -5247,17 +5596,129 @@ function presetSwitchBlocked(): boolean {
 	);
 }
 
+/** Names the target and every condition that makes the switch non-trivial. */
+function requestPresetSwitch(presetId: string): void {
+	if (!presetId || presetId === state.session?.presetId) return;
+	if (switchingSession) return;
+	if (presetSwitchUnknown) {
+		pushNotice("warning", "上一次切换结果未确认；先核对当前实际预设，再决定是否重试。");
+		return;
+	}
+	const preset = state.presets.find(item => item.id === presetId);
+	const risks = presetSwitchRisks(presetId);
+	const review = {
+		presetId,
+		label: preset?.label || presetId,
+		previousPresetId: state.session?.presetId,
+		previousSessionId: state.session?.sessionId,
+		permissions: state.runtime ? approvalModeLabel(state.runtime.permissions) : "未知",
+		risks,
+	};
+	presetSwitchReview = review;
+	render();
+	if (risks.length) appRoot.querySelector<HTMLElement>("#preset-switch-cancel")?.focus({ preventScroll: true });
+	else void startPresetSwitch(review);
+}
+
+async function startPresetSwitch(review: NonNullable<typeof presetSwitchReview>): Promise<void> {
+	presetSwitchReview = undefined;
+	await switchSession(undefined, review.presetId);
+}
+
+/**
+ * Asks the server for a fresh snapshot (cursor -1 forces the snapshot path)
+ * so a timed-out switch can be compared with the actual worker state before
+ * any retry. It never re-sends the activation command.
+ */
+function requestPresetSwitchReconcile(): void {
+	if (!presetSwitchUnknown || presetSwitchChecking) return;
+	if (!socket || socket.readyState !== WebSocket.OPEN) {
+		pushNotice("warning", "连接尚未恢复；重新连接后会自动核对当前预设。");
+		return;
+	}
+	presetSwitchChecking = true;
+	render();
+	try {
+		socket.send(JSON.stringify({ type: "resume", cursor: -1, epoch: state.epoch }));
+	} catch {
+		presetSwitchChecking = false;
+		pushNotice("warning", "未能请求状态核对；请重新连接后再试。");
+		render();
+	}
+}
+
+/** Settles an unconfirmed switch from a snapshot the server actually reported. */
+function reconcilePresetSwitch(): void {
+	const unknown = presetSwitchUnknown;
+	if (!unknown) return;
+	const actualPreset = state.session?.presetId ?? state.runtime?.scope.presetId;
+	const actualSession = state.session?.sessionId;
+	presetSwitchChecking = false;
+	if (actualPreset === unknown.presetId) {
+		presetSwitchUnknown = undefined;
+		state = {
+			...state,
+			presetSwitch: {
+				phase: "ready",
+				presetId: unknown.presetId,
+				...(unknown.previousPresetId ? { previousPresetId: unknown.previousPresetId } : {}),
+				...(unknown.previousSessionId ? { previousSessionId: unknown.previousSessionId } : {}),
+				...(actualSession ? { sessionId: actualSession } : {}),
+				message: "已核对：目标预设已生效，不会再重复切换。",
+			},
+		};
+	} else {
+		presetSwitchUnknown = undefined;
+		state = {
+			...state,
+			presetSwitch: {
+				phase: "failed",
+				presetId: unknown.presetId,
+				...(unknown.previousPresetId ? { previousPresetId: unknown.previousPresetId } : {}),
+				...(unknown.previousSessionId ? { previousSessionId: unknown.previousSessionId } : {}),
+				message: `已核对：当前仍是「${actualPreset ?? "未知预设"}」，目标预设未生效，可以重新切换。`,
+			},
+		};
+	}
+	render();
+}
+
 async function switchSession(
 	key?: SessionKey,
 	preset?: string,
 	afterSwitch?: (result: CommandResult | undefined) => Promise<void>,
 ): Promise<boolean | undefined> {
 	if (switchingSession || !canSend() || submitPending || modelChangePending || composing) return;
+	if (preset && presetSwitchUnknown) {
+		pushNotice("warning", "上一次切换结果未确认；先核对当前实际预设，再决定是否重试。");
+		return;
+	}
 	if (pausedMessageCount()) {
 		pushNotice("warning", pausedSwitchNotice());
 		return;
 	}
 	const presetId = preset ?? (key && key.presetId !== state.session?.presetId ? key.presetId : undefined);
+	const previous = presetId
+		? { presetId: state.session?.presetId, sessionId: state.session?.sessionId }
+		: undefined;
+	const setPresetPhase = (
+		phase: PresetSwitchProgressWire["phase"],
+		message?: string,
+		extra: Partial<PresetSwitchProgressWire> = {},
+	): void => {
+		if (!presetId) return;
+		state = {
+			...state,
+			presetSwitch: {
+				phase,
+				presetId,
+				...(previous?.presetId ? { previousPresetId: previous.presetId } : {}),
+				...(previous?.sessionId ? { previousSessionId: previous.sessionId } : {}),
+				...(message ? { message } : {}),
+				...extra,
+			},
+		};
+	};
 	const blocked = () => (presetId ? presetSwitchBlocked() : isRunning(state));
 	if (blocked()) {
 		pushNotice("warning", "当前会话仍在运行。可先查看历史，回答结束后再切换。");
@@ -5265,17 +5726,24 @@ async function switchSession(
 	}
 	const version = ++navigationVersion;
 	switchingSession = true;
+	if (presetId) setPresetPhase("saving");
 	render();
 	try {
 		const saved = await flushDraft();
 		if (version !== navigationVersion) return;
 		if (!saved || !canSend()) {
+			setPresetPhase("failed", "草稿尚未保存，仍在原会话。请保存后重试。");
 			pushNotice("warning", "草稿尚未保存，仍在原会话。请保存后重试。");
 			return;
 		}
 		if (blocked()) {
+			setPresetPhase("failed", "当前会话仍在运行或等待处理，请结束后再切换。");
 			pushNotice("warning", "当前会话仍在运行或等待处理，请结束后再切换。");
 			return;
+		}
+		if (presetId) {
+			setPresetPhase("preparing");
+			render();
 		}
 		const command = presetId
 			? presetSelectCommand(state, presetId, context(), key?.sessionId)
@@ -5286,16 +5754,41 @@ async function switchSession(
 		const result = await awaitCommand(command, presetId ? 260_000 : 120_000);
 		if (afterSwitch) await afterSwitch(result);
 		if (version !== navigationVersion && !presetId && !afterSwitch) return;
+		if (presetId) {
+			if (result?.ok) {
+				// The server also emits a ready phase; this covers a client that saw
+				// the result after the event window.
+				if (state.presetSwitch?.phase !== "ready")
+					setPresetPhase("ready", "预设已切换，正在恢复会话与草稿。", {
+						...(state.session?.presetId === presetId && state.session?.sessionId
+							? { sessionId: state.session.sessionId }
+							: {}),
+					});
+			} else if (!result) {
+				presetSwitchUnknown = {
+					...(previous?.presetId ? { previousPresetId: previous.presetId } : {}),
+					...(previous?.sessionId ? { previousSessionId: previous.sessionId } : {}),
+					presetId,
+				};
+				setPresetPhase("failed", "切换结果未确认；先核对当前实际预设，再决定是否重试。");
+				pushNotice("warning", "切换结果未确认，请先核对当前预设和会话；核对前不会重复切换。");
+			} else {
+				setPresetPhase("failed", result.message ?? "切换失败，仍在原会话。");
+				pushNotice("warning", result.message ?? "切换失败，仍在原会话。");
+			}
+		}
 		if (result?.ok) {
 			closePreview();
 			closeSearch();
 			sessionMenu = undefined;
 			sessionForm = undefined;
 			sidebarOpen = false;
-		} else if (!result) {
-			if (!afterSwitch) pushNotice("warning", "切换结果未确认，请检查当前会话。");
-		} else if (!afterSwitch) {
-			pushNotice("warning", result.message ?? "切换失败，仍在原会话。");
+		} else if (!presetId) {
+			if (!result) {
+				if (!afterSwitch) pushNotice("warning", "切换结果未确认，请检查当前会话。");
+			} else if (!afterSwitch) {
+				pushNotice("warning", result.message ?? "切换失败，仍在原会话。");
+			}
 		}
 		return result?.ok;
 	} finally {
@@ -5860,7 +6353,48 @@ function bind(): void {
 		target?.scrollIntoView?.({ block: "nearest" });
 	});
 	appRoot.querySelector("#side-channel")?.addEventListener("change", event => {
-		sideChannelId = (event.target as HTMLInputElement).value.trim() || "main";
+		const channelId = (event.target as HTMLSelectElement).value.trim() || "main";
+		if (channelId === sideChannelId) return;
+		sideChannelId = channelId;
+		sideNewChannelOpen = false;
+		render();
+	});
+	appRoot.querySelector("#side-new-group")?.addEventListener("click", () => {
+		sideNewChannelOpen = !sideNewChannelOpen;
+		sideNewChannelDraft = "";
+		render();
+		appRoot.querySelector<HTMLInputElement>("#side-new-channel")?.focus();
+	});
+	appRoot.querySelector("#side-new-channel-cancel")?.addEventListener("click", () => {
+		sideNewChannelOpen = false;
+		sideNewChannelDraft = "";
+		render();
+	});
+	appRoot.querySelector<HTMLInputElement>("#side-new-channel")?.addEventListener("input", event => {
+		sideNewChannelDraft = (event.target as HTMLInputElement).value;
+	});
+	appRoot.querySelector("#side-new-group-form")?.addEventListener("submit", event => {
+		event.preventDefault();
+		const label = sideNewChannelDraft.trim();
+		if (!label || sideRequest) return;
+		sideChannelId = label;
+		sideNewChannelOpen = false;
+		sideNewChannelDraft = "";
+		// A brand-new group starts empty; its first read confirms no context.
+		const groups = sideGroupsScope === sideChatScopeKey() ? sideGroups : [];
+		sideGroupsScope = sideChatScopeKey();
+		sideGroups = groups.some(group => group.channelId === label)
+			? groups
+			: [{ channelId: label, records: 0, lastAt: 0 }, ...groups];
+		render();
+	});
+	appRoot.querySelector("#side-context-include")?.addEventListener("click", () => void setSideContext(true));
+	appRoot.querySelector("#side-context-reset")?.addEventListener("click", () => void setSideContext(false));
+	appRoot.querySelector("#side-history-retry")?.addEventListener("click", () => {
+		const view = sideChatView();
+		if (!view) return;
+		view.historyKey = undefined;
+		view.historyState = undefined;
 		render();
 	});
 	appRoot.querySelector("#side-soul")?.addEventListener("change", event => {
@@ -5980,6 +6514,14 @@ function bind(): void {
 		if (unconfirmedSession) openPreview(unconfirmedSession);
 	});
 	appRoot.querySelector("#retry-draft-save")?.addEventListener("click", () => void flushDraft());
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-continue-session]")) {
+		button.addEventListener("click", () => {
+			const key = { presetId: button.dataset.continuePreset ?? "", sessionId: button.dataset.continueSession ?? "" };
+			if (!key.presetId || !key.sessionId) return;
+			// Activation stays explicit; the title still opens the read-only preview.
+			void switchSession(key);
+		});
+	}
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>(".session")) {
 		button.addEventListener("click", () => {
 			const key = { presetId: button.dataset.preset ?? "", sessionId: button.dataset.session ?? "" };
@@ -6026,14 +6568,16 @@ function bind(): void {
 		const target = select.value;
 		const current = state.session?.presetId;
 		// The dropdown only chooses a preview. Switching restarts the worker, so
-		// capabilities and the authorization lifetime are shown first.
+		// capabilities, risks and the authorization lifetime are shown first.
 		presetPreview = target && target !== current ? target : undefined;
+		presetSwitchReview = undefined;
 		select.value = current ?? target;
 		render();
 		appRoot.querySelector<HTMLElement>("#preset-preview-confirm")?.focus({ preventScroll: true });
 	});
 	appRoot.querySelector("#preset-preview-cancel")?.addEventListener("click", () => {
 		presetPreview = undefined;
+		presetSwitchReview = undefined;
 		render();
 		appRoot.querySelector<HTMLElement>("#preset-select")?.focus({ preventScroll: true });
 	});
@@ -6041,7 +6585,26 @@ function bind(): void {
 		const target = presetPreview;
 		if (!target) return;
 		presetPreview = undefined;
+		presetSwitchReview = undefined;
 		void switchSession(undefined, target);
+	});
+	appRoot.querySelector("#preset-switch-confirm")?.addEventListener("click", () => {
+		if (presetSwitchReview) void startPresetSwitch(presetSwitchReview);
+	});
+	appRoot.querySelector("#preset-switch-cancel")?.addEventListener("click", () => {
+		presetSwitchReview = undefined;
+		render();
+		appRoot.querySelector<HTMLSelectElement>("#preset-select")?.focus({ preventScroll: true });
+	});
+	appRoot.querySelector("#preset-switch-reconcile")?.addEventListener("click", () => requestPresetSwitchReconcile());
+	appRoot.querySelector("#preset-switch-retry")?.addEventListener("click", () => {
+		const progress = state.presetSwitch;
+		if (!progress || progress.phase !== "failed" || presetSwitchUnknown) return;
+		requestPresetSwitch(progress.presetId);
+	});
+	appRoot.querySelector("#preset-switch-dismiss")?.addEventListener("click", () => {
+		state = { ...state, presetSwitch: undefined };
+		render();
 	});
 	appRoot.querySelector("#permissions")?.addEventListener("change", event => {
 		const select = event.currentTarget as HTMLSelectElement;

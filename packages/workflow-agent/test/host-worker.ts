@@ -46,6 +46,8 @@ const options = JSON.parse(process.argv[2]) as {
 	promptsBefore?: string[];
 	resumeSelection?: string;
 	agentMenuSelection?: string;
+	/** Archived visibility for the list-sessions action, matching the TUI default. */
+	sessionList?: "hide" | "show" | "only";
 	resumeScenario?:
 		| "busy"
 		| "switch-failure"
@@ -384,7 +386,8 @@ try {
 				undefined,
 				options.inputSource ?? "interactive",
 			);
-		else if (options.action === "list-sessions") actionResult = await host.state.sessions!.list();
+		else if (options.action === "list-sessions")
+			actionResult = await host.state.sessions!.list({ archived: options.sessionList ?? "hide" });
 		else if (options.action === "dispose-during-resume") {
 			await host.session.prompt("CURRENT_SESSION_ONLY");
 			let closing: Promise<void> | undefined;

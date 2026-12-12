@@ -5,6 +5,7 @@ import type { RunState } from "../runtime/state";
 import { updateProductStatus } from "./permissions";
 import { listPresets } from "../presets/store";
 import { presetHistory, type PresetSessionInfo } from "../presets/history";
+import { sessionDisplayTitle } from "../runtime/session-organization";
 import { requestPresetTransition } from "./preset-transition";
 import { authorizationSnapshot, authorizationTransition } from "../runtime/authorization";
 
@@ -28,25 +29,54 @@ export async function resumeFromCommand(
 	if (state.jobs.hasActiveJobs) throw new Error("后台任务仍在运行或等待批准；先停止任务再恢复旧会话。");
 	const controller = state.sessions;
 	if (!controller) throw new Error("会话恢复尚未初始化。");
-	const current = await controller.list();
-	const sessions: PresetSessionInfo[] = current.map(info => ({ ...info, preset: state.preset?.id ?? "legacy" }));
+	const words = args.trim().split(/\s+/).filter(Boolean);
+	const includeArchived = words.includes("--archived");
+	const query = words.find(word => word !== "--archived") ?? "";
+	const mode = includeArchived ? "show" : "hide";
+	const current = await controller.list({ archived: mode });
+	const decorate = (info: PresetSessionInfo): PresetSessionInfo => ({
+		...info,
+		title: `${info.pinned ? "置顶 · " : ""}${info.archived ? "已归档 · " : ""}${sessionDisplayTitle(info)}`,
+	});
+	const sessions: PresetSessionInfo[] = current.map(info =>
+		decorate({ ...info, preset: state.preset?.id ?? "legacy" }),
+	);
 	if (state.handoff) {
 		for (const item of await listPresets(state.home)) {
 			if (item.id === (state.preset?.id ?? "legacy") || item.status === "invalid") continue;
 			sessions.push(
-				...(await presetHistory(state.home, state.cwd, item.id, state.sessionId)).map(info => ({
-					...info,
-					title: `[${item.id}] ${info.title ?? info.firstMessage.slice(0, 60)}`,
-				})),
+				...(await presetHistory(state.home, state.cwd, item.id, state.sessionId, { includeArchived })).map(info =>
+					decorate({
+						...info,
+						title: `[${item.id}] ${sessionDisplayTitle(info)}`,
+					}),
+				),
 			);
 		}
 	}
+	// Archived sessions stay out of the default list; name the explicit path
+	// instead of silently hiding organized work.
+	if (!includeArchived && !query) {
+		const archived = [
+			...(await controller.list({ archived: "only" })),
+			...(state.handoff
+				? await Promise.all(
+						(await listPresets(state.home))
+							.filter(item => item.id !== (state.preset?.id ?? "legacy") && item.status !== "invalid")
+							.map(item =>
+								presetHistory(state.home, state.cwd, item.id, state.sessionId, { includeArchived: true }),
+							),
+					).then(lists => lists.flat().filter(info => info.archived))
+				: []),
+		];
+		if (archived.length) ctx.ui.notify(`另有 ${archived.length} 个已归档会话；用 /resume --archived 查看。`, "info");
+	}
 	let selected: string | undefined;
-	if (args) {
-		const exact = sessions.filter(session => session.id === args);
+	if (query) {
+		const exact = sessions.filter(session => session.id === query);
 		const matches = exact.length
 			? exact
-			: sessions.filter(session => session.id.toLowerCase().startsWith(args.toLowerCase()));
+			: sessions.filter(session => session.id.toLowerCase().startsWith(query.toLowerCase()));
 		if (!matches.length) throw new Error("当前工作区没有找到这个旧会话；使用 /resume 查看列表。");
 		if (matches.length > 1) throw new Error("会话 ID 前缀对应多个会话，请输入更完整的 ID。");
 		selected = matches[0].path;

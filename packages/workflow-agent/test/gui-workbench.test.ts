@@ -712,9 +712,14 @@ test("chat window keeps accepting messages during work and reconciles one escape
 	expect(log.textContent).not.toContain("别组结果");
 	expect(log.querySelector("b")).toBeNull();
 
-	const channel = gui.select<HTMLInputElement>("#side-channel");
-	channel.value = "independent";
-	gui.dispatch(channel, "change");
+	// A new group is created through the explicit entry, not a free-text label.
+	gui.select("#side-new-group").click();
+	const newChannel = gui.select<HTMLInputElement>("#side-new-channel");
+	newChannel.value = "independent";
+	gui.dispatch(newChannel, "input");
+	gui.dispatch(gui.select("#side-new-group-form"), "submit");
+	await Bun.sleep(0);
+	expect(gui.select<HTMLSelectElement>("#side-channel").value).toBe("independent");
 	expect(gui.select(".side-messages").textContent).not.toContain("工作结果");
 });
 
@@ -722,18 +727,43 @@ test("the Soul selector saves changes in the active group and restores each grou
 	const gui = await workbench();
 	gui.control(true);
 	gui.select("#open-panel-sidechat").click();
+	const answeredHistory = new Set<string>();
+	const replyHistory = async () => {
+		for (const command of gui.commands) {
+			if (command.type !== "sidechat.history" || answeredHistory.has(command.commandId)) continue;
+			answeredHistory.add(command.commandId);
+			gui.reply({
+				commandId: command.commandId,
+				ok: true,
+				data: {
+					sidechatHistory: {
+						channelId: command.channelId,
+						records: [],
+						groups: ["main", "other"].map(channelId => ({ channelId, records: 0, lastAt: 0 })),
+						includeHistory: true,
+					},
+				},
+			});
+		}
+		await Bun.sleep(0);
+	};
 	const readSoul = async (channelId: string, sidechatSoul: string) => {
 		gui.runTimer(0);
 		const poll = gui.commands.at(-1)!;
 		expect(poll).toMatchObject({ type: "sidechat.work", channelId });
 		gui.reply({ commandId: poll.commandId, ok: true, data: { sidechatWork: [], sidechatSoul } });
 		await Bun.sleep(0);
+		await replyHistory();
 	};
-	const switchGroup = (channelId: string) => {
-		const channel = gui.select<HTMLInputElement>("#side-channel");
-		channel.value = channelId;
+	const switchGroup = async (channelId: string) => {
+		const channel = gui.select<HTMLSelectElement>("#side-channel");
+		for (const option of [...channel.querySelectorAll("option")])
+			option.toggleAttribute("selected", option.getAttribute("value") === channelId);
 		gui.dispatch(channel, "change");
+		await Bun.sleep(0);
+		await replyHistory();
 	};
+	await replyHistory();
 	await readSoul("main", "default");
 	const select = gui.select<HTMLSelectElement>("#side-soul");
 	expect(select.value).toBe("default");
@@ -742,12 +772,12 @@ test("the Soul selector saves changes in the active group and restores each grou
 	gui.dispatch(select, "change");
 	const save = gui.commands.at(-1)!;
 	expect(save).toMatchObject({ type: "sidechat.soul.set", target: scope, channelId: "main", soul: "dry-humor" });
-	switchGroup("other");
+	await switchGroup("other");
 	await readSoul("other", "radio");
 	gui.reply({ commandId: save.commandId, ok: true, data: { sidechatSoul: "dry-humor" } });
 	await Bun.sleep(0);
 	expect(gui.select<HTMLSelectElement>("#side-soul").value).toBe("radio");
-	switchGroup("main");
+	await switchGroup("main");
 	await readSoul("main", "dry-humor");
 	expect(gui.select<HTMLSelectElement>("#side-soul").value).toBe("dry-humor");
 });
@@ -787,6 +817,178 @@ test("a chat window reloads the visible channel after reconnect and can jump to 
 	]);
 	gui.select("#open-panel-sidechat").click();
 	expect(gui.select<HTMLTextAreaElement>("#side-input").value).toBe("稍后继续");
+});
+
+test("the chat window loads persisted group history and makes the next context explicit", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	gui.select("#open-panel-sidechat").click();
+	const history = gui.commands.findLast(command => command.type === "sidechat.history")!;
+	expect(history).toMatchObject({ type: "sidechat.history", target: scope, channelId: "main" });
+	const groups = [
+		{ channelId: "main", records: 1, lastAt: 1 },
+		{ channelId: "other", records: 0, lastAt: 0 },
+	];
+	const replyHistory = (includeHistory: boolean, records: unknown[], channelId = "main") =>
+		gui.reply({
+			commandId: gui.commands.findLast(command => command.type === "sidechat.history")!.commandId,
+			ok: true,
+			data: { sidechatHistory: { channelId, records, groups, includeHistory } },
+		});
+	const replyContext = (includeHistory: boolean, records: unknown[]) =>
+		gui.reply({
+			commandId: gui.commands.findLast(command => command.type === "sidechat.context")!.commandId,
+			ok: true,
+			data: { sidechatHistory: { channelId: "main", records, groups, includeHistory } },
+		});
+	const records = [{ channelId: "main", prompt: "之前的问题", replyText: "之前的回答", at: 1 }];
+	replyHistory(true, records);
+	await Bun.sleep(0);
+	expect(gui.select(".side-messages").textContent).toContain("之前的问题");
+	expect(gui.select(".side-messages").textContent).toContain("之前的回答");
+	expect(gui.select(".side-context").textContent).toContain("1 条历史会带入下一次提问");
+	expect([...gui.select("#side-channel").querySelectorAll("option")].map(option => option.getAttribute("value"))).toEqual([
+		"main",
+		"other",
+	]);
+
+	gui.select("#side-context-reset").click();
+	const reset = gui.commands.findLast(command => command.type === "sidechat.context")!;
+	expect(reset).toMatchObject({ target: scope, channelId: "main", includeHistory: false });
+	replyContext(false, records);
+	await Bun.sleep(0);
+	expect(gui.select(".side-context").textContent).toContain("仅作本机历史");
+	expect(gui.select(".side-messages").className).toContain("side-history-only");
+	expect(gui.select(".side-messages").textContent).toContain("之前的问题");
+
+	gui.select("#side-context-include").click();
+	const include = gui.commands.findLast(command => command.type === "sidechat.context")!;
+	expect(include).toMatchObject({ includeHistory: true });
+	replyContext(true, records);
+	await Bun.sleep(0);
+	expect(gui.select(".side-context").textContent).toContain("1 条历史会带入下一次提问");
+
+	const select = gui.select<HTMLSelectElement>("#side-channel");
+	for (const option of [...select.querySelectorAll("option")])
+		option.toggleAttribute("selected", option.getAttribute("value") === "other");
+	gui.dispatch(select, "change");
+	await Bun.sleep(0);
+	const otherRead = gui.commands.findLast(command => command.type === "sidechat.history")!;
+	expect(otherRead).toMatchObject({ channelId: "other" });
+	replyHistory(true, [], "other");
+	await Bun.sleep(0);
+	expect(gui.select(".side-messages").textContent).not.toContain("之前的问题");
+	expect(gui.select(".side-context").textContent).toContain("新分组");
+});
+
+test("switching sessions reads that session's own group records before the next ask", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	gui.select("#open-panel-sidechat").click();
+	gui.reply({
+		commandId: gui.commands.findLast(command => command.type === "sidechat.history")!.commandId,
+		ok: true,
+		data: {
+			sidechatHistory: {
+				channelId: "main",
+				records: [{ channelId: "main", prompt: "A 会话的问题", replyText: "A 会话的回答", at: 1 }],
+				groups: [{ channelId: "main", records: 1, lastAt: 1 }],
+				includeHistory: true,
+			},
+		},
+	});
+	await Bun.sleep(0);
+	expect(gui.select(".side-messages").textContent).toContain("A 会话的问题");
+	const nextScope = { ...scope, sessionId: "session-b", generation: 2 };
+	gui.emit("runtime", {
+		scope: nextScope,
+		session: { presetId: nextScope.presetId, sessionId: nextScope.sessionId },
+		status: "idle",
+		permissions: "manual",
+		plan: false,
+		jobs: [],
+	});
+	await Bun.sleep(0);
+	const read = gui.commands.findLast(command => command.type === "sidechat.history")!;
+	expect(read).toMatchObject({ target: nextScope, channelId: "main" });
+	expect(gui.select(".side-messages").textContent).not.toContain("A 会话的问题");
+	gui.reply({
+		commandId: read.commandId,
+		ok: true,
+		data: {
+			sidechatHistory: {
+				channelId: "main",
+				records: [{ channelId: "main", prompt: "B 会话自己的问题", replyText: "B 会话的回答", at: 2 }],
+				groups: [{ channelId: "main", records: 1, lastAt: 2 }],
+				includeHistory: true,
+			},
+		},
+	});
+	await Bun.sleep(0);
+	expect(gui.select(".side-messages").textContent).toContain("B 会话自己的问题");
+	expect(gui.select(".side-messages").textContent).not.toContain("A 会话的问题");
+});
+
+test("an inactive session exposes a visible continue action and saves the draft first", async () => {
+	const other = { presetId: "fixture", sessionId: "session-b" };
+	const gui = await workbench(new Map(), {
+		...snapshot,
+		workspace: {
+			...snapshot.workspace,
+			sessions: [{ key: other, title: "旧会话", updatedAt: 2, active: false }],
+		},
+		runtime: { ...snapshot.runtime!, status: "idle", permissions: "manual", jobs: [] },
+		pending: [],
+	});
+	gui.control(true);
+	// No ⋯ menu is open; the row itself offers the documented continue path.
+	const continueButton = gui.select<HTMLButtonElement>("[data-continue-session]");
+	expect(continueButton.textContent).toBe("继续");
+	expect(continueButton.disabled).toBe(false);
+	const draft = gui.select<HTMLTextAreaElement>("#draft");
+	draft.value = "切换前未发送的草稿";
+	gui.dispatch(draft, "input");
+	continueButton.click();
+	await Bun.sleep(0);
+	const save = gui.commands.findLast(command => command.type === "ui.save")!;
+	expect(JSON.stringify(save)).toContain("切换前未发送的草稿");
+	gui.reply({
+		commandId: save.commandId,
+		ok: true,
+		data: {
+			ui: {
+				v: 1,
+				revision: 1,
+				view: {},
+				drafts: [{ key: { ...other, channelId: "main" }, text: "切换前未发送的草稿", updatedAt: 1 }],
+				updatedAt: 1,
+			},
+		},
+	});
+	await Bun.sleep(0);
+	const activate = gui.commands.findLast(command => command.type === "sessions.activate")!;
+	expect(activate).toMatchObject({ session: other });
+	// A refused switch leaves the unsent text in the composer.
+	gui.reply({ commandId: activate.commandId, ok: false, message: "会话被占用" });
+	await Bun.sleep(0);
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("切换前未发送的草稿");
+	expect(gui.select(".notices").textContent).toContain("会话被占用");
+});
+
+test("a running session disables the continue button but the title still opens the preview", async () => {
+	const other = { presetId: "fixture", sessionId: "session-running" };
+	const gui = await workbench(new Map(), {
+		...snapshot,
+		workspace: { ...snapshot.workspace, sessions: [{ key: other, title: "运行中的旧会话", updatedAt: 2, active: false }] },
+	});
+	gui.control(true);
+	expect(gui.select<HTMLButtonElement>("[data-continue-session]").disabled).toBe(true);
+	gui.select('[data-preset="fixture"][data-session="session-running"]').click();
+	await Bun.sleep(0);
+	expect(gui.commands.findLast(command => command.type === "sessions.read")).toMatchObject({
+		type: "sessions.read",
+		session: other,
+	});
 });
 
 test("related reads collapse into one line and keep expansion across live updates", async () => {
@@ -1057,6 +1259,230 @@ test("the running workbench can steer without changing regular queued sends", as
 	expect(timedOut).toMatchObject({ delivery: "steer", steeringRunId: "test-run", text: "$25 是费用上限" });
 	gui.reply({ commandId: timedOut.commandId, ok: false, message: "这一轮任务已结束或停止，草稿已保留。" });
 	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("$25 是费用上限");
+});
+
+function presetSwitchSnapshot(overrides: Partial<NonNullable<GuiSnapshot["runtime"]>> = {}): GuiSnapshot {
+	return {
+		...snapshot,
+		cursor: 1,
+		workspace: {
+			...snapshot.workspace,
+			presets: [
+				{ id: "fixture", label: "Fixture", light: false },
+				{ id: "beta", label: "Beta", light: false },
+			],
+		},
+		runtime: {
+			...snapshot.runtime!,
+			status: "idle",
+			permissions: "manual",
+			jobs: [],
+			...overrides,
+		},
+		pending: [],
+	};
+}
+
+test("a fast preset switch shows each phase and activates exactly once", async () => {
+	const gui = await workbench(new Map(), presetSwitchSnapshot());
+	gui.control(true);
+	gui.select("[data-panel=runtime]").click();
+	choose(gui, "beta");
+	await Bun.sleep(0);
+	const command = gui.commands.findLast(item => item.type === "presets.select")!;
+	expect(command).toMatchObject({ presetId: "beta" });
+	// A clean switch with default permissions does not demand an extra dialog.
+	expect(gui.document.querySelector(".preset-switch-review")).toBeNull();
+	expect(gui.select(".preset-switch-progress").textContent).toContain("准备新工作进程");
+
+	gui.emit("preset.switch", { phase: "activating", presetId: "beta", previousPresetId: "fixture" });
+	await Bun.sleep(0);
+	expect(gui.select(".preset-switch-progress").textContent).toContain("激活预设…");
+	gui.emit("preset.switch", {
+		phase: "restoring",
+		presetId: "beta",
+		previousPresetId: "fixture",
+		sessionId: "session",
+	});
+	gui.emit("preset.switch", {
+		phase: "ready",
+		presetId: "beta",
+		previousPresetId: "fixture",
+		sessionId: "session",
+	});
+	await Bun.sleep(0);
+	expect(gui.select(".preset-switch-progress").textContent).toContain("已切换到「Beta」");
+	gui.reply({ commandId: command.commandId, ok: true, data: { preset: "beta" } });
+	gui.emit("runtime", {
+		scope: { ...scope, presetId: "beta", generation: 2 },
+		session: { presetId: "beta", sessionId: "session" },
+		status: "idle",
+		permissions: "manual",
+		plan: false,
+		jobs: [],
+	});
+	expect(gui.select<HTMLSelectElement>("#preset-select").value).toBe("beta");
+	expect(gui.commands.filter(item => item.type === "presets.select")).toHaveLength(1);
+});
+
+test("risky preset content requires confirmation while a clean switch does not", async () => {
+	const gui = await workbench(new Map(), presetSwitchSnapshot({ permissions: "auto" }));
+	gui.control(true);
+	gui.select("[data-panel=runtime]").click();
+	choose(gui, "beta");
+	await Bun.sleep(0);
+	expect(gui.commands.some(item => item.type === "presets.select")).toBe(false);
+	const review = gui.select(".preset-switch-review");
+	expect(review.textContent).toContain("Beta");
+	expect(review.textContent).toContain("Fixture");
+	expect(review.textContent).toContain("自动授权");
+	gui.select("#preset-switch-cancel").click();
+	expect(gui.document.querySelector(".preset-switch-review")).toBeNull();
+	expect(gui.commands.some(item => item.type === "presets.select")).toBe(false);
+	choose(gui, "beta");
+	await Bun.sleep(0);
+	gui.select("#preset-switch-confirm").click();
+	await Bun.sleep(0);
+	expect(gui.commands.findLast(item => item.type === "presets.select")).toMatchObject({ presetId: "beta" });
+});
+
+test("a failed draft save stops a preset switch and keeps the text", async () => {
+	const gui = await workbench(new Map(), presetSwitchSnapshot());
+	gui.control(true);
+	gui.select("[data-panel=runtime]").click();
+	const draft = gui.select<HTMLTextAreaElement>("#draft");
+	draft.value = "切换前必须保存";
+	gui.dispatch(draft, "input");
+	choose(gui, "beta");
+	await Bun.sleep(0);
+	expect(gui.select(".preset-switch-review").textContent).toContain("未发送草稿");
+	gui.select("#preset-switch-confirm").click();
+	await Bun.sleep(0);
+	const save = gui.commands.findLast(command => command.type === "ui.save")!;
+	expect(JSON.stringify(save)).toContain("切换前必须保存");
+	gui.reply({ commandId: save.commandId, ok: false, message: "磁盘只读" });
+	await Bun.sleep(0);
+	expect(gui.commands.some(item => item.type === "presets.select")).toBe(false);
+	expect(gui.select(".preset-switch-progress").textContent).toContain("草稿尚未保存");
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("切换前必须保存");
+});
+
+test("a timed-out preset switch waits for reconciliation before retrying", async () => {
+	const gui = await workbench(new Map(), presetSwitchSnapshot());
+	gui.control(true);
+	gui.select("[data-panel=runtime]").click();
+	choose(gui, "beta");
+	await Bun.sleep(0);
+	const command = gui.commands.findLast(item => item.type === "presets.select")!;
+	gui.runTimer(260_000);
+	await Bun.sleep(0);
+	let progress = gui.select(".preset-switch-progress.unresolved");
+	expect(progress.textContent).toContain("结果未确认");
+	expect(progress.textContent).toContain("不会重复切换");
+	// A second activation is refused until the actual worker state is known.
+	choose(gui, "beta");
+	await Bun.sleep(0);
+	expect(gui.commands.filter(item => item.type === "presets.select")).toHaveLength(1);
+	// The late success is applied only through a snapshot; no second activation.
+	gui.reply({ commandId: command.commandId, ok: true, data: { preset: "beta" } });
+	gui.emit(
+		"snapshot",
+		{
+			...presetSwitchSnapshot(),
+			cursor: 12,
+			runtime: {
+				...presetSwitchSnapshot().runtime!,
+				scope: { ...scope, presetId: "beta", generation: 2 },
+				session: { presetId: "beta", sessionId: "session" },
+			},
+		},
+		12,
+	);
+	await Bun.sleep(0);
+	expect(gui.document.querySelector(".preset-switch-progress.unresolved")).toBeNull();
+	progress = gui.select(".preset-switch-progress.ready");
+	expect(progress.textContent).toContain("已核对");
+	expect(progress.textContent).toContain("Beta");
+	expect(gui.select<HTMLSelectElement>("#preset-select").value).toBe("beta");
+	expect(gui.commands.filter(item => item.type === "presets.select")).toHaveLength(1);
+});
+
+test("a disconnect leaves the preset unconfirmed and reconnect reconciles before retry", async () => {
+	const gui = await workbench(new Map(), presetSwitchSnapshot());
+	gui.control(true);
+	gui.select("[data-panel=runtime]").click();
+	choose(gui, "beta");
+	await Bun.sleep(0);
+	gui.disconnect();
+	await Bun.sleep(0);
+	expect(gui.select(".preset-switch-progress.unresolved").textContent).toContain("结果未确认");
+	await gui.reconnect();
+	gui.control(true);
+	await Bun.sleep(0);
+	// The reconnected snapshot still runs the original preset: the switch did
+	// not happen, so the browser may offer a retry.
+	const failed = gui.select(".preset-switch-progress.failed");
+	expect(failed.textContent).toContain("目标预设未生效");
+	expect(gui.select("#preset-switch-retry")).toBeTruthy();
+	gui.select("#preset-switch-retry").click();
+	await Bun.sleep(0);
+	expect(gui.commands.filter(item => item.type === "presets.select")).toHaveLength(2);
+});
+
+test("a successful switch restores the saved draft under the new preset session", async () => {
+	const gui = await workbench(new Map(), presetSwitchSnapshot());
+	gui.control(true);
+	gui.select("[data-panel=runtime]").click();
+	const draft = gui.select<HTMLTextAreaElement>("#draft");
+	draft.value = "切换后应恢复";
+	gui.dispatch(draft, "input");
+	choose(gui, "beta");
+	await Bun.sleep(0);
+	gui.select("#preset-switch-confirm").click();
+	await Bun.sleep(0);
+	const save = gui.commands.findLast(command => command.type === "ui.save")!;
+	expect(JSON.stringify(save)).toContain("切换后应恢复");
+	gui.reply({
+		commandId: save.commandId,
+		ok: true,
+		data: {
+			ui: {
+				v: 1,
+				revision: 1,
+				view: {},
+				drafts: [{ key: { presetId: "fixture", sessionId: "session", channelId: "main" }, text: "切换后应恢复", updatedAt: 1 }],
+				updatedAt: 1,
+			},
+		},
+	});
+	await Bun.sleep(0);
+	const command = gui.commands.findLast(item => item.type === "presets.select")!;
+	gui.reply({ commandId: command.commandId, ok: true, data: { preset: "beta" } });
+	gui.emit(
+		"snapshot",
+		{
+			...presetSwitchSnapshot(),
+			cursor: 14,
+			runtime: {
+				...presetSwitchSnapshot().runtime!,
+				scope: { ...scope, presetId: "beta", generation: 2 },
+				session: { presetId: "beta", sessionId: "session" },
+			},
+			ui: {
+				v: 1,
+				revision: 2,
+				view: {},
+				drafts: [
+					{ key: { presetId: "beta", sessionId: "session", channelId: "main" }, text: "切换后应恢复", updatedAt: 2 },
+				],
+				updatedAt: 2,
+			},
+		},
+		14,
+	);
+	await Bun.sleep(0);
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("切换后应恢复");
+	expect(gui.select(".preset-switch-progress").textContent).toContain("Beta");
 });
 
 test("the runtime panel offers preset switching and a failed select reverts the choice", async () => {

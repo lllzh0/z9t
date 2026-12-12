@@ -637,8 +637,14 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 			break;
 		case "sidechat.stop":
 		case "sidechat.work":
+		case "sidechat.history":
 			requireTarget(input, "runtime");
 			requireString(input, "channelId", "", MAX_ID_CHARS);
+			break;
+		case "sidechat.context":
+			requireTarget(input, "runtime");
+			requireString(input, "channelId", "", MAX_ID_CHARS);
+			requireBoolean(input, "includeHistory", "");
 			break;
 		case "sidechat.soul.set":
 			requireTarget(input, "runtime");

@@ -127,7 +127,7 @@ test(
 );
 
 test(
-	"blank product sessions are persisted and new creates two resumable identities without model calls",
+	"blank product sessions are persisted but stay hidden from the picker until pinned",
 	async () => {
 		const f = await fixture();
 		try {
@@ -136,7 +136,10 @@ test(
 			const source = created.result.actionResult.source;
 			expect(await Bun.file(source.file).exists()).toBe(true);
 			expect(created.result.messages).toEqual([]);
-			expect(created.result.actionResult.sessions.map((session: { id: string }) => session.id)).toEqual([source.id]);
+			// Both surfaces now apply the same empty-session rule: a 0-turn stub
+			// without a title/prompt is not offered in the normal picker. Its file
+			// remains resumable by explicit path (checked below).
+			expect(created.result.actionResult.sessions).toEqual([]);
 			expect((await fs.readdir(path.join(f.home, "sessions"))).filter(file => file.endsWith(".jsonl"))).toHaveLength(
 				2,
 			);

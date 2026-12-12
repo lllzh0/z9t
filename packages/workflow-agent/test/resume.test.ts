@@ -71,6 +71,14 @@ test(
 		try {
 			const old = await f.run();
 			expect(old.code, old.stderr).toBe(0);
+			// 0-turn sessions follow the browser rule: hidden unless the user
+			// pinned them, so this ownership test pins the fixtures explicitly.
+			const agentDir = path.join(f.home, "omp", "agent");
+			await fs.mkdir(agentDir, { recursive: true });
+			await Bun.write(
+				path.join(agentDir, "session-pins.json"),
+				JSON.stringify([old.result.stateSessionId]),
+			);
 			const other = path.join(f.root, "other-workspace");
 			await fs.mkdir(other);
 			const foreign = await f.run({ cwd: other });
@@ -81,11 +89,14 @@ test(
 			expect(listed.result.actionResult.map((item: { path: string }) => item.path)).toEqual([
 				old.result.sessionFile,
 			]);
+			await Bun.write(
+				path.join(agentDir, "session-pins.json"),
+				JSON.stringify([old.result.stateSessionId, listed.result.stateSessionId]),
+			);
 			await fs.rm(path.join(old.result.stateDir, "manifest.json"));
 			const orphaned = await f.run({ action: "list-sessions" });
 			expect(orphaned.code, orphaned.stderr).toBe(0);
-			// A successfully opened product session now persists even with no chat.
-			// Only that previous owned blank session may join the list; foreign,
+			// Only the pinned previous owned session may join the list; foreign,
 			// malformed, current and orphaned transcripts must still be excluded.
 			expect(orphaned.result.actionResult.map((item: { path: string }) => item.path)).toEqual([
 				listed.result.sessionFile,
@@ -319,6 +330,95 @@ test(
 			expect(denied.result.sessionFile).not.toBe(old.result.sessionFile);
 			expect(denied.result.notifications.some((text: string) => text.includes("配置"))).toBe(true);
 			expect(JSON.stringify(denied.result.messages)).toContain("STILL_USABLE");
+		} finally {
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
+	"the session list applies browser pin/archive metadata after a restart",
+	async () => {
+		const f = await fixture();
+		try {
+			// Two historical sessions plus the current one created by each run.
+			const pinned = await f.run();
+			const archived = await f.run();
+			const listing = await f.run({ action: "list-sessions" });
+			expect(listing.code, listing.stderr).toBe(0);
+			const agentDir = path.join(f.home, "omp", "agent");
+			await fs.mkdir(agentDir, { recursive: true });
+			await Bun.write(
+				path.join(agentDir, "session-pins.json"),
+				JSON.stringify([pinned.result.stateSessionId]),
+			);
+			await Bun.write(
+				path.join(agentDir, "session-archives.json"),
+				JSON.stringify([archived.result.stateSessionId]),
+			);
+			const hide = await f.run({ action: "list-sessions", sessionList: "hide" });
+			expect(hide.code, hide.stderr).toBe(0);
+			expect(hide.result.actionResult.map((item: { id: string }) => item.id)).toEqual([
+				pinned.result.stateSessionId,
+			]);
+			expect(hide.result.actionResult[0]).toMatchObject({ pinned: true });
+			const show = await f.run({ action: "list-sessions", sessionList: "show" });
+			expect(show.code, show.stderr).toBe(0);
+			expect(show.result.actionResult.map((item: { id: string }) => item.id)).toEqual([
+				pinned.result.stateSessionId,
+				archived.result.stateSessionId,
+			]);
+			expect(show.result.actionResult[1]).toMatchObject({ archived: true });
+			const only = await f.run({ action: "list-sessions", sessionList: "only" });
+			expect(only.code, only.stderr).toBe(0);
+			expect(only.result.actionResult.map((item: { id: string }) => item.id)).toEqual([
+				archived.result.stateSessionId,
+			]);
+			// The default picker names the hidden archived session and points at the
+			// explicit way to view it.
+			const resumed = await f.run({ action: "resume", commands: ["/resume"], resumeSelection: "cancel" });
+			expect(resumed.code, resumed.stderr).toBe(0);
+			expect(resumed.result.notifications.some((text: string) => text.includes("已归档"))).toBe(true);
+		} finally {
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
+	"/session renames, pins and archives the live session through the shared metadata",
+	async () => {
+		const f = await fixture();
+		try {
+			const run = await f.run({
+				action: "commands",
+				commands: ["/session rename 终端命名会话", "/session pin on", "/session archive on"],
+			});
+			expect(run.code, run.stderr).toBe(0);
+			const text = await Bun.file(run.result.sessionFile).text();
+			expect(text).toContain("终端命名会话");
+			const agentDir = path.join(f.home, "omp", "agent");
+			expect(JSON.parse(await Bun.file(path.join(agentDir, "session-pins.json")).text())).toContain(
+				run.result.stateSessionId,
+			);
+			expect(JSON.parse(await Bun.file(path.join(agentDir, "session-archives.json")).text())).toContain(
+				run.result.stateSessionId,
+			);
+			// Unarchiving and unpinning use the same cross-process lock.
+			const cleared = await f.run({
+				action: "commands",
+				resume: run.result.sessionFile,
+				commands: ["/session archive off", "/session pin off"],
+			});
+			expect(cleared.code, cleared.stderr).toBe(0);
+			expect(JSON.parse(await Bun.file(path.join(agentDir, "session-archives.json")).text())).not.toContain(
+				run.result.stateSessionId,
+			);
+			expect(JSON.parse(await Bun.file(path.join(agentDir, "session-pins.json")).text())).not.toContain(
+				run.result.stateSessionId,
+			);
 		} finally {
 			await f.close();
 		}

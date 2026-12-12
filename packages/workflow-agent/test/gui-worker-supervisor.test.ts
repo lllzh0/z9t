@@ -401,3 +401,82 @@ test("a replacement that never becomes ready is a permanent death, not a retry l
 	expect(FakeClient.instances).toHaveLength(2);
 	await supervisor.close();
 });
+
+test("a preset switch reports preparing, activating, restoring and ready exactly once", async () => {
+	const { supervisor, recovered, clients } = supervise();
+	await supervisor.waitReady();
+	const phases: { phase: string; presetId: string; previousPresetId?: string }[] = [];
+	supervisor.onEvent(event => {
+		if (event.type === "preset.switch") phases.push(event.payload);
+	});
+
+	const result = await supervisor.execute(selectCommand("phases", "alpha"));
+
+	expect(result).toMatchObject({ ok: true, data: { preset: "alpha" } });
+	expect(phases.map(item => item.phase)).toEqual(["preparing", "activating", "restoring", "ready"]);
+	expect(phases[0]).toMatchObject({ presetId: "alpha", previousPresetId: "legacy" });
+	expect(phases.at(-1)?.presetId).toBe("alpha");
+	expect(clients()).toHaveLength(2);
+	expect(recovered).toHaveLength(1);
+	await supervisor.close();
+});
+
+test("a slow preset startup keeps the activating phase visible until the worker is ready", async () => {
+	FakeClient.instances = [];
+	FakeClient.count = 0;
+	const gate = Promise.withResolvers<void>();
+	const supervisor = new GuiWorkerSupervisor({
+		spawn: { home: "E:/home", cwd: "E:/workspace" },
+		create: options => {
+			const client = new FakeClient(options);
+			if (FakeClient.count >= 2) client.waitGate = gate.promise;
+			return client;
+		},
+		restartBackoffMs: 1,
+	});
+	await supervisor.waitReady();
+	const phases: string[] = [];
+	supervisor.onEvent(event => {
+		if (event.type === "preset.switch") phases.push(event.payload.phase);
+	});
+	const pending = supervisor.execute(selectCommand("slow", "alpha"));
+	await Bun.sleep(10);
+	expect(phases).toEqual(["preparing", "activating"]);
+	expect(FakeClient.instances).toHaveLength(2);
+	gate.resolve();
+	await pending;
+	expect(phases).toEqual(["preparing", "activating", "restoring", "ready"]);
+	expect(FakeClient.instances).toHaveLength(2);
+	await supervisor.close();
+});
+
+test("a failed replacement reports a failed phase and never activates a second worker", async () => {
+	FakeClient.instances = [];
+	FakeClient.count = 0;
+	const supervisor = new GuiWorkerSupervisor({
+		spawn: { home: "E:/home", cwd: "E:/workspace" },
+		create: options => {
+			const client = new FakeClient(options);
+			if (FakeClient.count === 2) client.waitReadyError = new Error("worker 启动超时");
+			return client;
+		},
+		restartBackoffMs: 1,
+		maxRestarts: 3,
+	});
+	await supervisor.waitReady();
+	const phases: { phase: string; message?: string }[] = [];
+	supervisor.onEvent(event => {
+		if (event.type === "preset.switch") phases.push(event.payload);
+	});
+	await expect(supervisor.execute(selectCommand("failure", "alpha"))).rejects.toThrow("worker 启动超时");
+	expect(phases.map(item => item.phase)).toEqual(["preparing", "activating", "failed"]);
+	expect(phases.at(-1)?.message).toContain("worker 启动超时");
+	expect(FakeClient.instances).toHaveLength(2);
+	// Retrying the same command after the failure swaps to one new worker; the
+	// failed replacement is never activated.
+	FakeClient.instances[1]!.waitReadyError = undefined;
+	const retried = await supervisor.execute(selectCommand("retry", "alpha"));
+	expect(retried.ok).toBe(true);
+	expect(FakeClient.instances).toHaveLength(3);
+	await supervisor.close();
+});

@@ -1,9 +1,10 @@
 import type {
 	CommandResult,
 	GuiCommand,
-	GuiInteractionAnswer,
 	GuiEvent,
+	GuiInteractionAnswer,
 	GuiSnapshot,
+	PresetSwitchProgressWire,
 	RuntimeScope,
 } from "@z9t/workflow-ui-protocol";
 import { presetId as validatePresetId } from "../presets/presets";
@@ -261,16 +262,83 @@ export class GuiWorkerSupervisor implements GuiWorkerHandle {
 			throw new Error("预设已切换，请重新打开该会话");
 		}
 		const preset = validatePresetId(command.presetId);
-		return this.#swap(
-			{
-				...this.#spawn,
-				preset,
-				light: false,
-				resume: undefined,
-				resumeSessionId: command.sessionId,
-			},
-			() => this.#assertIdleForSwitch("预设"),
-		);
+		const previous = { presetId: current.runtime.presetId, sessionId: current.runtime.sessionId };
+		const target = { kind: "workspace" as const, projectId: command.target.projectId };
+		// The phases name what is actually happening; the browser no longer has
+		// to infer progress from a single long command timeout.
+		this.#emitPresetProgress(target, {
+			phase: "preparing",
+			presetId: preset,
+			previousPresetId: previous.presetId,
+			previousSessionId: previous.sessionId,
+			...(command.sessionId ? { sessionId: command.sessionId } : {}),
+		});
+		try {
+			const scope = await this.#swap(
+				{
+					...this.#spawn,
+					preset,
+					light: false,
+					resume: undefined,
+					resumeSessionId: command.sessionId,
+				},
+				async () => {
+					await this.#assertIdleForSwitch("预设");
+					this.#emitPresetProgress(target, {
+						phase: "activating",
+						presetId: preset,
+						previousPresetId: previous.presetId,
+						previousSessionId: previous.sessionId,
+						...(command.sessionId ? { sessionId: command.sessionId } : {}),
+					});
+				},
+			);
+			this.#emitPresetProgress(target, {
+				phase: "restoring",
+				presetId: preset,
+				previousPresetId: previous.presetId,
+				previousSessionId: previous.sessionId,
+				sessionId: scope.runtime.sessionId,
+			});
+			this.#emitPresetProgress(target, {
+				phase: "ready",
+				presetId: preset,
+				previousPresetId: previous.presetId,
+				previousSessionId: previous.sessionId,
+				sessionId: scope.runtime.sessionId,
+			});
+			return scope;
+		} catch (error) {
+			this.#emitPresetProgress(target, {
+				phase: "failed",
+				presetId: preset,
+				previousPresetId: previous.presetId,
+				previousSessionId: previous.sessionId,
+				message: error instanceof Error ? error.message : String(error),
+			});
+			throw error;
+		}
+	}
+
+	#emitPresetProgress(
+		target: { kind: "workspace"; projectId: string },
+		payload: PresetSwitchProgressWire,
+	): void {
+		const event = {
+			v: 1,
+			serverEpoch: "worker",
+			seq: 0,
+			target,
+			type: "preset.switch",
+			payload,
+		} as GuiEvent;
+		for (const listener of this.#listeners) {
+			try {
+				listener(event);
+			} catch {
+				// A bad subscriber must not abort the switch.
+			}
+		}
 	}
 
 	answerInteraction(requestId: string, scope: RuntimeScope, answer: GuiInteractionAnswer): void {

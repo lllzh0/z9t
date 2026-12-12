@@ -114,6 +114,26 @@ test("paused message resume and discard need a runtime scope and a bounded id", 
 	expectProtocolError(() => parseGuiCommand({ ...resume, pauseId: "x".repeat(201) }), "bad_field");
 });
 
+test("sidechat history and context need a runtime scope and a channel id", () => {
+	const history = command({ type: "sidechat.history", target: runtime, channelId: "main" });
+	expect(parseGuiCommand(history)).toMatchObject({ type: "sidechat.history", channelId: "main" });
+	expect(
+		parseGuiCommand(command({ type: "sidechat.context", target: runtime, channelId: "main", includeHistory: false })),
+	).toMatchObject({ type: "sidechat.context", channelId: "main", includeHistory: false });
+	expectProtocolError(
+		() => parseGuiCommand(command({ type: "sidechat.history", target: workspace, channelId: "main" } as never)),
+		"bad_target",
+	);
+	expectProtocolError(() => parseGuiCommand({ ...history, channelId: "" }), "bad_field");
+	expectProtocolError(
+		() =>
+			parseGuiCommand(
+				command({ type: "sidechat.context", target: runtime, channelId: "main", includeHistory: "yes" } as never),
+			),
+		"bad_field",
+	);
+});
+
 test("rejects the wrong protocol version", () => {
 	expectProtocolError(
 		() => parseGuiCommand({ ...command({ type: "sessions.list", target: workspace }), v: 2 }),

@@ -291,6 +291,7 @@ export async function fixture(homeInsideWorkspace = false) {
 				promptsBefore?: string[];
 				resumeSelection?: string;
 				agentMenuSelection?: string;
+				sessionList?: "hide" | "show" | "only";
 				resumeScenario?:
 					| "busy"
 					| "switch-failure"

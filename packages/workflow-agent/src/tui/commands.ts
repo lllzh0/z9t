@@ -22,6 +22,8 @@ import { resourceDisabled } from "../runtime/resources";
 import { codeMode, setCodeMode } from "../code-mode/control";
 import { traceFromCommand } from "./trace";
 import { presetFromCommand } from "./presets";
+import { sessionAgentDirectory } from "../runtime/session-organization";
+import { setSessionArchived, setSessionPinned } from "@oh-my-pi/pi-coding-agent/session/session-pins";
 import { toolsFromCommand } from "./tool-access";
 import { skillsFromCommand, showResourceDocument, temporaryMcpMenu } from "./resource-access";
 import { showProductDocument } from "./product-document";
@@ -136,7 +138,12 @@ const commands: SlashCommand[] = [
 	},
 	{ name: "plan", aliases: ["agent-plan"], description: "切换产品只读计划与执行模式" },
 	{ name: "compact", description: "压缩当前上下文", argumentHint: "[soft] [关注内容]", allowArgs: true },
-	{ name: "session", description: "查看当前会话信息", argumentHint: "[info]", allowArgs: true },
+	{
+		name: "session",
+		description: "查看、重命名、置顶或归档当前会话",
+		argumentHint: "[info|rename <标题>|archive [on|off]|pin [on|off]]",
+		allowArgs: true,
+	},
 	{ name: "resume", description: "恢复当前工作区的旧会话", argumentHint: "[会话ID]", allowArgs: true },
 	{ name: "new", description: "保存旧会话并开始空白会话，重置授权" },
 	{ name: "hotkeys", description: "查看快捷键" },
@@ -585,16 +592,50 @@ export async function handleProductCommand(
 					note: "仅当前会话累计；按模型返回用量及目录价格估算，不代表订阅剩余额度或账单；未知价格时记录的 0 不能当作免费。",
 				});
 				break;
-			case "session":
-				if (args && args !== "info") return usage();
-				await showProductData(ctx, "会话信息", {
-					...session.getSessionStats(),
-					cwd: state.cwd,
-					mode: state.policy.mode,
-					permissions: state.policy.approvalMode,
-					storage: { changes: await state.journal.stats(), sources: state.research.stats() },
-				});
-				break;
+			case "session": {
+				const words = args.trim().split(/\s+/).filter(Boolean);
+				const action = words[0] ?? "info";
+				if (action === "info" && words.length <= 1) {
+					const title = session.sessionManager.getSessionName?.();
+					await showProductData(ctx, "会话信息", {
+						...session.getSessionStats(),
+						title,
+						cwd: state.cwd,
+						mode: state.policy.mode,
+						permissions: state.policy.approvalMode,
+						storage: { changes: await state.journal.stats(), sources: await state.research.stats() },
+					});
+					break;
+				}
+				const agentDir = sessionAgentDirectory(state.home, state.preset?.id ?? "legacy");
+				if (action === "rename") {
+					const title = args
+						.trim()
+						.slice("rename".length)
+						.trim();
+					if (!title) throw new Error("用法：/session rename <标题>");
+					ensureIdle();
+					// The live writer path uses OMP's cross-process session claim,
+					// exactly like the browser's rename of the active session.
+					if (!(await session.setSessionName(title, "user"))) throw new Error("无法重命名当前会话");
+					ctx.ui.notify(`当前会话已重命名：${title}`, "info");
+					break;
+				}
+				if (action === "archive" || action === "pin") {
+					const flag = words[1];
+					const enabled = flag === undefined || flag === "on" ? true : flag === "off" ? false : undefined;
+					if (enabled === undefined) throw new Error(`用法：/session ${action} [on|off]`);
+					ensureIdle();
+					if (action === "archive") await setSessionArchived(state.sessionId, enabled, agentDir);
+					else await setSessionPinned(state.sessionId, enabled, agentDir);
+					ctx.ui.notify(
+						`当前会话${action === "archive" ? (enabled ? "已归档" : "已移出归档") : enabled ? "已置顶" : "已取消置顶"}；F2 /resume 按同一标记显示。`,
+						"info",
+					);
+					break;
+				}
+				return usage();
+			}
 			case "effort": {
 				const available = session.getAvailableEffortSelectors();
 				if (!args) {

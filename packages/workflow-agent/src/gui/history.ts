@@ -1,8 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isEmptySession, listSessionsReadOnly } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { listSessionsReadOnly } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { loadSessionMessagesReadOnly } from "@oh-my-pi/pi-coding-agent/session/session-loader";
-import { loadArchivedSessionIds, loadPinnedSessionIds } from "@oh-my-pi/pi-coding-agent/session/session-pins";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
 	MAX_TASK_FRAGMENT_SNIPPET,
@@ -13,7 +12,11 @@ import {
 	type TranscriptPage,
 } from "@z9t/workflow-ui-protocol";
 import { sessionStateDirectory } from "../runtime/session-state";
-import { productAgentDir } from "../config/paths";
+import {
+	isUnusedSession,
+	loadSessionOrganization,
+	sessionAgentDirectory,
+} from "../runtime/session-organization";
 import { digest, readJson, record } from "../storage";
 import { MAX_ENTRY_CHARS, sessionSummaries, transcriptEntriesFromMessages } from "./projection";
 
@@ -43,7 +46,7 @@ export function workspaceSessionRoot(home: string, cwd: string, presetId: string
 }
 
 export function workspaceSessionAgentDir(home: string, presetId: string): string {
-	return presetId === "legacy" ? productAgentDir(home) : path.join(home, "omp", "presets", presetId, "agent");
+	return sessionAgentDirectory(home, presetId);
 }
 
 export interface TranscriptRequest {
@@ -121,12 +124,12 @@ export async function listSessionFiles(
 					const preset = manifest.preset === undefined ? "legacy" : record(manifest.preset, "预设").id;
 					if (manifest.sessionId !== info.id || manifest.cwd !== scope.cwd || preset !== presetId) return;
 				}
-				return { file, summary: summaries[index]!, empty: info.messageCount === 0 && isEmptySession(info) };
-			} catch {
-				return;
-			}
-		}),
-	);
+					return { file, summary: summaries[index]!, empty: isUnusedSession(info) };
+				} catch {
+					return;
+				}
+			}),
+		);
 	return results.filter(item => item !== undefined);
 }
 
@@ -137,19 +140,24 @@ export async function listSessions(
 	retained?: ReadonlySet<string>,
 ): Promise<SessionSummary[]> {
 	const files = await listSessionFiles(root, presetId, activeSessionId);
-	const agentDir = root.scope && workspaceSessionAgentDir(root.scope.home, presetId);
-	const [pinned, archived] =
-		agentDir && files.length
-			? await Promise.all([loadPinnedSessionIds(agentDir), loadArchivedSessionIds(agentDir)])
-			: [];
+	const agentDir = root.scope && sessionAgentDirectory(root.scope.home, presetId);
+	const organization = agentDir && files.length ? await loadSessionOrganization(agentDir) : undefined;
 	const visible: SessionSummary[] = [];
 	for (const { summary, empty } of files) {
 		const id = summary.key.sessionId;
-		const isPinned = pinned?.has(id);
-		const isArchived = archived?.has(id);
+		const isPinned = organization?.pinned.has(id) === true;
+		const isArchived = organization?.archived.has(id) === true;
 		if (empty && !isPinned && !isArchived && !retained?.has(id)) continue;
 		visible.push({ ...summary, ...(isPinned && { pinned: true }), ...(isArchived && { archived: true }) });
 	}
+	// The browser keeps its archived/recent split and pins first; the server
+	// supplies the same ordering the terminal list uses.
+	const pinned = organization?.pinned ?? new Set<string>();
+	visible.sort(
+		(left, right) =>
+			Number(pinned.has(right.key.sessionId)) - Number(pinned.has(left.key.sessionId)) ||
+			right.updatedAt - left.updatedAt,
+	);
 	return visible;
 }
 

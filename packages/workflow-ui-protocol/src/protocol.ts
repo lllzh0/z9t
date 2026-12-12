@@ -608,6 +608,42 @@ export interface SideChatReplyWire {
 	work?: SideChatWorkWire;
 }
 
+/** One persisted prompt/reply pair the browser may show as chat context. */
+export interface SideChatRecordWire {
+	channelId: string;
+	prompt: string;
+	replyText: string;
+	at: number;
+}
+
+/** A local chat group in the current project/preset/session. */
+export interface SideChatGroupWire {
+	channelId: string;
+	records: number;
+	lastAt: number;
+}
+
+export interface SideChatHistoryWire {
+	channelId: string;
+	records: SideChatRecordWire[];
+	groups: SideChatGroupWire[];
+	/** True when the next submit includes the records above as model history. */
+	includeHistory: boolean;
+	warning?: string;
+}
+
+/** Visible phases of one preset switch; "saving" is emitted by the browser. */
+export type PresetSwitchPhase = "saving" | "preparing" | "activating" | "restoring" | "ready" | "failed";
+
+export interface PresetSwitchProgressWire {
+	phase: PresetSwitchPhase;
+	presetId: string;
+	previousPresetId?: string;
+	sessionId?: string;
+	previousSessionId?: string;
+	message?: string;
+}
+
 export interface GuiSnapshot {
 	v: 1;
 	serverEpoch: string;
@@ -688,6 +724,8 @@ export type GuiCommand = GuiCommandMeta &
 		| { type: "sidechat.submit"; target: RuntimeScope; channelId: string; prompt: string }
 		| { type: "sidechat.stop"; target: RuntimeScope; channelId: string }
 		| { type: "sidechat.work"; target: RuntimeScope; channelId: string }
+		| { type: "sidechat.history"; target: RuntimeScope; channelId: string }
+		| { type: "sidechat.context"; target: RuntimeScope; channelId: string; includeHistory: boolean }
 		| { type: "sidechat.soul.set"; target: RuntimeScope; channelId: string; soul: ChatSoul }
 		| { type: "personal.read"; target: RuntimeScope }
 		| { type: "personal.save"; target: RuntimeScope; document: PersonalMemoryKind; text: string; revision: string }
@@ -731,6 +769,7 @@ export type GuiEvent =
 	| GuiEventEnvelope<"project", ProjectSnapshotWire>
 	| GuiEventEnvelope<"ui", WorkspaceUiStateWire>
 	| GuiEventEnvelope<"notice", { message: string; level: NoticeLevel }>
+	| GuiEventEnvelope<"preset.switch", PresetSwitchProgressWire>
 	| GuiEventEnvelope<"error", { code: string; message: string }>;
 
 export interface GuiBootstrap {

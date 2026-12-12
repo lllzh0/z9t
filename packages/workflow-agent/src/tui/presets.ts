@@ -11,6 +11,7 @@ import { presetHistory } from "../presets/history";
 import { builtinPreset, readPreset, samePreset, resolvePreset } from "../presets/presets";
 import { presetCapabilities } from "../presets/capabilities";
 import { PRESET_SWITCH_LIFETIME, formatPresetCapabilities } from "@z9t/workflow-ui-protocol";
+import { sessionDisplayTitle } from "../runtime/session-organization";
 import { presetBaseConfig } from "../presets/store";
 import { PRODUCT_TOOL_NAMES } from "../runtime/tool-catalog";
 import { requestPresetTransition } from "./preset-transition";
@@ -180,13 +181,36 @@ export async function presetFromCommand(
 		];
 		const proceed = await ui.select(clean(preview.filter(Boolean).join("\n")), ["继续切换", "取消"]);
 		if (proceed !== "继续切换") return;
-		const histories = target || changed ? [] : await presetHistory(state.home, state.cwd, id, state.sessionId);
+		const allHistories =
+			target || changed
+				? []
+				: await presetHistory(state.home, state.cwd, id, state.sessionId, {
+						includeArchived: true,
+						hasDraft: sessionId => state.sessionDrafts?.hasDraft(sessionId) === true,
+					});
+		const archived = allHistories.filter(info => info.archived);
+		let histories = allHistories.filter(info => !info.archived);
 		let resume: string | undefined;
-		const labels = histories.map(info => `恢复 ${info.id} · ${info.title ?? info.firstMessage.slice(0, 60)}`);
-		if (histories.length || changed) {
-			const selected = await ui.select("切换到独立运行环境", ["新建会话", ...labels, "取消"]);
-			if (!selected || selected === "取消") return;
-			if (selected !== "新建会话") resume = histories[labels.indexOf(selected)]?.path;
+		const historyLabel = (info: (typeof allHistories)[number]) =>
+			`${info.pinned ? "置顶 · " : ""}${info.archived ? "已归档 · " : ""}恢复 ${info.id} · ${sessionDisplayTitle(info)}`;
+		for (;;) {
+			const labels = histories.map(historyLabel);
+			if (histories.length || changed || archived.length) {
+				const viewArchived = histories !== archived && archived.length > 0 ? ["查看已归档会话…"] : [];
+				const selected = await ui.select("切换到独立运行环境", [
+					"新建会话",
+					...labels,
+					...viewArchived,
+					"取消",
+				]);
+				if (!selected || selected === "取消") return;
+				if (selected === "查看已归档会话…") {
+					histories = archived;
+					continue;
+				}
+				if (selected !== "新建会话") resume = histories[labels.indexOf(selected)]?.path;
+			}
+			break;
 		}
 		ensureIdle();
 		requestPresetTransition(state, ctx, { preset: id, resume });

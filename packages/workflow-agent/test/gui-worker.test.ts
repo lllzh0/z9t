@@ -1096,7 +1096,7 @@ test(
 				prompt: "先测试一条没有个性化的聊天。",
 			});
 			expect(neutral.ok, neutral.message).toBe(true);
-			expect(JSON.stringify(f.requests.at(-1)?.messages)).not.toMatch(/SYNTHETIC_CHAT|SYNTHETIC_WORK_RULE/);
+			expect(JSON.stringify(f.requests.at(-1)?.messages ?? [])).not.toMatch(/SYNTHETIC_CHAT|SYNTHETIC_WORK_RULE/);
 			const style = await client.execute({
 				...base,
 				commandId: "choose-soul",
@@ -1113,8 +1113,8 @@ test(
 				prompt: "测试风格前文",
 			});
 			expect(styled.data?.sidechat).toMatchObject({ replyText: "SYNTHETIC_STYLED_HISTORY" });
-			expect(JSON.stringify(f.requests.at(-1)?.messages)).toContain("chat_soul");
-			expect(JSON.stringify(f.requests.at(-1)?.messages)).not.toContain("SYNTHETIC_CHAT");
+			expect(JSON.stringify(f.requests.at(-1)?.messages ?? [])).toContain("chat_soul");
+			expect(JSON.stringify(f.requests.at(-1)?.messages ?? [])).not.toContain("SYNTHETIC_CHAT");
 			const permitted = await client.execute({
 				...base,
 				commandId: "allow-profile",
@@ -1131,8 +1131,8 @@ test(
 				prompt: "测试默认风格。",
 			});
 			expect(custom.ok, custom.message).toBe(true);
-			expect(JSON.stringify(f.requests.at(-1)?.messages)).toContain("SYNTHETIC_CHAT_SOUL");
-			expect(JSON.stringify(f.requests.at(-1)?.messages)).not.toContain("chat_soul");
+			expect(JSON.stringify(f.requests.at(-1)?.messages ?? [])).toContain("SYNTHETIC_CHAT_SOUL");
+			expect(JSON.stringify(f.requests.at(-1)?.messages ?? [])).not.toContain("chat_soul");
 			const beforeTeam = f.requests.length;
 			const team = await client.execute({
 				...base,
@@ -1242,8 +1242,8 @@ test(
 				prompt: "测试撤回后的聊天。",
 			});
 			expect(after.ok, after.message).toBe(true);
-			expect(JSON.stringify(f.requests.at(-1)?.messages)).not.toContain("SYNTHETIC_CHAT");
-			expect(JSON.stringify(f.requests.at(-1)?.messages)).toContain("chat_soul");
+			expect(JSON.stringify(f.requests.at(-1)?.messages ?? [])).not.toContain("SYNTHETIC_CHAT");
+			expect(JSON.stringify(f.requests.at(-1)?.messages ?? [])).toContain("chat_soul");
 		} finally {
 			await client.close();
 			if (keyBefore === undefined) delete process.env.PRODUCT_TEST_KEY;
@@ -1346,7 +1346,7 @@ test(
 			// The request still reached the model, but the recorder did not add a
 			// record for it after the confirmed stop.
 			expect(afterTraces).toHaveLength(recorded);
-			expect(JSON.stringify(f.requests.at(-1)?.messages)).toContain("TRACE_MARKER_DISABLED");
+			expect(JSON.stringify(f.requests.at(-1)?.messages ?? [])).toContain("TRACE_MARKER_DISABLED");
 		} finally {
 			off();
 			await client.close();
@@ -2056,6 +2056,98 @@ test(
 				await client.close();
 			}
 		} finally {
+test(
+	"sidechat history and context stay aligned with the mock model across a worker restart",
+	async () => {
+		const f = await fixture();
+		const keyBefore = process.env.PRODUCT_TEST_KEY;
+		process.env.PRODUCT_TEST_KEY = "local-fixture-key";
+		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+		f.respond(() => ({ text: "SIDE_REPLY" }));
+		const spawn = (resumeSessionId?: string) =>
+			GuiWorkerClient.spawn({
+				home: f.home,
+				cwd: f.cwd,
+				readyTimeoutMs: HOST_TEST_TIMEOUT,
+				...(resumeSessionId ? { resumeSessionId } : {}),
+			});
+		let client = spawn();
+		let restarted: GuiWorkerClient | undefined;
+		try {
+			const scope = await client.waitReady();
+			const base = { v: GUI_PROTOCOL_VERSION, controllerId: "sidechat-context", target: scope.runtime } as const;
+			let seq = 0;
+			const run = (command: Record<string, unknown>) =>
+				client.execute({ ...base, commandId: `side-${++seq}`, ...command } as GuiCommand);
+			const submit = async (prompt: string) => {
+				const result = await run({ type: "sidechat.submit", channelId: "main", prompt });
+				expect(result.ok, result.message).toBe(true);
+				return f.requests.at(-1)!;
+			};
+			const history = async () =>
+				(await run({ type: "sidechat.history", channelId: "main" })).data?.sidechatHistory as {
+					records: { prompt: string }[];
+					includeHistory: boolean;
+					groups: { channelId: string; records: number }[];
+				};
+
+			await submit("FIRST_VISIBLE_PROMPT");
+			expect(JSON.stringify((await history()).records.map(record => record.prompt))).toContain(
+				"FIRST_VISIBLE_PROMPT",
+			);
+			const reset = await run({ type: "sidechat.context", channelId: "main", includeHistory: false });
+			expect(reset.data?.sidechatHistory).toMatchObject({ includeHistory: false });
+			await submit("SECOND_AFTER_RESET");
+			expect(JSON.stringify(f.requests.at(-1)?.messages ?? [])).not.toContain("FIRST_VISIBLE_PROMPT");
+			const include = await run({ type: "sidechat.context", channelId: "main", includeHistory: true });
+			expect(include.data?.sidechatHistory).toMatchObject({ includeHistory: true });
+			expect((await history()).records.map(record => record.prompt)).toEqual([
+				"FIRST_VISIBLE_PROMPT",
+				"SECOND_AFTER_RESET",
+			]);
+			await submit("THIRD_WITH_HISTORY");
+			const third = JSON.stringify(f.requests.at(-1)?.messages ?? []);
+			expect(third).toContain("FIRST_VISIBLE_PROMPT");
+			expect(third).toContain("SECOND_AFTER_RESET");
+
+			const sessionId = scope.runtime.sessionId;
+			await client.close();
+			restarted = spawn(sessionId);
+			const nextScope = await restarted.waitReady();
+			expect(nextScope.runtime.sessionId).toBe(sessionId);
+			const restartedBase = {
+				v: GUI_PROTOCOL_VERSION,
+				controllerId: "sidechat-context",
+				target: nextScope.runtime,
+			} as const;
+			const restartedHistory = await restarted.execute({
+				...restartedBase,
+				commandId: "restart-history",
+				type: "sidechat.history",
+				channelId: "main",
+			});
+			expect(restartedHistory.data?.sidechatHistory).toMatchObject({
+				includeHistory: true,
+			});
+			expect(
+				(
+					restartedHistory.data?.sidechatHistory as { records: { prompt: string }[] } | undefined
+				)?.records.map(record => record.prompt),
+			).toEqual(["FIRST_VISIBLE_PROMPT", "SECOND_AFTER_RESET", "THIRD_WITH_HISTORY"]);
+			const fourth = await restarted.execute({
+				...restartedBase,
+				commandId: "restart-submit",
+				type: "sidechat.submit",
+				channelId: "main",
+				prompt: "FOURTH_AFTER_RESTART",
+			});
+			expect(fourth.ok, fourth.message).toBe(true);
+			const request = JSON.stringify(f.requests.at(-1)?.messages ?? []);
+			expect(request).toContain("FIRST_VISIBLE_PROMPT");
+			expect(request).toContain("THIRD_WITH_HISTORY");
+		} finally {
+			await client.close();
+			await restarted?.close();
 			if (keyBefore === undefined) delete process.env.PRODUCT_TEST_KEY;
 			else process.env.PRODUCT_TEST_KEY = keyBefore;
 			await f.close();

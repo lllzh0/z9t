@@ -7,6 +7,7 @@ import type { Job } from "../processes/supervisor";
 import { CODE_RUN_TOOL, codeRunSteps } from "../code-mode/control";
 import type { CodeCall } from "../code-mode/runner";
 import { redact } from "../storage";
+import { sessionDisplayTitle } from "../runtime/session-organization";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 
 /** Keep one transcript entry readable without shipping unbounded tool output to the browser. */
@@ -290,10 +291,7 @@ export function sessionSummaries(
 ): SessionSummary[] {
 	return infos.map(info => ({
 		key: { presetId, sessionId: info.id },
-		title:
-			info.title?.trim() ||
-			(info.firstMessage === "(no messages)" ? "" : info.firstMessage.slice(0, 120)) ||
-			"未命名会话",
+		title: sessionDisplayTitle(info),
 		updatedAt: info.modified.getTime(),
 		active: info.id === activeSessionId,
 		outcome: info.status,

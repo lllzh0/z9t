@@ -14,12 +14,30 @@ import { samePreset } from "../presets/presets";
 import { atomicJson, readJson, record } from "../storage";
 import { loadResources, matchesResumeResources } from "./resources";
 import { forkToCompletedTurn } from "./session-fork";
+import {
+	isUnusedSession,
+	loadSessionOrganization,
+	orderSessions,
+	sessionAgentDirectory,
+} from "./session-organization";
 import type { RunState } from "./state";
 import { closeSessionRuntime, openSessionRuntime, sessionStateDirectory, type SessionRuntime } from "./session-state";
 
 export type ResumeUI = (sessionFile: string) => Promise<void>;
 export interface ResumeResult {
 	refreshFailed: boolean;
+}
+
+/** How a session listing treats archived sessions; archived ones are hidden by default. */
+export type SessionArchiveMode = "hide" | "show" | "only";
+
+export interface ProductSessionInfo extends SessionInfo {
+	pinned?: boolean;
+	archived?: boolean;
+}
+
+export interface SessionListOptions {
+	archived?: SessionArchiveMode;
 }
 
 interface ForkRequest {
@@ -105,8 +123,9 @@ export class ProductSessions {
 			throw new Error("只能恢复当前工作区内的产品会话");
 		return manifest;
 	}
-	async list(): Promise<SessionInfo[]> {
+	async list(options: SessionListOptions = {}): Promise<ProductSessionInfo[]> {
 		const state = this.#state;
+		const presetId = state.preset?.id ?? "legacy";
 		const sessionDir = await fs.realpath(state.sessionDirectory ?? path.join(state.home, "sessions"));
 		const sessions = await listSessionsReadOnly(sessionDir, new FileSessionStorage());
 		const selected = await Promise.all(
@@ -120,7 +139,24 @@ export class ProductSessions {
 				}
 			}),
 		);
-		return selected.filter((info): info is SessionInfo => info !== undefined);
+		const organization = await loadSessionOrganization(sessionAgentDirectory(state.home, presetId));
+		const mode = options.archived ?? "hide";
+		const visible = selected.filter((info): info is SessionInfo => {
+			if (info === undefined) return false;
+			const pinned = organization.pinned.has(info.id);
+			const archived = organization.archived.has(info.id);
+			if (mode === "hide" && archived) return false;
+			if (mode === "only" && !archived) return false;
+			// Empty stubs stay hidden unless the user pinned/archived them; that is
+			// the same rule the browser history list applies.
+			if (isUnusedSession(info) && !pinned && !archived) return false;
+			return true;
+		});
+		return orderSessions(visible, organization.pinned).map(info => ({
+			...info,
+			...(organization.pinned.has(info.id) ? { pinned: true } : {}),
+			...(organization.archived.has(info.id) ? { archived: true } : {}),
+		}));
 	}
 	async resume(sessionFile: string, signal?: AbortSignal): Promise<ResumeResult> {
 		this.assertSubmissionAllowed();
