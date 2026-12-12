@@ -1176,3 +1176,157 @@ test("edits and clears a task next step without replacing its description", asyn
 		command: { type: "update", taskId: task.id, nextStep: "", description: task.description },
 	});
 });
+
+test("full access explains its effects before switching and cancel keeps the actual mode", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	gui.emit("runtime", { ...snapshot.runtime!, status: "idle" });
+	const options = [...gui.select<HTMLSelectElement>("#permissions").options].map(option => option.textContent);
+	expect(options).toEqual(["手动授权", "自动授权", "完整授权（无沙箱）"]);
+
+	const select = gui.select<HTMLSelectElement>("#permissions");
+	select.querySelector("option[selected]")?.removeAttribute("selected");
+	select.querySelector('option[value="full"]')?.setAttribute("selected", "");
+	gui.dispatch(select, "change");
+	expect(gui.commands.some(command => command.type === "permissions.set")).toBe(false);
+	const panel = gui.select(".permission-confirm");
+	expect(panel.textContent).toContain("切换到完整授权（无沙箱）？");
+	expect(panel.textContent).toContain("/fixture");
+	expect(panel.textContent).toContain("工作区之外");
+	expect(panel.textContent).toContain("不再逐项批准");
+	expect(panel.textContent).toContain("命令不再使用沙箱隔离");
+	expect(panel.textContent).toContain("计划模式仍禁止写入和命令执行");
+	expect(panel.textContent).toContain("仅对本次会话生效");
+	expect(gui.select("#permission-confirm-cancel").textContent).toContain("取消");
+	gui.select("#permission-confirm-cancel").click();
+	expect(gui.document.querySelector(".permission-confirm")).toBeNull();
+	expect(gui.select<HTMLSelectElement>("#permissions").value).toBe("manual");
+
+	// The typed command takes the same confirmation path instead of bypassing it.
+	const draft = gui.select<HTMLTextAreaElement>("#draft");
+	draft.value = "/permissions full";
+	gui.dispatch(draft, "input");
+	gui.keydown(draft, { key: "Enter" });
+	expect(gui.commands.some(command => command.type === "permissions.set")).toBe(false);
+	expect(gui.document.querySelector(".permission-confirm")).not.toBeNull();
+	gui.select("#permission-confirm-yes").click();
+	const command = gui.commands.findLast(item => item.type === "permissions.set")!;
+	expect(command).toMatchObject({ type: "permissions.set", mode: "full", confirmed: true });
+	gui.reply({ commandId: command.commandId, ok: true, data: { approvalModeNotice: "本会话已完整授权（无沙箱）" } });
+	gui.emit("runtime", { ...snapshot.runtime!, status: "idle", permissions: "full" });
+	expect(gui.select(".full-access-badge").textContent).toContain("完整授权（无沙箱）");
+	expect(gui.select<HTMLSelectElement>("#permissions").value).toBe("full");
+});
+
+test("a refused full-access switch leaves the select on the runtime mode", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	gui.emit("runtime", { ...snapshot.runtime!, status: "idle" });
+	const select = gui.select<HTMLSelectElement>("#permissions");
+	select.querySelector("option[selected]")?.removeAttribute("selected");
+	select.querySelector('option[value="full"]')?.setAttribute("selected", "");
+	gui.dispatch(select, "change");
+	gui.select("#permission-confirm-yes").click();
+	const command = gui.commands.findLast(item => item.type === "permissions.set")!;
+	gui.reply({ commandId: command.commandId, ok: false, code: "refused", message: "回答仍在运行；先停止再切换" });
+	await Bun.sleep(0);
+	expect(gui.select<HTMLSelectElement>("#permissions").value).toBe("manual");
+	expect(gui.document.querySelector(".full-access-badge")).toBeNull();
+});
+
+test("approval cards explain escalation, keep full parameters and send a denial reason", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	const approval = {
+		requestId: "approval-1",
+		scope,
+		kind: "approval" as const,
+		title: "允许运行命令？",
+		detail: "bun add left-pad --exact-full-command",
+		createdAt: 1,
+		approvalSummary: {
+			tool: "bash",
+			kind: "execute" as const,
+			target: "bun add left-pad",
+			cwd: "/fixture/project",
+			parameters: { timeoutMs: 120_000, note: "FULL_PARAMETER_VALUE" },
+			sandboxed: true,
+			networkAllowed: false,
+			timeoutMs: 120_000,
+			review: { risk: "high" as const, reason: "安装全局依赖会修改系统环境", manual: false },
+		},
+	};
+	gui.emit("interaction", approval);
+	const card = gui.document.querySelector(`[id="interaction-approval-1"]`)!;
+	const text = card.textContent ?? "";
+	expect(text).toContain("bun add left-pad");
+	expect(text).toContain("工作目录：/fixture/project");
+	expect(text).toContain("命令隔离：已启用（沙箱）");
+	expect(text).toContain("联网：阻止");
+	expect(text).toContain("风险高");
+	expect(text).toContain("安装全局依赖会修改系统环境");
+	expect(text).toContain("仅本次");
+	expect(text).toContain("本会话");
+	expect(text).toContain("开始处理你的下一条消息");
+	expect(text).toContain("完整参数（JSON；敏感值已遮盖，过大时省略）");
+	expect(text).toContain("FULL_PARAMETER_VALUE");
+	expect(text).toContain("完整目标（卡片显示已截断）");
+	expect(text).toContain("exact-full-command");
+
+	gui.select('[data-deny-reason="approval-1"]').click();
+	const input = gui.select<HTMLTextAreaElement>("#deny-reason-approval-1");
+	input.value = "不要安装全局依赖，改用项目已有依赖";
+	gui.dispatch(input, "input");
+	gui.select('[data-deny-submit="approval-1"]').click();
+	expect(gui.answers.at(-1)).toMatchObject({
+		type: "answer",
+		requestId: "approval-1",
+		answer: {
+			kind: "approval",
+			decision: "deny",
+			reason: "不要安装全局依赖，改用项目已有依赖",
+		},
+	});
+});
+
+test("manual approvals are labeled as manual and an empty denial reason is not sent", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	gui.emit("interaction", {
+		requestId: "approval-manual",
+		scope,
+		kind: "approval" as const,
+		title: "允许运行命令？",
+		createdAt: 2,
+		approvalSummary: {
+			tool: "bash",
+			kind: "execute" as const,
+			target: "pwd",
+			cwd: "/fixture",
+			sandboxed: true,
+			networkAllowed: false,
+			review: { risk: "unknown" as const, reason: "手动授权模式：没有运行自动审核，所以需要你确认。", manual: true },
+		},
+	});
+	const card = gui.document.querySelector(`[id="interaction-approval-manual"]`)!;
+	expect(card.textContent).toContain("手动授权模式：没有运行自动审核");
+	expect(card.textContent).not.toContain("自动审核判定");
+	gui.select('[data-deny-reason="approval-manual"]').click();
+	gui.select('[data-deny-submit="approval-manual"]').click();
+	expect(gui.answers).toHaveLength(0);
+	expect(gui.document.querySelector(".notice")).toBeTruthy();
+});
+
+test("the run-input hint stays visible while running and survives typing", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	const hint = () => gui.select("#run-input-hint").textContent ?? "";
+	expect(hint()).toContain("停止（立即中止）");
+	expect(hint()).toContain("引导（下一次可接收步骤）");
+	expect(hint()).toContain("排队（当前任务结束后）");
+	expect(hint()).toContain("不会立即中止当前步骤");
+	const draft = gui.select<HTMLTextAreaElement>("#draft");
+	draft.value = "运行中补充的限制";
+	gui.dispatch(draft, "input");
+	expect(hint()).toContain("引导（下一次可接收步骤）");
+});

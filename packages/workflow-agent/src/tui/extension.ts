@@ -8,7 +8,7 @@ import { resourcesFromCommand } from "./resources";
 import { traceFromCommand } from "./trace";
 import { mcpMenu } from "./mcp-menu";
 import { handleProductCommand, restoreFromCommand, showProductData, toggleProductPlan } from "./commands";
-import { selectPermissions, updateProductStatus } from "./permissions";
+import { permissionLabel, selectPermissions, updateProductStatus } from "./permissions";
 import { registerProductGuards } from "../control/extension";
 import { assertSurfaceAccepting, classifyProductInput } from "../control/input";
 import type { ProductNotice } from "../control/interactions";
@@ -289,7 +289,7 @@ export function productExtension(
 			else if (choice === "权限状态") {
 				await show(ctx, "权限", {
 					mode: state.policy.mode,
-					permissions: state.policy.approvalMode,
+					permissions: permissionLabel(state.policy.approvalMode),
 					sandbox: state.sandbox.status,
 					allowedDomains: state.config.sandbox.allowedDomains,
 					note: "使用 /permissions 切换授权；完整授权不使用命令沙箱。计划模式独立保持只读。",

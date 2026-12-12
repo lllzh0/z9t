@@ -1,14 +1,22 @@
 import {
+	APPROVAL_DURATION_LABELS,
+	APPROVAL_KIND_LABELS,
+	APPROVAL_RISK_LABELS,
+	approvalModeLabel,
 	CHAT_SOULS,
+	fullAccessConfirmation,
 	isChatSoul,
+	MAX_APPROVAL_REASON_CHARS,
 	MAX_PERSONAL_MEMORY_CHARS,
 	MAX_PROJECT_MEMORY_CHARS,
 	MAX_SESSION_TITLE_CHARS,
 	MAX_TASK_NEXT_STEP_CHARS,
 	PERSONAL_MEMORY_KINDS,
 	PROJECT_MEMORY_MODES,
+	runInputHint,
 } from "@z9t/workflow-ui-protocol";
 import type {
+	ApprovalSummary,
 	ChatSoul,
 	CommandResult,
 	DraftKeyWire,
@@ -164,6 +172,11 @@ const controllerId = crypto.randomUUID();
 const appRoot: HTMLElement = root;
 const permissionNotice = document.getElementById("permission-notice")!;
 let permissionNoticeTimer: number | undefined;
+/** Pre-decision confirmation for switching to full access; nothing is sent while set. */
+let permissionConfirm: { mode: "full"; busy?: boolean } | undefined;
+/** Deny-with-reason drafts survive re-renders and are dropped when the request settles. */
+const denyReasonDrafts = new Map<string, string>();
+const denyReasonOpen = new Set<string>();
 
 let state: WorkbenchState = initialState();
 let socket: WebSocket | undefined;
@@ -428,6 +441,8 @@ function receive(raw: unknown): void {
 		const transcriptChanged = next.transcript !== state.transcript;
 		if (next.runtime?.scope.generation !== state.runtime?.scope.generation || next.epoch !== state.epoch) {
 			clearPermissionNotice();
+			// A confirmation belongs to the runtime it described.
+			permissionConfirm = undefined;
 			if (searchSession && !sameSession(searchSession, next.session)) closeSearch();
 			jobLog = undefined;
 			stoppingJobs.clear();
@@ -612,6 +627,62 @@ function clearPermissionNotice(): void {
 	window.clearTimeout(permissionNoticeTimer);
 	permissionNoticeTimer = undefined;
 	permissionNotice.textContent = "";
+}
+
+/**
+ * Every GUI entry point (topbar select, `/permissions full`, or a programmatic
+ * command) passes through here. Full access is confirmed before anything is
+ * sent; cancel leaves the policy and the select exactly as they were.
+ */
+function requestPermissionChange(mode: "manual" | "auto" | "full"): void {
+	if (!state.runtime) {
+		pushNotice("warning", "当前没有可切换授权方式的运行。");
+		return;
+	}
+	if (mode === state.runtime.permissions) return;
+	if (isRunning(state)) {
+		pushNotice("warning", "回答仍在运行；先停止或等待完成再切换授权方式。");
+		return;
+	}
+	if (mode === "full") {
+		permissionConfirm = { mode: "full" };
+		render();
+		appRoot.querySelector<HTMLButtonElement>("#permission-confirm-cancel")?.focus({ preventScroll: true });
+		return;
+	}
+	void sendPermissionCommand(mode, false);
+}
+
+async function sendPermissionCommand(mode: "manual" | "auto" | "full", confirmed: boolean): Promise<void> {
+	const command = setPermissionsCommand(state, mode, context(), confirmed);
+	if (!command) {
+		pushNotice("warning", "当前会话无法切换授权方式。");
+		return;
+	}
+	permissionConfirm = confirmed ? { mode: "full", busy: true } : undefined;
+	render();
+	if (!send(command)) {
+		permissionConfirm = undefined;
+		render();
+		return;
+	}
+	const result = await awaitCommand(command, 15_000);
+	permissionConfirm = undefined;
+	if (!result) pushNotice("warning", "授权切换结果未确认；请在重新连接后核对顶栏显示的实际权限。");
+	render();
+	appRoot.querySelector<HTMLSelectElement>("#permissions")?.focus({ preventScroll: true });
+}
+
+function confirmFullAccessSwitch(): void {
+	if (!permissionConfirm || permissionConfirm.busy) return;
+	void sendPermissionCommand("full", true);
+}
+
+function cancelPermissionConfirm(): void {
+	if (!permissionConfirm) return;
+	permissionConfirm = undefined;
+	render();
+	appRoot.querySelector<HTMLSelectElement>("#permissions")?.focus({ preventScroll: true });
 }
 
 function handleResult(result: CommandResult): void {
@@ -1695,6 +1766,15 @@ function jumpToReplyActivity(): void {
 
 function render(): void {
 	if (firstLoginVisible) return;
+	// Drop deny-with-reason drafts once their request is settled so a re-used
+	// request id cannot resurrect a stale explanation.
+	if (denyReasonOpen.size || denyReasonDrafts.size) {
+		for (const requestId of [...denyReasonOpen, ...denyReasonDrafts.keys()])
+			if (!state.pending.some(item => item.requestId === requestId)) {
+				denyReasonOpen.delete(requestId);
+				denyReasonDrafts.delete(requestId);
+			}
+	}
 	// Rebuilding the shell while an IME composition is open would discard the
 	// candidate window; batch those updates until composition ends.
 	if (composing) {
@@ -2049,6 +2129,25 @@ function taskPosition(button: HTMLButtonElement): TaskReadingPosition {
 	};
 }
 
+function renderPermissionConfirm(): string {
+	const current = state.runtime?.permissions ?? "manual";
+	const details = fullAccessConfirmation({
+		cwd: state.cwd ?? "未知工作目录",
+		connections: state.resources
+			.filter(resource => resource.kind === "mcp" && resource.enabled)
+			.map(resource => resource.label || resource.key),
+	});
+	const busy = permissionConfirm?.busy === true;
+	return `<section class="permission-confirm" role="alertdialog" aria-labelledby="permission-confirm-title" aria-describedby="permission-confirm-body">
+		<h2 id="permission-confirm-title">${esc(details.title)}</h2>
+		<pre id="permission-confirm-body">${esc(details.body)}</pre>
+		<div class="interaction-actions">
+			<button type="button" id="permission-confirm-cancel" ${busy ? "disabled" : ""}>取消，保持${esc(approvalModeLabel(current))}</button>
+			<button type="button" class="primary" id="permission-confirm-yes" ${busy ? "disabled" : ""}>${busy ? "正在切换…" : `确认切换到${esc(approvalModeLabel("full"))}`}</button>
+		</div>
+	</section>`;
+}
+
 function shell(): string {
 	const runtime = state.runtime;
 	const running = isRunning(state);
@@ -2080,14 +2179,15 @@ function shell(): string {
 		${control === false ? `<span class="badge readonly-badge">只读</span><button id="take-control">接管控制</button>` : ""}
 		<div class="controls">
 			<label class="toggle"><input type="checkbox" id="plan-toggle" ${runtime?.plan ? "checked" : ""} ${runtime && canSend() && !switchingSession && runtime.goal?.status !== "active" ? "" : "disabled"}/> 计划模式</label>
-			<select id="permissions" aria-label="授权方式" ${runtime && canSend() && !running && !switchingSession ? "" : "disabled"}>
+			<select id="permissions" aria-label="授权方式" title="${runtime ? `当前：${approvalModeLabel(runtime.permissions)}` : "授权方式"}" ${runtime && canSend() && !running && !switchingSession ? "" : "disabled"}>
 				${(["manual", "auto", "full"] as const)
 					.map(
 						mode =>
-							`<option value="${mode}" ${runtime?.permissions === mode ? "selected" : ""}>${mode === "manual" ? "手动批准" : mode === "auto" ? "自动批准" : "完全访问"}</option>`,
+							`<option value="${mode}" ${runtime?.permissions === mode ? "selected" : ""}>${esc(approvalModeLabel(mode))}</option>`,
 					)
 					.join("")}
 			</select>
+			${runtime?.permissions === "full" ? `<span class="badge full-access-badge" id="full-access-badge" title="命令沙箱已关闭；可读写工作区外文件并访问网络；仅本会话生效，重启后不继承">${esc(approvalModeLabel("full"))} · 仅本会话</span>` : ""}
 		</div>
 	</header>
 	<div class="body">
@@ -2106,6 +2206,7 @@ function shell(): string {
 			${renderWorkspaceGroups(state.recentWorkspaces, state.cwd, openWorkspaceGroups, workspaceSessionGroups, !canSend() || switchingSession || presetSwitchBlocked())}
 		</aside>
 		<main class="chat" aria-label="工作区">
+			${permissionConfirm ? renderPermissionConfirm() : ""}
 			${previewSession ? "" : renderSessionTasks(state.session)}
 			${searchOpen && searchSession ? renderSearch() : ""}
 			<section class="transcript" data-scope="${esc(JSON.stringify([state.epoch, runtime?.scope.generation, state.session]))}" aria-label="当前会话">
@@ -2136,6 +2237,7 @@ function shell(): string {
 				<textarea id="draft" rows="2" aria-label="输入任务" aria-autocomplete="list" ${switchingSession || !state.session || draftConflict ? "readonly" : ""}
 					aria-controls="${visibleWorkbenchCommands().length ? "slash-list" : "skill-list"}"
 					placeholder="输入任务，/ 命令，$ 技能，Shift+Enter 换行"></textarea>
+				${running && canSend() ? `<p class="run-input-hint" id="run-input-hint" role="note">${esc(runInputHint({ stop: "Esc", steer: "Ctrl/⌘+Enter", queue: "Enter" }))}</p>` : ""}
 				<div class="composer-toolbar">
 					${renderModelControls()}
 					<div class="composer-actions">
@@ -2533,7 +2635,9 @@ function runWorkbenchCommand(name: string, args = "", consume = false): void {
 				dispatch(setCodeModeCommand(state, args, context()));
 			} else {
 				if (args !== "manual" && args !== "auto" && args !== "full") return usage();
-				dispatch(setPermissionsCommand(state, args, context()));
+				finish();
+				requestPermissionChange(args);
+				render();
 			}
 			break;
 		case "stop":
@@ -2998,7 +3102,7 @@ function renderRuntimePanel(): string {
 			${
 				settingsDraft
 					? `<form id="workbench-settings-form">
-				<label class="runtime-row">默认审批方式 <select id="settings-approval" ${settingsBusy || !canSend() ? "disabled" : ""}><option value="manual" ${settingsDraft.approval === "manual" ? "selected" : ""}>手动批准</option><option value="auto" ${settingsDraft.approval === "auto" ? "selected" : ""}>自动批准</option></select></label>
+				<label class="runtime-row">默认审批方式 <select id="settings-approval" ${settingsBusy || !canSend() ? "disabled" : ""}><option value="manual" ${settingsDraft.approval === "manual" ? "selected" : ""}>${esc(approvalModeLabel("manual"))}</option><option value="auto" ${settingsDraft.approval === "auto" ? "selected" : ""}>${esc(approvalModeLabel("auto"))}</option></select></label>
 				<label class="runtime-row">每次搜索的结果上限 <input id="settings-search-limit" type="number" min="1" max="10" required value="${settingsDraft.searchLimit || ""}" ${settingsBusy || !canSend() ? "disabled" : ""} /></label>
 				<p class="hint">保存到共享配置，下次启动或切换工作区时应用。预设可覆盖默认值。</p>
 				<button type="submit" class="primary" ${settingsBusy || !canSend() ? "disabled" : ""}>保存默认值</button>
@@ -3030,7 +3134,7 @@ function renderRuntimePanel(): string {
 		</label>`
 		}
 		<label class="runtime-row"><input type="checkbox" id="traces-toggle" ${state.resourcesEnabled ? "checked" : ""}/> 记录请求轨迹</label>
-		<div class="runtime-row">计划模式：${runtime?.plan ? "开" : "关"} · 权限：${runtime?.permissions ?? "-"}（可在顶栏切换）</div>
+		<div class="runtime-row">计划模式：${runtime?.plan ? "开" : "关"} · 权限：${runtime ? esc(approvalModeLabel(runtime.permissions)) : "-"}（可在顶栏切换${runtime?.permissions === "full" ? "；完整授权仅本会话" : ""}）</div>
 		<div class="runtime-row">预设：<select id="preset-select" ${canSend() && !switchingSession && !presetSwitchBlocked() ? "" : "disabled"}>${state.presets
 			.map(
 				item =>
@@ -3378,11 +3482,69 @@ function renderFileApproval(preview: FileApprovalPreview, id: string): string {
 		}`;
 }
 
+function formatApprovalTimeout(ms: number): string {
+	if (ms % 60_000 === 0) return `${ms / 60_000} 分钟`;
+	if (ms % 1_000 === 0) return `${ms / 1_000} 秒`;
+	return `${ms} 毫秒`;
+}
+
+/**
+ * Explains what will happen and why the user was asked. The exact target (the
+ * complete command) is never replaced by the 2,000-character `detail`
+ * summary; full parameters stay in a collapsed detail.
+ */
+function renderApprovalSummary(summary: ApprovalSummary, requestId: string, includeParameters: boolean): string {
+	const kind = APPROVAL_KIND_LABELS[summary.kind];
+	const review = summary.review.manual
+		? "手动授权模式：没有运行自动审核，所以需要你确认。"
+		: `自动审核判定为风险${APPROVAL_RISK_LABELS[summary.review.risk]}：${summary.review.reason}`;
+	const target =
+		summary.kind === "execute" || summary.target.includes("\n")
+			? `<pre class="approval-command" id="approval-command-${esc(requestId)}">${esc(summary.target)}</pre>`
+			: `<p class="approval-target"><code>${esc(summary.target)}</code></p>`;
+	const parameters =
+		includeParameters && summary.parameters && Object.keys(summary.parameters).length
+			? `<details class="approval-details" id="approval-params-${esc(requestId)}">
+				<summary>完整参数（JSON；敏感值已遮盖，过大时省略）</summary>
+				<pre>${esc(JSON.stringify(summary.parameters, null, 2))}</pre>
+			</details>`
+			: "";
+	const risk = summary.review.manual ? "" : `风险${APPROVAL_RISK_LABELS[summary.review.risk]} · `;
+	return `<p class="approval-action">操作：<strong>${esc(summary.tool)}</strong> · ${esc(kind)}</p>
+		${target}
+		<p class="approval-meta">工作目录：<code>${esc(summary.cwd)}</code> · 命令隔离：${summary.sandboxed ? "已启用（沙箱）" : "已关闭（无沙箱）"} · 联网：${summary.networkAllowed ? "允许" : "阻止"}${summary.timeoutMs !== undefined ? ` · 超时：${esc(formatApprovalTimeout(summary.timeoutMs))}` : ""}</p>
+		<p class="approval-reason"><strong>为什么需要你确认：</strong>${risk}${esc(review)}</p>
+		${parameters}`;
+}
+
+function renderDenyReasonForm(requestId: string): string {
+	if (!denyReasonOpen.has(requestId)) return "";
+	return `<div class="deny-reason">
+		<label for="deny-reason-${esc(requestId)}">拒绝理由（会作为工具错误返回给模型，本次操作不会执行）</label>
+		<textarea id="deny-reason-${esc(requestId)}" class="free-answer" data-deny-input="${esc(requestId)}" rows="2" maxlength="${MAX_APPROVAL_REASON_CHARS}" placeholder="例如：不要安装全局依赖，改用项目已有依赖">${esc(denyReasonDrafts.get(requestId) ?? "")}</textarea>
+		<div class="interaction-actions">
+			<button type="button" data-deny-submit="${esc(requestId)}">提交拒绝并说明</button>
+			<button type="button" data-deny-cancel="${esc(requestId)}">取消说明</button>
+		</div>
+	</div>`;
+}
+
 function renderInteraction(pending: WorkbenchState["pending"][number]): string {
 	const filePreview = pending.kind === "approval" ? pending.filePreview : undefined;
-	const title = filePreview
+	const summary = pending.kind === "approval" ? pending.approvalSummary : undefined;
+	const heading = filePreview
 		? renderFileApproval(filePreview, `approval-details-${pending.scope.generation}-${pending.requestId}`)
-		: `<h3>${esc(pending.title)}</h3>${pending.detail ? `<pre>${esc(pending.detail)}</pre>` : ""}`;
+		: `<h3>${esc(pending.title)}</h3>`;
+	const exactTarget =
+		summary && pending.detail
+			? `<details class="approval-details" id="approval-target-${esc(pending.requestId)}">
+				<summary>完整目标（卡片显示已截断）</summary>
+				<pre>${esc(pending.detail)}</pre>
+			</details>`
+			: "";
+	const title = summary
+		? `${heading}${renderApprovalSummary(summary, pending.requestId, !filePreview)}${exactTarget}`
+		: `${heading}${!filePreview && pending.detail ? `<pre>${esc(pending.detail)}</pre>` : ""}`;
 	const request = `data-request="${esc(pending.requestId)}"`;
 	const target = `id="interaction-${esc(pending.requestId)}" tabindex="-1"`;
 	if (pending.kind === "question") {
@@ -3401,7 +3563,7 @@ function renderInteraction(pending: WorkbenchState["pending"][number]): string {
 		pending.kind === "approval"
 			? [
 					{ value: "once", label: "仅本次" },
-					{ value: "session", label: filePreview ? "本会话允许完全相同的请求" : "本会话" },
+					{ value: "session", label: filePreview ? "本会话允许完全相同的请求" : "本会话（仅相同请求）" },
 					{ value: "deny", label: "拒绝" },
 				]
 			: [
@@ -3409,10 +3571,17 @@ function renderInteraction(pending: WorkbenchState["pending"][number]): string {
 					{ value: "run", label: "本次运行" },
 					{ value: "deny", label: "拒绝" },
 				];
+	const denyForm = pending.kind === "approval" ? renderDenyReasonForm(pending.requestId) : "";
+	const denyButton =
+		pending.kind === "approval"
+			? `<button type="button" data-deny-reason="${esc(pending.requestId)}">拒绝并说明</button>`
+			: "";
 	return `<div class="interaction${filePreview ? " file-approval" : ""}" ${target}>${title}<div class="interaction-actions">${decisions
 		.map(decision => `<button data-decision="${decision.value}" ${request}>${decision.label}</button>`)
-		.join("")}</div>${
-		filePreview ? '<p class="approval-scope">开始处理你的下一条消息时，本会话许可会失效。</p>' : ""
+		.join("")}${denyButton}</div>${denyForm}${
+		pending.kind === "approval"
+			? `<p class="approval-scope">${esc(APPROVAL_DURATION_LABELS.once)} ${esc(APPROVAL_DURATION_LABELS.session)}</p>`
+			: ""
 	}</div>`;
 }
 
@@ -4719,10 +4888,16 @@ function bind(): void {
 		if (select.value && select.value !== state.session?.presetId) void switchSession(undefined, select.value);
 	});
 	appRoot.querySelector("#permissions")?.addEventListener("change", event => {
-		const mode = (event.target as HTMLSelectElement).value;
-		const command = setPermissionsCommand(state, mode as "manual" | "auto" | "full", context());
-		if (command) send(command);
+		const select = event.currentTarget as HTMLSelectElement;
+		const mode = select.value as "manual" | "auto" | "full";
+		// The select always mirrors the policy: an unconfirmed or blocked switch
+		// immediately falls back to the mode the runtime actually reports.
+		select.value = state.runtime?.permissions ?? "manual";
+		if (mode !== "manual" && mode !== "auto" && mode !== "full") return;
+		requestPermissionChange(mode);
 	});
+	appRoot.querySelector("#permission-confirm-cancel")?.addEventListener("click", cancelPermissionConfirm);
+	appRoot.querySelector("#permission-confirm-yes")?.addEventListener("click", confirmFullAccessSwitch);
 	const textarea = appRoot.querySelector<HTMLTextAreaElement>("#draft");
 	appRoot.querySelector("#open-commands")?.addEventListener("click", () => {
 		const open = visibleWorkbenchCommands().length !== 0;
@@ -4887,12 +5062,63 @@ function bind(): void {
 			const requestId = button.dataset.request ?? "";
 			const decision = (button.dataset.decision ?? "deny") as "once" | "session" | "run" | "deny";
 			const kind = state.pending.find(item => item.requestId === requestId)?.kind;
-			if (kind === "approval")
+			if (kind === "approval") {
+				if (decision === "deny") {
+					denyReasonOpen.delete(requestId);
+					denyReasonDrafts.delete(requestId);
+				}
 				answer(requestId, { kind: "approval", decision: decision as "once" | "session" | "deny" });
-			else if (kind === "tool-access")
+			} else if (kind === "tool-access")
 				answer(requestId, { kind: "tool-access", decision: decision as "once" | "run" | "deny" });
 			else if (kind === "resource-access")
 				answer(requestId, { kind: "resource-access", decision: decision as "once" | "run" | "deny" });
+		});
+	}
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-deny-reason]")) {
+		button.addEventListener("click", () => {
+			const requestId = button.dataset.denyReason ?? "";
+			if (!requestId) return;
+			denyReasonOpen.add(requestId);
+			render();
+			appRoot
+				.querySelector<HTMLTextAreaElement>(`[data-deny-input="${CSS.escape(requestId)}"]`)
+				?.focus({ preventScroll: true });
+		});
+	}
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-deny-cancel]")) {
+		button.addEventListener("click", () => {
+			const requestId = button.dataset.denyCancel ?? "";
+			denyReasonOpen.delete(requestId);
+			denyReasonDrafts.delete(requestId);
+			render();
+			appRoot.querySelector<HTMLButtonElement>(`[data-deny-reason="${CSS.escape(requestId)}"]`)?.focus();
+		});
+	}
+	for (const input of appRoot.querySelectorAll<HTMLTextAreaElement>("[data-deny-input]")) {
+		input.addEventListener("input", () => {
+			const requestId = input.dataset.denyInput ?? "";
+			if (requestId) denyReasonDrafts.set(requestId, input.value);
+		});
+	}
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-deny-submit]")) {
+		button.addEventListener("click", () => {
+			const requestId = button.dataset.denySubmit ?? "";
+			if (!requestId) return;
+			if (!canSend()) {
+				pushNotice("warning", "当前窗口只读或连接已断开，答复未发送。");
+				return;
+			}
+			const input = appRoot.querySelector<HTMLTextAreaElement>(`[data-deny-input="${CSS.escape(requestId)}"]`);
+			const reason = (input?.value ?? denyReasonDrafts.get(requestId) ?? "").trim();
+			if (!reason) {
+				pushNotice("warning", "请填写拒绝理由；只想直接拒绝时请选择“拒绝”。");
+				input?.focus();
+				return;
+			}
+			denyReasonOpen.delete(requestId);
+			denyReasonDrafts.delete(requestId);
+			answer(requestId, { kind: "approval", decision: "deny", reason });
+			render();
 		});
 	}
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-answer]")) {
@@ -4964,6 +5190,11 @@ window.addEventListener("keydown", event => {
 		return;
 	}
 	if (shortcuts.escape(event) && !event.repeat) {
+		if (permissionConfirm) {
+			event.preventDefault();
+			cancelPermissionConfirm();
+			return;
+		}
 		if (sessionMenu && !sessionOrganizationPending) {
 			event.preventDefault();
 			sessionMenu = undefined;

@@ -68,6 +68,39 @@ test("workspace layout hides the rail at narrow widths and strips control codes 
 	}
 });
 
+test("running tasks keep the stop/steer/queue hint visible in the layout rail and header", () => {
+	const base = {
+		workspace: "项目",
+		session: "讨论",
+		model: "demo",
+		status: "执行中",
+		permission: "完整授权（无沙箱） · 仅本会话",
+		fullAccess: true,
+		trace: false,
+		sessions: [],
+		skills: [],
+		tools: 3,
+		queued: 0,
+	};
+	const layout = new InkLayout(() => ({
+		...base,
+		runHint: "Esc 停止（立即中止） · Enter 引导（下一次可接收步骤） · Ctrl+Q 排队（当前任务结束后）",
+	}));
+	const viewport = { columns: 120, rows: 24 };
+	const lines = layout.render(viewport, ["正文"], layout.measure(viewport));
+	const text = Bun.stripANSI(lines.join("\n"));
+	expect(text).toContain("停止（立即中止）");
+	expect(text).toContain("引导（下一次可接收步骤）");
+	expect(text).toContain("排队（当前任务结束后）");
+	expect(text).toContain("完整授权（无沙箱）");
+	// Without a run hint the separator returns; the rail must not leak a stale hint.
+	const idle = new InkLayout(() => base);
+	const idleText = Bun.stripANSI(
+		idle.render(viewport, ["正文"], idle.measure(viewport)).join("\n"),
+	);
+	expect(idleText).not.toContain("下一次可接收步骤");
+});
+
 test("session drafts restore text, pasted atoms and images after switching, including committed UI failures", async () => {
 	const tui = new TUI(new VirtualTerminal());
 	const editor = new CustomEditor(tui);

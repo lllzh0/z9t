@@ -134,6 +134,26 @@ try {
 				},
 			});
 		}
+		// A human-facing surface is required to raise full access. These scenarios
+		// use /permissions full as setup; this stub stands in for the confirmation
+		// dialog while the product-level refusal of headless hosts stays intact.
+		if (
+			options.resumeScenario === "busy" ||
+			(options.commands ?? []).some(command => /^\/permissions\s+full\b/.test(command.trim()))
+		) {
+			const permissionUI: ExtensionUIContext = Object.create(ui);
+			permissionUI.confirm = async () => true;
+			await initializeExtensions(host.session, {
+				uiContext: permissionUI,
+				mode: "tui",
+				reportSendError: (_action, error) => {
+					throw error;
+				},
+				reportRuntimeError: error => {
+					notifications.push(error.error);
+				},
+			});
+		}
 		let actionResult: unknown;
 		let undoExpectedMode: number | undefined;
 		let undoConfirmations = 0;
@@ -418,7 +438,7 @@ try {
 						undoConfirmationText = title;
 						return "确认恢复";
 					}
-					return "仅本次允许";
+					return "仅本次允许（本次操作完成后失效）";
 				};
 				await initializeExtensions(host.session, {
 					uiContext: interactiveUI,
@@ -471,7 +491,7 @@ try {
 						undoConfirmationText = title;
 						return "取消恢复";
 					}
-					return "仅本次允许";
+					return "仅本次允许（本次操作完成后失效）";
 				};
 				await initializeExtensions(host.session, {
 					uiContext: interactiveUI,

@@ -3,6 +3,20 @@ import { chooseApproval, formatApproval } from "../src/tui/operation-preview";
 import { formatCommandResult } from "../src/tui/command-result";
 import type { Job } from "../src/processes/supervisor";
 
+test("approval preview states the escalation risk or that manual mode skipped review", () => {
+	const escalated = formatApproval({
+		tool: "bash",
+		kind: "execute",
+		target: "npm i -g tool",
+		parameters: { timeoutMs: 10_000 },
+		review: { decision: "ask", risk: "high", reason: "安装全局依赖会修改系统环境" },
+	});
+	expect(escalated).toContain("自动审核 · 风险高：安装全局依赖会修改系统环境");
+	expect(escalated).toContain("运行命令");
+	const manual = formatApproval({ tool: "bash", kind: "execute", target: "pwd", parameters: {} });
+	expect(manual).toContain("手动授权：没有运行自动审核");
+});
+
 test("edit approval shows removed and added lines without turning the preview into a grant", () => {
 	const request = {
 		tool: "edit",

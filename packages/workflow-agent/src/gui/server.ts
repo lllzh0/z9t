@@ -250,17 +250,41 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 	const sendSnapshot = async (socket: ServerWebSocket<SocketData>): Promise<void> => {
 		if (snapshotSockets.has(socket)) return;
 		snapshotSockets.add(socket);
+		let recovered = false;
 		try {
 			for (let attempt = 0; attempt < 2; attempt++) {
 				const cursor = events.cursor;
 				const epoch = events.epoch;
-				const snapshot = await sessionWorker().snapshot();
+				let snapshot: GuiSnapshot;
+				try {
+					snapshot = await sessionWorker().snapshot();
+				} catch (error) {
+					// A validation failure has already cancelled the invalid prompt;
+					// retry once instead of tearing down the browser connection.
+					if (attempt === 0) {
+						recovered = true;
+						continue;
+					}
+					throw error;
+				}
 				if (!sockets.has(socket)) return;
-				if (epoch !== events.epoch) continue;
+				if (epoch !== events.epoch) {
+					recovered = true;
+					continue;
+				}
 				const replay = events.resume(cursor);
-				if (replay.kind !== "events") continue;
+				if (replay.kind !== "events") {
+					recovered = true;
+					continue;
+				}
 				if (sendEvent(socket, events.snapshotEvent(snapshot, cursor)))
 					for (const item of replay.events) if (!sendEvent(socket, item)) break;
+				if (recovered)
+					wsError(
+						socket,
+						"snapshot_retry",
+						"快照校验失败，已自动重试；请核对当前审批与界面状态。",
+					);
 				return;
 			}
 			throw new Error("快照期间事件过多，请重新连接");
@@ -377,7 +401,9 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 						for (const entry of replay.events) if (!sendEvent(socket, entry)) return;
 					} else await sendSnapshot(socket);
 				} catch {
-					socket.close(1011, "快照失败");
+					// Keep the browser connected: a failed snapshot can be retried by the
+					// page instead of forcing a reconnect loop.
+					wsError(socket, "snapshot_failed", "快照读取失败；连接保持，请重试或刷新页面。");
 					return;
 				}
 				sendHello(socket);
@@ -399,9 +425,13 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 						const correctEpoch = message.epoch === undefined || message.epoch === events.epoch;
 						const cursor = correctEpoch && typeof message.cursor === "number" ? message.cursor : -1;
 						const replay = events.resume(cursor);
-						if (replay.kind === "snapshot")
-							await sendSnapshot(socket).catch(() => socket.close(1011, "快照失败"));
-						else for (const entry of replay.events) if (!sendEvent(socket, entry)) break;
+						if (replay.kind === "snapshot") {
+							try {
+								await sendSnapshot(socket);
+							} catch {
+								wsError(socket, "snapshot_failed", "快照读取失败；连接保持，请重试或刷新页面。");
+							}
+						} else for (const entry of replay.events) if (!sendEvent(socket, entry)) break;
 						return;
 					}
 					if (message.type === "takeControl") {

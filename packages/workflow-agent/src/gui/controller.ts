@@ -91,7 +91,7 @@ export interface RuntimePort {
 	dropGoal(): Promise<void>;
 	setPlan(plan: boolean): void;
 	setCodeMode?(mode: CodeMode): void;
-	setPermissions(mode: ApprovalMode): Promise<string | undefined>;
+	setPermissions(mode: ApprovalMode, options?: { confirmed?: boolean }): Promise<string | undefined>;
 	selectModel(model: ModelSelection): Promise<void>;
 	setTracesEnabled(enabled: boolean): void;
 	sidechatSubmit(channelId: string, prompt: string): Promise<SideChatReplyWire>;
@@ -336,7 +336,9 @@ export class GuiController {
 				runtime.setCodeMode(command.mode);
 				return undefined;
 			case "permissions.set": {
-				const approvalModeNotice = await runtime.setPermissions(command.mode);
+				const approvalModeNotice = await runtime.setPermissions(command.mode, {
+					confirmed: command.confirmed === true,
+				});
 				return approvalModeNotice ? { approvalModeNotice } : undefined;
 			}
 			case "traces.setEnabled":

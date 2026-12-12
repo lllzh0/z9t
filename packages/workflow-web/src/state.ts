@@ -342,10 +342,11 @@ export function setPermissionsCommand(
 	state: WorkbenchState,
 	mode: ApprovalMode,
 	context: CommandContext,
+	confirmed = false,
 ): GuiCommand | undefined {
 	const scope = runtimeScope(state);
 	if (!scope) return undefined;
-	return { ...meta(context), type: "permissions.set", target: scope, mode };
+	return { ...meta(context), type: "permissions.set", target: scope, mode, ...(confirmed ? { confirmed: true } : {}) };
 }
 
 export function selectModelCommand(

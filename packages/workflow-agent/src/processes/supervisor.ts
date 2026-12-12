@@ -126,13 +126,16 @@ export class Supervisor {
 		this.assertExecutionAllowed?.();
 		if (options.gitWrite && !looksLikeGitWrite(command))
 			throw new Error("Git 写权限只接受单条 git 命令，不接受 shell 组合、重定向或替换");
+		// A fractional model-supplied timeout must not reach the approval card,
+		// which displays an integer millisecond budget.
+		const timeoutMs = Math.round(Math.min(Math.max(options.timeoutMs ?? 120_000, 10), 1_200_000));
 		const revision = this.policy.revision;
 		await this.policy.authorize(
 			{
 				tool: "bash",
 				kind: "execute",
 				target: command,
-				parameters: { timeoutMs: options.timeoutMs ?? 120_000, ...(options.gitWrite ? { gitWrite: true } : {}) },
+				parameters: { timeoutMs, ...(options.gitWrite ? { gitWrite: true } : {}) },
 			},
 			startSignal,
 		);
@@ -242,7 +245,7 @@ export class Supervisor {
 			() => {
 				void this.stop(job.id, "timed_out").catch(() => undefined);
 			},
-			Math.min(Math.max(options.timeoutMs ?? 120_000, 10), 1_200_000),
+			timeoutMs,
 		);
 		if (options.signal?.aborted) abort();
 		this.onJobsChanged?.();

@@ -1,4 +1,5 @@
 import type {
+	ApprovalSummary,
 	FileApprovalPreview,
 	GuiInteractionAnswer,
 	InteractionKind,
@@ -6,6 +7,7 @@ import type {
 	PendingInteraction,
 	RuntimeScope,
 } from "@z9t/workflow-ui-protocol";
+import { MAX_APPROVAL_REASON_CHARS } from "@z9t/workflow-ui-protocol";
 
 export interface InteractionRequest {
 	kind: InteractionKind;
@@ -13,6 +15,7 @@ export interface InteractionRequest {
 	sideChannelId?: string;
 	detail?: string;
 	filePreview?: FileApprovalPreview;
+	approvalSummary?: ApprovalSummary;
 	options?: InteractionOption[];
 }
 
@@ -71,7 +74,14 @@ export class InteractionBroker {
 	}
 
 	pending(): PendingInteraction[] {
-		return [...this.#pending.values()].map(entry => ({ ...entry.request }));
+		return [...this.#pending.values()].map(entry => ({
+			...entry.request,
+			...(entry.request.filePreview ? { filePreview: { ...entry.request.filePreview } } : {}),
+			...(entry.request.approvalSummary
+				? { approvalSummary: structuredClone(entry.request.approvalSummary) }
+				: {}),
+			...(entry.request.options ? { options: entry.request.options.map(option => ({ ...option })) } : {}),
+		}));
 	}
 
 	/** Open a prompt and settle it with the next valid answer or cancellation. */
@@ -87,6 +97,9 @@ export class InteractionBroker {
 			...(input.sideChannelId ? { sideChannelId: input.sideChannelId } : {}),
 			...(input.detail === undefined ? {} : { detail: input.detail }),
 			...(input.filePreview === undefined ? {} : { filePreview: { ...input.filePreview } }),
+			...(input.approvalSummary === undefined
+				? {}
+				: { approvalSummary: structuredClone(input.approvalSummary) }),
 			...(input.options === undefined ? {} : { options: input.options.map(option => ({ ...option })) }),
 			createdAt: Date.now(),
 		};
@@ -113,6 +126,14 @@ export class InteractionBroker {
 		if (!entry) throw new Error("交互请求已失效；请刷新界面后重试");
 		if (!sameScope(scope, entry.request.scope)) throw new Error("交互请求属于其它会话；旧批准不会生效");
 		if (!decisionFor(entry.request.kind, answer)) throw new Error("交互答复类型与请求不匹配");
+		if (answer.kind === "approval" && answer.reason !== undefined) {
+			// A reason is a denial explanation for the model. Reject it on approvals
+			// and empty strings so it cannot silently become a different decision.
+			if (answer.decision !== "deny") throw new Error("只有拒绝答复可以携带理由");
+			const reason = answer.reason.trim();
+			if (!reason) throw new Error("拒绝理由不能为空；不说明时请直接拒绝");
+			if (reason.length > MAX_APPROVAL_REASON_CHARS) throw new Error("拒绝理由超出长度上限");
+		}
 		if (answer.kind === "question" && answer.status === "answered" && !answer.value.trim())
 			throw new Error("问题回答为空；取消请选择取消");
 		if (answer.kind === "question" && answer.status === "cancelled") {

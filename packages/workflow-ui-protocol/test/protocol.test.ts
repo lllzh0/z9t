@@ -2,11 +2,19 @@ import { expect, test } from "bun:test";
 import {
 	GUI_PROTOCOL_VERSION,
 	GuiProtocolError,
+	MAX_APPROVAL_REASON_CHARS,
+	RUN_INPUT_EFFECTS,
+	approvalModeLabel,
+	fullAccessConfirmation,
 	isGuiEventPayload,
+	parseApprovalSummary,
 	parseGuiCommand,
+	parseGuiInteractionAnswer,
 	parseGuiTicket,
+	parsePendingInteraction,
 	parseProjectApplyCommand,
 	parseUiStateUpdate,
+	runInputHint,
 	type GuiCommand,
 	type WorkspaceScope,
 	type RuntimeScope,
@@ -373,4 +381,263 @@ test("starting a task validates its target and exact preset-qualified session", 
 	expect(() => parseProjectApplyCommand({ ...command, taskId: "" })).toThrow(GuiProtocolError);
 	expect(() => parseProjectApplyCommand({ ...command, session: { sessionId: "s" } })).toThrow(GuiProtocolError);
 	expect(() => parseProjectApplyCommand({ ...command, stage: "done" })).toThrow(GuiProtocolError);
+});
+
+test("the same authorization names are shared by both surfaces", () => {
+	expect(approvalModeLabel("manual")).toBe("手动授权");
+	expect(approvalModeLabel("auto")).toBe("自动授权");
+	expect(approvalModeLabel("full")).toBe("完整授权（无沙箱）");
+});
+
+test("the pre-decision full-access explanation names scope, isolation, connections and lifetime", () => {
+	const details = fullAccessConfirmation({ cwd: "/work/项目", connections: ["remote-a", "remote-b"] });
+	expect(details.title).toBe("切换到完整授权（无沙箱）？");
+	for (const text of [
+		"不再逐项批准",
+		"工作区之外",
+		"访问网络",
+		"命令不再使用沙箱隔离",
+		"计划模式仍禁止写入和命令执行",
+		"当前工作目录：/work/项目",
+		"remote-a、remote-b",
+		"会在切换时断开",
+		"仅对本次会话生效",
+		"重启",
+		"不需要输入确认词",
+	]) {
+		expect(details.body).toContain(text);
+	}
+});
+
+test("the run-input hint names all three effects and says steering is not an abort", () => {
+	const hint = runInputHint({ stop: "Esc", steer: "Enter", queue: "Ctrl+Q" });
+	expect(hint).toContain(`Esc ${RUN_INPUT_EFFECTS.stop}`);
+	expect(hint).toContain(`Enter ${RUN_INPUT_EFFECTS.steer}`);
+	expect(hint).toContain(`Ctrl+Q ${RUN_INPUT_EFFECTS.queue}`);
+	expect(hint).toContain("下一次可接收步骤");
+	expect(hint).toContain("当前任务结束后");
+	expect(hint).toContain("立即中止");
+	expect(hint).toContain("不会立即中止当前步骤");
+});
+
+test("permissions.set accepts an explicit confirmation flag only for the full switch", () => {
+	const request = command({ type: "permissions.set", target: runtime, mode: "full" });
+	expect(parseGuiCommand({ ...request, confirmed: true })).toMatchObject({ mode: "full", confirmed: true });
+	expect(parseGuiCommand(request)).toMatchObject({ mode: "full" });
+	expectProtocolError(() => parseGuiCommand({ ...request, confirmed: "yes" }), "bad_field");
+});
+
+test("approval answers accept a bounded reason only with a denial", () => {
+	expect(parseGuiInteractionAnswer({ kind: "approval", decision: "deny" })).toEqual({
+		kind: "approval",
+		decision: "deny",
+	});
+	expect(
+		parseGuiInteractionAnswer({ kind: "approval", decision: "deny", reason: "改用项目已有依赖" }),
+	).toMatchObject({ decision: "deny", reason: "改用项目已有依赖" });
+	expectProtocolError(
+		() => parseGuiInteractionAnswer({ kind: "approval", decision: "once", reason: "not a denial" }),
+		"bad_field",
+	);
+	expectProtocolError(
+		() => parseGuiInteractionAnswer({ kind: "approval", decision: "deny", reason: "  " }),
+		"bad_field",
+	);
+	expectProtocolError(
+		() =>
+			parseGuiInteractionAnswer({
+				kind: "approval",
+				decision: "deny",
+				reason: "长".repeat(MAX_APPROVAL_REASON_CHARS + 1),
+			}),
+		"bad_field",
+	);
+	expectProtocolError(
+		() => parseGuiInteractionAnswer({ kind: "approval", decision: "deny", reason: 42 }),
+		"bad_field",
+	);
+});
+
+const approvalSummary = {
+	tool: "bash",
+	kind: "execute" as const,
+	target: "bun add left-pad",
+	cwd: "/work",
+	parameters: { timeoutMs: 120_000 },
+	sandboxed: true,
+	networkAllowed: false,
+	timeoutMs: 120_000,
+	review: { risk: "high" as const, reason: "安装全局依赖会修改系统环境", manual: false },
+};
+
+function pendingInteraction(extra: Record<string, unknown> = {}) {
+	return {
+		requestId: "interaction-1",
+		scope: runtime,
+		kind: "approval" as const,
+		title: "允许运行命令？",
+		detail: "execute · bun add left-pad",
+		createdAt: 12,
+		...extra,
+	};
+}
+
+test("a structured approval summary is validated and returned", () => {
+	expect(parseApprovalSummary(approvalSummary)).toEqual(approvalSummary);
+	expect(parseApprovalSummary({ ...approvalSummary, parameters: undefined }).parameters).toBeUndefined();
+});
+
+test("malformed approval summaries are rejected instead of rendered as trust", () => {
+	expectProtocolError(() => parseApprovalSummary({ ...approvalSummary, kind: "run" }), "bad_field");
+	expectProtocolError(() => parseApprovalSummary({ ...approvalSummary, target: "" }), "bad_field");
+	expectProtocolError(() => parseApprovalSummary({ ...approvalSummary, cwd: "" }), "bad_field");
+	expectProtocolError(() => parseApprovalSummary({ ...approvalSummary, sandboxed: "yes" }), "bad_field");
+	expectProtocolError(() => parseApprovalSummary({ ...approvalSummary, timeoutMs: -1 }), "bad_field");
+	expectProtocolError(() => parseApprovalSummary({ ...approvalSummary, review: null }), "bad_field");
+	expectProtocolError(
+		() => parseApprovalSummary({ ...approvalSummary, review: { ...approvalSummary.review, risk: "severe" } }),
+		"bad_field",
+	);
+	expectProtocolError(
+		() => parseApprovalSummary({ ...approvalSummary, review: { ...approvalSummary.review, manual: "no" } }),
+		"bad_field",
+	);
+	expectProtocolError(() => parseApprovalSummary({ ...approvalSummary, parameters: ["not", "an", "object"] }), "bad_field");
+	expectProtocolError(
+		() => parseApprovalSummary({ ...approvalSummary, parameters: { payload: "长".repeat(2_000_001) } }),
+		"bad_field",
+	);
+	expectProtocolError(() => parseApprovalSummary({ ...approvalSummary, unexpected: true }), "bad_field");
+});
+
+test("pending interactions accept an older producer without a summary and a validated summary with one", () => {
+	const legacy = pendingInteraction();
+	expect(parsePendingInteraction(legacy)).toMatchObject({ requestId: "interaction-1", kind: "approval" });
+	expect(parsePendingInteraction(legacy)).not.toHaveProperty("approvalSummary");
+	const current = pendingInteraction({ approvalSummary });
+	expect(parsePendingInteraction(current)).toMatchObject({ approvalSummary });
+});
+
+test("malformed pending interactions are rejected before they reach a card", () => {
+	expectProtocolError(() => parsePendingInteraction({ ...pendingInteraction(), requestId: "" }), "bad_field");
+	expectProtocolError(() => parsePendingInteraction({ ...pendingInteraction(), kind: "permission" }), "bad_field");
+	expectProtocolError(() => parsePendingInteraction({ ...pendingInteraction(), title: "" }), "bad_field");
+	expectProtocolError(
+		() => parsePendingInteraction({ ...pendingInteraction(), scope: { kind: "workspace", projectId: "p" } }),
+		"bad_target",
+	);
+	expectProtocolError(() => parsePendingInteraction({ ...pendingInteraction(), createdAt: -1 }), "bad_field");
+	expectProtocolError(
+		() => parsePendingInteraction({ ...pendingInteraction(), options: [{ value: "x" }] }),
+		"bad_field",
+	);
+	expectProtocolError(
+		() => parsePendingInteraction({ ...pendingInteraction(), approvalSummary: { ...approvalSummary, kind: "bad" } }),
+		"bad_field",
+	);
+	expectProtocolError(
+		() => parsePendingInteraction({ ...pendingInteraction(), unexpected: true }),
+		"bad_field",
+	);
+});
+
+test("sensitive approval parameters are accepted only after display redaction", () => {
+	const redacted = {
+		arguments: {
+			env: "[REDACTED]",
+			token: "[REDACTED]",
+			" token": "[REDACTED]",
+			" env ": "[REDACTED]",
+			auth: "[REDACTED]",
+			credentials: "[REDACTED]",
+			apiKey: "[REDACTED]",
+			password: "[REDACTED]",
+			secret: "[REDACTED]",
+			authorization: "[REDACTED]",
+			nested: [{ credentials: "[REDACTED]" }, { keep: "value" }],
+		},
+	};
+	const input = pendingInteraction({
+		approvalSummary: { ...approvalSummary, parameters: redacted },
+	});
+	expect(parsePendingInteraction(input)).toMatchObject({ approvalSummary: { parameters: redacted } });
+
+	expectProtocolError(
+		() =>
+			parsePendingInteraction(
+				pendingInteraction({
+					approvalSummary: { ...approvalSummary, parameters: { arguments: { token: "secret" } } },
+				}),
+			),
+		"forbidden_payload",
+	);
+	expectProtocolError(
+		() =>
+			parsePendingInteraction(
+				pendingInteraction({
+					approvalSummary: { ...approvalSummary, parameters: { arguments: { nested: [{ env: "HOME" }] } } },
+				}),
+			),
+		"forbidden_payload",
+	);
+});
+
+test("prototype-pollution keys stay rejected in approval parameters", () => {
+	for (const parameters of [
+		JSON.parse('{"arguments":{"__proto__":{"polluted":true}}}'),
+		{ arguments: { constructor: "x" } },
+		{ arguments: { prototype: "x" } },
+	]) {
+		expectProtocolError(
+			() =>
+				parsePendingInteraction(
+					pendingInteraction({ approvalSummary: { ...approvalSummary, parameters } }),
+				),
+			"forbidden_payload",
+		);
+	}
+});
+
+test("long questions, option labels and MCP display names fit the shared bounds", () => {
+	const longQuestion = "问".repeat(501);
+	const options = Array.from({ length: 50 }, (_, index) => ({
+		value: `value-${index}`,
+		label: "选".repeat(501),
+	}));
+	const pending = pendingInteraction({ title: longQuestion, options });
+	expect(parsePendingInteraction(pending)).toMatchObject({ title: longQuestion });
+	const longTool = `mcp-call:${"s".repeat(300)}/tool`;
+	expect(parseApprovalSummary({ ...approvalSummary, tool: longTool })).toMatchObject({ tool: longTool });
+	expectProtocolError(
+		() =>
+			parsePendingInteraction(
+				pendingInteraction({
+					options: Array.from({ length: 51 }, (_, index) => ({ value: `${index}`, label: "选" })),
+				}),
+			),
+		"bad_field",
+	);
+});
+
+test("a fractional timeout is rejected at the wire; producers must round", () => {
+	expectProtocolError(
+		() => parseApprovalSummary({ ...approvalSummary, timeoutMs: 1000.1 }),
+		"bad_field",
+	);
+	expect(parseApprovalSummary({ ...approvalSummary, timeoutMs: 1000 })).toMatchObject({ timeoutMs: 1000 });
+});
+
+test("the display target is bounded while detail can carry the full value", () => {
+	const exact = "x".repeat(25_000);
+	expectProtocolError(() => parseApprovalSummary({ ...approvalSummary, target: exact }), "bad_field");
+	const truncated = `${exact.slice(0, 19_999)}…`;
+	expect(parseApprovalSummary({ ...approvalSummary, target: truncated })).toMatchObject({ target: truncated });
+	expect(
+		parsePendingInteraction(
+			pendingInteraction({
+				detail: exact,
+				approvalSummary: { ...approvalSummary, target: truncated },
+			}),
+		),
+	).toMatchObject({ detail: exact });
 });

@@ -322,6 +322,50 @@ test("worker events are broadcast with the server epoch and monotonic seq", asyn
 	});
 });
 
+test("a rejected opening snapshot retries without closing the browser socket", async () => {
+	await withServer(async (server, worker) => {
+		let calls = 0;
+		worker.snapshotHook = () => {
+			if (++calls === 1) throw new Error("交互请求包含无效字段");
+		};
+		const session = (await (await redeem(server, originOf(server))).json()) as { token: string };
+		const client = await connect(`ws://127.0.0.1:${server.port}/ws`, ["gui.v1", session.token]);
+		let closeCode: number | undefined;
+		client.socket.onclose = event => {
+			closeCode = event.code as number;
+		};
+		const retry = await client.next(frame => frame.type === "error" && frame.code === "snapshot_retry");
+		expect(String(retry.message)).toContain("快照");
+		const snapshotFrame = await client.next(
+			frame => frame.type === "event" && (frame.event as GuiEvent).type === "snapshot",
+		);
+		expect((snapshotFrame.event as GuiEvent).type).toBe("snapshot");
+		expect(closeCode).toBeUndefined();
+		expect(client.socket.readyState).toBe(1);
+		client.close();
+	});
+});
+
+test("an always-rejected snapshot keeps the socket open and reports the failure", async () => {
+	await withServer(async (server, worker) => {
+		worker.snapshotHook = () => {
+			throw new Error("交互请求包含无效字段");
+		};
+		const session = (await (await redeem(server, originOf(server))).json()) as { token: string };
+		const client = await connect(`ws://127.0.0.1:${server.port}/ws`, ["gui.v1", session.token]);
+		let closeCode: number | undefined;
+		client.socket.onclose = event => {
+			closeCode = event.code as number;
+		};
+		const failure = await client.next(frame => frame.type === "error" && frame.code === "snapshot_failed");
+		expect(String(failure.message)).toContain("快照读取失败");
+		await Bun.sleep(30);
+		expect(closeCode).toBeUndefined();
+		expect(client.socket.readyState).toBe(1);
+		client.close();
+	});
+});
+
 test("a client applies events produced while its opening snapshot is captured", async () => {
 	await withServer(async (server, worker) => {
 		worker.snapshotHook = () =>

@@ -2,9 +2,11 @@ import * as path from "node:path";
 import type { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { cfgComposerShape, cfgStatusLinePreset } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
-import { matchesKey, Text, type Component } from "@oh-my-pi/pi-tui";
+import { matchesKey, Text, truncateToWidth, type Component } from "@oh-my-pi/pi-tui";
+import { theme } from "@oh-my-pi/pi-tui/theme";
 import { appKey, editorKey } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
 import { isNativeRendering } from "@oh-my-pi/pi-tui/native/state";
+import { runInputHint } from "@z9t/workflow-ui-protocol";
 import type { RunState } from "../runtime/state";
 import { collectProductDiff } from "../review/diff";
 import { permissionLabel } from "./permissions";
@@ -12,6 +14,16 @@ import { InkLayout } from "./ink-layout";
 import { InkPicker, type InkChoice } from "./ink-picker";
 import { InkDocument } from "./ink-document";
 import { inkPickerHeight, showInkOverlay } from "./ink-overlay";
+
+/** Persistent while running: the same three effects the placeholder names. */
+class RunInputHintLine implements Component {
+	constructor(readonly text: () => string | undefined) {}
+	render(width: number): readonly string[] {
+		const value = this.text();
+		if (!value) return [];
+		return [theme.fg("accent", truncateToWidth(value, Math.max(1, width)))];
+	}
+}
 
 /** Product navigation over the existing session and permission controllers. */
 export class InkShell {
@@ -36,7 +48,9 @@ export class InkShell {
 					: mode.session.isStreaming
 						? "执行中 · Esc 停止"
 						: "就绪",
-			permission: `${state.policy.mode === "plan" ? "计划 · " : ""}${permissionLabel(state.policy.approvalMode)}`,
+			permission: `${state.policy.mode === "plan" ? "计划 · " : ""}${permissionLabel(state.policy.approvalMode)}${state.policy.approvalMode === "full" ? " · 仅本会话" : ""}`,
+			fullAccess: state.policy.approvalMode === "full",
+			runHint: mode.session.isStreaming ? this.#runHintText() : undefined,
 			trace: state.traces?.enabled === true,
 			sessions: this.#sessions.map(info => info.title || info.firstMessage || info.id.slice(0, 8)),
 			skills: (state.skillAccess?.effectiveSkills() ?? state.resources.skills).map(skill => skill.name),
@@ -44,15 +58,22 @@ export class InkShell {
 			queued: mode.session.queuedMessageCount,
 		}));
 	}
+
+	/** Same wording on the placeholder, the layout and the persistent line below. */
+	#runHintText(): string {
+		return runInputHint({
+			stop: "Esc",
+			steer: editorKey("tui.input.submit") ?? "Enter",
+			queue: appKey(this.mode.keybindings, "app.message.followUp") ?? "Ctrl+Q",
+		});
+	}
 	async start(): Promise<void> {
 		cfgComposerShape.override(this.mode.settings, "rule");
 		cfgStatusLinePreset.override(this.mode.settings, "compact");
 		this.mode.syncComposerShape();
 		this.mode.editor.placeholder = () => {
 			if (!this.mode.session.isStreaming) return "输入任务 · / 命令 · $ 技能";
-			const steer = editorKey("tui.input.submit");
-			const followUp = appKey(this.mode.keybindings, "app.message.followUp");
-			return [steer && `${steer} 引导当前任务`, followUp && `${followUp} 排队`].filter(Boolean).join(" · ");
+			return this.#runHintText();
 		};
 		this.mode.editor.setPromptGutter("› ");
 		this.mode.composer.setPreferences({ quiet: true });
@@ -62,6 +83,9 @@ export class InkShell {
 		);
 		if (!isNativeRendering()) this.mode.composer.setFrameDecoration(this.#layout);
 		this.mode.hookWidgetContainerBelow.addChild(new Text("Ctrl+P 操作  F2 会话  F3 资源  / 命令  $ 技能", 0, 0));
+		this.mode.hookWidgetContainerBelow.addChild(
+			new RunInputHintLine(() => (this.mode.session.isStreaming ? this.#runHintText() : undefined)),
+		);
 		this.mode.setToolsExpanded(false);
 		this.#removeInput = this.mode.ui.addInputListener(data => {
 			// Never steal keys from an approval dialog, completion overlay or another editor.

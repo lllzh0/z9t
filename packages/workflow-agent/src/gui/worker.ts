@@ -20,8 +20,10 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { setSessionArchived, setSessionPinned } from "@oh-my-pi/pi-coding-agent/session/session-pins";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { MAX_INTERACTION_DETAIL_CHARS } from "@z9t/workflow-ui-protocol";
 import { MODEL_LOGIN_REQUIRED_EXIT, ModelLoginRequiredError } from "../models/login-required";
 import type {
+	ApprovalSummary,
 	ChatSoul,
 	CommandResult,
 	FileApprovalPreview,
@@ -68,6 +70,13 @@ import { presetId as validatePresetId } from "../presets/presets";
 import { ProductActions } from "../control/actions";
 import { assertSurfaceAccepting, classifyProductInput } from "../control/input";
 import { applyApprovalMode, approvalModeNotice } from "../control/permissions";
+import {
+	approvalAnswerToPolicy,
+	approvalFallbackDetail,
+	approvalSummary,
+	temporaryToolDetail,
+	type ApprovalContext,
+} from "./approval-summary";
 import type { Request } from "../policy/policy";
 import { openHost, type Host } from "../runtime/host";
 import type { ModelBinding } from "../models/controller";
@@ -581,11 +590,17 @@ class WorkerRuntime implements RuntimePort {
 		this.#changed();
 	}
 
-	async setPermissions(mode: "manual" | "auto" | "full"): Promise<string | undefined> {
+	async setPermissions(
+		mode: "manual" | "auto" | "full",
+		options: { confirmed?: boolean } = {},
+	): Promise<string | undefined> {
 		const changed = await applyApprovalMode(this.#host.state, mode, {
 			ensureIdle: () => {
 				if (this.status() !== "idle") throw new Error("回答仍在运行；先停止或等待完成再切换授权方式");
 			},
+			// The browser shows the effects before sending; a programmatic caller
+			// that skipped that step is refused here.
+			fullAccessConfirmed: options.confirmed === true,
 		});
 		this.#changed();
 		return changed ? approvalModeNotice(mode) : undefined;
@@ -1099,11 +1114,6 @@ class WorkerWorkspace implements WorkspacePort {
 	}
 }
 
-function truncateJson(value: unknown): string {
-	const text = JSON.stringify(value);
-	return text.length > 2000 ? `${text.slice(0, 2000)}…` : text;
-}
-
 function fileApprovalPreview(request: Request): FileApprovalPreview | undefined {
 	if (request.kind !== "write" || !["write", "edit", "write_report"].includes(request.tool)) return;
 	const fields = request.parameters;
@@ -1127,26 +1137,53 @@ function fileApprovalPreview(request: Request): FileApprovalPreview | undefined 
 	};
 }
 
+/** File approvals already show the diff; do not duplicate the file body in JSON. */
+function withoutApprovalParameters(summary: ApprovalSummary): ApprovalSummary {
+	const copy = { ...summary };
+	delete copy.parameters;
+	return copy;
+}
+
 export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvironment()): Promise<void> {
 	const channel = new WorkerChannel(settings.token);
 	const interactions = new WorkerInteractions(channel);
+	// Start from the launch settings so even a pre-Host approval has a summary;
+	// replace it with the live Host state as soon as that exists.
+	let approvalContext: ApprovalContext = {
+		cwd: settings.cwd,
+		sandbox: { fullAccess: settings.permissions === "full" },
+		policy: { settings: { allowNetwork: false } },
+	};
 
 	const approve = async (request: Request, signal?: AbortSignal) => {
 		const filePreview = fileApprovalPreview(request);
+		const detailedSummary = approvalSummary(request, approvalContext);
+		const summary = filePreview ? withoutApprovalParameters(detailedSummary) : detailedSummary;
+		const exactTarget = String(redact(request.target));
+		// Only label this "complete" when the detail itself is not truncated.
+		const targetDetail =
+			exactTarget !== summary.target && exactTarget.length <= MAX_INTERACTION_DETAIL_CHARS
+				? exactTarget
+				: undefined;
+		const title =
+			request.kind === "execute"
+				? "允许运行命令？"
+				: request.kind === "write"
+					? "允许修改文件？"
+					: `允许 ${summary.tool}？`;
 		const answer = await interactions.request(
 			{
 				kind: "approval",
 				sideChannelId: chatWorkOrigin.getStore(),
-				title: `允许 ${request.tool}？`,
-				...(filePreview
-					? { filePreview, detail: filePreview.target }
-					: {
-							detail: `${request.kind} · ${request.target}${request.parameters ? `\n${truncateJson(request.parameters)}` : ""}`,
-						}),
+				title,
+				...(summary
+					? { approvalSummary: summary, ...(targetDetail ? { detail: targetDetail } : {}) }
+					: { detail: approvalFallbackDetail(request) }),
+				...(filePreview ? { filePreview } : {}),
 			},
 			signal,
 		);
-		return answer?.kind === "approval" ? answer.decision : "deny";
+		return answer?.kind === "approval" ? approvalAnswerToPolicy(answer) : "deny";
 	};
 	const approveTool = async (
 		request: { tool: string; reason: string; arguments: Record<string, unknown> },
@@ -1157,7 +1194,7 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 				kind: "tool-access",
 				sideChannelId: chatWorkOrigin.getStore(),
 				title: `临时使用工具 ${request.tool}？`,
-				detail: request.reason || truncateJson(request.arguments),
+				detail: temporaryToolDetail(request.reason, request.arguments),
 			},
 			signal,
 		);
@@ -1169,7 +1206,7 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 				kind: "resource-access",
 				sideChannelId: chatWorkOrigin.getStore(),
 				title: `临时授权 ${request.label}？`,
-				detail: request.reason || request.kind,
+				detail: temporaryToolDetail(request.reason, { kind: request.kind, label: request.label }),
 			},
 			signal,
 		);
@@ -1227,6 +1264,7 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 		approveTool,
 		approveResource,
 	});
+	approvalContext = host.state;
 
 	const actions = new ProductActions(host.state, host.session);
 	const projectStore = await ProjectStore.open(host.state.home, host.state.cwd);
