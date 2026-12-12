@@ -316,6 +316,8 @@ export interface RuntimeSnapshot {
 	queuedMessages?: QueuedMessage[];
 	/** Stopped but undelivered messages; they never run until explicitly resumed. */
 	pausedMessages?: PausedMessage[];
+	/** The last stop could not confirm the main turn stopped; cleared by a new run. */
+	stopUnconfirmed?: boolean;
 	goal?: GoalSnapshot;
 	outcome?: SessionOutcome;
 }

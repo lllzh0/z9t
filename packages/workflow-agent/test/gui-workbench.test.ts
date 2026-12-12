@@ -376,6 +376,20 @@ test("double-clicking to-draft adopts the paused text at most once", async () =>
 	expect(gui.select(".notices").textContent).toContain("已经处理过");
 });
 
+test("the unconfirmed-stop banner follows the last stop outcome, not the running state", async () => {
+	const gui = await workbench(new Map(), pausedSnapshot);
+	gui.control(true);
+	expect(gui.select(".paused-queue").textContent).not.toContain("停止未确认");
+	// Resuming one paused message makes the runtime run again, but does not make
+	// an already-confirmed stop unconfirmed.
+	gui.emit("runtime", { ...pausedSnapshot.runtime!, status: "running" });
+	expect(gui.select(".paused-queue").textContent).not.toContain("停止未确认");
+	gui.emit("runtime", { ...pausedSnapshot.runtime!, status: "running", stopUnconfirmed: true });
+	expect(gui.select(".paused-queue").textContent).toContain("停止未确认");
+	gui.emit("runtime", { ...pausedSnapshot.runtime!, status: "running", stopUnconfirmed: false });
+	expect(gui.select(".paused-queue").textContent).not.toContain("停止未确认");
+});
+
 test("file approval shows readable changes, labels incomplete previews, and keeps expanded details open", async () => {
 	const gui = await workbench();
 	gui.control(true);
@@ -589,6 +603,28 @@ test("an idle session list selection reads history before activation", async () 
 	gui.select("#preview-activate").click();
 	await Bun.sleep(0);
 	expect(gui.commands.at(-1)).toMatchObject({ type: "sessions.activate", session: other });
+});
+
+test("a failed session activation surfaces the server message", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	gui.emit("runtime", { ...snapshot.runtime!, status: "idle" });
+	const other = { ...session, sessionId: "other" };
+	gui.emit("sessions", { sessions: [{ key: other, title: "另一个会话", updatedAt: 1, active: false }] });
+	gui.select('[data-session="other"]').click();
+	const read = gui.commands.at(-1)!;
+	gui.reply({
+		commandId: read.commandId,
+		ok: true,
+		data: { page: { session: other, entries: [], cursor: null, v: 1 } },
+	});
+	gui.select("#preview-activate").click();
+	await Bun.sleep(0);
+	const activate = gui.commands.at(-1)!;
+	expect(activate).toMatchObject({ type: "sessions.activate", session: other });
+	gui.reply({ commandId: activate.commandId, ok: false, message: "目标会话已变化，仍在原会话" });
+	await Bun.sleep(0);
+	expect(gui.select(".notices").textContent).toContain("目标会话已变化，仍在原会话");
 });
 
 test("a failed side question can be retried and a successful reply preserves the main draft", async () => {

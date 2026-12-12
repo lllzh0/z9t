@@ -8,6 +8,7 @@ import {
 	type GuiCommand,
 	type PersonalMemoryView,
 	type ProjectSnapshotWire,
+	type SessionKey,
 	type SessionOrganizationAction,
 	type SideChatReplyWire,
 	type SideChatWorkWire,
@@ -800,6 +801,168 @@ test(
 		}
 	},
 	HOST_TEST_TIMEOUT * 2,
+);
+
+test(
+	"a stop that races a session switch keeps its pauses recoverable in the owning session",
+	async () => {
+		const f = await fixture();
+		const keyBefore = process.env.PRODUCT_TEST_KEY;
+		process.env.PRODUCT_TEST_KEY = "local-fixture-key";
+		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+		const original = "RACE_TEST_A";
+		const followUp = "RACE_TEST_B";
+		const latest = (request: (typeof f.requests)[number]) => {
+			const content = request.messages.findLast(message => message.role === "user")?.content;
+			const text =
+				typeof content === "string"
+					? content
+					: Array.isArray(content)
+						? content.map(part => part.text ?? "").join("\n")
+						: undefined;
+			return text?.split("\n").at(-1);
+		};
+		f.respond(request =>
+			latest(request) === original
+				? { timedStream: [{ delayMs: 0, delta: { role: "assistant", content: "正在处理" } }], finishDelayMs: 3_000 }
+				: { text: "已收到" },
+		);
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		try {
+			const { workspace: workspaceTarget } = await client.waitReady();
+			const initialSession = (await client.snapshot()).runtime!.session;
+			const created = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "race-test",
+				type: "sessions.new",
+				target: workspaceTarget,
+			});
+			expect(created.ok, created.message).toBe(true);
+			const second = (created.data as { session?: SessionKey } | undefined)?.session;
+			expect(second).toBeDefined();
+			const back = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "race-test",
+				type: "sessions.activate",
+				target: workspaceTarget,
+				session: initialSession,
+			});
+			expect(back.ok, back.message).toBe(true);
+
+			const runScope = (await client.snapshot()).runtime!.scope;
+			const submit = (text: string) => {
+				const command: Extract<GuiCommand, { type: "chat.submit" }> = {
+					v: GUI_PROTOCOL_VERSION,
+					commandId: Bun.randomUUIDv7(),
+					controllerId: "race-test",
+					type: "chat.submit",
+					target: runScope,
+					text,
+				};
+				return client.execute(command);
+			};
+			expect((await submit(original)).ok).toBe(true);
+			for (let n = 0; n < 200 && !f.requests.length; n++) await Bun.sleep(20);
+			expect((await submit(followUp)).ok).toBe(true);
+			for (let n = 0; n < 200; n++) {
+				if ((await client.snapshot()).runtime?.queuedMessages?.length) break;
+				await Bun.sleep(20);
+			}
+			const old = (await client.snapshot()).runtime!;
+			expect(old.queuedMessages?.map(item => item.text)).toEqual([followUp]);
+
+			// Resume the second session while the old turn is still running; the
+			// concurrent stop captures the old queue and the switch commits, which
+			// leaves those pauses stranded in the session that owns them.
+			const [switched, stopped] = await Promise.all([
+				client.execute({
+					v: GUI_PROTOCOL_VERSION,
+					commandId: Bun.randomUUIDv7(),
+					controllerId: "race-test",
+					type: "sessions.activate",
+					target: workspaceTarget,
+					session: second!,
+				}),
+				client.execute({
+					v: GUI_PROTOCOL_VERSION,
+					commandId: Bun.randomUUIDv7(),
+					controllerId: "race-test",
+					type: "chat.stop",
+					target: old.scope,
+				}),
+			]);
+			expect(switched.ok, switched.message).toBe(true);
+			expect(stopped.ok, stopped.message).toBe(true);
+			const stranded = await client.snapshot();
+			expect(stranded.runtime?.session).toEqual(second);
+			expect(stranded.runtime?.pausedMessages ?? []).toEqual([]);
+
+			// The recovery advertised by the stale-pause notice: switch back to the
+			// owning session; activation must commit, bump generation and show them.
+			const recovered = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "race-test",
+				type: "sessions.activate",
+				target: workspaceTarget,
+				session: initialSession,
+			});
+			expect(recovered.ok, recovered.message).toBe(true);
+			const reopened = await client.snapshot();
+			expect(reopened.runtime?.session).toEqual(initialSession);
+			expect(reopened.runtime?.scope.generation).toBeGreaterThan(stranded.runtime!.scope.generation);
+			expect(reopened.runtime?.pausedMessages?.map(item => item.text)).toEqual([followUp]);
+
+			// Deleting an unrelated session is allowed even though the active session
+			// owns pauses; deleting the owner is refused with the owner-specific copy.
+			const deleteOther = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "race-test",
+				type: "sessions.organize",
+				target: workspaceTarget,
+				session: second!,
+				action: { kind: "delete", confirmed: true },
+			});
+			expect(deleteOther.ok, deleteOther.message).toBe(true);
+			const deleteOwner = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "race-test",
+				type: "sessions.organize",
+				target: workspaceTarget,
+				session: initialSession,
+				action: { kind: "delete", confirmed: true },
+			});
+			expect(deleteOwner.ok).toBe(false);
+			expect(deleteOwner.message).toContain("该会话还有已暂停的消息");
+			expect((await client.snapshot()).runtime?.pausedMessages?.map(item => item.text)).toEqual([followUp]);
+
+			// Continue works from the recovered session and sends exactly once.
+			const pausedId = (await client.snapshot()).runtime!.pausedMessages![0]!.id;
+			const resumed = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "race-test",
+				type: "chat.paused.resume",
+				target: reopened.runtime!.scope,
+				pauseId: pausedId,
+			});
+			expect(resumed).toMatchObject({ ok: true, data: { status: "resumed" } });
+			for (let n = 0; n < 300 && f.requests.filter(request => latest(request) === followUp).length === 0; n++)
+				await Bun.sleep(20);
+			expect(f.requests.filter(request => latest(request) === followUp)).toHaveLength(1);
+			expect((await client.snapshot()).runtime?.pausedMessages ?? []).toEqual([]);
+		} finally {
+			await client.close();
+			if (keyBefore === undefined) delete process.env.PRODUCT_TEST_KEY;
+			else process.env.PRODUCT_TEST_KEY = keyBefore;
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT * 3,
 );
 
 test(

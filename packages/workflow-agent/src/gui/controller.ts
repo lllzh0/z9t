@@ -87,6 +87,8 @@ export interface RuntimePort {
 	queuedMessages?(): NonNullable<RuntimeSnapshot["queuedMessages"]>;
 	removeQueuedMessage?(id: string): boolean;
 	pausedMessages?(): NonNullable<RuntimeSnapshot["pausedMessages"]>;
+	/** True while the last stop could not confirm the main turn stopped. */
+	stopUnconfirmed?(): boolean;
 	/** Resume a paused message as a new submission; repeated calls for the same id never send twice. */
 	resumePausedMessage?(
 		id: string,
@@ -189,6 +191,7 @@ export class GuiController {
 								const paused = runtime.pausedMessages?.() ?? [];
 								return paused.length ? { pausedMessages: paused } : {};
 							})(),
+							...(runtime.stopUnconfirmed?.() ? { stopUnconfirmed: true } : {}),
 							...(runtime.goal() ? { goal: runtime.goal() } : {}),
 						},
 					}

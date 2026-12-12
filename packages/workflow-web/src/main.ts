@@ -2239,8 +2239,8 @@ function shell(): string {
 			${
 				runtime?.pausedMessages?.length
 					? `<section class="message-queue paused-queue" aria-label="已暂停的消息">
-				<strong>已暂停${isRunning(state) ? "（停止未确认）" : ""} · 待你决定 · ${runtime.pausedMessages.length}</strong>
-				<p class="paused-hint">${isRunning(state) ? "停止未确认，回答可能仍在运行。" : ""}这些消息不会自动执行。继续会把该消息作为新消息发送${isRunning(state) ? "（排在当前回答之后）" : ""}；转为草稿只放回输入框，不发送。</p>
+				<strong>已暂停${runtime.stopUnconfirmed ? "（停止未确认）" : ""} · 待你决定 · ${runtime.pausedMessages.length}</strong>
+				<p class="paused-hint">${runtime.stopUnconfirmed ? "停止未确认，回答可能仍在运行。" : ""}这些消息不会自动执行。继续会把该消息作为新消息发送${isRunning(state) ? "（排在当前回答之后）" : ""}；转为草稿只放回输入框，不发送。</p>
 				<ul>${runtime.pausedMessages
 					.map(
 						item => `<li data-paused-id="${esc(item.id)}">
@@ -4280,7 +4280,11 @@ async function switchSession(
 			sessionMenu = undefined;
 			sessionForm = undefined;
 			sidebarOpen = false;
-		} else if (!result && !afterSwitch) pushNotice("warning", "切换结果未确认，请检查当前会话。");
+		} else if (!result) {
+			if (!afterSwitch) pushNotice("warning", "切换结果未确认，请检查当前会话。");
+		} else if (!afterSwitch) {
+			pushNotice("warning", result.message ?? "切换失败，仍在原会话。");
+		}
 		return result?.ok;
 	} finally {
 		switchingSession = false;

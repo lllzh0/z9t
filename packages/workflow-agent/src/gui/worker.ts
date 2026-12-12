@@ -303,6 +303,8 @@ class WorkerRuntime implements RuntimePort {
 	/** Stopped-but-undelivered user messages; never part of the agent queues. */
 	readonly #paused: PausedEntry[] = [];
 	#stopTask?: Promise<void>;
+	#stopTaskScope?: RuntimeScope;
+	#stopUnconfirmed = false;
 	#skillPreparation?: AbortController;
 	#steeringRun?: { signal: AbortSignal; user?: AgentMessage; id: string };
 	#chatWorkRunning = false;
@@ -472,6 +474,7 @@ class WorkerRuntime implements RuntimePort {
 						),
 					);
 					accepted = receipt.admitted;
+					if (accepted) this.#clearStopUnconfirmed();
 					return receipt;
 				} catch (error) {
 					return { admitted: false, error: error instanceof Error ? error.message : String(error) };
@@ -480,8 +483,8 @@ class WorkerRuntime implements RuntimePort {
 					if (this.#skillPreparation === preparation) this.#skillPreparation = undefined;
 				}
 			}
-			case "prompt":
-				return this.#actions.submit({
+			case "prompt": {
+				const receipt = await this.#actions.submit({
 					text: decision.text,
 					source: "gui",
 					isSteerTargetCurrent,
@@ -498,6 +501,10 @@ class WorkerRuntime implements RuntimePort {
 							});
 					},
 				});
+				// A deliberate new run resets the last stop's unconfirmed banner.
+				if (receipt.admitted) this.#clearStopUnconfirmed();
+				return receipt;
+			}
 		}
 	}
 
@@ -600,12 +607,23 @@ class WorkerRuntime implements RuntimePort {
 	 * switch that lands mid-stop can never make them resumable in the new session.
 	 */
 	async stop(expected?: RuntimeScope): Promise<void> {
-		if (this.#stopTask) return this.#stopTask;
 		const target = expected ?? this.scope();
-		if (!sameRuntimeScope(target, this.scope()))
-			throw Object.assign(new Error("运行会话已变化；停止未执行。"), { code: "stale_scope" });
+		// Validate before deduplicating: a stop for a new scope must not reuse an
+		// older stop's teardown and report success without aborting the new turn.
+		const assertCurrent = () => {
+			if (!sameRuntimeScope(target, this.scope()))
+				throw Object.assign(new Error("运行会话已变化；停止未执行。"), { code: "stale_scope" });
+		};
+		assertCurrent();
+		while (this.#stopTask) {
+			if (this.#stopTaskScope && sameRuntimeScope(target, this.#stopTaskScope)) return this.#stopTask;
+			// A stop for another scope is still tearing down; let it finish, then
+			// stop the turn this command was validated for (if it is still current).
+			await this.#stopTask.catch(() => {});
+			assertCurrent();
+		}
 		const scopeKey = pauseScopeKey(target);
-		this.#stopTask = (async () => {
+		const task = (async () => {
 			this.#skillPreparation?.abort(new Error("技能调用已取消"));
 			this.#capturePausedMessages(scopeKey);
 			let overtaken = false;
@@ -617,17 +635,38 @@ class WorkerRuntime implements RuntimePort {
 				this.#capturePausedMessages(scopeKey);
 				return true;
 			});
-			if (overtaken)
+			if (overtaken) {
+				this.#stopUnconfirmed = false;
 				this.#notify("warning", "会话已切换，停止未执行；原会话排队消息已暂停，不会在新会话执行。");
-			else if (!result.mainStopped) {
-				const reason = result.error ? `（${String(redact(result.error)).slice(0, 300)}）` : "";
-				this.#notify("error", `停止未确认：回答可能仍在运行${reason}；排队消息已暂停，不会自动执行。`);
+			} else {
+				this.#stopUnconfirmed = !result.mainStopped;
+				if (!result.mainStopped) {
+					const reason = result.error ? `（${String(redact(result.error)).slice(0, 300)}）` : "";
+					this.#notify("error", `停止未确认：回答可能仍在运行${reason}；排队消息已暂停，不会自动执行。`);
+				}
 			}
 			this.#changed();
-		})().finally(() => {
-			this.#stopTask = undefined;
-		});
-		return this.#stopTask;
+		})();
+		this.#stopTask = task;
+		this.#stopTaskScope = target;
+		try {
+			await task;
+		} finally {
+			if (this.#stopTask === task) {
+				this.#stopTask = undefined;
+				this.#stopTaskScope = undefined;
+			}
+		}
+	}
+
+	stopUnconfirmed(): boolean {
+		return this.#stopUnconfirmed;
+	}
+
+	#clearStopUnconfirmed(): void {
+		if (!this.#stopUnconfirmed) return;
+		this.#stopUnconfirmed = false;
+		this.#changed();
 	}
 
 	#capturePausedMessages(scopeKey: string): void {
@@ -983,9 +1022,9 @@ class WorkerWorkspace implements WorkspacePort {
 		if (!sessions) throw new Error("当前运行没有会话控制器");
 		await this.#sidechat().cancelActive();
 		await sessions.startNew();
-		// A stop can land while startNew awaits; re-check before publishing the new
-		// generation so its paused entries cannot become current-session entries.
-		this.#assertNoPausedMessages();
+		// A new session owns no paused entries. Pauses captured while the switch
+		// awaited stay keyed to the old session and are surfaced by
+		// onSessionActivated instead of failing this already-committed switch.
 		this.#activateGeneration();
 		this.#changed();
 		return { presetId: this.#presetId(), sessionId: this.#host.state.sessionId };
@@ -999,8 +1038,7 @@ class WorkerWorkspace implements WorkspacePort {
 		const source = await resolveSessionFile(this.#root(), key.sessionId);
 		await this.#sidechat().cancelActive();
 		await sessions.fork(source, key.sessionId, sourceId);
-		// See newSession: a stop may have captured old queues during the await.
-		this.#assertNoPausedMessages();
+		// The fork is a new session; old-session pauses stay keyed to the source.
 		this.#activateGeneration();
 		this.#changed();
 		return { presetId: this.#presetId(), sessionId: this.#host.state.sessionId };
@@ -1015,8 +1053,10 @@ class WorkerWorkspace implements WorkspacePort {
 		const file = await resolveSessionFile(target, key.sessionId);
 		await this.#sidechat().cancelActive();
 		await states.resume(file);
-		// See newSession: a stop may have captured old queues during the await.
-		this.#assertNoPausedMessages();
+		// The target may own paused entries (the recovery path for a stop that
+		// raced an earlier switch); the keyed view shows them after activation.
+		// Do not re-assert here: the switch has committed and must emit its
+		// generation/snapshot.
 		this.#activateGeneration();
 		this.#changed();
 	}
@@ -1522,7 +1562,7 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 		},
 	});
 	const runtime = new WorkerRuntime(host, () => workspace.scope(), actions, sidechat);
-	workspace.pausedMessagesPending = () => runtime.pausedMessagesPending();
+	workspace.pausedMessagesPending = key => runtime.pausedMessagesPending(key);
 	workspace.onSessionActivated = () => runtime.sessionActivated();
 	const activity = new RuntimeActivityTracker();
 	const runtimeSnapshot = (): RuntimeSnapshot => ({
@@ -1541,6 +1581,7 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 		jobs: workspace.jobs(),
 		queuedMessages: runtime.queuedMessages(),
 		pausedMessages: runtime.pausedMessages(),
+		stopUnconfirmed: runtime.stopUnconfirmed(),
 		...(runtime.goal() ? { goal: runtime.goal() } : {}),
 	});
 	emitRuntime = () => channel.event(workspace.scope(), "runtime", runtimeSnapshot());
