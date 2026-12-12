@@ -11,6 +11,24 @@ import { sanitizeText } from "@oh-my-pi/pi-utils";
 
 /** Keep one transcript entry readable without shipping unbounded tool output to the browser. */
 export const MAX_ENTRY_CHARS = 8_000;
+/** Truncation marker appended after the displayed slice; never part of the message. */
+export const TRUNCATION_MARKER = "\n…（已截断）";
+
+/** Backs a slice end up when it would split a UTF-16 surrogate pair. */
+export function safeSliceEnd(text: string, end: number): number {
+	const limit = Math.max(0, Math.min(end, text.length));
+	if (limit === 0 || limit === text.length) return limit;
+	const code = text.charCodeAt(limit - 1);
+	return code >= 0xd800 && code <= 0xdbff ? limit - 1 : limit;
+}
+
+/** Backs a slice start up when it would begin on a low surrogate. */
+export function safeSliceStart(text: string, start: number): number {
+	const limit = Math.max(0, Math.min(start, text.length));
+	if (limit === 0 || limit === text.length) return limit;
+	const code = text.charCodeAt(limit);
+	return code >= 0xdc00 && code <= 0xdfff ? limit - 1 : limit;
+}
 
 interface ReadableContentBlock {
 	type?: unknown;
@@ -53,9 +71,15 @@ function textOfContent(content: unknown): string {
 	return parts.join("\n");
 }
 
-function clip(text: string): { text: string; truncated: boolean; totalLength: number } {
-	if (text.length <= MAX_ENTRY_CHARS) return { text, truncated: false, totalLength: text.length };
-	return { text: `${text.slice(0, MAX_ENTRY_CHARS)}\n…（已截断）`, truncated: true, totalLength: text.length };
+function clip(text: string): { text: string; truncated: boolean; totalLength: number; cut: number } {
+	if (text.length <= MAX_ENTRY_CHARS) return { text, truncated: false, totalLength: text.length, cut: text.length };
+	const cut = safeSliceEnd(text, MAX_ENTRY_CHARS);
+	return {
+		text: `${text.slice(0, cut)}${TRUNCATION_MARKER}`,
+		truncated: true,
+		totalLength: text.length,
+		cut,
+	};
 }
 
 function displayLine(text: string, maxChars = 160): string {
@@ -103,7 +127,10 @@ function entry(
 	atMs: number,
 	extra: Partial<Omit<TranscriptEntry, "id" | "role" | "text" | "at">> = {},
 ): TranscriptEntry {
-	const clipped = clip(text);
+	// The live transcript and full-history reads must agree on text length and
+	// offsets, so both surfaces apply the same redaction before slicing.
+	const safe = String(redact(text));
+	const clipped = clip(safe);
 	return {
 		id,
 		role,
@@ -114,7 +141,7 @@ function entry(
 					truncated: true,
 					totalLength: clipped.totalLength,
 					shownOffset: 0,
-					shownLength: MAX_ENTRY_CHARS,
+					shownLength: clipped.cut,
 				}
 			: {}),
 		...extra,

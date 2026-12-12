@@ -1414,7 +1414,8 @@ button.primary {
 .session-search-panel {
 	position: fixed;
 	inset: 4.5rem auto auto min(16rem, 28vw);
-	z-index: 24;
+	/* Below .preview-overlay (20) so an open preview sits above the results. */
+	z-index: 19;
 	box-sizing: border-box;
 	width: min(30rem, 70vw);
 	max-height: 75vh;

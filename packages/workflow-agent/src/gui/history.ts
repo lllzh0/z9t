@@ -17,7 +17,7 @@ import {
 import { sessionStateDirectory } from "../runtime/session-state";
 import { productAgentDir } from "../config/paths";
 import { digest, readJson, record } from "../storage";
-import { MAX_ENTRY_CHARS, sessionSummaries, transcriptEntriesFromMessages } from "./projection";
+import { MAX_ENTRY_CHARS, safeSliceEnd, safeSliceStart, sessionSummaries, transcriptEntriesFromMessages } from "./projection";
 
 export const DEFAULT_PAGE_SIZE = 40;
 export const MAX_PAGE_SIZE = 200;
@@ -126,8 +126,8 @@ export async function readTranscriptEntry(request: TranscriptEntryRequest): Prom
 	const offset = request.offset ?? 0;
 	if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("消息位置无效");
 	if (offset > entry.text.length) throw new Error("消息位置已超出全文范围");
-	const text = entry.text.slice(offset, offset + MAX_ENTRY_CHARS);
-	const end = offset + text.length;
+	const end = Math.max(offset, safeSliceEnd(entry.text, offset + MAX_ENTRY_CHARS));
+	const text = entry.text.slice(offset, end);
 	return {
 		v: 1,
 		session: request.key,
@@ -325,7 +325,10 @@ export async function readTranscriptPage(request: TranscriptRequest): Promise<Tr
 				? Math.min(parsed.index, entries.length)
 				: Math.max(0, end - limit);
 	if (found >= 0 || forward) end = Math.min(start + limit, entries.length);
-	const focusStart = hit && entries[found]!.text.length > MAX_ENTRY_CHARS ? Math.max(0, hit.index - 500) : 0;
+	const focusStart =
+		hit && entries[found]!.text.length > MAX_ENTRY_CHARS
+			? safeSliceStart(entries[found]!.text, Math.max(0, hit.index - 500))
+			: 0;
 	const prefix = full ? "full-" : "";
 	return {
 		v: 1,
@@ -345,7 +348,8 @@ export async function readTranscriptPage(request: TranscriptRequest): Promise<Tr
 		entries: entries.slice(start, end).map((entry, index) => {
 			if (!full || entry.text.length <= MAX_ENTRY_CHARS) return entry;
 			const offset = start + index === found ? focusStart : 0;
-			const text = entry.text.slice(offset, offset + MAX_ENTRY_CHARS);
+			const sliceEnd = Math.max(offset, safeSliceEnd(entry.text, offset + MAX_ENTRY_CHARS));
+			const text = entry.text.slice(offset, sliceEnd);
 			return {
 				...entry,
 				text,

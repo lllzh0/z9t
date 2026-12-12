@@ -80,6 +80,7 @@ export class SessionSearch {
 						matchStart: match.index - start,
 						matchEnd: end - start,
 						...(entry ? { entryOffset: match.index, entryEnd: end } : {}),
+						...(entry?.sourceId ? { sourceId: entry.sourceId } : {}),
 						occurrence,
 						occurrences,
 					});

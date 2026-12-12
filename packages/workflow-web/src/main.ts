@@ -321,6 +321,24 @@ interface ExpandedEntryState {
 }
 /** Full text loaded on demand for one entry, keyed by session and entry id. */
 const expandedEntries = new Map<string, ExpandedEntryState>();
+/** Clears cached full text; a scope switch must never paint another session's text. */
+function clearExpandedEntries(session?: SessionKey): void {
+	if (!session) {
+		expandedEntries.clear();
+		return;
+	}
+	const prefix = `${session.presetId}\u0000${session.sessionId}\u0000`;
+	for (const key of expandedEntries.keys()) if (key.startsWith(prefix)) expandedEntries.delete(key);
+}
+let expandedScopeProject: string | undefined;
+let expandedScopeSession: string | undefined;
+function syncExpandedScope(): void {
+	const session = state.session ? `${state.session.presetId}\u0000${state.session.sessionId}` : undefined;
+	if (state.projectId === expandedScopeProject && session === expandedScopeSession) return;
+	clearExpandedEntries();
+	expandedScopeProject = state.projectId;
+	expandedScopeSession = session;
+}
 let skillIndex = 0;
 let skillCursor = 0;
 let skillHidden = false;
@@ -2034,6 +2052,7 @@ function jumpToReplyActivity(): void {
 
 function render(): void {
 	if (firstLoginVisible) return;
+	syncExpandedScope();
 	// Losing the lease (takeover, disconnect, expired credential) while the
 	// full-access confirmation is open must remove the doomed confirm action.
 	if (permissionConfirm && !canSend()) permissionConfirm = undefined;
@@ -2651,6 +2670,7 @@ function renameSession(key: SessionKey): void {
  * rendered side-chat views would otherwise survive until the page reloads.
  */
 function forgetLocalSessionCopies(key: SessionKey): void {
+	clearExpandedEntries(key);
 	const draftPrefix = "my-agent-draft:";
 	for (const storageKey of [...unsavedDrafts.keys()]) {
 		if (!storageKey.startsWith(draftPrefix)) continue;
@@ -3921,10 +3941,13 @@ function renderEntry(
 	const shownEnd = (entry.shownOffset ?? 0) + (entry.shownLength ?? entry.text.length);
 	const hasMoreAfter = entry.truncated && (entry.totalLength === undefined || shownEnd < entry.totalLength);
 	const actions =
-		session && entry.truncated && !entry.streaming && (entry.role === "user" || entry.role === "assistant")
+		session &&
+		!entry.streaming &&
+		(entry.role === "user" || entry.role === "assistant") &&
+		(entry.truncated || expanded !== undefined)
 			? `<span class="entry-actions">
-				${(entry.shownOffset ?? 0) > 0 ? `<button type="button" data-entry-action="all" ${expanded?.loading ? "disabled" : ""}>从头加载</button>` : ""}
-				${hasMoreAfter ? `<button type="button" data-entry-action="more" ${expanded?.loading ? "disabled" : ""}>${expanded?.loading ? "加载中…" : "加载后续内容"}</button>` : ""}
+				${entry.truncated && (entry.shownOffset ?? 0) > 0 ? `<button type="button" data-entry-action="all" ${expanded?.loading ? "disabled" : ""}>从头加载</button>` : ""}
+				${entry.truncated && hasMoreAfter ? `<button type="button" data-entry-action="more" ${expanded?.loading ? "disabled" : ""}>${expanded?.loading ? "加载中…" : "加载后续内容"}</button>` : ""}
 				<button type="button" data-entry-action="copy">复制全文</button>
 				<button type="button" data-entry-action="export">导出全文</button>
 			</span>`
@@ -4733,6 +4756,7 @@ function closeSearch(): void {
 	if (searchOrigin) pendingTranscriptRestore = searchOrigin;
 	searchOrigin = undefined;
 	liveSearchFocus = undefined;
+	clearExpandedEntries();
 	if (searchTimer) clearTimeout(searchTimer);
 }
 
@@ -4813,6 +4837,7 @@ function cancelTaskFragmentRead(): void {
 
 function closePreview(): void {
 	navigationVersion++;
+	if (previewSession && !sameSession(previewSession, state.session)) clearExpandedEntries(previewSession);
 	previewCommand = undefined;
 	previewSession = undefined;
 	previewPage = undefined;
@@ -5081,8 +5106,17 @@ function activateSearchHit(index: number): void {
 	searchIndex = index;
 	const live = sameSession(hit.session, state.session) && sameSession(searchSession, state.session);
 	const wanted = hit.entryId ? normalizedEntryId(hit.entryId) : undefined;
-	const stored =
-		live && wanted ? state.transcript.find(item => normalizedEntryId(item.id) === wanted) : undefined;
+	const colon = wanted?.indexOf(":");
+	const suffix = colon !== undefined && colon >= 0 ? wanted!.slice(colon) : undefined;
+	const stored = live
+		? state.transcript.find(item => {
+				const normalized = normalizedEntryId(item.id);
+				if (wanted !== undefined && normalized === wanted) return true;
+				// A live `m#` row and the persisted entry can share a source id even
+				// when their transient ids (or block indexes) differ.
+				return !!hit.sourceId && item.sourceId === hit.sourceId && !!suffix && normalized.endsWith(suffix);
+			})
+		: undefined;
 	const entry = stored ? displayEntry(state.session, stored) : undefined;
 	const start = hit.entryOffset;
 	const length = hit.matchEnd - hit.matchStart;
@@ -5224,6 +5258,7 @@ async function entryTextAction(
 					? entry.text.slice(0, -TRUNCATION_MARKER.length)
 					: entry.text;
 	const initialOffset = action === "all" ? 0 : expanded ? expanded.offset : (entry.shownOffset ?? 0);
+	const previous = expanded;
 	expandedEntries.set(key, {
 		offset: initialOffset,
 		text: initialText,
@@ -5234,12 +5269,10 @@ async function entryTextAction(
 	render();
 	const fetched = await fetchEntryText(session, entry, start);
 	if (!fetched) {
-		expandedEntries.set(key, {
-			offset: initialOffset,
-			text: initialText,
-			totalLength: expanded?.totalLength ?? entry.totalLength ?? start,
-			complete: false,
-		});
+		// A failed load must keep the text that was already on screen; a failed
+		// "load from start" reverts to the original clipped row instead of blanking it.
+		if (previous) expandedEntries.set(key, previous);
+		else expandedEntries.delete(key);
 		render();
 		return;
 	}
@@ -6250,12 +6283,14 @@ window.addEventListener("keydown", event => {
 			render();
 			return;
 		}
-		const selector = searchOpen
-			? "#close-search"
-			: activePanel
-				? "#close-panel"
-				: previewSession
-					? "#close-preview"
+		// The preview is a modal layer above a search panel that stays open
+		// behind it; Escape must close the top layer first.
+		const selector = previewSession
+			? "#close-preview"
+			: searchOpen
+				? "#close-search"
+				: activePanel
+					? "#close-panel"
 					: sidebarOpen
 						? "#close-sidebar"
 						: "";

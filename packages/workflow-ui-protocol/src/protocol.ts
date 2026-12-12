@@ -195,6 +195,8 @@ export interface SessionSearchHit {
 	/** Absolute offset of the match in the complete entry text. */
 	entryOffset?: number;
 	entryEnd?: number;
+	/** Persisted message id of the matched entry, when the session is linkable. */
+	sourceId?: string;
 	/** 1-based occurrence inside the matched entry. */
 	occurrence?: number;
 	/** Total occurrences of the query inside the matched entry. */
