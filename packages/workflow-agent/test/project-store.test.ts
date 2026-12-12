@@ -278,7 +278,7 @@ test("a task next step survives reopening, remains on unrelated edits, and can b
 	}
 });
 
-test("starting a pending task links and activates it in one revision without duplicates", async () => {
+test("starting a pending task links its session without marking it active", async () => {
 	const { root, store } = await fixture();
 	try {
 		const before = await created(store, "SCP 核对实际请求");
@@ -288,11 +288,14 @@ test("starting a pending task links and activates it in one revision without dup
 		const started = await store.apply(command, before.revision);
 		expect(started.revision).toBe(before.revision + 1);
 		expect(started.tasks[0]).toMatchObject({
-			stage: "active",
+			stage: "queued",
 			revision: 2,
 			sessions: [{ ...session, linkedAt: expect.any(Number) }],
 		});
-		await expect(store.apply(command, started.revision)).rejects.toMatchObject({ code: "invalid" });
+		// The first accepted message is what moves it to active.
+		const active = await store.apply({ type: "stage", taskId, stage: "active" }, started.revision);
+		expect(active.tasks[0]).toMatchObject({ stage: "active", sessions: [{ ...session }] });
+		await expect(store.apply(command, active.revision)).rejects.toMatchObject({ code: "invalid" });
 		expect((await store.read()).tasks[0]?.sessions).toHaveLength(1);
 	} finally {
 		await fs.rm(root, { recursive: true, force: true });
@@ -323,6 +326,166 @@ test("start session preserves waiting, review and completed tasks without linkin
 		);
 		await expect(store.apply(cmd, done.revision)).rejects.toMatchObject({ code: "invalid" });
 		expect(await store.read()).toEqual(done);
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});
+
+test("each acceptance keeps the criteria it signed off and done edits require reopening", async () => {
+	const { root, store } = await fixture();
+	try {
+		const createdTask = await store.apply(
+			{ type: "create", title: "跨平台验证", acceptance: ["macOS 成功"] },
+			(await store.read()).revision,
+		);
+		const taskId = createdTask.tasks[0]!.id;
+		const review = await store.apply({ type: "stage", taskId, stage: "review" }, createdTask.revision);
+		const accepted = await store.apply(
+			{ type: "accept", taskId, evidence: { kind: "user", summary: "macOS 通过" } },
+			review.revision,
+		);
+		expect(accepted.tasks[0]?.acceptances).toEqual([
+			{ version: 1, at: expect.any(Number), criteria: ["macOS 成功"], evidence: "macOS 通过" },
+		]);
+
+		// A title-only correction is cosmetic and keeps the sign-off.
+		const renamed = await store.apply({ type: "update", taskId, title: "跨平台验收" }, accepted.revision);
+		expect(renamed.tasks[0]?.acceptance).toEqual(["macOS 成功"]);
+		expect(renamed.tasks[0]?.acceptances).toHaveLength(1);
+
+		// Changing the criteria after done must not silently inherit the old sign-off.
+		await expect(
+			store.apply({ type: "update", taskId, acceptance: ["Linux 成功"] }, renamed.revision),
+		).rejects.toMatchObject({ code: "invalid" });
+		expect((await store.read()).revision).toBe(renamed.revision);
+
+		const reopened = await store.apply({ type: "reopen", taskId }, renamed.revision);
+		expect(reopened.tasks[0]).toMatchObject({ stage: "review" });
+		expect(reopened.tasks[0]?.acceptances).toHaveLength(1);
+		expect(projectSummary(reopened)).toMatchObject({ total: 1, done: 0 });
+
+		const edited = await store.apply({ type: "update", taskId, acceptance: ["Linux 成功"] }, reopened.revision);
+		const reaccepted = await store.apply(
+			{ type: "accept", taskId, evidence: { kind: "user", summary: "Linux 通过" } },
+			edited.revision,
+		);
+		expect(reaccepted.tasks[0]?.acceptances?.map(item => [item.criteria, item.evidence])).toEqual([
+			[["macOS 成功"], "macOS 通过"],
+			[["Linux 成功"], "Linux 通过"],
+		]);
+		expect(reaccepted.tasks[0]?.evidence.map(item => item.summary)).toEqual(["macOS 通过", "Linux 通过"]);
+		expect(projectSummary(reaccepted)).toMatchObject({ total: 1, done: 1 });
+
+		// Moving a done task away from done must go through reopen as well.
+		await expect(
+			store.apply({ type: "stage", taskId, stage: "active" }, reaccepted.revision),
+		).rejects.toMatchObject({ code: "invalid" });
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});
+
+test("cancelled and archived tasks leave progress, focus slots and evidence intact", async () => {
+	const { root, store } = await fixture();
+	try {
+		let snapshot = await store.read();
+		for (const title of ["误建任务", "重复任务", "进行中任务", "已验收任务"])
+			snapshot = await created(store, title);
+		const [typo, duplicate, running, acceptedTask] = snapshot.tasks.map(task => task.id) as [
+			string,
+			string,
+			string,
+			string,
+		];
+		const session = { presetId: "research", sessionId: "kept-session" };
+		const fragment = {
+			sourceId: "message-1",
+			session,
+			role: "user" as const,
+			snippet: "保留的原文证据",
+			at: 1,
+		};
+		snapshot = await store.apply({ type: "linkSession", taskId: duplicate, session }, snapshot.revision);
+		snapshot = await store.apply({ type: "attachFragment", taskId: duplicate, fragment }, snapshot.revision);
+		snapshot = await store.apply({ type: "stage", taskId: duplicate, stage: "active" }, snapshot.revision);
+		snapshot = await store.apply({ type: "stage", taskId: running, stage: "active" }, snapshot.revision);
+		snapshot = await store.apply({ type: "stage", taskId: acceptedTask, stage: "review" }, snapshot.revision);
+		snapshot = await store.apply(
+			{ type: "accept", taskId: acceptedTask, evidence: { kind: "user", summary: "已验收" } },
+			snapshot.revision,
+		);
+		for (const taskId of [typo, duplicate, running])
+			snapshot = await store.apply({ type: "focus", taskId, focus: true }, snapshot.revision);
+		expect(projectSummary(snapshot)).toMatchObject({ total: 4, done: 1, focused: 3 });
+
+		// Cancel is a work conclusion, not a fourth "done".
+		await expect(store.apply({ type: "cancel", taskId: typo, reason: "  " }, snapshot.revision)).rejects.toMatchObject({
+			code: "invalid",
+		});
+		const cancelled = await store.apply({ type: "cancel", taskId: typo, reason: "重复创建" }, snapshot.revision);
+		expect(cancelled.tasks[0]).toMatchObject({
+			stage: "queued",
+			focus: false,
+			cancelled: { reason: "重复创建", at: expect.any(Number) },
+		});
+		expect(projectSummary(cancelled)).toMatchObject({ total: 3, done: 1, focused: 2 });
+
+		// Cancelling frees the focus slot for another task.
+		const extra = await created(store, "新任务");
+		const extraId = extra.tasks.at(-1)!.id;
+		const focusedExtra = await store.apply({ type: "focus", taskId: extraId, focus: true }, extra.revision);
+		expect(projectSummary(focusedExtra)).toMatchObject({ focused: 3 });
+		await expect(
+			store.apply(
+				{ type: "startSession", taskId: typo, session: { presetId: "research", sessionId: "blocked" } },
+				focusedExtra.revision,
+			),
+		).rejects.toMatchObject({ code: "invalid" });
+
+		// Archiving keeps the record but removes it from progress and focus.
+		const archived = await store.apply({ type: "archive", taskId: duplicate }, focusedExtra.revision);
+		const archivedDuplicate = archived.tasks.find(task => task.id === duplicate)!;
+		expect(archivedDuplicate).toMatchObject({
+			stage: "active",
+			focus: false,
+			archivedAt: expect.any(Number),
+			sessions: [expect.objectContaining(session)],
+			fragments: [fragment],
+		});
+		expect(projectSummary(archived)).toMatchObject({ total: 3, done: 1, focused: 2 });
+		await expect(
+			store.apply(
+				{ type: "startSession", taskId: duplicate, session: { presetId: "research", sessionId: "blocked" } },
+				archived.revision,
+			),
+		).rejects.toMatchObject({ code: "invalid" });
+
+		// Archiving the accepted task removes it from the done count; restore
+		// brings the exact stage and evidence back.
+		const archivedDone = await store.apply({ type: "archive", taskId: acceptedTask }, archived.revision);
+		expect(projectSummary(archivedDone)).toMatchObject({ total: 2, done: 0 });
+		const restoredDone = await store.apply({ type: "restore", taskId: acceptedTask }, archivedDone.revision);
+		expect(restoredDone.tasks.find(task => task.id === acceptedTask)).toMatchObject({
+			stage: "done",
+			acceptances: [expect.objectContaining({ evidence: "已验收" })],
+		});
+		expect(projectSummary(restoredDone)).toMatchObject({ total: 3, done: 1 });
+
+		const restored = await store.apply({ type: "restore", taskId: duplicate }, restoredDone.revision);
+		expect(restored.tasks.find(task => task.id === duplicate)).toMatchObject({
+			stage: "active",
+			sessions: [expect.objectContaining(session)],
+			fragments: [fragment],
+		});
+		expect(restored.tasks.find(task => task.id === duplicate)).not.toHaveProperty("archivedAt");
+
+		// Cancelled and archived tasks cannot be concluded again or edited in place.
+		await expect(
+			store.apply({ type: "cancel", taskId: typo, reason: "再次取消" }, restored.revision),
+		).rejects.toMatchObject({ code: "invalid" });
+		const reopened = await store.apply({ type: "reopen", taskId: typo }, restored.revision);
+		expect(reopened.tasks.find(task => task.id === typo)).toMatchObject({ stage: "queued" });
+		expect(reopened.tasks.find(task => task.id === typo)).not.toHaveProperty("cancelled");
 	} finally {
 		await fs.rm(root, { recursive: true, force: true });
 	}

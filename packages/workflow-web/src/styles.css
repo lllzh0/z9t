@@ -1121,6 +1121,33 @@ button.primary {
 	margin: 0.2rem 0 0;
 	padding-inline-start: 1.2rem;
 }
+.task-acceptances {
+	margin-top: 0.45rem;
+	font-size: 0.82rem;
+	overflow-wrap: anywhere;
+}
+.task-acceptances ol {
+	margin: 0.2rem 0 0;
+	padding-inline-start: 1.2rem;
+}
+.task-acceptances li {
+	display: grid;
+	gap: 0.1rem;
+	margin-top: 0.25rem;
+}
+.task-acceptances li span {
+	display: block;
+}
+.task-cancelled {
+	color: var(--danger);
+	font-size: 0.8rem;
+	margin-top: 0.2rem;
+	overflow-wrap: anywhere;
+}
+.project-task.is-cancelled,
+.project-task.is-archived {
+	opacity: 0.86;
+}
 .task-form {
 	border: 1px solid var(--border);
 	border-radius: 8px;

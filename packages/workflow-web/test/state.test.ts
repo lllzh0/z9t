@@ -336,6 +336,25 @@ test("project and ui events carry workspace records with their own revisions", (
 	expect(orderedProjectTasks(state.project).map(task => task.stage)).toEqual(["active", "review", "queued", "done"]);
 });
 
+test("cancelled and archived tasks leave progress, focus and the daily list", () => {
+	const cancelled = {
+		...project.tasks[0]!,
+		id: "cancelled",
+		focused: false,
+		cancelled: { reason: "重复创建", at: 2 },
+	};
+	const archived = {
+		...project.tasks[3]!,
+		id: "archived",
+		focused: false,
+		archivedAt: 2,
+	};
+	const withClosed = { ...project, revision: 3, tasks: [...project.tasks, cancelled, archived] };
+	expect(projectProgress(withClosed)).toMatchObject({ total: 4, done: 1, focused: 2, waiting: 1 });
+	expect(orderedProjectTasks(withClosed).map(task => task.id)).not.toContain("archived");
+	expect(orderedProjectTasks(withClosed).map(task => task.id)).toContain("cancelled");
+});
+
 test("project apply and ui save commands use the loaded revisions", () => {
 	const state = applyEvent(
 		applyEvent(open(), event({ type: "project", seq: 5, payload: project })),

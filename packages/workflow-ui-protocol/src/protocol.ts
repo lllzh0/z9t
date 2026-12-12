@@ -352,6 +352,20 @@ export interface ProjectWaitingWire {
 	reason: string;
 }
 
+/** One sign-off: the criteria snapshot that was accepted and the evidence given. */
+export interface ProjectAcceptanceWire {
+	version: number;
+	at: number;
+	criteria: string[];
+	evidence: string;
+}
+
+/** A cancellation is a work conclusion; the task stays readable and reversible. */
+export interface ProjectCancellationWire {
+	reason: string;
+	at: number;
+}
+
 export interface ProjectFragmentRef {
 	session: SessionKey;
 	sourceId: string;
@@ -376,6 +390,11 @@ export interface ProjectTaskWire extends ProjectTaskSnapshot {
 	sessions: (SessionKey & { title?: string })[];
 	fragments?: ProjectFragmentWire[];
 	waiting?: ProjectWaitingWire;
+	/** Newest last; every acceptance keeps its own criteria snapshot and evidence. */
+	acceptances?: ProjectAcceptanceWire[];
+	cancelled?: ProjectCancellationWire;
+	/** Archived tasks stay intact but do not count toward progress or focus slots. */
+	archivedAt?: number;
 	updatedAt: number;
 }
 
@@ -399,7 +418,11 @@ export type ProjectApplyCommandWire =
 	| { type: "unlinkSession"; taskId: string; session: SessionKey }
 	| { type: "attachFragment"; taskId: string; fragment: ProjectFragmentRef }
 	| { type: "detachFragment"; taskId: string; fragment: ProjectFragmentRef }
-	| { type: "accept"; taskId: string; evidence: { kind: "user"; summary: string } };
+	| { type: "accept"; taskId: string; evidence: { kind: "user"; summary: string } }
+	| { type: "cancel"; taskId: string; reason: string }
+	| { type: "archive"; taskId: string }
+	| { type: "restore"; taskId: string }
+	| { type: "reopen"; taskId: string };
 
 export interface DraftKeyWire extends SessionKey {
 	channelId: string;

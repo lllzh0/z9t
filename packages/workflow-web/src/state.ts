@@ -466,35 +466,37 @@ export interface ProjectProgress {
 }
 
 export function taskNeedsAttention(task: ProjectTaskWire): boolean {
-	return (
-		task.stage !== "done" &&
-		(task.stage === "review" || (task.waiting !== undefined && task.waiting.kind !== "dependency"))
-	);
+	if (task.stage === "done" || task.cancelled || task.archivedAt !== undefined) return false;
+	return task.stage === "review" || (task.waiting !== undefined && task.waiting.kind !== "dependency");
 }
 
-/** Counts match the project capsule contract: waiting is by item, not by agent or model. */
+/** Archived and cancelled work never inflates the daily progress contract. */
 export function projectProgress(project: ProjectSnapshotWire | undefined): ProjectProgress {
 	if (!project) return { total: 0, done: 0, focused: 0, waiting: 0, waitingKinds: [] };
-	const waiting = project.tasks.filter(taskNeedsAttention);
+	const active = project.tasks.filter(task => !task.cancelled && task.archivedAt === undefined);
+	const waiting = active.filter(taskNeedsAttention);
 	return {
-		total: project.tasks.length,
-		done: project.tasks.filter(task => task.stage === "done").length,
-		focused: project.tasks.filter(task => task.focused && task.stage !== "done").length,
+		total: active.length,
+		done: active.filter(task => task.stage === "done").length,
+		focused: active.filter(task => task.focused && task.stage !== "done").length,
 		waiting: waiting.length,
 		waitingKinds: [...new Set(waiting.flatMap(task => (task.waiting ? [task.waiting.kind] : [])))],
 	};
 }
 
-/** Focused tasks come first; done work is folded after active/review/queued work. */
+/** Focused tasks come first; done/cancelled work is folded after active/review/queued work. */
 export function orderedProjectTasks(project: ProjectSnapshotWire | undefined): ProjectTaskWire[] {
 	if (!project) return [];
 	const rank: Record<ProjectTaskWire["stage"], number> = { active: 0, review: 1, queued: 2, done: 3 };
-	return [...project.tasks].sort((left, right) => {
-		if ((left.stage === "done") !== (right.stage === "done")) return left.stage === "done" ? 1 : -1;
-		if (left.focused !== right.focused) return left.focused ? -1 : 1;
-		if (rank[left.stage] !== rank[right.stage]) return rank[left.stage] - rank[right.stage];
-		return right.updatedAt - left.updatedAt;
-	});
+	const closed = (task: ProjectTaskWire) => task.stage === "done" || task.cancelled !== undefined;
+	return project.tasks
+		.filter(task => task.archivedAt === undefined)
+		.sort((left, right) => {
+			if (closed(left) !== closed(right)) return closed(left) ? 1 : -1;
+			if (left.focused !== right.focused) return left.focused ? -1 : 1;
+			if (rank[left.stage] !== rank[right.stage]) return rank[left.stage] - rank[right.stage];
+			return right.updatedAt - left.updatedAt;
+		});
 }
 
 export function mainDraftKey(session: SessionKey, channelId = "main"): DraftKeyWire {
