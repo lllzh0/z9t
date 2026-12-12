@@ -422,8 +422,8 @@ export async function submitInteractiveInput(
 		// background/continuation submits omit it and fall back to "followUp". The
 		// synthetic branch below opts out by design.
 		const streamingBehavior = input.streamingBehavior ?? ("followUp" as const);
-		// Continue shortcuts submit an already-started synthetic developer prompt with
-		// no optimistic user message.
+		// Host-generated continuation prompts arrive already started, with no
+		// optimistic user message.
 		if (!input.started && !mode.markPendingSubmissionStarted(input)) {
 			return;
 		}
@@ -446,7 +446,7 @@ export async function submitInteractiveInput(
 			};
 			await session.promptCustomMessage(message, { streamingBehavior });
 		} else if (input.synthetic) {
-			// Synthetic continue shortcuts are hidden developer prompts. The streaming
+			// Synthetic host prompts are hidden developer messages. The streaming
 			// queue (#queueUserMessage) only carries user-attributed messages, so we do
 			// NOT pass streamingBehavior here: queueing would silently demote the
 			// developer directive to a visible user message. A synthetic submit while

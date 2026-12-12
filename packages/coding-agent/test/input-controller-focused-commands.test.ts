@@ -12,6 +12,7 @@ import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-tui/chat/messages";
 import manualContinuePrompt from "../src/prompts/system/manual-continue.md" with { type: "text" };
 
 function createFocusedContext() {
@@ -47,7 +48,13 @@ function createFocusedContext() {
 			customCommands: [],
 			promptTemplates: [],
 		},
-		viewSession: { isStreaming: false, queuedMessageCount: 0, prompt, abort: vi.fn(async () => {}) },
+		viewSession: {
+			isStreaming: false,
+			queuedMessageCount: 0,
+			prompt,
+			abort: vi.fn(async () => {}),
+			getLastAssistantMessage: vi.fn((): unknown => undefined),
+		},
 		focusedAgentId: "Worker",
 		skillCommands: new Map(),
 		fileSlashCommands: new Set<string>(),
@@ -62,6 +69,7 @@ function createFocusedContext() {
 		handleBtwCommand: vi.fn(async () => {}),
 		showResetUsageSelector: vi.fn(async () => {}),
 		withLocalSubmission: vi.fn(async <T>(_text: string, fn: () => Promise<T>) => fn()),
+		isGuidedGoalInterviewActive: vi.fn(() => false),
 	};
 	return { ctx: ctx as unknown as InteractiveModeContext, raw: ctx, editor, prompt };
 }
@@ -80,19 +88,37 @@ describe("focused subagent view slash commands", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("continues the focused session with a synthetic directive for . and c", async () => {
+	it("sends . and c to a focused session as ordinary replies unless it was just interrupted", async () => {
 		for (const shortcut of [".", "c"]) {
 			const { prompt, editor, raw } = await submit(shortcut);
-			expect(prompt).toHaveBeenCalledWith(manualContinuePrompt, {
-				synthetic: true,
-				userInitiated: true,
+			expect(prompt).toHaveBeenCalledWith(shortcut, {
+				streamingBehavior: "steer",
+				images: undefined,
 			});
 			expect(editor.clearDraft).toHaveBeenCalledWith(shortcut);
-			expect(raw.withLocalSubmission).not.toHaveBeenCalled();
+			expect(raw.withLocalSubmission).toHaveBeenCalled();
 		}
 	});
 
-	it("restores a focused continue shortcut when the target is busy", async () => {
+	it("continues an interrupted focused session with a visible prompt", async () => {
+		const { ctx, editor, prompt, raw } = createFocusedContext();
+		raw.viewSession.getLastAssistantMessage = vi.fn(() => ({
+			role: "assistant",
+			stopReason: "aborted",
+			errorMessage: USER_INTERRUPT_LABEL,
+		}));
+		const controller = new InputController(ctx);
+		controller.setupEditorSubmitHandler();
+		await ctx.editor.onSubmit?.("c");
+
+		expect(editor.clearDraft).toHaveBeenCalledWith("c");
+		expect(prompt).toHaveBeenCalledWith(manualContinuePrompt, {
+			streamingBehavior: "steer",
+			images: undefined,
+		});
+	});
+
+	it("restores a focused shortcut when the target is busy", async () => {
 		const { ctx, raw, editor, prompt } = createFocusedContext();
 		prompt.mockRejectedValueOnce(new AgentBusyError());
 		const controller = new InputController(ctx);
@@ -101,7 +127,7 @@ describe("focused subagent view slash commands", () => {
 
 		expect(editor.getText()).toBe(".");
 		expect(raw.showError).toHaveBeenCalledTimes(1);
-		expect(prompt).toHaveBeenCalledWith(manualContinuePrompt, { synthetic: true, userInitiated: true });
+		expect(prompt).toHaveBeenCalledWith(".", { streamingBehavior: "steer", images: undefined });
 	});
 
 	it("runs /usage from the focused view", async () => {

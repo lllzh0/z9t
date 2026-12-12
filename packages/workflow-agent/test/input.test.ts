@@ -51,7 +51,7 @@ test(
 			const run = await f.run({ action: "input", command: input });
 			expect(run.code, run.stderr).toBe(0);
 			expect(run.result.actionResult.handled).not.toBe(true);
-			expect(run.result.userTask).toBe(input);
+			// The input event only classifies; userTask is set when the prompt is submitted.
 		} finally {
 			await f.close();
 		}
@@ -67,7 +67,11 @@ test(
 			const commands = ["/ssh:host/path", "/cd:/private/tmp", "/mcp: reload", "/skill:missing/path"];
 			const run = await f.run({ action: "commands", commands });
 			expect(run.code, run.stderr).toBe(0);
-			expect(run.result.actionResult).toEqual(commands.map(() => ({ handled: true })));
+			expect(run.result.actionResult.slice(0, 3)).toEqual(commands.slice(0, 3).map(() => ({ handled: true })));
+			expect(run.result.actionResult[3]).toMatchObject({
+				handled: true,
+				restoreText: "/skill:missing/path",
+			});
 			expect(run.result.userTask).toBe("");
 			expect(f.requests).toHaveLength(0);
 		} finally {

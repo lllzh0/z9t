@@ -1483,6 +1483,13 @@ export interface InputEventResult {
 	text?: string;
 	/** Replace any pending images */
 	images?: ImageContent[];
+	/**
+	 * When `handled` rejects a submission (unknown skill, cancelled authorization),
+	 * put this text and the submitted attachments back in the editor instead of
+	 * discarding the draft. The user can fix the input and resend it; nothing was
+	 * sent to the model.
+	 */
+	restoreText?: string;
 }
 
 /** Result from user_bash event handler */

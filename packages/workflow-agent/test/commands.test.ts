@@ -476,7 +476,7 @@ test(
 	HOST_TEST_TIMEOUT,
 );
 
-for (const command of ["/retry", "/redo"])
+for (const command of ["/retry", "/redo", "/continue"])
 	test(
 		`${command} resumes the failed turn without inserting another user prompt`,
 		async () => {

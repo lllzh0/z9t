@@ -41,7 +41,7 @@ import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/typ
 import manualContinuePrompt from "../../prompts/system/manual-continue.md" with { type: "text" };
 import { AgentRegistry } from "../../registry/agent-registry";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
-import { USER_INTERRUPT_LABEL } from "../../session/messages";
+import { isUserInterruptAbort, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { PINNED_HUD_TOGGLE_ID } from "@oh-my-pi/pi-tui/prompt/composer";
 import { pickRecentFocusableAgentId } from "./session-focus-controller";
 import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
@@ -908,6 +908,35 @@ export class InputController {
 		return compacted.text.trim();
 	}
 
+	/** Hand a rejected submission back to the editor: keep the submitted attachments
+	 *  and prepend the original text. Text typed while the handler awaited stays
+	 *  after it; image markers are shifted when the attachments were re-added. */
+	#restoreRejectedSubmission(
+		text: string,
+		images: ImageContent[] | undefined,
+		links: (string | undefined)[] | undefined,
+	): void {
+		const editor = this.ctx.editor;
+		const submitted = images ?? [];
+		const prefixIntact =
+			submitted.length > 0 && submitted.every((image, index) => editor.pendingImages[index] === image);
+		if (submitted.length > 0 && !prefixIntact) {
+			editor.pendingImages = [...submitted, ...editor.pendingImages];
+			editor.pendingImageLinks = [
+				...(links ?? submitted.map(() => undefined)),
+				...editor.pendingImageLinks,
+			];
+			editor.imageLinks = editor.pendingImageLinks.length > 0 ? editor.pendingImageLinks : undefined;
+		}
+		const laterText = editor.getExpandedText();
+		const restored = laterText.trim()
+			? `${text}\n${prefixIntact || submitted.length === 0 ? laterText : shiftImageMarkers(laterText, submitted.length)}`
+			: text;
+		editor.setCollapsedText(restored);
+		this.ctx.updatePendingMessagesDisplay();
+		this.ctx.ui.requestRender();
+	}
+
 	#dropSubmittedPending(images: ImageContent[] | undefined, links: (string | undefined)[] | undefined): void {
 		if (!images?.length) return;
 		const pending = this.ctx.editor.pendingImages;
@@ -926,15 +955,43 @@ export class InputController {
 		images?: ImageContent[],
 		imageLinks?: (string | undefined)[],
 	): Promise<{ text: string; images?: ImageContent[]; imageLinks?: (string | undefined)[] } | undefined> {
+		const submittedImages = images;
+		const submittedLinks = imageLinks;
 		const result = await this.ctx.session.extensionRunner?.emitInput(text, images, "interactive");
-		if (result?.handled) return undefined;
+		if (result?.handled) {
+			if (result.restoreText !== undefined) {
+				this.#restoreRejectedSubmission(result.restoreText, submittedImages, submittedLinks);
+			} else {
+				this.#dropSubmittedPending(submittedImages, submittedLinks);
+			}
+			return undefined;
+		}
 		if (result?.text !== undefined) text = result.text.trim();
 		if (result?.images !== undefined) {
 			images = result.images;
 			imageLinks = await materializeImageChipLinks(images, this.ctx.sessionManager);
 		}
-		if (!text && !images?.length) return undefined;
+		if (!text && !images?.length) {
+			this.#dropSubmittedPending(submittedImages, submittedLinks);
+			return undefined;
+		}
 		return { text, images, imageLinks };
+	}
+
+	/**
+	 * `c`/`.` is a continue shortcut only when the last turn ended in a deliberate
+	 * user interrupt (Esc/stop), no question is waiting for an answer, and the
+	 * shortcut is the whole message. Anything else must reach the model as typed.
+	 */
+	#isContinueShortcut(
+		text: string,
+		hasPendingImages: boolean,
+		session: InteractiveModeContext["session"],
+	): boolean {
+		if (hasPendingImages || (text !== "." && text !== "c")) return false;
+		if (this.ctx.isGuidedGoalInterviewActive() || session.isStreaming) return false;
+		const last = session.getLastAssistantMessage?.();
+		return last?.role === "assistant" && last.stopReason === "aborted" && isUserInterruptAbort(last);
 	}
 
 	setupEditorSubmitHandler(): void {
@@ -971,24 +1028,13 @@ export class InputController {
 
 			if (!text && !hasPendingImages) return;
 
-			// Continue shortcuts: "." or "c" resume the agent with a hidden agent-authored
-			// developer directive (no visible user message) instead of an empty turn, so the
-			// model continues the prior intent rather than second-guessing the interrupt.
-			// During a /guided-goal interview "c" is a plausible answer (e.g. option C),
-			// so it is sent as a normal reply there.
-			if (text === "." || (text === "c" && !this.ctx.isGuidedGoalInterviewActive())) {
-				if (this.ctx.onInputCallback) {
-					this.ctx.editor.clearDraft();
-					this.ctx.onInputCallback({
-						text: manualContinuePrompt,
-						cancelled: false,
-						started: true,
-						synthetic: true,
-						userInitiated: true,
-					});
-				}
-				return;
-			}
+			// Continue shortcuts: after a deliberate user interrupt, "." or "c"
+			// continues the interrupted turn. Send the continuation as a visible user
+			// message (not a hidden synthetic developer directive), so the transcript
+			// shows what happened. In every other context — ordinary Q&A, a pending
+			// question, a draft with attachments — the text reaches the model as typed.
+			const continueShortcut = this.#isContinueShortcut(text, hasPendingImages, this.ctx.session);
+			if (continueShortcut) text = manualContinuePrompt;
 
 			const runner = this.ctx.session.extensionRunner;
 			let inputImages = this.ctx.editor.pendingImages.length > 0 ? [...this.ctx.editor.pendingImages] : undefined;
@@ -1000,11 +1046,8 @@ export class InputController {
 			if (runner?.hasHandlers("input")) {
 				const input = await this.#runInputHandlers(text, inputImages, inputImageLinks);
 				if (!input) {
-					// The handler consumed the submission. The editor text was reset
-					// before this callback ran, so anything in it now is a newer draft;
-					// only the submitted attachments are dropped, and only while they
-					// are still the live prefix.
-					this.#dropSubmittedPending(inputImages, inputImageLinks);
+					// The handler consumed the submission and already decided whether the
+					// submitted attachments belong back in the editor.
 					return;
 				}
 				({ text, images: inputImages, imageLinks: inputImageLinks } = input);
@@ -1336,7 +1379,7 @@ export class InputController {
 				this.ctx.updatePendingMessagesDisplay();
 				this.ctx.ui.requestRender();
 			}
-			this.ctx.editor.addToHistory(text);
+			this.ctx.editor.addToHistory(continueShortcut ? submittedText : text);
 		};
 	}
 
@@ -1443,18 +1486,16 @@ export class InputController {
 			);
 			return; // editor text not cleared: Editor does not auto-clear on submit
 		}
-		const isContinueShortcut = streamingBehavior === "steer" && !images && (text === "." || text === "c");
+		// Only a deliberate interrupt in the focused session turns "."/"c" into a
+		// continued turn, and the continuation stays visible in that transcript.
+		const continueShortcut =
+			streamingBehavior === "steer" && this.#isContinueShortcut(text, (images?.length ?? 0) > 0, target);
+		const promptText = continueShortcut ? manualContinuePrompt : text;
 		this.ctx.editor.clearDraft(text);
 		try {
-			// Synthetic directives must not use streamingBehavior: AgentSession would
-			// otherwise queue them as visible user messages while the target is busy.
-			if (isContinueShortcut) {
-				await target.prompt(manualContinuePrompt, { synthetic: true, userInitiated: true });
-			} else {
-				await this.ctx.withLocalSubmission(text, () => target.prompt(text, { streamingBehavior, images }), {
-					imageCount: images?.length ?? 0,
-				});
-			}
+			await this.ctx.withLocalSubmission(text, () => target.prompt(promptText, { streamingBehavior, images }), {
+				imageCount: images?.length ?? 0,
+			});
 		} catch (error) {
 			// Hand the message back, mirroring the main submit error path: restore
 			// pasted images so the user can retry an image-only or text+image draft.
