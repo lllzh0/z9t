@@ -12,13 +12,33 @@ function message(id: string, role: "user" | "assistant"): TranscriptEntry {
 	return { id, role, text: id, at: 1 };
 }
 
-test("completed turns summarize each changed path once and preserve a creation followed by an edit", () => {
+test("completed turns summarize each changed path once and show the whole turn, not only the last write", () => {
 	const path = "/workspace/new.txt";
 	const entries = [
 		message("first prompt", "user"),
-		result("1:result", { kind: "added", path, relativePath: "new.txt", diff: "+first" }),
+		result("1:result", {
+			kind: "added",
+			path,
+			relativePath: "new.txt",
+			diff: "+first",
+			turn: "turn-a",
+			changeId: "change-1",
+			turnKind: "added",
+			turnOperations: 1,
+			turnDiff: "+first",
+		}),
 		message("working", "assistant"),
-		result("2:result", { kind: "modified", path, relativePath: "new.txt", diff: "+latest" }),
+		result("2:result", {
+			kind: "modified",
+			path,
+			relativePath: "new.txt",
+			diff: "+latest",
+			turn: "turn-a",
+			changeId: "change-2",
+			turnKind: "added",
+			turnOperations: 2,
+			turnDiff: "+first\n+latest",
+		}),
 		result("3:result", { kind: "modified", path: "/workspace/older.txt", relativePath: "older.txt" }),
 		message("finished", "assistant"),
 		message("next prompt", "user"),
@@ -27,15 +47,74 @@ test("completed turns summarize each changed path once and preserve a creation f
 		showTrailingChanges: false,
 		fileActions: true,
 		workspacePath: "/workspace",
+		canRestore: true,
 	});
 	expect(rendered).toContain("本轮文件变更 · 2 个");
 	expect(rendered.match(/data-files-preview="new\.txt"/g)).toHaveLength(1);
 	expect(rendered).toMatch(/新增<\/span>\s*<code[^>]*>new\.txt<\/code>/);
 	expect(rendered).toMatch(/修改<\/span>\s*<code[^>]*>older\.txt<\/code>/);
+	// The per-file diff starts at the turn's first state and ends at the latest.
+	expect(rendered).toContain("本轮开始→最终 · 2 次记录");
+	expect(rendered).toContain("+first\n+latest");
 	expect(rendered).toContain("+latest");
-	expect(rendered).not.toContain("+first");
+	expect(rendered).not.toContain("最近一次差异");
+	// The file can be previewed/restored as part of its turn.
+	expect(rendered).toContain('data-changes-turn="turn-a"');
+	expect(rendered).toContain('data-changes-path="/workspace/new.txt"');
+	expect(rendered).toContain("恢复本轮");
 	expect(rendered.indexOf("本轮文件变更")).toBeGreaterThan(rendered.indexOf("finished"));
 	expect(rendered.indexOf("本轮文件变更")).toBeLessThan(rendered.indexOf("next prompt"));
+});
+
+test("turns without whole-turn metadata still fall back to the latest diff and expose no restore", () => {
+	const entries = [
+		message("prompt", "user"),
+		result("1:result", { kind: "modified", path: "/workspace/file.txt", relativePath: "file.txt", diff: "+last" }),
+	];
+	const rendered = renderTranscript(entries, item => item.text, { canRestore: true });
+	expect(rendered).toContain("最近一次差异");
+	expect(rendered).toContain("+last");
+	expect(rendered).not.toContain("data-changes-turn");
+	expect(rendered).not.toContain("差异与恢复");
+});
+
+test("command effects are labeled unknown and unverified file results are separated", () => {
+	const file = {
+		kind: "modified" as const,
+		path: "/workspace/file.txt",
+		relativePath: "file.txt",
+		diff: "+agent",
+		turn: "turn-a",
+		changeId: "change-1",
+		turnKind: "modified" as const,
+		turnOperations: 1,
+		turnDiff: "-user\n+agent",
+	};
+	const bash: TranscriptEntry = {
+		id: "2:result",
+		role: "tool",
+		text: "created shell.txt",
+		at: 1,
+		tool: { name: "bash", status: "succeeded", job: { id: "job-1", command: "touch shell.txt", status: "succeeded" } },
+	};
+	const failedWrite: TranscriptEntry = {
+		id: "3:result",
+		role: "tool",
+		text: "write failed after partial edit",
+		at: 1,
+		error: true,
+		tool: { name: "write", status: "failed", path: "/workspace/broken.txt" },
+	};
+	const rendered = renderTranscript(
+		[message("prompt", "user"), result("1:result", file), bash, failedWrite],
+		item => item.text,
+		{ canRestore: true },
+	);
+	expect(rendered).toContain("本轮文件变更 · 1 个 · 另 1 条命令影响未记录");
+	expect(rendered).toContain("命令影响（范围未知）");
+	expect(rendered).toContain("命令写入不进入可恢复列表");
+	expect(rendered).toContain("未核实：1 项");
+	expect(rendered).toContain("/workspace/broken.txt");
 });
 
 test("running turns, failed results and pending calls cannot advertise a file change", () => {
@@ -108,4 +187,27 @@ test("main tasks and chat dispatches keep separate change cards while steering s
 	expect(rendered.indexOf("执行 1")).toBeLessThan(rendered.indexOf("聊天窗派单 #aaaaaaa1"));
 	expect(rendered.indexOf("执行 2")).toBeLessThan(rendered.indexOf("来自聊天窗的后台派单 · #bbbbbbb2"));
 	expect(rendered.indexOf("来自聊天窗的后台派单 · #bbbbbbb2")).toBeLessThan(rendered.indexOf("执行 3"));
+});
+
+test("read-only windows keep restore visible but disabled", () => {
+	const path = "/workspace/new.txt";
+	const rendered = renderTranscript(
+		[
+			message("prompt", "user"),
+			result("1:result", {
+				kind: "added",
+				path,
+				relativePath: "new.txt",
+				turn: "turn-a",
+				changeId: "change-1",
+				turnKind: "added",
+				turnOperations: 1,
+				turnDiff: "+first",
+			}),
+		],
+		item => item.text,
+		{ canRestore: false },
+	);
+	expect(rendered).toContain("差异与恢复");
+	expect(rendered).toContain('disabled title="接管控制后可预览并恢复"');
 });

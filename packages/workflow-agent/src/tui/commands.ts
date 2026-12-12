@@ -8,7 +8,7 @@ import { prompt } from "@oh-my-pi/pi-utils";
 import type { RunState } from "../runtime/state";
 import { parseProductCommand } from "../control/input";
 import type { Change } from "../changes/journal";
-import { latestFileTurn, describeRestore, restoreFileChanges } from "../changes/undo";
+import { latestFileTurn, describeRestore, restoreFileChanges, turnFilePreview } from "../changes/undo";
 import { redact } from "../storage";
 import undoneMessage from "../prompts/files-undone.md" with { type: "text" };
 import { mcpMenu } from "./mcp-menu";
@@ -331,6 +331,11 @@ export async function restoreFromCommand(
 		return;
 	}
 	const preview = describeRestore(pending);
+	// Preview the whole selected turn per file, not just the last call. A file
+	// edited twice shows from its first before-state to its final after-state.
+	const grouped = new Map<string, Change[]>();
+	for (const change of pending) grouped.set(change.path, [...(grouped.get(change.path) ?? []), change]);
+	const diffs = [...grouped.values()].map(changes => ({ path: changes[0]!.path, ...turnFilePreview(changes) }));
 	const actionLabel = (action: "delete" | "overwrite" | "recreate"): string =>
 		action === "delete"
 			? "删除（本轮创建，恢复后将不存在）"
@@ -351,7 +356,7 @@ export async function restoreFromCommand(
 				replaceTabs(
 					JSON.stringify(
 						redact({
-							diffs: pending.map(change => state.journal.diff(change.id)),
+							diffs,
 							note: "关闭预览不会修改文件。Esc 取消；确认继续后还需单独确认本次恢复。只恢复列出的直接文本修改；聊天保留。命令、Git、MCP 和外部服务不在范围内。恢复会先整批校验；写入中若某文件变化会停止，并列出已恢复文件。",
 							deleteCount: preview.deleteCount,
 							overwriteCount: preview.overwriteCount,

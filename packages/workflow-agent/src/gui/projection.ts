@@ -105,6 +105,12 @@ function displayLine(text: string, maxChars = 160): string {
 
 type FileChange = NonNullable<NonNullable<TranscriptEntry["tool"]>["fileChange"]>;
 
+function safeId(value: unknown): string | undefined {
+	if (typeof value !== "string" || !value.trim() || value.length > 200) return undefined;
+	const sanitized = String(redact(sanitizeText(value)));
+	return sanitized === value && !/[\u0000-\u001f\u007f]/.test(sanitized) ? sanitized : undefined;
+}
+
 function projectFileChange(value: unknown): FileChange | undefined {
 	if (!value || typeof value !== "object") return undefined;
 	const change = value as Partial<FileChange>;
@@ -117,11 +123,27 @@ function projectFileChange(value: unknown): FileChange | undefined {
 			? relativePath
 			: undefined;
 	const diff = typeof change.diff === "string" ? clip(String(redact(sanitizeText(change.diff)))).text : undefined;
+	const turnDiff =
+		typeof change.turnDiff === "string" ? clip(String(redact(sanitizeText(change.turnDiff)))).text : undefined;
+	const turn = safeId(change.turn);
+	const changeId = safeId(change.changeId);
+	const turnOperations =
+		typeof change.turnOperations === "number" &&
+		Number.isSafeInteger(change.turnOperations) &&
+		change.turnOperations > 0
+			? change.turnOperations
+			: undefined;
 	return {
 		kind: change.kind,
 		path,
 		...(safeRelative ? { relativePath: safeRelative } : {}),
 		...(diff ? { diff } : {}),
+		...(turn ? { turn } : {}),
+		...(changeId ? { changeId } : {}),
+		...(turnDiff ? { turnDiff } : {}),
+		...(change.turnDiffTruncated === true ? { turnDiffTruncated: true } : {}),
+		...(turnOperations ? { turnOperations } : {}),
+		...(change.turnKind === "added" || change.turnKind === "modified" ? { turnKind: change.turnKind } : {}),
 	};
 }
 

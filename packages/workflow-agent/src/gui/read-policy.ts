@@ -25,6 +25,8 @@ export const READ_ONLY_WORKSPACE_COMMANDS = [
 	"ui.read",
 	"files.list",
 	"files.preview",
+	"changes.list",
+	"changes.preview",
 ] as const;
 
 export type ReadOnlyWorkspaceCommand = (typeof READ_ONLY_WORKSPACE_COMMANDS)[number];

@@ -3,7 +3,9 @@ import * as path from "node:path";
 import { createTwoFilesPatch } from "diff";
 import { atomicJson } from "../storage.ts";
 import { contained, canonicalPath } from "../policy/policy.ts";
-import { JournalStore, type JournalStats } from "./store.ts";
+import { JournalStore, type JournalStats, type PendingTurnChanges } from "./store.ts";
+
+export type { PendingChangeFile, PendingTurnChanges } from "./store.ts";
 
 export interface Change {
 	id: string;
@@ -76,6 +78,21 @@ export class ChangeJournal {
 	latestTurn(): Change[] {
 		this.#assertOpen();
 		return this.#store?.latestTurn() ?? [];
+	}
+
+	pendingTurns(): PendingTurnChanges[] {
+		this.#assertOpen();
+		return this.#store?.pendingTurns() ?? [];
+	}
+
+	turnChanges(turn: string): Change[] {
+		this.#assertOpen();
+		return this.#store?.turnChanges(turn) ?? [];
+	}
+
+	pendingIds(): string[] {
+		this.#assertOpen();
+		return this.#store?.pendingIds() ?? [];
 	}
 
 	diff(id: string): string {

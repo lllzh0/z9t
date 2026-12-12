@@ -4626,3 +4626,199 @@ test("the live client removes an earlier stopped card when a parallel result rep
 	expect(gui.document.querySelectorAll(".entry-recovery")).toHaveLength(1);
 	expect(gui.document.querySelector(".entry-recovery")?.textContent).toContain("回答已停止");
 });
+
+test("the changes panel previews start-to-end actions and reports a partial restore honestly", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	const workspaceTarget = { kind: "workspace" as const, projectId: scope.projectId };
+	const at = "2026-12-13T08:00:00.000Z";
+	gui.select("#open-panel-changes").click();
+	const listed = gui.commands.findLast(command => command.type === "changes.list")!;
+	expect(listed.target).toEqual(workspaceTarget);
+	gui.reply({
+		commandId: listed.commandId,
+		ok: true,
+		data: {
+			changes: {
+				revision: "rev-1",
+				boundary: "只恢复本会话记录的直接文本写入；命令不在范围。",
+				turns: [
+					{
+						turn: "turn-1",
+						firstAt: at,
+						lastAt: at,
+						changes: 2,
+						deleteCount: 0,
+						overwriteCount: 1,
+						recreateCount: 0,
+						files: [
+							{ path: "/fixture/a.txt", relativePath: "a.txt", action: "overwrite", changes: 2, firstAt: at, lastAt: at },
+						],
+					},
+				],
+			},
+		},
+	});
+	await Bun.sleep(0);
+	expect(gui.select(".changes-panel").textContent).toContain("a.txt");
+	expect(gui.select(".changes-panel").textContent).toContain("覆盖");
+	expect(gui.select(".changes-panel").textContent).toContain("2 次记录");
+	expect(gui.select(".changes-panel").textContent).toContain("命令不在范围");
+
+	gui.select('[data-changes-preview-turn="turn-1"]').click();
+	const preview = gui.commands.findLast(command => command.type === "changes.preview")!;
+	expect(preview).toMatchObject({ type: "changes.preview", target: workspaceTarget, turn: "turn-1" });
+	gui.reply({
+		commandId: preview.commandId,
+		ok: true,
+		data: {
+			preview: {
+				revision: "rev-1",
+				turn: "turn-1",
+				firstAt: at,
+				lastAt: at,
+				changes: 2,
+				deleteCount: 0,
+				overwriteCount: 1,
+				recreateCount: 0,
+				boundary: "只恢复本会话记录的直接文本写入；命令不在范围。",
+				files: [
+					{
+						path: "/fixture/a.txt",
+						relativePath: "a.txt",
+						action: "overwrite",
+						changes: 2,
+						firstAt: at,
+						lastAt: at,
+						diff: "-original\n+latest",
+					},
+				],
+			},
+		},
+	});
+	await Bun.sleep(0);
+	expect(gui.select(".change-preview").textContent).toContain("恢复预览");
+	expect(gui.select(".change-preview").textContent).toContain("-original");
+	expect(gui.select(".change-preview").textContent).toContain("+latest");
+	expect(gui.select(".change-preview").textContent).toContain("确认后会实际删除、覆盖或重建工作区文件");
+
+	gui.select("[data-changes-restore-turn]").click();
+	const restore = gui.commands.findLast(command => command.type === "changes.restore")!;
+	expect(restore).toMatchObject({
+		type: "changes.restore",
+		target: workspaceTarget,
+		turn: "turn-1",
+		revision: "rev-1",
+		confirmed: true,
+	});
+	gui.reply({
+		commandId: restore.commandId,
+		ok: false,
+		code: "conflict",
+		message: "恢复冲突：a.txt 在本轮之后有新的修改",
+		data: {
+			revision: "rev-2",
+			turn: "turn-1",
+			complete: false,
+			restored: 0,
+			conflict: 1,
+			pending: 1,
+			boundary: "只恢复本会话记录的直接文本写入；命令不在范围。",
+			files: [
+				{
+					path: "/fixture/a.txt",
+					relativePath: "a.txt",
+					action: "overwrite",
+					status: "conflict",
+					message: "本轮之后有新的修改",
+				},
+				{ path: "/fixture/b.txt", relativePath: "b.txt", action: "delete", status: "pending", message: "因冲突未执行" },
+			],
+		},
+	});
+	await Bun.sleep(0);
+	const result = gui.select(".change-result");
+	expect(result.textContent).toContain("部分完成");
+	expect(result.textContent).toContain("冲突 1");
+	expect(result.textContent).toContain("未处理 1");
+	expect(result.textContent).toContain("a.txt");
+	expect(result.textContent).toContain("b.txt");
+	expect(result.textContent).not.toContain("已恢复 2 个文件");
+	// The list is refreshed after a restore attempt so a stale preview cannot be reused.
+	expect(gui.commands.filter(command => command.type === "changes.list").length).toBeGreaterThan(1);
+});
+
+test("a read-only window can view changes but cannot restore them", async () => {
+	const gui = await workbench();
+	gui.control(false);
+	const workspaceTarget = { kind: "workspace" as const, projectId: scope.projectId };
+	gui.select("#open-panel-changes").click();
+	const listed = gui.commands.findLast(command => command.type === "changes.list")!;
+	expect(listed.target).toEqual(workspaceTarget);
+	gui.reply({
+		commandId: listed.commandId,
+		ok: true,
+		data: {
+			changes: {
+				revision: "rev-1",
+				boundary: "只恢复本会话记录的直接文本写入。",
+				turns: [
+					{
+						turn: "turn-1",
+						firstAt: "2026-12-13T08:00:00.000Z",
+						lastAt: "2026-12-13T08:00:00.000Z",
+						changes: 1,
+						deleteCount: 0,
+						overwriteCount: 1,
+						recreateCount: 0,
+						files: [
+							{
+								path: "/fixture/a.txt",
+								relativePath: "a.txt",
+								action: "overwrite",
+								changes: 1,
+								firstAt: "2026-12-13T08:00:00.000Z",
+								lastAt: "2026-12-13T08:00:00.000Z",
+							},
+						],
+					},
+				],
+			},
+		},
+	});
+	await Bun.sleep(0);
+	const disabled = gui.select<HTMLButtonElement>('[data-changes-preview-turn="turn-1"][disabled]');
+	expect(disabled.getAttribute("title")).toContain("接管控制");
+	gui.select('[data-changes-preview-turn="turn-1"]:not([disabled])').click();
+	const preview = gui.commands.findLast(command => command.type === "changes.preview")!;
+	gui.reply({
+		commandId: preview.commandId,
+		ok: true,
+		data: {
+			preview: {
+				revision: "rev-1",
+				turn: "turn-1",
+				firstAt: "2026-12-13T08:00:00.000Z",
+				lastAt: "2026-12-13T08:00:00.000Z",
+				changes: 1,
+				deleteCount: 0,
+				overwriteCount: 1,
+				recreateCount: 0,
+				boundary: "只恢复本会话记录的直接文本写入。",
+				files: [
+					{
+						path: "/fixture/a.txt",
+						relativePath: "a.txt",
+						action: "overwrite",
+						changes: 1,
+						firstAt: "2026-12-13T08:00:00.000Z",
+						lastAt: "2026-12-13T08:00:00.000Z",
+					},
+				],
+			},
+		},
+	});
+	await Bun.sleep(0);
+	expect(gui.select<HTMLButtonElement>("[data-changes-restore-turn]").disabled).toBe(true);
+	expect(gui.commands.some(command => command.type === "changes.restore")).toBe(false);
+});

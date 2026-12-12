@@ -24,6 +24,7 @@ import { chatGroupKey } from "../src/gui/chat-work";
 import { workspaceSessionRoot } from "../src/gui/history";
 import { lateSourceEntries, removeSessionStateDirectory } from "../src/gui/worker";
 import { ProjectStore } from "../src/project/store";
+import { ChangeJournal } from "../src/changes/journal";
 import { sessionStateDirectory } from "../src/runtime/session-state";
 import { fixture, HOST_TEST_TIMEOUT } from "./helpers";
 
@@ -1818,6 +1819,79 @@ test(
 		}
 	},
 	HOST_TEST_TIMEOUT * 2,
+);
+
+test(
+	"GUI changes list, preview and restore operate on the active session journal",
+	async () => {
+		const f = await fixture();
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, demo: true, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		try {
+			const scope = await client.waitReady();
+			const sessionJournal = new ChangeJournal(
+				sessionStateDirectory(f.home, scope.runtime.sessionId),
+				f.cwd,
+			);
+			try {
+				await sessionJournal.load();
+				const target = path.join(f.cwd, "worker-change.txt");
+				await sessionJournal.capture("turn-worker", target, () => Bun.write(target, "agent text"));
+				const command = (value: Record<string, unknown>) =>
+					({
+						v: GUI_PROTOCOL_VERSION,
+						commandId: Bun.randomUUIDv7(),
+						controllerId: "workbench",
+						target: scope.workspace,
+						...value,
+					}) as unknown as GuiCommand;
+
+				const listed = await client.execute(command({ type: "changes.list" }));
+				expect(listed.ok, listed.message).toBe(true);
+				const view = listed.data?.changes as { revision: string; turns: { turn: string; files: { relativePath?: string }[] }[] };
+				expect(view.turns).toHaveLength(1);
+				expect(view.turns[0]?.files[0]?.relativePath).toBe("worker-change.txt");
+
+				const previewResult = await client.execute(
+					command({ type: "changes.preview", turn: "turn-worker" }),
+				);
+				expect(previewResult.ok, previewResult.message).toBe(true);
+				const preview = previewResult.data?.preview as { revision: string; files: { diff?: string }[] };
+				expect(preview.files[0]?.diff).toContain("+agent text");
+
+				// A stale revision is refused without touching the file.
+				const stale = await client.execute(
+					command({
+						type: "changes.restore",
+						turn: "turn-worker",
+						revision: "stale",
+						confirmed: true,
+					}),
+				);
+				expect(stale).toMatchObject({ ok: false, code: "conflict" });
+				expect(await Bun.file(target).text()).toBe("agent text");
+
+				const restored = await client.execute(
+					command({
+						type: "changes.restore",
+						turn: "turn-worker",
+						revision: preview.revision,
+						confirmed: true,
+					}),
+				);
+				expect(restored.ok, restored.message).toBe(true);
+				expect(restored.data?.restore).toMatchObject({ complete: true, restored: 1 });
+				expect(await Bun.file(target).exists()).toBe(false);
+				const empty = await client.execute(command({ type: "changes.list" }));
+				expect((empty.data?.changes as { turns: unknown[] }).turns).toEqual([]);
+			} finally {
+				await sessionJournal.close();
+			}
+		} finally {
+			await client.close();
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
 );
 
 test("state directory removal refuses a foreign manifest and leaves its files intact", async () => {

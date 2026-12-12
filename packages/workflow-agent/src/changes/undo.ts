@@ -1,5 +1,8 @@
+import * as path from "node:path";
 import type { RunState } from "../runtime/state";
-import type { Change } from "./journal";
+import { contained } from "../policy/paths";
+import { changePreview } from "./preview";
+import type { Change, PendingTurnChanges } from "./journal";
 
 export function latestFileTurn(state: Pick<RunState, "journal">): Change[] {
 	return state.journal.latestTurn();
@@ -14,6 +17,120 @@ export interface RestorePreview {
 	recreateCount: number;
 }
 
+export interface ChangeFilePlan {
+	path: string;
+	action: RestoreAction;
+	changes: number;
+	firstAt: string;
+	lastAt: string;
+}
+
+export function restoreAction(created: boolean, deleted: boolean): RestoreAction {
+	return created ? "delete" : deleted ? "recreate" : "overwrite";
+}
+
+/** Human-readable path inside the workspace; outside paths stay absolute. */
+export function displayWorkspacePath(cwd: string, target: string): string {
+	return contained(cwd, target) ? path.relative(cwd, target).split(path.sep).join("/") : target;
+}
+
+/**
+ * Group journal entries by path. The first entry decides the restore action:
+ * created files are deleted, otherwise the first pre-change text is written
+ * back. Timestamps cover the whole path in the turn.
+ */
+export function describeChangeFiles(changes: readonly Change[]): ChangeFilePlan[] {
+	const byPath = new Map<string, ChangeFilePlan>();
+	for (const change of changes) {
+		const existing = byPath.get(change.path);
+		if (existing) {
+			existing.changes++;
+			existing.lastAt = change.at;
+			continue;
+		}
+		byPath.set(change.path, {
+			path: change.path,
+			action: restoreAction(change.before === null, change.after === null),
+			changes: 1,
+			firstAt: change.at,
+			lastAt: change.at,
+		});
+	}
+	return [...byPath.values()];
+}
+
+/** Start-of-turn to final recorded state for one file. */
+export function turnFilePreview(changes: readonly Change[]): {
+	diff: string;
+	truncated: boolean;
+	beforeBytes: number;
+	afterBytes: number;
+} {
+	const first = changes[0];
+	const last = changes.at(-1);
+	if (!first || !last) throw new Error("没有可预览的修改记录");
+	const preview = changePreview(first.path, first.before, last.after ?? "", false);
+	return {
+		diff: preview.diff,
+		truncated: preview.previewTruncated === true,
+		beforeBytes: preview.beforeBytes,
+		afterBytes: preview.afterBytes,
+	};
+}
+
+export interface RestoreMenuChoice {
+	label: string;
+	turn: string;
+	path?: string;
+}
+
+const restoreActionLabels: Record<RestoreAction, string> = {
+	delete: "删除",
+	overwrite: "覆盖",
+	recreate: "重建",
+};
+
+function timeLabel(value: string): string {
+	const date = new Date(value);
+	if (Number.isNaN(date.getTime())) return value;
+	return new Intl.DateTimeFormat("zh-CN", {
+		month: "2-digit",
+		day: "2-digit",
+		hour: "2-digit",
+		minute: "2-digit",
+		hour12: false,
+	}).format(date);
+}
+
+/**
+ * Terminal restore menu entries. Labels carry the path, action, write count and
+ * turn time instead of raw journal IDs; the turn id stays in the value so a
+ * stale label can never select a different change set.
+ */
+export function restoreMenuChoices(
+	turns: readonly PendingTurnChanges[],
+	cwd: string,
+	limit = 60,
+): RestoreMenuChoice[] {
+	const choices: RestoreMenuChoice[] = [];
+	for (const [index, turn] of turns.entries()) {
+		const when = timeLabel(turn.lastAt);
+		const counts = { delete: 0, overwrite: 0, recreate: 0 };
+		for (const file of turn.files) counts[restoreAction(file.created, file.deleted)]++;
+		choices.push({
+			label: `轮次 ${index + 1}（${when}）· 整轮 · ${turn.files.length} 个文件 · 删除 ${counts.delete}、覆盖 ${counts.overwrite}、重建 ${counts.recreate}`,
+			turn: turn.turn,
+		});
+		for (const file of turn.files)
+			choices.push({
+				label: `轮次 ${index + 1}（${when}）· 文件 · ${displayWorkspacePath(cwd, file.path)} · ${restoreActionLabels[restoreAction(file.created, file.deleted)]} · ${file.changes} 次修改`,
+				turn: turn.turn,
+				path: file.path,
+			});
+	}
+	return choices.slice(0, Math.max(0, limit));
+}
+
 /**
  * Describe what restoring a set of journal entries would do. A file created by
  * the turn is deleted, a file deleted by the turn is recreated, and every other
@@ -21,20 +138,7 @@ export interface RestorePreview {
  * path decides the action, so create-then-edit still restores to "not exist".
  */
 export function describeRestore(changes: Change[]): RestorePreview {
-	const byPath = new Map<string, { path: string; action: RestoreAction; changes: number }>();
-	for (const change of changes) {
-		const existing = byPath.get(change.path);
-		if (existing) {
-			existing.changes++;
-			continue;
-		}
-		byPath.set(change.path, {
-			path: change.path,
-			action: change.before === null ? "delete" : change.after === null ? "recreate" : "overwrite",
-			changes: 1,
-		});
-	}
-	const files = [...byPath.values()];
+	const files = describeChangeFiles(changes).map(({ path, action, changes }) => ({ path, action, changes }));
 	return {
 		files,
 		deleteCount: files.filter(file => file.action === "delete").length,

@@ -1,0 +1,164 @@
+.changes-panel {
+	display: grid;
+	gap: 0.8rem;
+}
+
+.change-toolbar,
+.change-turn > header,
+.change-preview > header {
+	display: grid;
+	gap: 0.35rem;
+}
+
+.change-boundary,
+.change-warning,
+.change-note,
+.change-meta {
+	margin: 0;
+	color: var(--muted);
+	font-size: 0.86rem;
+}
+
+.change-warning {
+	color: var(--warn);
+}
+
+.change-turn,
+.change-preview,
+.change-result {
+	padding: 0.65rem 0.75rem;
+	border: 1px solid var(--border);
+	border-radius: 8px;
+	background: var(--panel);
+}
+
+.change-turn > header,
+.change-preview > header {
+	align-items: start;
+	margin-bottom: 0.5rem;
+}
+
+.change-turn h3,
+.change-preview h3,
+.change-result h3 {
+	margin: 0;
+	font-size: 0.95rem;
+}
+
+.change-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.45rem;
+}
+
+.change-files {
+	display: grid;
+	gap: 0.45rem;
+	margin: 0;
+	padding: 0;
+	list-style: none;
+}
+
+.change-file {
+	padding-block: 0.35rem;
+	border-top: 1px solid var(--border);
+}
+
+.change-file-head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: 0.5rem;
+}
+
+.change-file-head code {
+	overflow-wrap: anywhere;
+}
+
+.change-file-head button {
+	margin-left: auto;
+}
+
+.change-action {
+	padding: 0 0.35rem;
+	border-radius: 4px;
+	background: var(--panel-2);
+	color: var(--muted);
+	font-size: 0.8rem;
+	white-space: nowrap;
+}
+
+.change-action[data-action="delete"] {
+	color: var(--danger);
+}
+
+.change-action[data-action="recreate"] {
+	color: var(--warn);
+}
+
+.change-diff {
+	margin-top: 0.3rem;
+	color: var(--muted);
+}
+
+.change-diff pre {
+	max-height: 18rem;
+	margin: 0.35rem 0 0;
+	padding: 0.45rem 0.6rem;
+	overflow: auto;
+	border-radius: 5px;
+	background: var(--panel-2);
+	color: var(--text);
+}
+
+.change-status[data-status="restored"] {
+	color: var(--ok);
+}
+
+.change-status[data-status="conflict"] {
+	color: var(--danger);
+}
+
+.change-status[data-status="pending"] {
+	color: var(--warn);
+}
+
+.change-feedback {
+	margin: 0;
+}
+
+.change-result .change-file {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: 0.5rem;
+}
+
+.turn-changes-toolbar {
+	display: flex;
+	justify-content: flex-end;
+	margin-top: 0.35rem;
+}
+
+.turn-change-unknown,
+.turn-change-unverified {
+	margin: 0.5rem 0 0;
+	padding: 0.45rem 0.6rem;
+	border-radius: 5px;
+	background: var(--panel-2);
+	font-size: 0.84rem;
+}
+
+.turn-change-unknown strong {
+	display: block;
+	margin-bottom: 0.2rem;
+}
+
+.turn-change-unknown p,
+.turn-change-unverified {
+	color: var(--muted);
+}
+
+.turn-change-unverified {
+	color: var(--warn);
+}

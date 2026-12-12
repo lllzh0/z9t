@@ -101,6 +101,12 @@ import { redact, readJson } from "../storage";
 import type { PreparedSkill } from "../skills/temporary";
 import { GuiController, type RuntimePort, type WorkspacePort } from "./controller";
 import {
+	changesPreview,
+	changesView,
+	restoreChanges as restoreJournalChanges,
+	type RestoreChangeInput,
+} from "./changes";
+import {
 	listSessions,
 	readTaskFragment,
 	readTranscriptEntry,
@@ -1561,6 +1567,31 @@ class WorkerWorkspace implements WorkspacePort {
 
 	traceCompare(left: string, right: string): Promise<TraceCompareWire> {
 		return this.#traceService.compare(left, right);
+	}
+
+	async changes() {
+		const state = this.#host.state;
+		return changesView(state.journal, state.cwd);
+	}
+
+	async previewChanges(turn: string, path?: string) {
+		const state = this.#host.state;
+		return changesPreview(state.journal, turn, state.cwd, path);
+	}
+
+	async restoreChanges(input: RestoreChangeInput) {
+		const state = this.#host.state;
+		const ensureIdle = () => {
+			state.sessions?.assertIdle();
+			if (state.jobs.hasActiveJobs) throw new Error("后台任务仍在运行；先停止任务再恢复文件。");
+			state.policy.checkMode({ tool: "file-restore", kind: "write", target: state.cwd, parameters: {} });
+		};
+		const validatePath = async (path: string) => {
+			if ((await state.policy.resolvePath(path, "write")) !== path) throw new Error("恢复路径发生变化");
+		};
+		const restored = await restoreJournalChanges(state.journal, input, state.cwd, { ensureIdle, validatePath });
+		this.#changed();
+		return restored;
 	}
 
 	jobs() {

@@ -219,6 +219,25 @@ export interface TranscriptRecovery {
 	key?: string;
 }
 
+export interface TranscriptFileChange {
+	kind: "added" | "modified";
+	path: string;
+	relativePath?: string;
+	/** Diff for this individual write/edit call. */
+	diff?: string;
+	/** Journal entry for this call; absent in old transcripts or unverified writes. */
+	changeId?: string;
+	/** Turn that owns the journal entry, used to preview and restore the whole turn. */
+	turn?: string;
+	/** Overall change kind from the start of the turn (create-then-edit stays "added"). */
+	turnKind?: "added" | "modified";
+	/** Diff from the first recorded state of this path in the turn to the latest. */
+	turnDiff?: string;
+	turnDiffTruncated?: boolean;
+	/** Recorded direct writes to this path in the turn. */
+	turnOperations?: number;
+}
+
 export interface TranscriptEntry {
 	/** True only for a model reply that is still receiving text. */
 	streaming?: boolean;
@@ -242,7 +261,7 @@ export interface TranscriptEntry {
 		status?: "running" | "succeeded" | "failed";
 		summary?: string;
 		path?: string;
-		fileChange?: { kind: "added" | "modified"; path: string; relativePath?: string; diff?: string };
+		fileChange?: TranscriptFileChange;
 		job?: Pick<JobSummary, "id" | "command" | "status" | "exitCode">;
 	};
 	truncated?: boolean;
@@ -835,6 +854,79 @@ export interface GuiCommandMeta {
 	controllerId: string;
 }
 
+export type RestoreActionWire = "delete" | "overwrite" | "recreate";
+
+/** One path in a recorded turn. Text changes are recorded; command effects are not. */
+export interface ChangeFileWire {
+	path: string;
+	relativePath?: string;
+	action: RestoreActionWire;
+	/** Recorded direct writes to this path in the turn. */
+	changes: number;
+	firstAt: string;
+	lastAt: string;
+	/** Present in preview/list only when a bounded diff fits the response budget. */
+	diff?: string;
+	truncated?: boolean;
+	/** True when the response budget omitted this file's diff. */
+	diffOmitted?: boolean;
+}
+
+export interface ChangeTurnWire {
+	turn: string;
+	firstAt: string;
+	lastAt: string;
+	changes: number;
+	files: ChangeFileWire[];
+	deleteCount: number;
+	overwriteCount: number;
+	recreateCount: number;
+}
+
+export interface ChangesViewWire {
+	/** Digest over the pending journal IDs; restore must present the current revision. */
+	revision: string;
+	turns: ChangeTurnWire[];
+	/** What this feature does and does not restore. */
+	boundary: string;
+}
+
+export interface ChangesPreviewWire {
+	revision: string;
+	turn: string;
+	/** Absent when the preview covers the whole turn. */
+	path?: string;
+	firstAt: string;
+	lastAt: string;
+	changes: number;
+	files: ChangeFileWire[];
+	deleteCount: number;
+	overwriteCount: number;
+	recreateCount: number;
+	boundary: string;
+}
+
+export type RestoreFileStatusWire = "restored" | "conflict" | "pending";
+
+export interface ChangesRestoreWire {
+	revision: string;
+	turn: string;
+	path?: string;
+	files: {
+		path: string;
+		relativePath?: string;
+		action: RestoreActionWire;
+		status: RestoreFileStatusWire;
+		message?: string;
+	}[];
+	restored: number;
+	conflict: number;
+	pending: number;
+	/** True only when every selected file was restored. */
+	complete: boolean;
+	boundary: string;
+}
+
 export type GuiCommand = GuiCommandMeta &
 	(
 		| { type: "sessions.list"; target: WorkspaceScope }
@@ -883,6 +975,18 @@ export type GuiCommand = GuiCommandMeta &
 		| { type: "files.list"; target: WorkspaceScope; path?: string; query?: string; offset?: number }
 		| { type: "files.preview"; target: WorkspaceScope; path: string; offset?: number }
 		| { type: "files.open"; target: WorkspaceScope; path: string }
+		| { type: "changes.list"; target: WorkspaceScope }
+		| { type: "changes.preview"; target: WorkspaceScope; turn: string; path?: string }
+		| {
+				type: "changes.restore";
+				target: WorkspaceScope;
+				turn: string;
+				path?: string;
+				/** Digest from the preview for the selected turn/file; a changed journal is a conflict. */
+				revision: string;
+				/** The browser shows the delete/overwrite/recreate preview before setting this. */
+				confirmed: true;
+		  }
 		| ({ type: "chat.submit"; target: RuntimeScope; text: string } & (
 				| { delivery?: undefined }
 				| { delivery: "steer"; steeringRunId: string }

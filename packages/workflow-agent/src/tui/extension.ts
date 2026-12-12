@@ -8,6 +8,7 @@ import { resourcesFromCommand } from "./resources";
 import { traceFromCommand } from "./trace";
 import { mcpMenu } from "./mcp-menu";
 import { handleProductCommand, restoreFromCommand, showProductData, toggleProductPlan } from "./commands";
+import { restoreMenuChoices } from "../changes/undo";
 import { authorizationStatusText, selectPermissions, updateProductStatus } from "./permissions";
 import { registerProductGuards } from "../control/extension";
 import { assertSurfaceAccepting, classifyProductInput } from "../control/input";
@@ -341,14 +342,27 @@ export function productExtension(
 				]);
 				if (id && id !== "返回") await state.jobs.stop(id);
 			} else if (choice === "文件修改与恢复") {
-				const changes = state.journal.list().filter(change => !change.restored);
-				const id = await ctx.ui.select("直接文本修改", [...changes.map(change => change.id), "返回"]);
-				if (!id || id === "返回") return;
+				const turns = state.journal.pendingTurns();
+				if (!turns.length) {
+					ctx.ui.notify("没有尚未恢复的文件工具修改。", "info");
+					return;
+				}
+				const choices = restoreMenuChoices(turns, state.cwd);
+				const selected = await ctx.ui.select(
+					"文件修改与恢复（先选文件或整轮，下一步预览并确认）",
+					[...choices.map(choice => choice.label), "返回"],
+				);
+				if (!selected || selected === "返回") return;
+				const target = choices.find(choice => choice.label === selected);
+				if (!target) return;
+				const changes = state.journal
+					.turnChanges(target.turn)
+					.filter(change => target.path === undefined || change.path === target.path);
 				await restoreFromCommand(
 					state,
 					ctx,
 					api,
-					changes.filter(change => change.id === id),
+					changes,
 					() => {
 						if (
 							!ctx.isIdle() ||

@@ -26,6 +26,36 @@ interface ChangeRow {
 	restored: number;
 }
 
+export interface PendingChangeFile {
+	path: string;
+	changes: number;
+	firstAt: string;
+	lastAt: string;
+	/** The path did not exist before its first recorded change in this turn. */
+	created: boolean;
+	/** The path did not exist after its last recorded change in this turn. */
+	deleted: boolean;
+}
+
+export interface PendingTurnChanges {
+	turn: string;
+	changes: number;
+	firstAt: string;
+	lastAt: string;
+	files: PendingChangeFile[];
+}
+
+interface PendingGroupRow {
+	turn: string;
+	path: string;
+	changes: number;
+	first_seq: number;
+	first_at: string;
+	last_at: string;
+	created: number;
+	deleted: number;
+}
+
 const CHANGE_SELECT = `SELECT c.id, c.turn, c.path, b.content AS before, a.content AS after, c.mode, c.at, c.restored
 	FROM changes c
 	LEFT JOIN snapshots b ON b.hash = c.before_hash
@@ -168,6 +198,61 @@ export class JournalStore {
 			ORDER BY c.seq`)
 			.all()
 			.map(changeFromRow);
+	}
+
+	/**
+	 * Pending turns with per-file counts and timestamps. Snapshot text stays out
+	 * of this query so a large history can be listed without loading contents.
+	 */
+	pendingTurns(): PendingTurnChanges[] {
+		const rows = this.#db
+			.query<PendingGroupRow, []>(`SELECT g.turn, g.path, g.changes, g.first_seq, g.first_at, g.last_at,
+				(SELECT c.before_hash IS NULL FROM changes c WHERE c.seq = g.first_seq) AS created,
+				(SELECT c.after_hash IS NULL FROM changes c WHERE c.seq = g.last_seq) AS deleted
+			FROM (
+				SELECT turn, path, COUNT(*) AS changes, MIN(seq) AS first_seq, MAX(seq) AS last_seq,
+					MIN(at) AS first_at, MAX(at) AS last_at
+				FROM changes WHERE restored = 0 GROUP BY turn, path
+			) g
+			ORDER BY g.first_seq`)
+			.all();
+		const turns = new Map<string, PendingTurnChanges>();
+		for (const row of rows) {
+			let turn = turns.get(row.turn);
+			if (!turn) {
+				turn = { turn: row.turn, changes: 0, firstAt: row.first_at, lastAt: row.last_at, files: [] };
+				turns.set(row.turn, turn);
+			}
+			turn.changes += row.changes;
+			if (row.first_at < turn.firstAt) turn.firstAt = row.first_at;
+			if (row.last_at > turn.lastAt) turn.lastAt = row.last_at;
+			turn.files.push({
+				path: row.path,
+				changes: row.changes,
+				firstAt: row.first_at,
+				lastAt: row.last_at,
+				created: row.created === 1,
+				deleted: row.deleted === 1,
+			});
+		}
+		return [...turns.values()];
+	}
+
+	turnChanges(turn: string): Change[] {
+		return this.#db
+			.query<ChangeRow, [string]>(`${CHANGE_SELECT}
+			WHERE c.restored = 0 AND c.turn = ?
+			ORDER BY c.seq`)
+			.all(turn)
+			.map(changeFromRow);
+	}
+
+	/** Pending IDs in journal order; used for optimistic revision checks. */
+	pendingIds(): string[] {
+		return this.#db
+			.query<{ id: string }, []>("SELECT id FROM changes WHERE restored = 0 ORDER BY seq")
+			.all()
+			.map(row => row.id);
 	}
 
 	select(ids: string[]): Change[] {

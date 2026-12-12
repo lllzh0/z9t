@@ -23,6 +23,9 @@ import {
 } from "@z9t/workflow-ui-protocol";
 import type {
 	ApprovalSummary,
+	ChangesPreviewWire,
+	ChangesRestoreWire,
+	ChangesViewWire,
 	ChatSoul,
 	CommandResult,
 	DraftKeyWire,
@@ -136,10 +139,20 @@ import {
 	type WorkspaceSessionGroup,
 } from "./workspace-switcher";
 import { renderWorkspaceFiles, type WorkspaceFilePreviewView, type WorkspaceFilesView } from "./workspace-files";
+import { renderChangesPanel, type ChangesPanelState } from "./changes-panel";
 import { parseWorkbenchSlash, slashSuggestions, WORKBENCH_COMMANDS, type WorkbenchCommand } from "./slash-commands";
 import { renderTranscript } from "./transcript-tools";
 
-type PanelId = "project" | "memory" | "sidechat" | "trace" | "runtime" | "jobs" | "workspaces" | "files";
+type PanelId =
+	| "project"
+	| "memory"
+	| "sidechat"
+	| "trace"
+	| "runtime"
+	| "jobs"
+	| "workspaces"
+	| "files"
+	| "changes";
 
 interface TaskReadingPosition {
 	filter: string | undefined;
@@ -249,6 +262,9 @@ let settingsFeedback: { text: string; error?: boolean } | undefined;
 let presetPreview: string | undefined;
 let filesView: WorkspaceFilesView = {};
 let fileRequest = 0;
+let changesPanel: ChangesPanelState = {};
+let changesRequest = 0;
+let changesPreviewRequest = 0;
 let unconfirmedSession: SessionKey | undefined;
 let readerCommand: string | undefined;
 let reconnectAttempts = 0;
@@ -616,6 +632,10 @@ function receive(raw: unknown): void {
 			stoppingJobs.clear();
 			hasNewMessages = false;
 			if (activePanel === "jobs") activePanel = undefined;
+			// File records belong to the runtime/session that produced them.
+			changesPanel = {};
+			changesRequest++;
+			changesPreviewRequest++;
 		}
 		if (next.projectId !== state.projectId) {
 			// The draft storage key embeds the project id; retain the outgoing
@@ -634,6 +654,9 @@ function receive(raw: unknown): void {
 				uiReader = undefined;
 				filesView = {};
 				fileRequest++;
+				changesPanel = {};
+				changesRequest++;
+				changesPreviewRequest++;
 				openWorkspaceGroups.clear();
 				workspaceSessionGroups.clear();
 			}
@@ -683,6 +706,7 @@ function receive(raw: unknown): void {
 			presetSwitchUnknown = undefined;
 			presetSwitchChecking = false;
 		} else if (presetSwitchUnknown && event.type === "snapshot") reconcilePresetSwitch();
+		if (activePanel === "changes" && changesPanel.view === undefined && !changesPanel.loading) void loadChanges();
 		if (traceScopeChanged) {
 			resetTraceScope();
 			// The panel may stay open across a session switch; its old list/detail
@@ -952,7 +976,7 @@ function handleResult(result: CommandResult): void {
 	}
 	if (result.commandId.startsWith("memory-") || result.commandId.startsWith("personal-")) return;
 	if (result.commandId.startsWith("entry-")) return;
-	if (/^(?:workspaces|settings|files|fork)-/.test(result.commandId)) return;
+	if (/^(?:workspaces|settings|files|fork|changes)-/.test(result.commandId)) return;
 	if (projectReader && result.commandId === projectReader) {
 		projectReader = undefined;
 		if (result.ok) {
@@ -2387,6 +2411,7 @@ function liveTranscriptContent(): string {
 				showTrailingChanges: !isRunning(state),
 				fileActions: canSend(),
 				workspacePath: state.cwd,
+				canRestore: canSend(),
 			},
 		) || '<p class="empty">发送第一条消息开始。</p>'
 	);
@@ -2824,6 +2849,7 @@ function openWorkbenchPanel(panel: PanelId, opener?: string): void {
 	if (panel === "memory") refreshMemoryPanel();
 	if (panel === "runtime" && !settings) void readOrSaveSettings();
 	if (panel === "files" && !filesView.listing && !filesView.loading) void fileAction("files.list");
+	if (panel === "changes" && !changesPanel.view && !changesPanel.loading) void loadChanges();
 	render();
 	appRoot.querySelector<HTMLElement>("#close-panel")?.focus({ preventScroll: true });
 }
@@ -3143,6 +3169,92 @@ async function jumpToFile(raw: string, options: { notifyFailure?: boolean } = {}
 		filesView.error = message;
 		if (options.notifyFailure) pushNotice("warning", message);
 	}
+	render();
+}
+
+async function loadChanges(): Promise<void> {
+	const projectId = state.projectId;
+	if (!projectId || !canRead() || switchingSession) return;
+	const request = ++changesRequest;
+	changesPanel = { ...changesPanel, loading: true, error: undefined };
+	render();
+	const result = await awaitCommand(
+		manualCommand({ type: "changes.list", target: { kind: "workspace", projectId } }, "changes-"),
+	);
+	if (request !== changesRequest || projectId !== state.projectId) return;
+	changesPanel = { ...changesPanel, loading: false };
+	if (!result?.ok) changesPanel.error = result?.message ?? "未收到文件修改记录。";
+	else changesPanel.view = result.data?.changes as ChangesViewWire | undefined;
+	render();
+}
+
+async function previewChanges(turn: string, path?: string): Promise<void> {
+	const projectId = state.projectId;
+	if (!projectId || !canRead() || switchingSession) return;
+	const request = ++changesPreviewRequest;
+	if (activePanel !== "changes") {
+		activePanel = "changes";
+		panelOpener = undefined;
+	}
+	changesPanel = { ...changesPanel, previewLoading: true, preview: undefined, restore: undefined, error: undefined };
+	render();
+	const result = await awaitCommand(
+		manualCommand(
+			{ type: "changes.preview", target: { kind: "workspace", projectId }, turn, ...(path && { path }) },
+			"changes-",
+		),
+	);
+	if (request !== changesPreviewRequest || projectId !== state.projectId) return;
+	changesPanel = { ...changesPanel, previewLoading: false };
+	if (result?.ok) {
+		changesPanel.preview = result.data?.preview as ChangesPreviewWire | undefined;
+		if (!changesPanel.view && !changesPanel.loading) void loadChanges();
+	} else changesPanel.error = result?.message ?? "未能预览修改记录。";
+	render();
+}
+
+async function restoreChangeSelection(turn: string, path?: string): Promise<void> {
+	const projectId = state.projectId;
+	const preview = changesPanel.preview;
+	if (!projectId || !canSend() || switchingSession || !preview || preview.turn !== turn) return;
+	if (path !== undefined && preview.path !== path) return;
+	changesPanel = { ...changesPanel, restorePending: true, error: undefined, feedback: undefined };
+	render();
+	const result = await awaitCommand(
+		manualCommand(
+			{
+				type: "changes.restore",
+				target: { kind: "workspace", projectId },
+				turn,
+				...(path && { path }),
+				revision: preview.revision,
+				confirmed: true,
+			},
+			"changes-",
+		),
+		120_000,
+	);
+	if (projectId !== state.projectId) return;
+	const payload = result?.data as { restore?: ChangesRestoreWire } | ChangesRestoreWire | undefined;
+	// A successful command wraps the report in `restore`; a conflict response
+	// carries the per-file report directly because it is the failure data.
+	const report =
+		payload && "restore" in payload && payload.restore
+			? payload.restore
+			: payload && "files" in payload
+				? (payload as ChangesRestoreWire)
+				: undefined;
+	changesPanel = { ...changesPanel, restorePending: false, preview: undefined };
+	if (report) {
+		changesPanel.restore = report;
+		changesPanel.feedback = report.complete
+			? { text: `已恢复 ${report.restored} 个文件。` }
+			: {
+					text: `部分完成：已恢复 ${report.restored}、冲突 ${report.conflict}、未处理 ${report.pending}。`,
+					error: true,
+				};
+	} else changesPanel.feedback = { text: result?.message ?? "恢复结果未确认；请刷新后核对文件。", error: true };
+	void loadChanges();
 	render();
 }
 
@@ -3817,7 +3929,7 @@ function renderPreview(): string {
 				}
 				return renderEntry(entry, focus, firstPart, previewSession);
 			},
-			{ showTrailingChanges: !previewPage?.newerCursor },
+			{ showTrailingChanges: !previewPage?.newerCursor, showChangeRestore: false },
 		) || '<p class="empty">这个会话还没有可显示的记录。</p>';
 	return `<section class="preview-overlay" aria-label="只读预览">
 		<header class="preview-head">
@@ -4129,6 +4241,7 @@ function panelTabs(inPanel = false): string {
 		["memory", "记忆"],
 		["sidechat", "聊天窗"],
 		["files", "文件"],
+		["changes", "变更"],
 		["runtime", "设置"],
 		["trace", "轨迹"],
 	];
@@ -4169,6 +4282,8 @@ function panelContent(): string {
 			);
 		case "files":
 			return renderWorkspaceFiles(filesView, { openDisabled: !canSend() });
+		case "changes":
+			return renderChangesPanel(changesPanel, { readOnly: !canSend() });
 		case "trace":
 			return renderTracePanel();
 		default:
@@ -8226,6 +8341,19 @@ appRoot.addEventListener("click", event => {
 				: undefined;
 		void switchWorkspace(data.workspaceOpen, session);
 	} else if (data.forkSource && previewSession) void forkSession(previewSession, data.forkSource);
+	else if (data.changesRestoreTurn !== undefined) {
+		event.preventDefault();
+		void restoreChangeSelection(data.changesRestoreTurn, data.changesRestorePath);
+	} else if (data.changesPreviewTurn !== undefined) {
+		event.preventDefault();
+		void previewChanges(data.changesPreviewTurn, data.changesFilePath);
+	} else if (data.changesTurn !== undefined) {
+		event.preventDefault();
+		void previewChanges(data.changesTurn, data.changesPath);
+	} else if (data.changesPreviewCancel !== undefined) {
+		changesPanel = { ...changesPanel, preview: undefined, restore: undefined, error: undefined };
+		render();
+	} else if (target.id === "changes-refresh") void loadChanges();
 	else if (data.filesDir !== undefined) void fileAction("files.list", data.filesDir, { query: "" });
 	else if (data.filesPreview !== undefined) {
 		if (data.filesLink !== undefined) void jumpToFile(data.filesPreview, { notifyFailure: true });

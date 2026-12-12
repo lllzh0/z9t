@@ -1,5 +1,6 @@
 @import "./workspace-files.css";
 @import "./turn-changes.css";
+@import "./changes.css";
 
 :root {
 	color-scheme: light dark;

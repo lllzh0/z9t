@@ -47,6 +47,8 @@ interface Calls {
 	retries: number;
 	compactions: number;
 	dismissedRecovery: string[];
+	changePreviews: { turn: string; path?: string }[];
+	changeRestores: { turn: string; path?: string; revision: string; confirmed: true }[];
 }
 
 function fixture(overrides: { allows?: boolean; goal?: boolean; withRuntime?: boolean; conflict?: boolean } = {}) {
@@ -68,6 +70,8 @@ function fixture(overrides: { allows?: boolean; goal?: boolean; withRuntime?: bo
 		retries: 0,
 		compactions: 0,
 		dismissedRecovery: [],
+		changePreviews: [],
+		changeRestores: [],
 	};
 	const sessions: SessionSummary[] = [
 		{ key: { presetId: "default", sessionId: "session-1" }, title: "当前", updatedAt: 1, active: true },
@@ -146,6 +150,58 @@ function fixture(overrides: { allows?: boolean; goal?: boolean; withRuntime?: bo
 			{ key: "opencode-go/deepseek", provider: "opencode-go", id: "deepseek", label: "DeepSeek", configured: true },
 		],
 		traces: async () => [],
+		changes: async () => ({ revision: "rev-1", turns: [], boundary: "只恢复直接文本修改" }),
+		previewChanges: async (turn, path) => {
+			calls.changePreviews.push({ turn, path });
+			return {
+				revision: "rev-1",
+				turn,
+				...(path === undefined ? {} : { path }),
+				firstAt: "2026-12-13T08:00:00.000Z",
+				lastAt: "2026-12-13T08:00:00.000Z",
+				changes: 1,
+				files: [{ path: "/workspace/a.txt", relativePath: "a.txt", action: "overwrite", changes: 1, firstAt: "", lastAt: "" }],
+				deleteCount: 0,
+				overwriteCount: 1,
+				recreateCount: 0,
+				boundary: "只恢复直接文本修改",
+			};
+		},
+		restoreChanges: async input => {
+			calls.changeRestores.push(input);
+			if (overrides.conflict)
+				throw Object.assign(new Error("恢复冲突：文件已被人工修改"), {
+					code: "conflict",
+					data: {
+						revision: "rev-2",
+						turn: input.turn,
+						files: [
+							{
+								path: "/workspace/a.txt",
+								relativePath: "a.txt",
+								action: "overwrite",
+								status: "conflict",
+								message: "本轮之后有新的修改",
+							},
+						],
+						restored: 0,
+						conflict: 1,
+						pending: 0,
+						complete: false,
+						boundary: "只恢复直接文本修改",
+					},
+				});
+			return {
+				revision: "rev-2",
+				turn: input.turn,
+				files: [{ path: "/workspace/a.txt", relativePath: "a.txt", action: "overwrite", status: "restored" }],
+				restored: 1,
+				conflict: 0,
+				pending: 0,
+				complete: true,
+				boundary: "只恢复直接文本修改",
+			};
+		},
 		traceRead: async () => {
 			throw Object.assign(new Error("未找到轨迹"), { code: "invalid" });
 		},
@@ -540,4 +596,50 @@ test("retry, compact, recovery dismissal and goal resume route to the runtime po
 	expect(calls.compactions).toBe(1);
 	expect(calls.dismissedRecovery).toEqual(["2:error"]);
 	expect(calls.goalActions).toEqual(["pause", "resume", "drop"]);
+});
+
+test("read-only windows list and preview changes, but restore requires the control lease", async () => {
+	const { controller, calls } = fixture({ allows: false });
+	const listed = await controller.execute(command({ type: "changes.list", target: workspaceScope }));
+	expect(listed).toMatchObject({ ok: true, data: { changes: { revision: "rev-1" } } });
+	const preview = await controller.execute(
+		command({ type: "changes.preview", target: workspaceScope, turn: "turn-1", path: "/workspace/a.txt" }),
+	);
+	expect(preview.ok).toBe(true);
+	expect(calls.changePreviews).toEqual([{ turn: "turn-1", path: "/workspace/a.txt" }]);
+	expect(
+		await refusedCode(
+			controller,
+			command({
+				type: "changes.restore",
+				target: workspaceScope,
+				turn: "turn-1",
+				revision: "rev-1",
+				confirmed: true,
+			}),
+		),
+	).toBe("lease_lost");
+	expect(calls.changeRestores).toHaveLength(0);
+});
+
+test("a controller restore forwards the preview revision and keeps per-file conflict data", async () => {
+	const { controller, calls } = fixture({ conflict: true });
+	const result = await controller.execute(
+		command({
+			type: "changes.restore",
+			target: workspaceScope,
+			turn: "turn-1",
+			path: "/workspace/a.txt",
+			revision: "rev-1",
+			confirmed: true,
+		}),
+	);
+	expect(calls.changeRestores).toEqual([
+		{ turn: "turn-1", path: "/workspace/a.txt", revision: "rev-1", confirmed: true },
+	]);
+	expect(result).toMatchObject({
+		ok: false,
+		code: "conflict",
+		data: { complete: false, conflict: 1, files: [{ status: "conflict" }] },
+	});
 });

@@ -1,5 +1,8 @@
 import type {
 	ApprovalMode,
+	ChangesPreviewWire,
+	ChangesRestoreWire,
+	ChangesViewWire,
 	ChatSoul,
 	CodeMode,
 	CommandResult,
@@ -80,6 +83,15 @@ export interface WorkspacePort {
 	traces(): Promise<TraceSummaryWire[]>;
 	traceRead(id: string): Promise<TraceDetailWire>;
 	traceCompare(left: string, right: string): Promise<TraceCompareWire>;
+	/** Recorded direct text changes for the active session; command effects stay unknown. */
+	changes?(): Promise<ChangesViewWire>;
+	previewChanges?(turn: string, path?: string): Promise<ChangesPreviewWire>;
+	restoreChanges?(input: {
+		turn: string;
+		path?: string;
+		revision: string;
+		confirmed: true;
+	}): Promise<ChangesRestoreWire>;
 }
 
 /** Runtime-level services; absent until a runtime has been activated. */
@@ -159,16 +171,18 @@ export type CommandFailureCode = "lease_lost" | "stale_scope" | "unsupported" | 
 
 class CommandFailure extends Error {
 	readonly code: CommandFailureCode;
+	readonly data?: Record<string, unknown>;
 
-	constructor(code: CommandFailureCode, message: string) {
+	constructor(code: CommandFailureCode, message: string, data?: Record<string, unknown>) {
 		super(message);
 		this.name = "CommandFailure";
 		this.code = code;
+		this.data = data;
 	}
 }
 
-function fail(code: CommandFailureCode, message: string): never {
-	throw new CommandFailure(code, message);
+function fail(code: CommandFailureCode, message: string, data?: Record<string, unknown>): never {
+	throw new CommandFailure(code, message, data);
 }
 
 /**
@@ -256,20 +270,32 @@ export class GuiController {
 			const data = await this.#dispatch(command);
 			return { ...base, ok: true, ...(data === undefined ? {} : { data }) };
 		} catch (error) {
-			if (error instanceof CommandFailure) return { ...base, ok: false, code: error.code, message: error.message };
-			const external = (error as { code?: unknown } | null)?.code;
+			if (error instanceof CommandFailure)
+				return {
+					...base,
+					ok: false,
+					code: error.code,
+					message: error.message,
+					...(error.data === undefined ? {} : { data: error.data }),
+				};
+			const external = (error as { code?: unknown; data?: unknown } | null)?.code;
+			const data = (error as { data?: unknown } | null)?.data;
+			const failureData =
+				data && typeof data === "object" && !Array.isArray(data) ? (data as Record<string, unknown>) : undefined;
 			if (typeof external === "string" && ["conflict", "corrupt", "invalid", "restart_required", "stale_scope"].includes(external))
 				return {
 					...base,
 					ok: false,
 					code: external,
 					message: error instanceof Error ? error.message : String(error),
+					...(failureData === undefined ? {} : { data: failureData }),
 				};
 			return {
 				...base,
 				ok: false,
 				code: "internal",
 				message: error instanceof Error ? error.message : String(error),
+				...(failureData === undefined ? {} : { data: failureData }),
 			};
 		}
 	}
@@ -367,6 +393,22 @@ export class GuiController {
 				return { trace: await workspace.traceRead(command.traceId) };
 			case "traces.compare":
 				return { comparison: await workspace.traceCompare(command.left, command.right) };
+			case "changes.list":
+				if (!workspace.changes) fail("unsupported", "当前运行不支持查看文件修改记录");
+				return { changes: await workspace.changes() };
+			case "changes.preview":
+				if (!workspace.previewChanges) fail("unsupported", "当前运行不支持预览文件修改记录");
+				return { preview: await workspace.previewChanges(command.turn, command.path) };
+			case "changes.restore":
+				if (!workspace.restoreChanges) fail("unsupported", "当前运行不支持恢复文件修改记录");
+				return {
+					restore: await workspace.restoreChanges({
+						turn: command.turn,
+						path: command.path,
+						revision: command.revision,
+						confirmed: true,
+					}),
+				};
 		}
 	}
 

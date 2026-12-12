@@ -462,6 +462,30 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 					fail("bad_field", "offset", "offset 必须是非负整数");
 			}
 			break;
+		case "changes.list":
+			requireTarget(input, "workspace");
+			requireOnlyKeys(input, ["v", "type", "commandId", "controllerId", "target"], "");
+			break;
+		case "changes.preview":
+			requireTarget(input, "workspace");
+			requireOnlyKeys(input, ["v", "type", "commandId", "controllerId", "target", "turn", "path"], "");
+			requireString(input, "turn", "", MAX_ID_CHARS);
+			if (input.path !== undefined) requireString(input, "path", "", MAX_WORKSPACE_PATH_CHARS);
+			break;
+		case "changes.restore":
+			requireTarget(input, "workspace");
+			requireOnlyKeys(
+				input,
+				["v", "type", "commandId", "controllerId", "target", "turn", "path", "revision", "confirmed"],
+				"",
+			);
+			requireString(input, "turn", "", MAX_ID_CHARS);
+			if (input.path !== undefined) requireString(input, "path", "", MAX_WORKSPACE_PATH_CHARS);
+			requireString(input, "revision", "", MAX_ID_CHARS);
+			// Restoring without an explicit preview confirmation is never accepted,
+			// even if a caller constructs the command by hand.
+			if (input.confirmed !== true) fail("bad_field", "confirmed", "恢复文件需要先预览并确认");
+			break;
 		case "sessions.fork":
 			requireTarget(input, "workspace");
 			requireOnlyKeys(input, ["v", "type", "commandId", "controllerId", "target", "session", "sourceId"], "");

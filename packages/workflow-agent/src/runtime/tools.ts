@@ -104,6 +104,14 @@ export function productTools(state: RunState, context: ToolSession, includeCodeM
 		state.team?.cases?.assertWriteAllowed(target);
 		const revision = policy.revision;
 		let observed: Change | undefined;
+		let turnChange: {
+			changeId: string;
+			turn: string;
+			turnKind: "added" | "modified";
+			turnOperations: number;
+			turnDiff?: string;
+			turnDiffTruncated?: boolean;
+		} | undefined;
 		const output = await state.journal.capture(
 			state.turn,
 			target,
@@ -120,11 +128,38 @@ export function productTools(state: RunState, context: ToolSession, includeCodeM
 			},
 			change => {
 				observed = change;
+				// The journal entry only covers one call. Compare the first recorded
+				// state of this path in the turn with the latest so the browser can
+				// show the whole turn, including create-then-edit sequences.
+				const pathChanges = state.journal.turnChanges(change.turn).filter(item => item.path === change.path);
+				const first = pathChanges[0] ?? change;
+				const last = pathChanges.at(-1) ?? change;
+				const whole =
+					first.before === null && (last.after ?? "") === ""
+						? undefined
+						: changePreview(change.path, first.before, last.after ?? "");
+				turnChange = {
+					changeId: change.id,
+					turn: change.turn,
+					turnKind: first.before === null ? "added" : "modified",
+					turnOperations: pathChanges.length || 1,
+					...(whole
+						? {
+								turnDiff: String(
+									redact(whole.previewTruncated ? `${whole.diff}\n…（已截断）` : whole.diff),
+								),
+								...(whole.previewTruncated ? { turnDiffTruncated: true } : {}),
+							}
+						: {}),
+				};
 			},
 		);
 		if (output.isError || !observed || observed.after === null) return output;
-		const relativePath = contained(state.cwd, observed.path)
-			? path.relative(state.cwd, observed.path).split(path.sep).join("/")
+		// tmpdirs on macOS can resolve from /var to /private/var; compare the
+		// canonical workspace so a normal relative path is still projected.
+		const workspace = await fs.realpath(state.cwd).catch(() => state.cwd);
+		const relativePath = contained(workspace, observed.path)
+			? path.relative(workspace, observed.path).split(path.sep).join("/")
 			: undefined;
 		const preview =
 			observed.before === null && observed.after === ""
@@ -140,6 +175,7 @@ export function productTools(state: RunState, context: ToolSession, includeCodeM
 					path: observed.path,
 					relativePath,
 					...(diff ? { diff } : {}),
+					...(turnChange ?? {}),
 				},
 			},
 		};

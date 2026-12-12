@@ -269,6 +269,36 @@ test("rejects unknown commands instead of guessing", () => {
 	);
 });
 
+test("change list, preview and restore stay workspace-scoped and restore needs an explicit confirmation", () => {
+	const list = command({ type: "changes.list", target: workspace });
+	expect(parseGuiCommand(list).type).toBe("changes.list");
+	const preview = command({ type: "changes.preview", target: workspace, turn: "turn-1", path: "src/a.ts" });
+	expect(parseGuiCommand(preview)).toMatchObject({ type: "changes.preview", turn: "turn-1", path: "src/a.ts" });
+	expect(parseGuiCommand(command({ type: "changes.preview", target: workspace, turn: "turn-1" }))).toMatchObject({
+		turn: "turn-1",
+	});
+	expectProtocolError(
+		() => parseGuiCommand(command({ type: "changes.preview", target: runtime, turn: "turn-1" } as never)),
+		"bad_target",
+	);
+	expectProtocolError(() => parseGuiCommand({ ...preview, turn: "" }), "bad_field");
+	expectProtocolError(() => parseGuiCommand({ ...preview, turn: "x".repeat(201) }), "bad_field");
+
+	const restore = command({
+		type: "changes.restore",
+		target: workspace,
+		turn: "turn-1",
+		revision: "revision-1",
+		confirmed: true,
+	});
+	expect(parseGuiCommand(restore)).toMatchObject({ type: "changes.restore", turn: "turn-1", confirmed: true });
+	expectProtocolError(() => parseGuiCommand({ ...restore, confirmed: false }), "bad_field");
+	expectProtocolError(() => parseGuiCommand({ ...restore, confirmed: undefined }), "bad_field");
+	expectProtocolError(() => parseGuiCommand({ ...restore, revision: "" }), "bad_field");
+	expectProtocolError(() => parseGuiCommand({ ...restore, target: runtime }), "bad_target");
+	expectProtocolError(() => parseGuiCommand({ ...restore, extra: true }), "bad_field");
+});
+
 test("session organization requires a workspace, a session key and a bounded action", () => {
 	const change = {
 		...command({ type: "sessions.list", target: workspace }),
