@@ -20,8 +20,9 @@ export interface PanelLayoutInput {
  * 768-1366 range where 855px is cramped but 1280px is fine.
  */
 export function choosePanelLayout(input: PanelLayoutInput): PanelLayout {
-	if (!input.panelOpen) return "none";
+	// A narrow sidebar is also a modal drawer, so narrow is not a no-surface state.
 	if (input.narrow) return "drawer";
+	if (!input.panelOpen) return "none";
 	const remaining = input.viewportWidth - SIDEBAR_WIDTH - (PANEL_WIDTH + PANEL_GUTTER);
 	return remaining >= MIN_CHAT_WIDTH ? "dock" : "drawer";
 }

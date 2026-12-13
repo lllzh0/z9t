@@ -11,13 +11,13 @@ test("the panel docks only while the chat keeps a usable width", () => {
 	expect(at(1366)).toBe("dock");
 });
 
-test("no open surface reserves no dock column", () => {
+test("no wide-screen surface reserves no dock column", () => {
 	expect(choosePanelLayout({ narrow: false, viewportWidth: 1366, panelOpen: false })).toBe("none");
 	expect(choosePanelLayout({ narrow: false, viewportWidth: 1600, panelOpen: false })).toBe("none");
-	expect(choosePanelLayout({ narrow: true, viewportWidth: 390, panelOpen: false })).toBe("none");
 });
 
-test("narrow screens always use the drawer when a surface is open", () => {
+test("narrow screens always use the drawer, including the sidebar-only state", () => {
+	expect(choosePanelLayout({ narrow: true, viewportWidth: 390, panelOpen: false })).toBe("drawer");
 	expect(choosePanelLayout({ narrow: true, viewportWidth: 390, panelOpen: true })).toBe("drawer");
 	expect(choosePanelLayout({ narrow: true, viewportWidth: 768, panelOpen: true })).toBe("drawer");
 });

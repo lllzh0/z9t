@@ -59,8 +59,23 @@ beforeAll(async () => {
 	script = await build.outputs[0]!.text();
 });
 
-async function workbench(storage = new Map<string, string>(), initial: GuiSnapshot = snapshot) {
+async function workbench(
+	storage = new Map<string, string>(),
+	initial: GuiSnapshot = snapshot,
+	options: { narrow?: boolean } = {},
+) {
 	const { window, document } = parseHTML(html);
+	const matchMedia = (query: string) => ({
+		matches: options.narrow === true,
+		media: query,
+		onchange: null,
+		addEventListener: () => {},
+		removeEventListener: () => {},
+		addListener: () => {},
+		removeListener: () => {},
+		dispatchEvent: () => false,
+	});
+	(window as unknown as { matchMedia: typeof matchMedia }).matchMedia = matchMedia;
 	const commands: GuiCommand[] = [];
 	const answers: unknown[] = [];
 	const resumes: { cursor: number; epoch?: string }[] = [];
@@ -480,6 +495,25 @@ test("no open surface reports no dock layout", async () => {
 	expect(gui.select<HTMLElement>(".workbench").dataset.panelLayout).toBe("drawer");
 	gui.select("#close-panel").click();
 	expect(gui.select<HTMLElement>(".workbench").dataset.panelLayout).toBe("none");
+});
+
+test("a narrow sidebar remains a modal drawer over an inert background", async () => {
+	const gui = await workbench(new Map(), snapshot, { narrow: true });
+	gui.control(true);
+	gui.select("#toggle-sidebar").click();
+	const sidebar = gui.select<HTMLElement & { inert: boolean }>(".sidebar");
+	expect(sidebar.getAttribute("role")).toBe("dialog");
+	expect(sidebar.getAttribute("aria-modal")).toBe("true");
+	expect(sidebar.inert).toBe(false);
+	expect(gui.select<HTMLElement & { inert: boolean }>(".chat").inert).toBe(true);
+	expect(gui.select<HTMLElement & { inert: boolean }>(".topbar").inert).toBe(true);
+	expect(gui.focused.at(-1)).toBe("close-sidebar");
+	expect(gui.document.querySelector(".drawer-backdrop")).toBeTruthy();
+	// Ctrl/Cmd+F must not open a search over the modal sidebar.
+	gui.keydown(gui.select("#draft"), { key: "f", ctrlKey: true });
+	expect(gui.document.querySelector("#conversation-search")).toBeNull();
+	gui.keydown(gui.select("#close-sidebar"), { key: "Escape" });
+	expect(gui.document.querySelector(".sidebar.sidebar-open")).toBeNull();
 });
 
 test("a drawer backdrop closes ordinary panels, keeps the draft and never answers a decision", async () => {
