@@ -146,6 +146,7 @@ import { escapeHtml as esc, renderMarkdown, renderStreamingMarkdown } from "./ma
 import { showFirstLogin } from "./first-login";
 import { ModelLoginPanel } from "./model-login-panel";
 import { ModelPicker, modelSelectionKey, shortModelName, thinkingLabel } from "./model-picker";
+import { modelsSurvivingProviderLogout } from "./provider-catalog";
 import {
 	folderName,
 	renderWorkspaceGroups,
@@ -297,7 +298,17 @@ let settingsBusy = false;
 let settingsFeedback: { text: string; error?: boolean } | undefined;
 /** Capability preview selected from the preset dropdown but not yet switched. */
 let presetPreview: string | undefined;
-let accountConfirm: { busy: boolean } | undefined;
+let accountConfirm:
+	| {
+			busy: boolean;
+			provider: string;
+			account?: string;
+			accounts?: string[];
+			credentialCount: number;
+			modelKey: string;
+			title: string;
+	  }
+	| undefined;
 let accountFeedback: { text: string; error?: boolean } | undefined;
 let providerLoginDialog: HTMLDialogElement | undefined;
 let providerLoginPanel: ModelLoginPanel | undefined;
@@ -320,6 +331,8 @@ let readerCommand: string | undefined;
 let reconnectAttempts = 0;
 let commandSeq = 0;
 let control: boolean | undefined;
+/** Control-lease nonce from the latest hello; required for account mutations. */
+let controlToken = "";
 let activePanel: PanelId | undefined;
 let sidebarOpen = false;
 let panelOpener: string | undefined;
@@ -842,6 +855,7 @@ function receive(raw: unknown): void {
 		const wasController = heldControl;
 		control = gainedControl;
 		heldControl = gainedControl;
+		controlToken = gainedControl && typeof frame.controlToken === "string" ? frame.controlToken : "";
 		// A fresh hello reopens the answer buttons. A frame already in flight is
 		// still rejected by the server when this window no longer controls.
 		submittingAnswers.clear();
@@ -853,6 +867,10 @@ function receive(raw: unknown): void {
 			// A confirmation describes the former controller's pending action;
 			// it must not stay clickable and send a doomed permissions.set.
 			permissionConfirm = undefined;
+			// Account mutations follow the same lease; a former controller must
+			// not keep a logout confirmation or login dialog alive.
+			accountConfirm = undefined;
+			if (providerLoginDialog) providerLoginDialog.close();
 			appRoot.dataset.readonly = "1";
 			// Keep the local edit for a later takeover, but never treat it as a
 			// formal draft while another window owns the session.
@@ -3216,7 +3234,11 @@ async function readOrSaveSettings(values?: WorkbenchSettingsValues): Promise<voi
 async function modelAccountRequest(body: Record<string, unknown>): Promise<ModelLoginView | { error: string }> {
 	const response = await fetch("/api/model-login", {
 		method: "POST",
-		headers: { "content-type": "application/json", authorization: `Bearer ${sessionToken}` },
+		headers: {
+			"content-type": "application/json",
+			authorization: `Bearer ${sessionToken}`,
+			...(controlToken ? { "x-z9t-control": controlToken } : {}),
+		},
 		body: JSON.stringify(body),
 	});
 	return (await response.json()) as ModelLoginView | { error: string };
@@ -3227,8 +3249,12 @@ function configuredAlternatives(access: ModelAccessWire | undefined): ModelSumma
 }
 
 function openProviderLoginDialog(): void {
-	if (!sessionToken) {
-		pushNotice("warning", "连接尚未就绪，无法打开供应商登录。");
+	if (accountConfirm) {
+		pushNotice("warning", "先取消退出供应商的确认，再新增供应商。");
+		return;
+	}
+	if (!sessionToken || !controlToken) {
+		pushNotice("warning", "需要先接管控制，才能在工作台新增供应商。");
 		return;
 	}
 	if (providerLoginDialog) {
@@ -3245,6 +3271,7 @@ function openProviderLoginDialog(): void {
 	const panel = new ModelLoginPanel(host, {
 		token: sessionToken,
 		manage: true,
+		controlToken: () => controlToken,
 		onReady: () => {},
 		onCompleted: () => {
 			completed = true;
@@ -3269,31 +3296,48 @@ function openProviderLoginDialog(): void {
 	dialog.showModal();
 }
 
+async function refreshModelAccounts(): Promise<void> {
+	if (!canSend() || !controlToken || (state.modelAccess && state.modelAccess.mode !== "native")) {
+		accountFeedback = {
+			text: "只读窗口、离线演示或显式连接不能重新读取供应商账号。",
+			error: true,
+		};
+		render();
+		return;
+	}
+	accountFeedback = { text: "正在重新读取本机账号…" };
+	render();
+	try {
+		const data = await modelAccountRequest({ action: "refresh" });
+		accountFeedback =
+			"error" in data
+				? { text: data.error, error: true }
+				: { text: data.message ?? "已重新读取本机账号和模型列表。" };
+	} catch {
+		accountFeedback = { text: "无法重新读取账号，当前状态未改变。", error: true };
+	}
+	render();
+}
+
 async function performProviderLogout(): Promise<void> {
-	if (!canSend()) {
+	const target = accountConfirm;
+	if (!target) return;
+	if (!canSend() || !controlToken) {
 		accountConfirm = undefined;
 		accountFeedback = { text: "只读窗口不能退出供应商账号；请先接管控制。", error: true };
 		render();
 		return;
 	}
-	const access = state.modelAccess;
-	const provider = access?.provider;
-	if (!provider || !access?.canSignOut) {
-		accountConfirm = undefined;
-		accountFeedback = { text: access?.signOutReason ?? "当前没有可以退出的供应商账号。", error: true };
-		render();
-		return;
-	}
-	accountConfirm = { busy: true };
+	accountConfirm = { ...target, busy: true };
 	accountFeedback = undefined;
 	render();
 	try {
-		const data = await modelAccountRequest({ action: "logout", provider });
+		const data = await modelAccountRequest({ action: "logout", provider: target.provider });
 		accountConfirm = undefined;
 		accountFeedback =
 			"error" in data
 				? { text: data.error, error: true }
-				: { text: data.message ?? `已退出 ${provider} 的账号。` };
+				: { text: data.message ?? `已退出 ${target.provider} 的账号。` };
 	} catch {
 		accountConfirm = undefined;
 		accountFeedback = { text: "无法提交退出请求，账号状态未改变。", error: true };
@@ -5241,6 +5285,10 @@ function canChangeModel(): boolean {
 }
 
 function openModelPicker(opener: string): void {
+	if (accountConfirm) {
+		pushNotice("warning", "先取消退出供应商的确认，再切换模型。");
+		return;
+	}
 	if (canChangeModel()) modelPicker.show(state.models, modelSelectionKey(state.runtime?.model), opener);
 }
 
@@ -5394,6 +5442,19 @@ function renderComposerImages(): string {
 	</div>`;
 }
 
+function accountTerminalHint(access: ModelAccessWire | undefined): string {
+	if (!access || access.canSignOut) return "";
+	if (access.mode === "demo")
+		return '<p class="hint">离线演示使用模拟模型，不读取供应商账号。退出演示（在终端不带 <code>--demo</code> 重启工作台）后，再打开「设置 → 模型/账号」新增供应商；返回后核对「连接/认证」和模型列表。</p>';
+	if (access.mode === "connections")
+		return '<p class="hint">当前是 <code>config.json</code> 的显式模型连接。请编辑 <code>config.json</code> 的 <code>model</code>/<code>apiKeyEnv</code>；如要改用供应商登录，在终端运行 <code>z9t login</code> 后去掉显式连接重启。回到工作台点「重新读取账号」，核对「连接/认证」和模型列表。</p>';
+	if (access.authSource === "env")
+		return `<p class="hint">当前凭据来自环境变量 <code>${esc(access.envVar ?? "变量名")}</code>。请在终端取消该变量（或修改启动脚本）后重启；本机保存的登录可用「退出当前供应商账号」移除。回到工作台点「重新读取账号」，核对「连接/认证」。</p>`;
+	if (access.authSource === "config" || access.authSource === "runtime")
+		return '<p class="hint">当前凭据来自配置文件或本次启动参数，不能在工作台删除。请修改 <code>models.yml</code>/启动参数后重启；回到工作台点「重新读取账号」，核对「连接/认证」和模型列表。</p>';
+	return `<p class="hint">${esc(access.signOutReason ?? "当前模型没有保存的登录凭据。")} 运行 <code>z9t login</code> 新增账号，或在终端会话输入 <code>/logout</code> 清理旧凭据；回到工作台点「重新读取账号」，核对「连接/认证」和模型列表。</p>`;
+}
+
 function renderModelAccountSection(): string {
 	const access = state.modelAccess;
 	const currentKey = access?.key ?? modelSelectionKey(state.runtime?.model);
@@ -5401,12 +5462,23 @@ function renderModelAccountSection(): string {
 	const title = catalog ? shortModelName(catalog) : (state.runtime?.model?.id ?? "未选择模型");
 	const alternatives = configuredAlternatives(access);
 	const confirm = accountConfirm;
+	const confirmSurvivors = confirm
+		? modelsSurvivingProviderLogout(state.models, { key: confirm.modelKey, provider: confirm.provider })
+		: [];
+	const accountsText =
+		confirm && confirm.credentialCount > 1
+			? `全部 ${confirm.credentialCount} 个账号${confirm.accounts?.length ? `（${confirm.accounts.join("、")}）` : ""}`
+			: "当前账号";
 	const currentWarning =
 		access && !access.currentAvailable
 			? '<p class="task-meta">当前模型没有可用凭据；下一次请求会失败。请登录供应商或切换到其他已配置模型。</p>'
 			: "";
 	const signOutDisabled = !access?.canSignOut || !!confirm || !canSend();
-	const canAddProvider = canSend() && !!sessionToken && (!access || access.mode === "native");
+	const signOutLabel =
+		access && access.credentialCount > 1 ? `退出该供应商的全部 ${access.credentialCount} 个账号…` : "退出当前供应商账号…";
+	const canAddProvider =
+		canSend() && !!sessionToken && !!controlToken && !confirm && (!access || access.mode === "native");
+	const canRefreshAccounts = canSend() && !!controlToken && !confirm && (!access || access.mode === "native");
 	const reason = access?.signOutReason
 		? `<p class="hint">${esc(access.signOutReason)}</p>`
 		: "";
@@ -5419,10 +5491,12 @@ function renderModelAccountSection(): string {
 		${reason}
 	</div>
 	<div class="task-actions">
-		<button type="button" id="settings-model" aria-haspopup="dialog" ${canChangeModel() ? "" : "disabled"}>切换模型</button>
+		<button type="button" id="settings-model" aria-haspopup="dialog" ${canChangeModel() && !confirm ? "" : "disabled"}>切换模型</button>
 		<button type="button" id="settings-add-provider" ${canAddProvider ? "" : "disabled"}>新增供应商/登录</button>
-		<button type="button" id="settings-logout-provider" ${signOutDisabled ? "disabled" : ""}>退出当前供应商账号</button>
+		<button type="button" id="settings-refresh-accounts" ${canRefreshAccounts ? "" : "disabled"}>重新读取账号</button>
+		<button type="button" id="settings-logout-provider" ${signOutDisabled ? "disabled" : ""}>${esc(signOutLabel)}</button>
 	</div>
+	${!access || access.mode === "native" ? '<p class="hint">在终端运行 <code>z9t login</code> 或 <code>/logout</code> 后，点「重新读取账号」会让工作台读取新的凭据和模型；只刷新页面只会更新连接标签。</p>' : ""}
 	<div class="model-account-alternatives">
 		<strong>其他已配置模型</strong>
 		${
@@ -5430,7 +5504,7 @@ function renderModelAccountSection(): string {
 				? `<ul class="resource-list">${alternatives
 						.map(
 							model =>
-								`<li><span>${esc(shortModelName(model))}</span> <small>${esc(model.key)}</small> <button type="button" data-account-model="${esc(model.key)}" ${canChangeModel() ? "" : "disabled"}>切换</button></li>`,
+								`<li><span>${esc(shortModelName(model))}</span> <small>${esc(model.key)}</small> <button type="button" data-account-model="${esc(model.key)}" ${canChangeModel() && !confirm ? "" : "disabled"}>切换</button></li>`,
 						)
 						.join("")}</ul>`
 				: '<p class="hint">没有其他已配置模型。新增供应商并登录后，可在模型选择器中切换。</p>'
@@ -5439,11 +5513,11 @@ function renderModelAccountSection(): string {
 	${
 		confirm
 			? `<section class="trace-consent" role="alertdialog" aria-label="确认退出供应商账号">
-				<strong>退出 ${esc(access?.provider ?? "当前供应商")} 的账号？</strong>
-				<p>会删除本机保存的该供应商凭据；不会删除会话、项目记录、预设或当前草稿。</p>
+				<strong>退出 ${esc(confirm.provider)} 的${confirm.credentialCount > 1 ? `${confirm.credentialCount} 个` : ""}账号？</strong>
+				<p>会删除本机保存的${accountsText}凭据；不会删除会话、项目记录、预设或当前草稿。</p>
 				<ul>
-					<li>当前模型：${esc(title)}${access?.currentAvailable === false ? "（已不可用）" : ""}；${alternatives.length ? `如果仍有其他可用模型，工作台会先切换到 ${esc(shortModelName(alternatives[0]!))}。` : "如果没有其他可用模型，退出后当前模型将不可用，需要重新登录。"}</li>
-					<li>预设：各预设保留原来的默认模型，不会改成其他供应商。</li>
+					<li>当前模型：${esc(confirm.title)}${confirm.modelKey === access?.key && access?.currentAvailable === false ? "（已不可用）" : ""}；${confirmSurvivors.length ? `如果仍有其他可用模型，工作台会先切换到 ${esc(shortModelName(confirmSurvivors[0]!))}。` : "退出后当前模型将不可用（同一供应商的其他模型也会一并移除），需要重新登录或切换到其他供应商。"}</li>
+					<li>预设：各预设保留原来的默认模型；默认模型属于该供应商的预设，在重新登录前启动会失败。</li>
 					<li>会话与草稿：会话历史保留；正在编辑的草稿会保留。其他会话仍显示原来的模型，直到你切换。</li>
 				</ul>
 				<div class="task-actions">
@@ -5454,11 +5528,7 @@ function renderModelAccountSection(): string {
 			: ""
 	}
 	${accountFeedback ? `<p role="${accountFeedback.error ? "alert" : "status"}">${esc(accountFeedback.text)}</p>` : ""}
-	${
-		access && !access.canSignOut
-			? `<p class="hint">需要在终端完成的步骤：运行 <code>z9t login</code> 新增或切换账号；在终端会话中输入 <code>/logout</code> 退出供应商；环境变量凭据可用 <code>unset ${esc(access.envVar ?? "变量名")}</code>。回到工作台后打开「设置 → 模型/账号」或刷新页面，核对「连接/认证」和模型列表是否更新。</p>`
-			: ""
-	}`;
+	${accountTerminalHint(access)}`;
 }
 
 function renderRuntimePanel(): string {
@@ -8054,9 +8124,20 @@ function bind(): void {
 	});
 	appRoot.querySelector("#settings-model")?.addEventListener("click", () => openModelPicker("settings-model"));
 	appRoot.querySelector("#settings-add-provider")?.addEventListener("click", openProviderLoginDialog);
+	appRoot.querySelector("#settings-refresh-accounts")?.addEventListener("click", () => void refreshModelAccounts());
 	appRoot.querySelector("#settings-logout-provider")?.addEventListener("click", () => {
-		if (!state.modelAccess?.canSignOut) return;
-		accountConfirm = { busy: false };
+		const access = state.modelAccess;
+		if (!access?.canSignOut || !controlToken) return;
+		const catalog = state.models.find(model => model.key === access.key);
+		accountConfirm = {
+			busy: false,
+			provider: access.provider,
+			account: access.account,
+			accounts: access.accounts,
+			credentialCount: access.credentialCount,
+			modelKey: access.key,
+			title: catalog ? shortModelName(catalog) : access.modelId,
+		};
 		accountFeedback = undefined;
 		render();
 	});

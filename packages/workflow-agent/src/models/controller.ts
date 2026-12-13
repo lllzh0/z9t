@@ -7,6 +7,7 @@ import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-refere
 import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import type { ModelAccessWire, ModelLogoutResultWire } from "@z9t/workflow-ui-protocol";
 import { ModelLoginRequiredError } from "./login-required";
+import { credentialAccountLabel } from "./providers";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { modelKind, type ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry, type ContextWindowTiers } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -527,6 +528,7 @@ export class ProductModels {
 				mode: "demo",
 				authSource: "demo",
 				authLabel: this.#sourceLabel("demo", undefined),
+				credentialCount: 0,
 				currentAvailable: true,
 				canSignOut: false,
 				signOutReason: "离线演示使用模拟模型，不连接真实供应商账号。退出演示（不带 --demo 重启）后可新增供应商。",
@@ -537,6 +539,7 @@ export class ProductModels {
 				mode: "connections",
 				authSource: "config",
 				authLabel: "config.json 显式模型连接",
+				credentialCount: 0,
 				currentAvailable: true,
 				canSignOut: false,
 				signOutReason:
@@ -555,6 +558,7 @@ export class ProductModels {
 		const authSource = this.#authSourceOf(source?.kind);
 		const broker = auth.sourceLabel?.startsWith("broker ") === true;
 		const storedRows = auth.credentials.list(getOAuthCredentialProvider(provider));
+		const accounts = [...new Set(storedRows.map(credentialAccountLabel))];
 		const removable = !!stored && (stored.kind === "oauth" || stored.kind === "api_key") && storedRows.length > 0;
 		const canSignOut = !broker && removable;
 		let signOutReason: string | undefined;
@@ -574,6 +578,8 @@ export class ProductModels {
 			authSource,
 			authLabel: this.#sourceLabel(authSource, source?.kind === "env" ? source.envVar : undefined),
 			...(account ? { account } : {}),
+			...(accounts.length ? { accounts } : {}),
+			credentialCount: storedRows.length,
 			...(source?.kind === "env" && source.envVar ? { envVar: source.envVar } : {}),
 			currentAvailable: this.list().some(candidate => candidate.key === choice.key),
 			canSignOut,

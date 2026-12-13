@@ -9,6 +9,7 @@ import type {
 	GuiInteractionAnswer,
 	GuiSnapshot,
 	ModelLogoutResultWire,
+	ModelProviderWire,
 	RuntimeScope,
 } from "@z9t/workflow-ui-protocol";
 import { startGuiServer, type GuiServer, type GuiWorkerHandle } from "../src/gui/server";
@@ -43,6 +44,7 @@ class FakeWorker implements GuiWorkerHandle {
 	snapshotHook?: () => void;
 	refreshCalls: (string | undefined)[] = [];
 	logoutCalls: string[] = [];
+	logoutDelayMs = 0;
 
 	async refreshModels(provider?: string): Promise<void> {
 		this.refreshCalls.push(provider);
@@ -50,6 +52,7 @@ class FakeWorker implements GuiWorkerHandle {
 
 	async logoutProvider(provider: string): Promise<ModelLogoutResultWire> {
 		this.logoutCalls.push(provider);
+		if (this.logoutDelayMs) await Bun.sleep(this.logoutDelayMs);
 		return { provider, removed: 1, currentAvailable: false };
 	}
 
@@ -1066,6 +1069,7 @@ test("a running workbench adds a provider, logs out with confirmation and keeps 
 		},
 	];
 	let signIns = 0;
+	let providerReloads = 0;
 	let blockLogin = false;
 	let failNext = false;
 	const server = await startGuiServer({
@@ -1086,6 +1090,7 @@ test("a running workbench adds a provider, logs out with confirmation and keeps 
 				throw new Error("the worker is already running");
 			},
 			async reloadProviders() {
+				providerReloads++;
 				return providers;
 			},
 		},
@@ -1098,15 +1103,37 @@ test("a running workbench adds a provider, logs out with confirmation and keeps 
 		});
 		return (await response.json()) as { token: string; modelLoginRequired?: boolean };
 	};
-	const request = (token: string, body: object) =>
+	const request = (token: string, body: object, control?: string) =>
 		fetch(new URL("api/model-login", server.url), {
 			method: "POST",
-			headers: { "content-type": "application/json", origin: originOf(server), authorization: `Bearer ${token}` },
+			headers: {
+				"content-type": "application/json",
+				origin: originOf(server),
+				authorization: `Bearer ${token}`,
+				...(control ? { "x-z9t-control": control } : {}),
+			},
 			body: JSON.stringify(body),
 		});
+	let client: SocketClient | undefined;
 	try {
 		const { token } = await signIn();
-		const choose = await request(token, { action: "read", manage: true });
+		client = await connect(`ws://127.0.0.1:${server.port}/ws`, ["gui.v1", token]);
+		const hello = await client.next(frame => frame.type === "hello");
+		expect(typeof hello.controlToken).toBe("string");
+		const controlToken = hello.controlToken as string;
+		expect(controlToken.length).toBeGreaterThan(0);
+
+		// A second authenticated page is not the controller: every manage
+		// mutation and the refresh path are rejected until it takes over.
+		const second = await signIn();
+		expect((await request(second.token, { action: "read", manage: true })).status).toBe(403);
+		expect((await request(second.token, { action: "start", provider: "fixture-b", manage: true })).status).toBe(403);
+		expect((await request(second.token, { action: "logout", provider: "fixture-b" })).status).toBe(403);
+		expect((await request(second.token, { action: "refresh" })).status).toBe(403);
+		// Each browser session/reconnect re-reads connected/account labels.
+		expect(providerReloads).toBeGreaterThanOrEqual(2);
+
+		const choose = await request(token, { action: "read", manage: true }, controlToken);
 		const chooseBody = (await choose.json()) as {
 			status: string;
 			providers: { id: string; group: string; account?: string; description: string; credential: string }[];
@@ -1120,9 +1147,11 @@ test("a running workbench adds a provider, logs out with confirmation and keeps 
 
 		// A failed login keeps the chosen provider visible and can be retried.
 		failNext = true;
-		expect((await request(token, { action: "start", provider: "fixture-b", manage: true })).status).toBe(200);
+		expect(
+			(await request(token, { action: "start", provider: "fixture-b", manage: true }, controlToken)).status,
+		).toBe(200);
 		await Bun.sleep(20);
-		const failed = (await (await request(token, { action: "read", manage: true })).json()) as {
+		const failed = (await (await request(token, { action: "read", manage: true }, controlToken)).json()) as {
 			status: string;
 			provider?: string;
 			message?: string;
@@ -1132,12 +1161,14 @@ test("a running workbench adds a provider, logs out with confirmation and keeps 
 		expect(failed.message).toContain("fixture provider rejected");
 
 		// Add a second provider: the running worker refreshes instead of restarting.
-		const started = (await (await request(token, { action: "start", provider: "fixture-b", manage: true })).json()) as {
+		const started = (await (
+			await request(token, { action: "start", provider: "fixture-b", manage: true }, controlToken)
+		).json()) as {
 			completed?: boolean;
 		};
 		const completed = started.completed
 			? started
-			: ((await (await request(token, { action: "read", manage: true })).json()) as {
+			: ((await (await request(token, { action: "read", manage: true }, controlToken)).json()) as {
 					completed?: boolean;
 					status: string;
 				});
@@ -1145,19 +1176,36 @@ test("a running workbench adds a provider, logs out with confirmation and keeps 
 		expect(worker.refreshCalls).toEqual([undefined]);
 		expect(signIns).toBe(2);
 
-		// Log out the current provider after confirmation.
-		const logout = (await (await request(token, { action: "logout", provider: "fixture-b" })).json()) as {
-			message: string;
-		};
+		// Log out the current provider after confirmation, and serialize a
+		// concurrent login until the destructive operation settles.
+		worker.logoutDelayMs = 30;
+		const logoutPending = request(token, { action: "logout", provider: "fixture-b" }, controlToken).then(
+			response => response.json(),
+		);
+		await Bun.sleep(5);
+		expect(
+			(await request(token, { action: "start", provider: "fixture-b", manage: true }, controlToken)).status,
+		).toBe(409);
+		const logout = (await logoutPending) as { message: string };
+		worker.logoutDelayMs = 0;
 		expect(logout.message).toContain("已退出");
 		expect(worker.logoutCalls).toEqual(["fixture-b"]);
 		// Account changes never issue draft, preset or session mutations.
 		expect(worker.commands).toEqual([]);
 
+		// The explicit refresh action re-reads worker models after external CLI changes.
+		const beforeRefresh = providerReloads;
+		const refreshed = (await (await request(token, { action: "refresh" }, controlToken)).json()) as {
+			message: string;
+		};
+		expect(refreshed.message).toContain("已重新读取");
+		expect(worker.refreshCalls).toEqual([undefined, undefined]);
+		expect(providerReloads).toBe(beforeRefresh + 1);
+
 		// Cancelling a login leaves the previous account state intact.
 		blockLogin = true;
 		const cancelStart = (
-			await (await request(token, { action: "start", provider: "fixture-b", manage: true })).json()
+			await (await request(token, { action: "start", provider: "fixture-b", manage: true }, controlToken)).json()
 		) as {
 			status: string;
 			prompt: { id: string };
@@ -1166,14 +1214,103 @@ test("a running workbench adds a provider, logs out with confirmation and keeps 
 		expect(cancelStart.prompt.id.length).toBeGreaterThan(0);
 		expect((await request(token, { action: "cancel" })).status).toBe(200);
 		await Bun.sleep(20);
-		const afterCancel = (await (await request(token, { action: "read", manage: true })).json()) as {
+		const afterCancel = (await (await request(token, { action: "read", manage: true }, controlToken)).json()) as {
 			completed?: boolean;
 			status: string;
 		};
 		expect(afterCancel.completed).toBeUndefined();
 		expect(afterCancel.status).toBe("choose");
-		expect(worker.refreshCalls).toEqual([undefined]);
+		expect(worker.refreshCalls).toEqual([undefined, undefined]);
 	} finally {
+		client?.close();
+		await server.stop();
+	}
+});
+
+test("a reconnect and the explicit refresh action pick up external CLI credential changes", async () => {
+	const worker = new FakeWorker();
+	let externalConnected = false;
+	let reloads = 0;
+	const providers: ModelProviderWire[] = [
+		{
+			id: "fixture-a",
+			name: "Fixture 订阅",
+			group: "subscription" as const,
+			description: "测试订阅",
+			credential: "测试账号",
+			enables: "测试模型",
+		},
+		{
+			id: "fixture-b",
+			name: "Fixture API",
+			group: "api-key" as const,
+			description: "测试 API",
+			credential: "测试密钥",
+			enables: "测试模型",
+		},
+	];
+	const server = await startGuiServer({
+		worker,
+		modelLogin: {
+			providers,
+			async signIn() {},
+			async startWorker() {
+				throw new Error("the worker is already running");
+			},
+			async reloadProviders() {
+				reloads++;
+				const target = providers[1]!;
+				if (externalConnected) {
+					target.connected = true;
+					target.account = "cli@example.test";
+				}
+				return providers;
+			},
+		},
+	});
+	const signIn = async () => {
+		const response = await fetch(new URL("api/session", server.url), {
+			method: "POST",
+			headers: { "content-type": "application/json", origin: originOf(server) },
+			body: JSON.stringify({ mode: "local" }),
+		});
+		return (await response.json()) as { token: string };
+	};
+	const request = (token: string, body: object, control: string) =>
+		fetch(new URL("api/model-login", server.url), {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				origin: originOf(server),
+				authorization: `Bearer ${token}`,
+				"x-z9t-control": control,
+			},
+			body: JSON.stringify(body),
+		});
+	let client: SocketClient | undefined;
+	try {
+		const { token } = await signIn();
+		client = await connect(`ws://127.0.0.1:${server.port}/ws`, ["gui.v1", token]);
+		const hello = await client.next(frame => frame.type === "hello");
+		const controlToken = hello.controlToken as string;
+		expect(reloads).toBe(1);
+
+		externalConnected = true;
+		await signIn();
+		expect(reloads).toBe(2);
+		const view = (await (await request(token, { action: "read", manage: true }, controlToken)).json()) as {
+			providers: { id: string; connected?: boolean; account?: string }[];
+		};
+		const external = view.providers.find(provider => provider.id === "fixture-b");
+		expect(external?.connected).toBe(true);
+		expect(external?.account).toBe("cli@example.test");
+
+		const beforeRefresh = reloads;
+		expect((await request(token, { action: "refresh" }, controlToken)).status).toBe(200);
+		expect(worker.refreshCalls).toEqual([undefined]);
+		expect(reloads).toBe(beforeRefresh + 1);
+	} finally {
+		client?.close();
 		await server.stop();
 	}
 });

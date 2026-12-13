@@ -1,5 +1,9 @@
-import type { ModelProviderGroup, ModelProviderWire } from "@z9t/workflow-ui-protocol";
-import { modelProviderGroupLabel, MODEL_PROVIDER_GROUP_LABELS } from "@z9t/workflow-ui-protocol";
+import type { ModelAccessWire, ModelProviderGroup, ModelProviderWire, ModelSummaryWire } from "@z9t/workflow-ui-protocol";
+import {
+	MODEL_PROVIDER_GROUP_LABELS,
+	MODEL_PROVIDER_GROUP_ORDER,
+	modelProviderGroupLabel,
+} from "@z9t/workflow-ui-protocol";
 
 export interface ProviderGroupView {
 	group: ModelProviderGroup;
@@ -7,12 +11,7 @@ export interface ProviderGroupView {
 	providers: ModelProviderWire[];
 }
 
-export const PROVIDER_GROUP_ORDER: readonly ModelProviderGroup[] = [
-	"subscription",
-	"api-key",
-	"local",
-	"search",
-] as const;
+export const PROVIDER_GROUP_ORDER = MODEL_PROVIDER_GROUP_ORDER;
 
 export function providerMatches(provider: ModelProviderWire, query: string): boolean {
 	const terms = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
@@ -45,4 +44,18 @@ export function pickProvider(
 	preferredId: string | undefined,
 ): ModelProviderWire | undefined {
 	return providers.find(provider => provider.id === preferredId) ?? providers[0];
+}
+
+/**
+ * Models that remain after logging out `access.provider`: removing a provider
+ * deletes every model under it, so confirmation must not promise a switch to
+ * another model of the same provider.
+ */
+export function modelsSurvivingProviderLogout(
+	models: readonly ModelSummaryWire[],
+	access: Pick<ModelAccessWire, "key" | "provider"> | undefined,
+): ModelSummaryWire[] {
+	return models.filter(
+		model => model.configured && model.key !== access?.key && model.provider !== access?.provider,
+	);
 }

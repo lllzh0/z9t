@@ -4,7 +4,7 @@ import { ensureTheme } from "@oh-my-pi/pi-tui/theme";
 import { openPath } from "@oh-my-pi/pi-coding-agent/utils/open";
 import { PASTE_CODE_LOGIN_PROVIDERS } from "@oh-my-pi/pi-ai";
 import type { ModelProviderGroup } from "@z9t/workflow-ui-protocol";
-import { loginModel } from "../models/login";
+import { loginModel, loginErrorMessage } from "../models/login";
 import { ModelLoginBrokerError } from "../models/login-required";
 import { modelProviderGroupLabel, providerCatalog } from "../models/providers";
 import { InkPicker, type InkChoice } from "./ink-picker";
@@ -80,12 +80,13 @@ export async function firstTerminalLogin(home: string, initialNotice?: string): 
 				return true;
 			} catch (error) {
 				failedProvider = provider;
+				const detail = loginErrorMessage(error);
 				notice =
 					error instanceof ModelLoginBrokerError
-						? `${name}：${error.message}（可重试同一个供应商，或选择其他供应商）`
+						? `${name}：${detail}（可重试同一个供应商，或选择其他供应商）`
 						: dialog.signal.aborted
 							? `${name}：登录已取消。可重试同一个供应商，或按 Esc 退出后运行 z9t --demo。`
-							: `${name}：登录未完成${error instanceof Error && error.message ? `（${error.message}）` : ""}。可重试同一个供应商，或选择其他供应商。`;
+							: `${name}：登录未完成${detail ? `（${detail}）` : ""}。可重试同一个供应商，或选择其他供应商。`;
 			}
 		}
 	} finally {

@@ -1,6 +1,6 @@
 import type { ModelLoginView, ModelLogoutResultWire, ModelProviderWire } from "@z9t/workflow-ui-protocol";
 import { PASTE_CODE_LOGIN_PROVIDERS } from "@oh-my-pi/pi-ai";
-import type { ModelLoginCallbacks } from "../models/login";
+import { loginErrorMessage, type ModelLoginCallbacks } from "../models/login";
 import { ModelLoginBrokerError, ModelLoginRequiredError } from "../models/login-required";
 
 export interface GuiModelLoginOptions {
@@ -9,6 +9,8 @@ export interface GuiModelLoginOptions {
 	signIn(provider: string, flow: ModelLoginCallbacks): Promise<void>;
 	/** Remove a provider's stored credentials from the worker. */
 	signOut?(provider: string): Promise<ModelLogoutResultWire>;
+	/** Re-read credentials written by another process and rebuild the worker model list. */
+	refresh?(): Promise<void>;
 	/** Refresh connected/account labels after a login or logout. */
 	reloadProviders?(): Promise<readonly ModelProviderWire[]>;
 	/** True when the worker is already serving; first-login screens must not reappear. */
@@ -41,6 +43,7 @@ export class GuiModelLogin {
 	#notice?: LoginNotice;
 	#completedOwner?: string;
 	#ready = false;
+	#loggingOut = false;
 	#closed = false;
 	constructor(
 		readonly options: GuiModelLoginOptions,
@@ -111,6 +114,7 @@ export class GuiModelLogin {
 		if (input.action === "start" || input.action === "retry") {
 			if (this.#isReady() && !manage) return { status: 200, body: this.#view(owner, false) };
 			if (flow) return { status: 409, body: { error: "已有登录正在进行。" } };
+			if (this.#loggingOut) return { status: 409, body: { error: "正在退出供应商账号；请完成后再登录。" } };
 			const provider = input.action === "start" ? this.#findProvider(input.provider) : undefined;
 			const displayProvider =
 				provider ?? this.#findProvider(this.#notice?.provider) ?? this.options.providers[0];
@@ -134,7 +138,9 @@ export class GuiModelLogin {
 			const provider = this.#logoutTarget(input.provider);
 			if (!provider) return { status: 400, body: { error: "请选择要退出的供应商。" } };
 			if (flow) return { status: 409, body: { error: "登录进行中，完成或取消后再退出账号。" } };
+			if (this.#loggingOut) return { status: 409, body: { error: "正在退出供应商账号，请稍候。" } };
 			if (!this.#isReady()) return { status: 409, body: { error: "工作台尚未启动，没有可退出的账号。" } };
+			this.#loggingOut = true;
 			let message: string;
 			try {
 				const result = await this.options.signOut(provider.id);
@@ -143,12 +149,32 @@ export class GuiModelLogin {
 			} catch (error) {
 				return {
 					status: 409,
-					body: { error: error instanceof Error ? error.message : String(error) },
+					body: { error: loginErrorMessage(error) },
 				};
+			} finally {
+				this.#loggingOut = false;
 			}
 			return {
 				status: 200,
 				body: { ...this.#view(owner, true), message, provider: provider.id, canRetry: false },
+			};
+		} else if (input.action === "refresh") {
+			if (flow) return { status: 409, body: { error: "登录进行中，完成或取消后再重新读取账号。" } };
+			if (this.#loggingOut) return { status: 409, body: { error: "正在退出供应商账号，请稍候。" } };
+			if (!this.#isReady()) return { status: 409, body: { error: "工作台尚未启动，没有可读取的账号。" } };
+			try {
+				await this.options.refresh?.();
+				await this.#reloadProviders();
+			} catch (error) {
+				return { status: 409, body: { error: loginErrorMessage(error) } };
+			}
+			return {
+				status: 200,
+				body: {
+					...this.#view(owner, true),
+					message: "已重新读取本机账号和模型列表。",
+					canRetry: false,
+				},
 			};
 		} else if (input.action === "answer" || input.action === "cancel") {
 			if (!flow || flow.owner !== owner || flow.status !== "waiting" || flow.abort.signal.aborted)
@@ -170,6 +196,11 @@ export class GuiModelLogin {
 			}
 		} else return { status: 400, body: { error: "未知的登录操作。" } };
 		return { status: 200, body: this.#view(owner, manage) };
+	}
+
+	/** Refresh connected/account labels after an external CLI login/logout. */
+	async reloadCatalog(): Promise<void> {
+		await this.#reloadProviders();
 	}
 
 	async #reloadProviders(): Promise<void> {
@@ -241,16 +272,17 @@ export class GuiModelLogin {
 			};
 			if (flow.manage) this.#completedOwner = flow.owner;
 		} catch (error) {
+			const detail = loginErrorMessage(error);
 			const message =
 				error instanceof ModelLoginBrokerError
-					? error.message
+					? detail
 					: signal.aborted
 						? "登录已取消或超时，可以重新登录。"
 						: error instanceof ModelLoginRequiredError
 							? "已保存登录，但没有发现可用模型。可以登录其他供应商。"
 							: flow.status === "starting"
 								? "已保存登录，但工作台启动失败，可以直接重试。"
-								: `登录未完成，请重试或选择其他供应商。${error instanceof Error && error.message ? `（${error.message}）` : ""}`;
+								: `登录未完成，请重试或选择其他供应商。${detail ? `（${detail}）` : ""}`;
 			this.#notice = {
 				owner: flow.owner,
 				message: `${flow.provider.name}：${message}`,

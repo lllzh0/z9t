@@ -1,4 +1,9 @@
-import { type ModelProviderGroup, type ModelProviderWire, modelProviderGroupLabel } from "@z9t/workflow-ui-protocol";
+import {
+	type ModelProviderGroup,
+	type ModelProviderWire,
+	MODEL_PROVIDER_GROUP_ORDER,
+	modelProviderGroupLabel,
+} from "@z9t/workflow-ui-protocol";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { StoredAuthCredential } from "@oh-my-pi/pi-ai/auth-storage";
 import { getOAuthCredentialProvider, getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
@@ -305,35 +310,46 @@ function copyFor(id: string, name: string, group: ModelProviderGroup): Omit<Prov
  * purpose, required credential and what a successful login enables.
  */
 export function providerCatalog(): ModelProviderWire[] {
+	const order = new Map(MODEL_PROVIDER_GROUP_ORDER.map((group, index) => [group, index]));
 	return getOAuthProviders()
 		.filter(provider => provider.available)
-		.map(provider => {
+		.map((provider, index) => {
 			const group = groupOf(provider.id, provider.name);
 			const curated = COPY[provider.id];
 			const copy = copyFor(provider.id, provider.name, group);
 			return {
-				id: provider.id,
-				name: curated?.name ?? provider.name,
-				group,
-				description: copy.description,
-				credential: copy.credential,
-				enables: copy.enables,
-			} satisfies ModelProviderWire;
-		});
+				index,
+				provider: {
+					id: provider.id,
+					name: curated?.name ?? provider.name,
+					group,
+					description: copy.description,
+					credential: copy.credential,
+					enables: copy.enables,
+				} satisfies ModelProviderWire,
+			};
+		})
+		.sort(
+			(left, right) =>
+				(order.get(left.provider.group) ?? Number.MAX_SAFE_INTEGER) -
+					(order.get(right.provider.group) ?? Number.MAX_SAFE_INTEGER) || left.index - right.index,
+		)
+		.map(entry => entry.provider);
 }
 
 /** Account label from a stored row; never includes token or key material. */
 export function credentialAccountLabel(row: StoredAuthCredential): string {
 	const credential = row.credential;
 	if (credential.type !== "oauth") return "API key";
-	return (
+	const base =
 		credential.email ??
 		credential.orgName ??
 		credential.accountId ??
 		credential.projectId ??
 		credential.enterpriseUrl ??
-		"已保存的 OAuth 账号"
-	);
+		"已保存的 OAuth 账号";
+	const org = credential.orgName ?? credential.orgId;
+	return org && org !== base ? `${base}（${org}）` : base;
 }
 
 /**

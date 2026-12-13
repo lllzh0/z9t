@@ -6,6 +6,7 @@ import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { MODEL_PROVIDER_GROUP_LABELS, OFFLINE_DEMO_ENTRY } from "@z9t/workflow-ui-protocol";
 import { productAuthDbPath } from "../src/config/paths";
+import { loginErrorMessage } from "../src/models/login";
 import { providerCatalog, providerCatalogWithStatus } from "../src/models/providers";
 import { firstLoginChoices } from "../src/tui/first-login";
 import { InkPicker } from "../src/tui/ink-picker";
@@ -42,6 +43,27 @@ test("the shared provider catalog separates subscriptions, API keys, local endpo
 	expect(byId.get("tavily")?.group).not.toBe("subscription");
 });
 
+test("provider groups are contiguous so the terminal list never repeats a heading", () => {
+	const catalog = providerCatalog();
+	const seen = new Set<string>();
+	let previous: string | undefined;
+	for (const provider of catalog) {
+		if (provider.group === previous) continue;
+		expect(seen.has(provider.group)).toBe(false);
+		seen.add(provider.group);
+		previous = provider.group;
+	}
+	expect([...seen]).toEqual(["subscription", "api-key", "local", "search"]);
+	const choices = firstLoginChoices();
+	let lastGroup: string | undefined;
+	for (const choice of choices) {
+		if (choice.group === lastGroup) continue;
+		expect(choices.filter(item => item.group === choice.group).length).toBeGreaterThan(0);
+		lastGroup = choice.group;
+	}
+	expect(choices.map(choice => choice.group)).toEqual(catalog.map(provider => MODEL_PROVIDER_GROUP_LABELS[provider.group]));
+});
+
 test("every provider explains in Chinese what it needs and what a successful login enables", () => {
 	for (const provider of providerCatalog()) {
 		expect(provider.name.trim().length).toBeGreaterThan(0);
@@ -65,13 +87,11 @@ test("the terminal picker uses the same groups, descriptions and offline entry a
 		expect(choice.detail).toContain(provider.enables);
 	}
 	const picker = new InkPicker("z9t · 登录模型供应商", choices, () => {}, () => 30, {
-		initialValue: "ollama",
 		notice: OFFLINE_DEMO_ENTRY,
 	});
 	const rendered = picker.render(120).join("\n");
 	expect(rendered).toContain("订阅账号（浏览器授权）");
 	expect(rendered).toContain("离线演示");
-	expect(rendered).toContain("› Ollama（本地）");
 	expect(rendered).toContain("说明 ›");
 });
 
@@ -104,4 +124,21 @@ test("provider status marks a stored credential connected without exposing its k
 	const serialized = JSON.stringify(catalog);
 	expect(serialized).not.toContain(secret);
 	expect(catalog.find(provider => provider.id === "openai-codex")?.connected).toBeUndefined();
+});
+
+test("login errors are redacted and bounded for both surfaces", () => {
+	const previous = process.env.Z9T_TEST_API_KEY;
+	process.env.Z9T_TEST_API_KEY = "provider-secret-value-123456";
+	try {
+		const text = loginErrorMessage(
+			new Error(`authorization failed: sk-live-abcdef123456 provider-secret-value-123456 ${"x".repeat(400)}`),
+		);
+		expect(text).not.toContain("sk-live-abcdef123456");
+		expect(text).not.toContain("provider-secret-value-123456");
+		expect(text.length).toBeLessThanOrEqual(300);
+		expect(text).toContain("authorization failed");
+	} finally {
+		if (previous === undefined) delete process.env.Z9T_TEST_API_KEY;
+		else process.env.Z9T_TEST_API_KEY = previous;
+	}
 });

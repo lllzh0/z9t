@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { ModelProviderWire } from "@z9t/workflow-ui-protocol";
 import { OFFLINE_DEMO_ENTRY } from "@z9t/workflow-ui-protocol";
-import { groupProviderChoices, pickProvider, providerMatches } from "../src/provider-catalog";
+import { groupProviderChoices, modelsSurvivingProviderLogout, pickProvider, providerMatches } from "../src/provider-catalog";
 
 const providers: ModelProviderWire[] = [
 	{
@@ -59,6 +59,22 @@ test("provider search matches Chinese purpose, credential, account label and gro
 	expect(providerMatches(providers[3]!, "搜索服务")).toBe(true);
 	expect(providerMatches(providers[1]!, "tavily")).toBe(false);
 	expect(JSON.stringify(providers)).not.toContain("sk-");
+});
+
+test("logout confirmation counts only models that survive the provider removal", () => {
+	const models = [
+		{ key: "a/one", provider: "a", id: "one", label: "A1", configured: true },
+		{ key: "a/two", provider: "a", id: "two", label: "A2", configured: true },
+		{ key: "b/one", provider: "b", id: "one", label: "B1", configured: true },
+		{ key: "b/unset", provider: "b", id: "unset", label: "B2", configured: false },
+	];
+	expect(modelsSurvivingProviderLogout(models, { key: "a/one", provider: "a" }).map(model => model.key)).toEqual([
+		"b/one",
+	]);
+	expect(modelsSurvivingProviderLogout(models, { key: "b/one", provider: "b" }).map(model => model.key)).toEqual([
+		"a/one",
+		"a/two",
+	]);
 });
 
 test("a failed provider stays selected and the offline demo entry is always visible copy", () => {

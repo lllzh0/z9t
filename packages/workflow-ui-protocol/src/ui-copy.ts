@@ -31,6 +31,14 @@ export const MODEL_PROVIDER_GROUP_LABELS: Record<ModelProviderGroup, string> = {
 	search: "搜索服务（不是对话模型）",
 };
 
+/** Stable display order; catalog producers must emit contiguous groups in this order. */
+export const MODEL_PROVIDER_GROUP_ORDER: readonly ModelProviderGroup[] = [
+	"subscription",
+	"api-key",
+	"local",
+	"search",
+];
+
 export function modelProviderGroupLabel(group: ModelProviderGroup): string {
 	return MODEL_PROVIDER_GROUP_LABELS[group];
 }

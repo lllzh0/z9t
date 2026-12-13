@@ -1229,6 +1229,7 @@ export type ModelLoginRequest =
 	| { action: "read" | "cancel" | "retry"; manage?: boolean }
 	| { action: "start"; provider: string; manage?: boolean }
 	| { action: "logout"; provider: string }
+	| { action: "refresh" }
 	| { action: "answer"; id: string; value: string };
 
 /** Current model account state, derived from the worker's credential store. */
@@ -1244,6 +1245,10 @@ export interface ModelAccessWire {
 	authLabel: string;
 	/** Non-secret account identity for OAuth logins (email/org/project). */
 	account?: string;
+	/** Every stored account label for this provider; sign-out removes all of them. */
+	accounts?: string[];
+	/** Stored credential rows behind this provider (0 for demo/connections). */
+	credentialCount: number;
 	/** Environment variable name when the source is `env`. */
 	envVar?: string;
 	/** True when the current model still has a credential usable by the next request. */

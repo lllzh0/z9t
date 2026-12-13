@@ -187,6 +187,12 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 					? { reloadProviders: () => loginOptions.reloadProviders!() }
 					: {}),
 				running: () => worker !== undefined,
+				async refresh() {
+					if (!worker?.refreshModels)
+						throw new Error("当前工作进程不支持重新读取模型；请重启工作台后再试。");
+					await worker.refreshModels();
+					await resnapshot();
+				},
 				async signOut(provider) {
 					if (!worker?.logoutProvider)
 						throw new Error("当前工作进程不支持在工作台退出账号；请在终端运行 /logout，然后重启工作台。");
@@ -245,19 +251,28 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 
 	const sockets = new Set<ServerWebSocket<SocketData>>();
 	let controller: ServerWebSocket<SocketData> | undefined;
+	/** Rotated on every control transfer; HTTP account mutations must present it. */
+	let controlToken: string | undefined;
 	const commandResults = new Map<string, CommandResult>();
 	const inFlightCommands = new Map<string, Promise<CommandResult>>();
 	const snapshotSockets = new Set<ServerWebSocket<SocketData>>();
 	const sendHello = (socket: ServerWebSocket<SocketData>): void => {
 		sendFrame(
 			socket,
-			JSON.stringify({ type: "hello", epoch: events.epoch, cursor: events.cursor, control: socket.data.control }),
+			JSON.stringify({
+				type: "hello",
+				epoch: events.epoch,
+				cursor: events.cursor,
+				control: socket.data.control,
+				...(socket.data.control && controlToken ? { controlToken } : {}),
+			}),
 		);
 	};
 	const takeControl = (socket: ServerWebSocket<SocketData>): void => {
 		const previous = controller;
 		for (const other of sockets) other.data.control = other === socket;
 		controller = socket;
+		controlToken = Bun.randomUUIDv7();
 		if (previous && previous !== socket) sendHello(previous);
 	};
 	const wsError = (socket: ServerWebSocket<SocketData>, code: string, message: string, commandId?: string): void => {
@@ -357,6 +372,10 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 		}
 		const credential = direct ? auth.issueCredential() : auth.redeemTicket(record.ticket);
 		if (!credential) return json({ error: "invalid_ticket" }, 401);
+		// A refresh/reconnect is the moment an external `z9t login`/`logout` can
+		// become visible. Re-read connected/account labels before the new page
+		// renders; the explicit refresh action separately reloads worker models.
+		await modelLogin?.reloadCatalog();
 		return json({
 			token: credential.token,
 			expiresAt: credential.expiresAt,
@@ -379,6 +398,16 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 			body = JSON.parse(raw);
 		} catch {
 			return json({ error: "无效的登录请求。" }, 400);
+		}
+		const request = (body && typeof body === "object" && !Array.isArray(body) ? body : {}) as Record<string, unknown>;
+		// First-login read/start/answer stay available before any control lease
+		// exists. Manage-mode login, refresh and logout mutate the shared
+		// credential store, so they require the current controller's token —
+		// the same ownership rule `model.select` gets from the websocket lease.
+		if (request.manage === true || request.action === "refresh" || request.action === "logout") {
+			const presented = req.headers.get("x-z9t-control");
+			if (!controlToken || presented !== controlToken)
+				return json({ error: "需要先接管控制，才能在工作台管理供应商账号。" }, 403);
 		}
 		const result = await modelLogin.request(token, body);
 		return json(result.body, result.status);

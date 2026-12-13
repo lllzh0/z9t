@@ -7,6 +7,8 @@ export interface ModelLoginPanelOptions {
 	token: string;
 	/** Manage mode keeps requesting the chooser even after the workbench is open. */
 	manage?: boolean;
+	/** Control-lease nonce required by manage-mode requests (absent for first login). */
+	controlToken?: () => string;
 	/** First-login panels transition the whole page; dialogs close instead. */
 	onReady(): void;
 	onCompleted?(): void;
@@ -177,9 +179,14 @@ export class ModelLoginPanel {
 	}
 
 	#send(body: ModelLoginRequest, keepalive = false): Promise<Response> {
+		const control = this.#options.manage ? this.#options.controlToken?.() : undefined;
 		return fetch("/api/model-login", {
 			method: "POST",
-			headers: { "content-type": "application/json", authorization: `Bearer ${this.#options.token}` },
+			headers: {
+				"content-type": "application/json",
+				authorization: `Bearer ${this.#options.token}`,
+				...(control ? { "x-z9t-control": control } : {}),
+			},
 			body: JSON.stringify(body),
 			keepalive,
 			signal: AbortSignal.timeout(30_000),

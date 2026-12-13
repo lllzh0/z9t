@@ -7,7 +7,6 @@ import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { discoverAuthStorage } from "@oh-my-pi/pi-coding-agent/sdk";
-import { getModelDbPath } from "@oh-my-pi/pi-utils/dirs";
 import { defaultConfig } from "../src/config/config";
 import { ProductModels } from "../src/models/controller";
 import { ModelLoginRequiredError } from "../src/models/login-required";
@@ -37,6 +36,10 @@ interface NativeOwnerOptions {
 	/** Simulates `z9t login`: an API key stored in this product's own agent.db. */
 	stored?: { provider: string; key: string };
 	configModel?: { provider: string; id: string };
+	/** Load runtime-discovered provider models from the shared cache before binding. */
+	refreshDiscovery?: boolean;
+	/** Enables real HTTP discovery in tests (the registry otherwise rejects network). */
+	fetch?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 }
 
 async function nativeOwner(options: NativeOwnerOptions = {}) {
@@ -68,8 +71,10 @@ async function nativeOwner(options: NativeOwnerOptions = {}) {
 	});
 	const registry = new ModelRegistry(authStorage, path.join(agentDir, "models.yml"), {
 		settings,
-		cacheDbPath: getModelDbPath(agentDir),
+		cacheDbPath: path.join(agentDir, "models.db"),
+		...(options.fetch ? { fetch: options.fetch } : {}),
 	});
+	if (options.refreshDiscovery) await registry.refreshProvider("ollama", "online");
 	const state = {
 		config: options.configModel
 			? { ...defaultConfig(), model: { ...options.configModel, apiKeyEnv: "Z9T_UNUSED_TEST_KEY" } }
@@ -273,6 +278,91 @@ test("logging out the active provider switches to a configured alternative inste
 		await models.dispose();
 		authStorage.close();
 	}
+});
+
+test("model access lists every stored account and logout removes all accounts for the provider", async () => {
+	const { models, authStorage, agentDir } = await nativeOwner({
+		stored: { provider: "deepseek", key: "stored-deepseek-key" },
+	});
+	try {
+		await storeKey(agentDir, "deepseek", "stored-deepseek-second-key");
+		await models.refreshCredentials();
+		const access = models.access();
+		expect(access.credentialCount).toBe(2);
+		expect(access.accounts).toEqual(["API key"]);
+		const result = await models.logoutProvider("deepseek");
+		expect(result.removed).toBe(2);
+		expect(authStorage.credentials.list("deepseek")).toEqual([]);
+		expect(models.access().credentialCount).toBe(0);
+		expect(models.access().currentAvailable).toBe(false);
+	} finally {
+		await models.dispose();
+		authStorage.close();
+	}
+});
+
+test("an empty optional credential for a no-auth local provider completes and becomes usable", async () => {
+	const home = await fs.mkdtemp(path.join(os.tmpdir(), "z9t-ollama-empty-login-"));
+	tempDirs.push(home);
+	const previousBase = process.env.OLLAMA_BASE_URL;
+	const requests: string[] = [];
+	const ollama = Bun.serve({
+		port: 0,
+		hostname: "127.0.0.1",
+		fetch(request) {
+			const url = new URL(request.url);
+			requests.push(`${request.method} ${url.pathname}`);
+			if (url.pathname.endsWith("/models")) return Response.json({ data: [{ id: "llama3.2", object: "model" }] });
+			if (url.pathname.endsWith("/api/tags")) return Response.json({ models: [{ name: "llama3.2" }] });
+			if (url.pathname.endsWith("/api/show")) return Response.json({ model_info: { "general.context_length": 8192 } });
+			return new Response("not found", { status: 404 });
+		},
+	});
+	Bun.env.OLLAMA_BASE_URL = `http://127.0.0.1:${ollama.port}`;
+	try {
+		let prompted = false;
+		await loginModel(home, "ollama", {
+			onAuth() {},
+			async onPrompt(prompt) {
+				prompted = true;
+				expect(prompt.allowEmpty).toBe(true);
+				return "";
+			},
+		});
+		expect(prompted).toBe(true);
+		expect(SqliteAuthCredentialStore.hasActiveCredentials(productAuthDbPath(home))).toBe(true);
+		const { models, authStorage } = await nativeOwner({
+			agentDir: productAgentDir(home),
+			refreshDiscovery: true,
+			fetch: (input, init) => fetch(input, init),
+		});
+		try {
+			const choices = models.list();
+			expect(choices.some(choice => choice.provider === "ollama")).toBe(true);
+			expect(models.activeModel().provider).toBe("ollama");
+			expect(requests.length).toBeGreaterThan(0);
+		} finally {
+			await models.dispose();
+			authStorage.close();
+		}
+	} finally {
+		ollama.stop(true);
+		if (previousBase === undefined) delete process.env.OLLAMA_BASE_URL;
+		else process.env.OLLAMA_BASE_URL = previousBase;
+	}
+});
+
+test("a blank credential still fails for a provider that does not allow an empty paste", async () => {
+	const home = await fs.mkdtemp(path.join(os.tmpdir(), "z9t-empty-api-key-"));
+	tempDirs.push(home);
+	await expect(
+		loginModel(home, "deepseek", {
+			onAuth() {},
+			async onPrompt() {
+				return "";
+			},
+		}),
+	).rejects.toThrow(/API key|凭据/);
 });
 
 test("native model mode honors the configured model preference when it is authenticated", async () => {
