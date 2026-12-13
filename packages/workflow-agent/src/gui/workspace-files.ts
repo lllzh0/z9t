@@ -8,7 +8,10 @@ import { contained } from "../policy/paths";
 
 /** One page of a directory listing; large folders stay responsive and can continue. */
 export const MAX_ENTRIES = 200;
+/** Budget for an unfiltered page walk. */
 const MAX_SCANNED_ENTRIES = 2_000;
+/** A filename search may walk further before admitting the result is partial. */
+const MAX_SEARCH_SCANNED_ENTRIES = 20_000;
 const MAX_PREVIEW_BYTES = 64 * 1024;
 const MAX_RELATIVE_PATH = 4_096;
 /** Enough trailing bytes to finish a UTF-8 sequence that straddles the 64 KiB window. */
@@ -19,7 +22,11 @@ export interface WorkspaceFileListing {
 	entries: { path: string; name: string; kind: "directory" | "file" }[];
 	/** More entries exist after this page, or the scan limit kept some names out. */
 	truncated: boolean;
-	/** Number of entries that match the current query and were scanned. */
+	/** True when the scan budget was exhausted before the directory was walked. */
+	partial: boolean;
+	/** Raw directory entries examined (invalid entries included). */
+	scanned: number;
+	/** Number of entries that match the current query among the scanned entries. */
 	total: number;
 	/** Index of the first returned entry among matching entries. */
 	offset: number;
@@ -48,6 +55,8 @@ export interface WorkspaceFilePreview {
 export interface WorkspaceFileListOptions {
 	query?: string;
 	offset?: number;
+	/** Test hook; the server always uses the product budgets above. */
+	scanLimit?: number;
 }
 
 /** Normalize user/link-visible relative paths without allowing a step outside the workspace. */
@@ -106,14 +115,29 @@ export async function listWorkspaceFiles(
 	const needle = query.toLocaleLowerCase();
 	const matches: WorkspaceFileListing["entries"] = [];
 	const requestedOffset = Number.isSafeInteger(options.offset) && (options.offset ?? 0) > 0 ? options.offset! : 0;
+	// A search gets a larger budget than a page walk, but it remains bounded and
+	// reports a partial scan instead of treating the first N raw dirents as the
+	// whole directory.
+	const budget = Math.max(
+		1,
+		Math.min(
+			Number.isSafeInteger(options.scanLimit) && (options.scanLimit ?? 0) > 0
+				? options.scanLimit!
+				: query
+					? MAX_SEARCH_SCANNED_ENTRIES
+					: MAX_SCANNED_ENTRIES,
+			MAX_SEARCH_SCANNED_ENTRIES,
+		),
+	);
 	let scanned = 0;
 	let scanLimitReached = false;
 	try {
 		for await (const entry of await fs.opendir(target)) {
-			if (scanned++ >= MAX_SCANNED_ENTRIES) {
+			if (scanned >= budget) {
 				scanLimitReached = true;
 				break;
 			}
+			scanned++;
 			if (!validSegment(entry.name) || (!entry.isDirectory() && !entry.isFile())) continue;
 			const entryPath = normalizedPath ? `${normalizedPath}/${entry.name}` : entry.name;
 			if (entryPath.length > MAX_RELATIVE_PATH || /^[a-z]:/i.test(entryPath)) continue;
@@ -134,6 +158,8 @@ export async function listWorkspaceFiles(
 		path: normalizedPath,
 		entries,
 		truncated: nextOffset !== undefined || scanLimitReached,
+		partial: scanLimitReached,
+		scanned,
 		total,
 		offset,
 		...(query ? { query } : {}),

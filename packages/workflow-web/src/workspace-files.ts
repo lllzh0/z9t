@@ -4,6 +4,8 @@ export interface WorkspaceFileListingView {
 	path: string;
 	entries: { path: string; name: string; kind: "directory" | "file" }[];
 	truncated: boolean;
+	partial?: boolean;
+	scanned?: number;
 	total?: number;
 	offset?: number;
 	query?: string;
@@ -82,7 +84,7 @@ function renderPreview(preview: WorkspaceFilePreviewView, disabled: string, open
 				? `<pre tabindex="0" aria-label="文件内容"><code>${esc(preview.content)}</code></pre>`
 				: '<p class="empty">文件为空。</p>';
 	const more =
-		preview.content !== undefined && preview.truncated && preview.nextOffset !== undefined
+		!preview.stale && preview.content !== undefined && preview.truncated && preview.nextOffset !== undefined
 			? `<button type="button" data-preview-more="${esc(path)}" data-preview-offset="${preview.nextOffset}" ${disabled}>继续读取</button>`
 			: "";
 	return `<section class="files-preview" aria-label="只读文件预览">
@@ -115,9 +117,14 @@ export function renderWorkspaceFiles(
 	const offset = listing?.offset ?? 0;
 	const count = listing?.entries.length ?? 0;
 	const query = listing?.query?.trim() ?? "";
+	const partial = listing?.partial === true;
+	const scanned = listing?.scanned;
+	const scope = partial ? `已扫描的前 ${(scanned ?? total ?? 0).toLocaleString("zh-CN")} 项中` : "";
 	const rangeNote = listing
 		? listing.entries.length
-			? `显示第 ${(offset + 1).toLocaleString("zh-CN")}–${(offset + count).toLocaleString("zh-CN")} 个${total === undefined ? "" : `，共 ${total.toLocaleString("zh-CN")} 个`}${query ? "匹配项" : ""}。`
+			? partial
+				? `${scope}有 ${(total ?? count).toLocaleString("zh-CN")} 个匹配项，显示第 ${(offset + 1).toLocaleString("zh-CN")}–${(offset + count).toLocaleString("zh-CN")} 个。`
+				: `显示第 ${(offset + 1).toLocaleString("zh-CN")}–${(offset + count).toLocaleString("zh-CN")} 个${total === undefined ? "" : `，共 ${total.toLocaleString("zh-CN")} 个`}${query ? "匹配项" : ""}。`
 			: ""
 		: "";
 	const pageButtons =
@@ -130,7 +137,9 @@ export function renderWorkspaceFiles(
 	const empty =
 		listing && !listing.entries.length
 			? query
-				? '<p class="empty">没有匹配的文件名。</p>'
+				? partial
+					? `<p class="empty">在已扫描的 ${(scanned ?? 0).toLocaleString("zh-CN")} 项中没有匹配的文件名；目录过大，结果可能不完整。</p>`
+					: '<p class="empty">没有匹配的文件名。</p>'
 				: '<p class="empty">此文件夹没有可浏览的文件。</p>'
 			: "";
 	return `<section class="workspace-files" aria-label="工作区文件" aria-busy="${!!loading}">
@@ -151,7 +160,7 @@ export function renderWorkspaceFiles(
 		${rows ? `<ul class="files-entries" aria-label="文件和文件夹">${rows}</ul>` : ""}
 		${empty}
 		${rangeNote ? `<p class="files-note">${esc(rangeNote)}</p>` : ""}
-		${listing?.truncated && listing.nextOffset === undefined ? '<p class="files-note">目录条目过多，只扫描了前 2,000 项；请用文件名查找或打开子目录。</p>' : ""}
+		${listing?.partial ? `<p class="files-warning" role="status">已扫描前 ${(scanned ?? 0).toLocaleString("zh-CN")} 项，目录过大，结果可能不完整；请用更具体的文件名查找或打开子目录。</p>` : ""}
 		${pageButtons}
 		${error || loading || opened ? `<p class="files-feedback" role="status">${error ? esc(error) : loading ? "正在处理文件操作…" : "已请求本机编辑器打开文件。"}</p>` : ""}
 		${preview ? renderPreview(preview, disabled, openDisabled) : ""}

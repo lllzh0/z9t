@@ -54,7 +54,7 @@ test("chat-window dispatches expose stable execution boundaries and steering sta
 				display: true,
 				attribution: "user",
 				content: "来自聊天窗的后台任务",
-				details: { chatWork: { id: "0190-aaaa-bbbb-cccc", channelId: "main" } },
+				details: { chatWork: { id: "01a26cae-aaaa-bbbb-cccc", channelId: "main" } },
 				timestamp: 2,
 			},
 			{ role: "user", content: "中途引导", steering: true, timestamp: 3 },
@@ -64,7 +64,7 @@ test("chat-window dispatches expose stable execution boundaries and steering sta
 				display: true,
 				attribution: "user",
 				content: "来自聊天窗的后台任务",
-				details: { chatWork: { id: "0190-dddd", channelId: "main" } },
+				details: { chatWork: { id: "01a26cae-dddd", channelId: "main" } },
 				timestamp: 4,
 			},
 		]),
@@ -72,12 +72,13 @@ test("chat-window dispatches expose stable execution boundaries and steering sta
 	expect(entries[0]?.execution).toEqual({ kind: "main", label: "主任务" });
 	expect(entries[1]).toMatchObject({
 		role: "notice",
-		text: "来自聊天窗的后台派单 · #0190aaaa",
-		execution: { kind: "chat-work", label: "聊天窗派单 #0190aaaa" },
+		text: "来自聊天窗的后台派单 · #bbbbcccc",
+		execution: { kind: "chat-work", label: "聊天窗派单 #bbbbcccc" },
 	});
 	expect(entries[2]?.steering).toBe(true);
 	expect(entries[2]?.execution).toBeUndefined();
-	expect(entries[3]?.execution).toEqual({ kind: "chat-work", label: "聊天窗派单 #0190dddd" });
+	expect(entries[3]?.execution).toEqual({ kind: "chat-work", label: "聊天窗派单 #6caedddd" });
+	expect(entries[1]?.execution?.label).not.toBe(entries[3]?.execution?.label);
 });
 
 test("assistant text and tool calls pair with tool results", () => {

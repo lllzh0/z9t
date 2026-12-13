@@ -38,10 +38,13 @@ function localLinkTarget(href: string): { path?: string; refused?: string; copy?
 	if (/^https?:/i.test(trimmed) || /^(?:mailto|tel):/i.test(trimmed)) return undefined;
 	const decoded = decodeLinkTarget(trimmed);
 	const normalized = decoded.replaceAll("\\", "/");
-	if (/^file:/i.test(trimmed)) return { refused: REFUSED_LOCAL_PATH, copy: decoded };
-	if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return undefined;
+	// A Windows drive prefix is a local path, not a URL scheme; classify it
+	// before the generic scheme check so it gets the visible refusal instead of
+	// silently degrading to a bare label.
 	if (normalized.startsWith("/") || normalized.startsWith("//") || /^[a-z]:/i.test(normalized))
 		return { refused: REFUSED_LOCAL_PATH, copy: decoded };
+	if (/^file:/i.test(trimmed)) return { refused: REFUSED_LOCAL_PATH, copy: decoded };
+	if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return undefined;
 	if (normalized.includes("\0") || /[\u0000-\u001f\u007f]/u.test(normalized)) return undefined;
 	// A local link may point at a heading in the file; the preview opens the file.
 	const targetPath = normalized.split("#", 1)[0] ?? normalized;

@@ -1322,6 +1322,12 @@ button.primary {
 	display: block;
 	color: var(--accent);
 }
+.side-work-id {
+	display: block;
+	font-size: 0.75rem;
+	color: var(--muted);
+	overflow-wrap: anywhere;
+}
 .side-form {
 	display: flex;
 	flex-direction: column;

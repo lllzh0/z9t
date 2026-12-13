@@ -45,9 +45,44 @@ test("a filtered page explains matches and clears the query", () => {
 	expect(html).toContain('value="报告"');
 	expect(html).toContain("共 1 个匹配项");
 	expect(html).toContain('id="files-search-clear"');
-	expect(renderWorkspaceFiles({ listing: { path: "", entries: [], truncated: false, total: 0, offset: 0, query: "无" } })).toContain(
-		"没有匹配的文件名",
-	);
+	expect(
+		renderWorkspaceFiles({ listing: { path: "", entries: [], truncated: false, total: 0, offset: 0, query: "无" } }),
+	).toContain("没有匹配的文件名");
+});
+
+test("a capped scan never claims the shown total is the whole directory", () => {
+	const html = renderWorkspaceFiles({
+		listing: {
+			path: "",
+			entries: [{ path: "item-1", name: "item-1", kind: "file" }],
+			truncated: true,
+			partial: true,
+			scanned: 2_000,
+			total: 1,
+			offset: 0,
+			nextOffset: 200,
+			query: "item",
+		},
+	});
+	expect(html).toContain("已扫描前 2,000 项");
+	expect(html).toContain("结果可能不完整");
+	expect(html).toContain("已扫描的前 2,000 项中");
+	expect(html).not.toContain("共 1 个");
+	expect(html).toContain('data-files-page="200"');
+	const empty = renderWorkspaceFiles({
+		listing: {
+			path: "",
+			entries: [],
+			truncated: true,
+			partial: true,
+			scanned: 2_000,
+			total: 0,
+			offset: 0,
+			query: "missing",
+		},
+	});
+	expect(empty).toContain("在已扫描的 2,000 项中没有匹配的文件名");
+	expect(empty).toContain("结果可能不完整");
 });
 
 test("the relative path jump form and preview continuation remain available", () => {
@@ -91,9 +126,12 @@ test("a stale preview keeps its bytes but says the file could no longer be read"
 	const html = renderWorkspaceFiles({
 		preview: {
 			path: "foo.md",
-			size: 12,
+			size: 130_000,
 			content: "上次的内容",
-			truncated: false,
+			truncated: true,
+			offset: 0,
+			endOffset: 15,
+			nextOffset: 15,
 			stale: true,
 			staleReason: "无法读取此工作区文件，请刷新后重试。",
 		},
@@ -101,4 +139,5 @@ test("a stale preview keeps its bytes but says the file could no longer be read"
 	expect(html).toContain("上次的内容");
 	expect(html).toContain("下面保留上次读取的内容");
 	expect(html).toContain("无法读取此工作区文件");
+	expect(html).not.toContain("data-preview-more");
 });

@@ -26,6 +26,8 @@ test("lists immediate children with directory entries first and workspace-relati
 				{ path: "a.txt", name: "a.txt", kind: "file" },
 			],
 			truncated: false,
+			partial: false,
+			scanned: 2,
 			total: 2,
 			offset: 0,
 		});
@@ -62,6 +64,33 @@ test("pages directories over 200 entries and searches file names without losing 
 		const noMatch = await listWorkspaceFiles(workspace, "", { query: "missing" });
 		expect(noMatch.entries).toEqual([]);
 		expect(noMatch.total).toBe(0);
+	});
+});
+
+test("filename search scans past the plain listing scan budget", async () => {
+	await withWorkspace(async workspace => {
+		for (let start = 0; start < 2_050; start += 200) {
+			await Promise.all(
+				Array.from({ length: Math.min(200, 2_050 - start) }, (_, offset) =>
+					Bun.write(path.join(workspace, `item-${start + offset}`), ""),
+				),
+			);
+		}
+		const search = await listWorkspaceFiles(workspace, "", { query: "item" });
+		expect(search).toMatchObject({ partial: false, scanned: 2_050, total: 2_050, truncated: true });
+		const plain = await listWorkspaceFiles(workspace);
+		expect(plain).toMatchObject({ partial: true, scanned: 2_000, total: 2_000 });
+	});
+});
+
+test("a capped search reports a partial scan instead of a complete directory", async () => {
+	await withWorkspace(async workspace => {
+		await Promise.all(Array.from({ length: 6 }, (_, i) => Bun.write(path.join(workspace, `item-${i}`), "")));
+		const limited = await listWorkspaceFiles(workspace, "", { query: "item", scanLimit: 3 });
+		expect(limited).toMatchObject({ partial: true, scanned: 3, truncated: true });
+		expect(limited.total).toBeLessThanOrEqual(3);
+		const complete = await listWorkspaceFiles(workspace, "", { query: "item", scanLimit: 10 });
+		expect(complete).toMatchObject({ partial: false, scanned: 6, total: 6, truncated: false });
 	});
 });
 

@@ -33,6 +33,16 @@ test("unsafe protocols stay inert while ordinary labels remain readable", () => 
 	expect(html).toContain("js anchor");
 });
 
+test("Windows drive-letter targets are visibly refused, not dropped as unknown schemes", () => {
+	const html = renderMarkdown("[back](C:\\secret.txt) [slash](C:/secret.txt)");
+	expect(html).not.toContain("data-files-preview");
+	expect(html.match(/<span class="file-link-refused"/g)).toHaveLength(2);
+	expect(html).toContain('data-copy-path="C:\\secret.txt"');
+	expect(html).toContain('data-copy-path="C:/secret.txt"');
+	expect(html).toContain("back<span");
+	expect(html).toContain(" slash<span");
+});
+
 test("streaming split keeps an unclosed fence in the pending tail", () => {
 	expect(splitStreamingMarkdown("intro\n\n```ts\nconst a = 1;\n```\n\nend")).toEqual({
 		stable: "intro\n\n```ts\nconst a = 1;\n```\n\nend",

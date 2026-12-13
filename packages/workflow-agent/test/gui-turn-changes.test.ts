@@ -102,8 +102,8 @@ test("real messages group changes per main task and chat dispatch without mergin
 	const summaries = rendered.match(/<summary>执行 [^<]+<\/summary>/g) ?? [];
 	expect(summaries).toEqual([
 		"<summary>执行 1 · 主任务 · 文件变更 · 1 个</summary>",
-		"<summary>执行 2 · 聊天窗派单 #01901111 · 文件变更 · 1 个</summary>",
-		"<summary>执行 3 · 聊天窗派单 #01904444 · 文件变更 · 1 个</summary>",
+		"<summary>执行 2 · 聊天窗派单 #22223333 · 文件变更 · 1 个</summary>",
+		"<summary>执行 3 · 聊天窗派单 #55556666 · 文件变更 · 1 个</summary>",
 	]);
 	for (const path of ["a.txt", "b.txt", "c.txt"])
 		expect(rendered.match(new RegExp(`<code>${path}</code>`, "g"))).toHaveLength(1);

@@ -140,7 +140,9 @@ export function transcriptEntriesFromMessages(
 				if (searchText) continue;
 				const details = message.details as { chatWork?: { id?: unknown } } | undefined;
 				const workId = typeof details?.chatWork?.id === "string" ? details.chatWork.id : "";
-				const short = workId ? workId.replaceAll("-", "").slice(0, 8) : base;
+				// UUIDv7 starts with a timestamp, so a leading prefix collides across
+				// dispatch batches. The trailing random segment identifies one record.
+				const short = workId ? workId.replaceAll("-", "").slice(-8) : base;
 				entries.push(
 					entry(`${base}:chat-work`, "notice", `来自聊天窗的后台派单 · #${short}`, messageAt, {
 						execution: { kind: "chat-work", label: `聊天窗派单 #${short}` },

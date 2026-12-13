@@ -695,6 +695,8 @@ test("chat window keeps accepting messages during work and reconciles one escape
 	reply(sendSide("请整理计划"), "这件事交给工作区。", work);
 	await Bun.sleep(0);
 	expect(gui.select(".side-messages").textContent).toContain("排队中");
+	expect(gui.select(".side-messages").textContent).toContain("派单 #work1");
+	expect(gui.select(".side-work-id").getAttribute("title")).toContain("work-1");
 	reply(sendSide("另外想聊聊"), "可以继续聊。");
 	await Bun.sleep(0);
 	expect(gui.select(".side-messages").textContent).toContain("可以继续聊。");
@@ -2701,10 +2703,22 @@ test("file refresh reloads the open preview and marks a deleted file stale", asy
 	gui.reply({
 		commandId: firstPreview.commandId,
 		ok: true,
-		data: { preview: { path: "foo.md", size: 9, content: "旧正文", truncated: false, offset: 0, endOffset: 9, modifiedAt: 1 } },
+		data: {
+			preview: {
+				path: "foo.md",
+				size: 130_000,
+				content: "旧正文",
+				truncated: true,
+				offset: 0,
+				endOffset: 9,
+				nextOffset: 9,
+				modifiedAt: 1,
+			},
+		},
 	});
 	await Bun.sleep(0);
 	expect(gui.select(".files-preview").textContent).toContain("旧正文");
+	expect(gui.select("[data-preview-more]")).toBeTruthy();
 
 	gui.select("#files-refresh").click();
 	const refreshList = gui.commands.findLast(command => command.type === "files.list")!;
@@ -2720,6 +2734,7 @@ test("file refresh reloads the open preview and marks a deleted file stale", asy
 	await Bun.sleep(0);
 	expect(gui.select(".files-preview").textContent).toContain("旧正文");
 	expect(gui.select(".files-warning").textContent).toContain("路径不可访问");
+	expect(gui.document.querySelector("[data-preview-more]")).toBeNull();
 
 	gui.select("#files-refresh").click();
 	const rewrittenList = gui.commands.findLast(command => command.type === "files.list")!;
@@ -2745,6 +2760,74 @@ test("file refresh reloads the open preview and marks a deleted file stale", asy
 	await Bun.sleep(0);
 	expect(gui.select(".files-preview").textContent).toContain("同名重建内容");
 	expect(gui.document.querySelector(".files-warning")).toBeNull();
+});
+
+test("preview continuation refuses bytes from a different file version", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	gui.select("#open-panel-files").click();
+	const listing = gui.commands.findLast(command => command.type === "files.list")!;
+	gui.reply({
+		commandId: listing.commandId,
+		ok: true,
+		data: {
+			listing: {
+				path: "",
+				entries: [{ path: "foo.md", name: "foo.md", kind: "file" }],
+				truncated: false,
+				partial: false,
+				scanned: 1,
+				total: 1,
+				offset: 0,
+			},
+		},
+	});
+	await Bun.sleep(0);
+	gui.select('[data-files-preview="foo.md"]').click();
+	const first = gui.commands.findLast(command => command.type === "files.preview")!;
+	gui.reply({
+		commandId: first.commandId,
+		ok: true,
+		data: {
+			preview: {
+				path: "foo.md",
+				size: 130_000,
+				content: "旧的第一页",
+				truncated: true,
+				offset: 0,
+				endOffset: 15,
+				nextOffset: 15,
+				modifiedAt: 1,
+			},
+		},
+	});
+	await Bun.sleep(0);
+	gui.select("[data-preview-more]").click();
+	const continuation = gui.commands.findLast(command => command.type === "files.preview")!;
+	expect(continuation).toMatchObject({ type: "files.preview", path: "foo.md", offset: 15 });
+	// The rewrite kept the length but changed the file. Appending these bytes
+	// would splice two versions and hide the stale state.
+	gui.reply({
+		commandId: continuation.commandId,
+		ok: true,
+		data: {
+			preview: {
+				path: "foo.md",
+				size: 130_000,
+				content: "新文件第二页",
+				truncated: false,
+				offset: 15,
+				endOffset: 130_000,
+				modifiedAt: 2,
+			},
+		},
+	});
+	await Bun.sleep(0);
+	const panel = gui.select(".files-preview").textContent ?? "";
+	expect(panel).toContain("旧的第一页");
+	expect(panel).not.toContain("新文件第二页");
+	expect(gui.select(".files-warning").textContent).toContain("已变化");
+	expect(gui.document.querySelector("[data-preview-more]")).toBeNull();
 });
 
 test("file search, pagination and relative path jump keep workspace containment", async () => {
@@ -2855,28 +2938,61 @@ test("assistant Markdown file links preview relative paths, refuse escapes and c
 	const gui = await workbench();
 	gui.control(true);
 	gui.emit("interaction.settled", { requestId: "question" });
-	gui.emit("transcript.append", {
+		gui.emit("transcript.append", {
 		session,
 		entries: [
 			{
 				id: "report",
 				role: "assistant",
 				at: 1,
-				text: "[报告](./demo.md) [外部](../secret.md) [绝对](/etc/passwd)",
+				text: "[报告](./demo.md) [目录](./docs) [外部](../secret.md) [绝对](/etc/passwd)",
 			},
 		],
 	});
 	expect(gui.select(".file-link-refused").textContent).toContain("路径超出工作区");
-	expect(gui.document.querySelectorAll("[data-files-link]")).toHaveLength(1);
-	gui.select("[data-files-link]").click();
+	expect(gui.document.querySelectorAll("[data-files-link]")).toHaveLength(2);
+	const links = [...gui.document.querySelectorAll<HTMLElement>("[data-files-link]")];
+	links[0]!.click();
 	const preview = gui.commands.findLast(command => command.type === "files.preview")!;
 	expect(preview).toMatchObject({ type: "files.preview", path: "demo.md" });
 	gui.reply({ commandId: preview.commandId, ok: false, message: "路径不可访问。工作区文件浏览仅支持工作区内的普通文件和目录。" });
+	await Bun.sleep(0);
+	const fileListing = gui.commands.findLast(command => command.type === "files.list")!;
+	expect(fileListing).toMatchObject({ type: "files.list", path: "demo.md" });
+	gui.reply({ commandId: fileListing.commandId, ok: false, message: "路径不可访问。工作区文件浏览仅支持工作区内的普通文件和目录。" });
 	await Bun.sleep(0);
 	expect(gui.select(".notice").textContent).toContain("路径不可访问");
 	gui.select('[data-copy-path="demo.md"]').click();
 	await Bun.sleep(0);
 	expect(gui.copied).toContain("demo.md");
+
+	// A Markdown link may point at a folder; the failed preview falls back to a
+	// directory listing instead of dead-ending on "只能在编辑器中打开文件".
+	gui.document.querySelectorAll<HTMLElement>("[data-files-link]")[1]!.click();
+	const folderPreview = gui.commands.findLast(command => command.type === "files.preview")!;
+	expect(folderPreview).toMatchObject({ type: "files.preview", path: "docs" });
+	gui.reply({ commandId: folderPreview.commandId, ok: false, message: "路径不可访问。工作区文件浏览仅支持工作区内的普通文件和目录。" });
+	await Bun.sleep(0);
+	const folderListing = gui.commands.findLast(command => command.type === "files.list")!;
+	expect(folderListing).toMatchObject({ type: "files.list", path: "docs" });
+	gui.reply({
+		commandId: folderListing.commandId,
+		ok: true,
+		data: {
+			listing: {
+				path: "docs",
+				entries: [{ path: "docs/b.md", name: "b.md", kind: "file" }],
+				truncated: false,
+				partial: false,
+				scanned: 1,
+				total: 1,
+				offset: 0,
+			},
+		},
+	});
+	await Bun.sleep(0);
+	expect(gui.select(".project-panel").textContent).toContain("b.md");
+	expect(gui.document.querySelector(".files-preview")).toBeNull();
 });
 
 test("main tasks and chat dispatches keep distinct change cards in the workbench", async () => {
@@ -2933,4 +3049,51 @@ test("main tasks and chat dispatches keep distinct change cards in the workbench
 		"执行 3 · 聊天窗派单 #bbbbbbb2 · 文件变更 · 1 个",
 	]);
 	expect(gui.select(".chat").textContent).not.toContain("本轮文件变更");
+});
+
+test("file search and path jump forms ignore Enter that confirms an IME candidate", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	gui.select("#open-panel-files").click();
+	const listing = gui.commands.findLast(command => command.type === "files.list")!;
+	gui.reply({
+		commandId: listing.commandId,
+		ok: true,
+		data: { listing: { path: "", entries: [], truncated: false, partial: false, scanned: 0, total: 0, offset: 0 } },
+	});
+	await Bun.sleep(0);
+	const lists = () => gui.commands.filter(command => command.type === "files.list").length;
+	const previews = () => gui.commands.filter(command => command.type === "files.preview").length;
+
+	const search = gui.select<HTMLInputElement>("#files-search");
+	search.value = "报告";
+	gui.dispatch(search, "input");
+	gui.dispatch(search, "compositionstart");
+	gui.dispatch(gui.select("#files-search-form"), "submit");
+	expect(lists()).toBe(1);
+	gui.dispatch(search, "compositionend");
+	gui.dispatch(gui.select("#files-search-form"), "submit");
+	expect(lists()).toBe(2);
+	const searchCommand = gui.commands.findLast(command => command.type === "files.list")!;
+	expect(searchCommand).toMatchObject({ query: "报告" });
+	gui.reply({
+		commandId: searchCommand.commandId,
+		ok: true,
+		data: { listing: { path: "", entries: [], truncated: false, partial: false, scanned: 0, total: 0, offset: 0, query: "报告" } },
+	});
+	await Bun.sleep(0);
+
+	const jump = gui.select<HTMLInputElement>("#files-jump");
+	jump.value = "docs/报告.md";
+	gui.dispatch(jump, "input");
+	gui.dispatch(jump, "compositionstart");
+	gui.dispatch(gui.select("#files-jump-form"), "submit");
+	expect(previews()).toBe(0);
+	gui.dispatch(jump, "compositionend");
+	gui.dispatch(gui.select("#files-jump-form"), "submit");
+	expect(previews()).toBe(1);
+	expect(gui.commands.findLast(command => command.type === "files.preview")).toMatchObject({
+		type: "files.preview",
+		path: "docs/报告.md",
+	});
 });

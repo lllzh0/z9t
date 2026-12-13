@@ -2630,21 +2630,44 @@ async function fileAction(
 			filesView.searchDraft = listing.query ?? "";
 		}
 	} else if (type === "files.preview") {
-		const incoming = result.data?.preview as WorkspaceFilesView["preview"];
+		const incoming = result.data?.preview as WorkspaceFilePreviewView | undefined;
 		if (incoming) {
-			const appending =
-				options.append &&
-				filesView.preview?.path === incoming.path &&
-				incoming.offset !== undefined &&
-				filesView.preview.offset !== undefined;
-			filesView.preview = appending
-				? {
-						...incoming,
-						content: `${filesView.preview?.content ?? ""}${incoming.content ?? ""}`,
-						offset: filesView.preview?.offset,
-						loadedAt: Date.now(),
-					}
-				: { ...incoming, loadedAt: Date.now() };
+			const previous = filesView.preview;
+			const problem = options.append
+				? !previous
+					? "没有可继续读取的预览。"
+					: previous.path !== incoming.path
+						? "预览文件已变化，请刷新后重新读取。"
+						: previous.stale
+							? (previous.staleReason ?? "预览已失效。")
+							: incoming.content === undefined
+								? "没有可继续读取的文本。"
+								: previous.endOffset === undefined || incoming.offset !== previous.endOffset
+									? "文件位置已变化，请刷新后重新读取。"
+									: previous.modifiedAt === undefined ||
+										  incoming.modifiedAt === undefined ||
+										  previous.modifiedAt !== incoming.modifiedAt ||
+										  previous.size !== incoming.size
+										? "文件在预览后已变化，请刷新后重新读取。"
+										: undefined
+				: undefined;
+			if (problem) {
+				if (previous)
+					filesView.preview = { ...previous, stale: true, staleReason: `无法继续读取：${problem}` };
+				filesView.error = undefined;
+				if (options.notifyFailure) pushNotice("warning", `无法继续读取：${problem}`);
+				render();
+				return;
+			}
+			filesView.preview =
+				options.append && previous
+					? {
+							...incoming,
+							content: `${previous.content ?? ""}${incoming.content ?? ""}`,
+							offset: previous.offset,
+							loadedAt: Date.now(),
+						}
+					: { ...incoming, loadedAt: Date.now() };
 		}
 	} else filesView.opened = true;
 	render();
@@ -2721,7 +2744,7 @@ async function refreshFiles(): Promise<void> {
  * a listing. Either way the server applies the same workspace containment and
  * kind checks as the browser.
  */
-async function jumpToFile(raw: string): Promise<void> {
+async function jumpToFile(raw: string, options: { notifyFailure?: boolean } = {}): Promise<void> {
 	let path = raw.trim().replaceAll("\\", "/");
 	while (path.startsWith("./")) path = path.slice(2);
 	if (!path) {
@@ -2755,8 +2778,11 @@ async function jumpToFile(raw: string): Promise<void> {
 		filesView.listing = listing.data.listing as WorkspaceFilesView["listing"];
 		filesView.preview = undefined;
 		filesView.searchDraft = "";
+		filesView.error = undefined;
 	} else {
-		filesView.error = preview?.message ?? listing?.message ?? "未找到此路径。";
+		const message = preview?.message ?? listing?.message ?? "未找到此路径。";
+		filesView.error = message;
+		if (options.notifyFailure) pushNotice("warning", message);
 	}
 	render();
 }
@@ -3775,9 +3801,13 @@ const sideSoulLabels: Record<ChatSoul, string> = {
 function renderSideChatItem(item: SideChatItem): string {
 	if (item.role !== "work") return `<div class="side-msg side-${item.role}">${esc(item.text)}</div>`;
 	const { status, replyText } = item.work;
-	return `<div class="side-msg side-work"><strong>工作区 · ${sideWorkLabels[status]}</strong>${
-		replyText ? `<div>${esc(replyText)}</div>` : ""
-	}</div>`;
+	// Match the transcript label so a chat record and its main-session work card
+	// can be correlated; the title keeps the full id available.
+	const short = item.work.id.replaceAll("-", "").slice(-8);
+	return `<div class="side-msg side-work"><strong>工作区 · ${sideWorkLabels[status]}</strong>
+		<span class="side-work-id" title="派单 ${esc(item.work.id)}">派单 #${esc(short)}</span>${
+			replyText ? `<div>${esc(replyText)}</div>` : ""
+		}</div>`;
 }
 
 function renderSideChatPanel(): string {
@@ -5681,11 +5711,37 @@ function bind(): void {
 		if (settingsDraft) void readOrSaveSettings({ ...settingsDraft });
 	});
 	const filesSearch = appRoot.querySelector<HTMLInputElement>("#files-search");
+	const filesJump = appRoot.querySelector<HTMLInputElement>("#files-jump");
 	filesSearch?.addEventListener("input", () => {
 		filesView.searchDraft = filesSearch.value;
 	});
+	filesJump?.addEventListener("input", () => {
+		filesView.jumpDraft = filesJump.value;
+	});
+	for (const field of [filesSearch, filesJump]) {
+		field?.addEventListener("compositionstart", () => {
+			composing = true;
+		});
+		field?.addEventListener("compositionend", () => {
+			composing = false;
+			if (renderPending) {
+				renderPending = false;
+				render();
+			}
+		});
+		field?.addEventListener("keydown", event => {
+			// Enter that confirms an IME candidate belongs to the candidate window
+			// and must not submit the filename search or path jump form.
+			if (
+				event.key === "Enter" &&
+				(event.isComposing || composing || (event as KeyboardEvent & { keyCode?: number }).keyCode === 229)
+			)
+				event.preventDefault();
+		});
+	}
 	appRoot.querySelector("#files-search-form")?.addEventListener("submit", event => {
 		event.preventDefault();
+		if (composing) return;
 		const query = filesSearch?.value ?? "";
 		filesView.searchDraft = query;
 		void fileAction("files.list", filesView.listing?.path, { query });
@@ -5694,12 +5750,9 @@ function bind(): void {
 		filesView.searchDraft = "";
 		void fileAction("files.list", filesView.listing?.path, { query: "" });
 	});
-	const filesJump = appRoot.querySelector<HTMLInputElement>("#files-jump");
-	filesJump?.addEventListener("input", () => {
-		filesView.jumpDraft = filesJump.value;
-	});
 	appRoot.querySelector("#files-jump-form")?.addEventListener("submit", event => {
 		event.preventDefault();
+		if (composing) return;
 		const path = filesJump?.value ?? "";
 		filesView.jumpDraft = path;
 		void jumpToFile(path);
@@ -6496,7 +6549,8 @@ appRoot.addEventListener("click", event => {
 	} else if (data.forkSource && previewSession) void forkSession(previewSession, data.forkSource);
 	else if (data.filesDir !== undefined) void fileAction("files.list", data.filesDir, { query: "" });
 	else if (data.filesPreview !== undefined) {
-		void fileAction("files.preview", data.filesPreview, { notifyFailure: data.filesLink !== undefined });
+		if (data.filesLink !== undefined) void jumpToFile(data.filesPreview, { notifyFailure: true });
+		else void fileAction("files.preview", data.filesPreview);
 		if (activePanel !== "files") openWorkbenchPanel("files", target.id);
 	} else if (data.previewMore !== undefined && data.previewOffset !== undefined)
 		void fileAction("files.preview", data.previewMore, {
