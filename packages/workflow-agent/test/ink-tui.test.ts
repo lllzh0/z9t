@@ -851,3 +851,20 @@ test("MCP temporary status uses the paged read-only document instead of the edit
 	expect(rendered).toContain("docs-service");
 	expect(rendered).toContain("search_docs");
 });
+
+test("approval keeps the file suffix after spaces wrap a long path beyond two lines", () => {
+	for (const [target, truncated] of [
+		[`/work/My Files/${"a".repeat(80)}.env`, false],
+		[`/work/My Files/${"文".repeat(80)}.env`, true],
+	] as const) {
+		const request = { ...approvalRequest(changePreview(target, "old", "new")), target };
+		const rows = approvalScreen(request, 60, 14).render(60);
+		const text = rows.map(row => Bun.stripANSI(row)).join("\n");
+		expect(text).toContain("/work/My Files/");
+		expect(text).toContain(".env");
+		if (truncated) expect(text).toContain("…");
+		else expect(text.replace(/\n +/g, "")).toContain(target);
+		expect(rows.every(row => visibleWidth(row) <= 60)).toBe(true);
+		expect(rows.length).toBeLessThanOrEqual(12);
+	}
+});

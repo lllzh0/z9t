@@ -1382,7 +1382,9 @@ test("the control nonce rotates on takeover and is cleared when the controller c
 		worker,
 		modelLogin: {
 			providers,
-			async signIn() {},
+			async signIn(_provider, flow) {
+				await flow.onPrompt({ message: "second step", secret: true });
+			},
 			async startWorker() {
 				throw new Error("the worker is already running");
 			},
@@ -1399,7 +1401,7 @@ test("the control nonce rotates on takeover and is cleared when the controller c
 		});
 		return (await response.json()) as { token: string };
 	};
-	const manage = (token: string, control: string) =>
+	const manage = (token: string, control: string, action = "read") =>
 		fetch(new URL("api/model-login", server.url), {
 			method: "POST",
 			headers: {
@@ -1408,7 +1410,7 @@ test("the control nonce rotates on takeover and is cleared when the controller c
 				authorization: `Bearer ${token}`,
 				"x-z9t-control": control,
 			},
-			body: JSON.stringify({ action: "read", manage: true }),
+			body: JSON.stringify({ action, manage: true, provider: "fixture-a" }),
 		});
 	let first: SocketClient | undefined;
 	let second: SocketClient | undefined;
@@ -1420,6 +1422,7 @@ test("the control nonce rotates on takeover and is cleared when the controller c
 		const firstToken = firstHello.controlToken as string;
 		expect((await manage(one.token, firstToken)).status).toBe(200);
 
+		expect((await manage(one.token, firstToken, "start")).status).toBe(200);
 		const two = await signIn();
 		second = await connect(`ws://127.0.0.1:${server.port}/ws`, ["gui.v1", two.token]);
 		second.socket.send(JSON.stringify({ type: "takeControl" }));
@@ -1429,6 +1432,9 @@ test("the control nonce rotates on takeover and is cleared when the controller c
 		expect((await manage(one.token, firstToken)).status).toBe(403);
 		expect((await manage(one.token, secondToken)).status).toBe(200);
 
+		expect((await manage(two.token, secondToken, "start")).status).toBe(200);
+		expect((await manage(one.token, firstToken, "cancel")).status).toBe(403);
+		expect(await (await manage(two.token, secondToken)).json()).toMatchObject({ status: "waiting" });
 		second.close();
 		await Bun.sleep(50);
 		// The closed controller leaves no nonce behind.
@@ -1440,7 +1446,8 @@ test("the control nonce rotates on takeover and is cleared when the controller c
 		const thirdToken = thirdHello.controlToken as string;
 		expect(thirdToken).not.toBe(secondToken);
 		expect((await manage(one.token, secondToken)).status).toBe(403);
-		expect((await manage(one.token, thirdToken)).status).toBe(200);
+		expect(await (await manage(one.token, thirdToken)).json()).toMatchObject({ status: "choose" });
+		expect((await manage(one.token, thirdToken, "start")).status).toBe(200);
 	} finally {
 		first?.close();
 		second?.close();

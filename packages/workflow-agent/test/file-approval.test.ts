@@ -169,3 +169,86 @@ test(
 	},
 	HOST_TEST_TIMEOUT,
 );
+
+test(
+	"a denied report leaves no citations and an approved retry records exactly the saved claim",
+	async () => {
+		const f = await toolFixture();
+		try {
+			const sourcePath = path.join(f.cwd, "evidence.txt");
+			await Bun.write(sourcePath, "evidence");
+			const source = await f.state.research.document(sourcePath);
+			const target = path.join(f.cwd, "report.md");
+			const claims = [{ text: "declined", sourceIds: [source.id] }];
+			f.policy.setApprover(async () => "deny");
+			await expect(f.run("write_report", { path: target, claims })).rejects.toThrow(/拒绝/);
+			expect(await Bun.file(target).exists()).toBe(false);
+			expect(f.state.research.reportReferences(source.id)).toEqual([]);
+
+			claims[0]!.text = "approved";
+			f.policy.setApprover(async () => {
+				expect(f.state.research.reportReferences(source.id)).toEqual([]);
+				return "once";
+			});
+			const written = await f.run("write_report", { path: target, claims });
+			expect(written.isError).not.toBe(true);
+			expect(await Bun.file(target).text()).toContain("approved");
+			expect(f.state.research.reportReferences(source.id).map(report => report.claims)).toEqual([
+				[{ text: "approved", inference: false }],
+			]);
+		} finally {
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
+	"a report that fails after approval does not claim citations for a conflicting file",
+	async () => {
+		const f = await toolFixture();
+		try {
+			const target = path.join(f.cwd, "report.md");
+			await Bun.write(target, "original");
+			const source = await f.state.research.document(target);
+			f.policy.setApprover(async () => {
+				await Bun.write(target, "external change");
+				return "once";
+			});
+			await expect(
+				f.run("write_report", { path: target, claims: [{ text: "conflicted", sourceIds: [source.id] }] }),
+			).rejects.toThrow(/预览后发生变化/);
+			expect(await Bun.file(target).text()).toBe("external change");
+			expect(f.state.research.reportReferences(source.id)).toEqual([]);
+		} finally {
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
+	"a closed source store warns about missing citations without turning a saved report into a failed write",
+	async () => {
+		const f = await toolFixture();
+		try {
+			const target = path.join(f.cwd, "report.md");
+			await Bun.write(target, "original");
+			const source = await f.state.research.document(target);
+			f.policy.setApprover(async () => {
+				await f.state.research.close();
+				return "once";
+			});
+			const result = await f.run("write_report", {
+				path: target,
+				claims: [{ text: "approved", sourceIds: [source.id] }],
+			});
+			expect(result.isError).not.toBe(true);
+			expect(await Bun.file(target).text()).toContain("approved");
+			expect(result.content.some(item => item.type === "text" && item.text.includes("引用记录"))).toBe(true);
+		} finally {
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);

@@ -184,8 +184,11 @@ test("source inspection exposes real ranges, continues without a model request a
 		const from801 = await research.inspectSource(long.id, { offset: 801, limit: 12_000 });
 		assert.ok(from801.text.includes("KEY_6001"));
 
-		const report = research.report([{ text: "结论引用了这条来源", sourceIds: [source.id] }]);
-		assert.ok(report.includes(`[${source.id}]`));
+		const report = research.prepareReport([{ text: "结论引用了这条来源", sourceIds: [source.id] }]);
+		assert.ok(report.content.includes(`[${source.id}]`));
+		assert.deepEqual(research.reportReferences(source.id), []);
+		await writeFile(join(home, "report.md"), report.content);
+		report.recordSaved();
 		const references = research.reportReferences(source.id);
 		assert.equal(references.length, 1);
 		assert.equal(references[0]!.claims[0]!.text, "结论引用了这条来源");
@@ -310,7 +313,9 @@ test("report references persist in the session source store across a restart", a
 		const path = join(home, "report-source.md");
 		await writeFile(path, "Report evidence");
 		const source = await research.document(path);
-		research.report([{ text: "持久化结论", sourceIds: [source.id] }]);
+		const report = research.prepareReport([{ text: "持久化结论", sourceIds: [source.id] }]);
+		await writeFile(join(home, "report.md"), report.content);
+		report.recordSaved();
 		assert.equal(research.reportReferences(source.id)[0]?.claims[0]?.text, "持久化结论");
 		await research.close();
 		research = undefined;

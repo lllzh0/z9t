@@ -1,5 +1,6 @@
 import {
 	matchesKey,
+	replaceTabs,
 	sliceByColumn,
 	truncateToWidth,
 	visibleWidth,
@@ -7,6 +8,7 @@ import {
 	type Component,
 	type Focusable,
 } from "@oh-my-pi/pi-tui";
+import { truncateMiddleToWidth } from "@oh-my-pi/pi-tui/render/render-utils";
 import { theme } from "@oh-my-pi/pi-tui/theme";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { Request } from "../policy/policy";
@@ -14,27 +16,23 @@ import { APPROVAL_CHOICES, approvalFacts, type ApprovalChoice } from "./operatio
 
 export type ApprovalPhase = "confirm" | "detail";
 
-function middleTruncate(value: string, width: number): string {
-	if (visibleWidth(value) <= width) return value;
-	if (width <= 1) return "…";
-	const left = Math.max(1, Math.floor((width - 1) * 0.55));
-	const right = width - 1 - left;
-	return `${sliceByColumn(value, 0, left)}…${sliceByColumn(value, Math.max(0, visibleWidth(value) - right), right)}`;
-}
-
-/** Wrap a label+value field; a too-long target keeps both its root and its name. */
-function wrapField(label: string, value: string, width: number, maxLines: number): string[] {
+/** Split by terminal cells, not words. Spaces in a path must not push the filename off-screen. */
+function targetRows(label: string, value: string, width: number): string[] {
 	const prefix = `${label} · `;
 	const prefixWidth = visibleWidth(prefix);
-	const clean = sanitizeText(value).replace(/\s+/g, " ").trim() || "（空）";
-	const available = Math.max(1, width - prefixWidth);
-	const wrapped = wrapTextWithAnsi(clean, available);
-	const rows =
-		wrapped.length <= maxLines
-			? wrapped
-			: wrapTextWithAnsi(middleTruncate(clean, available * maxLines), available).slice(0, maxLines);
-	const indent = " ".repeat(prefixWidth);
-	return rows.map((row, index) => (index === 0 ? prefix : indent) + row);
+	const clean = replaceTabs(sanitizeText(value)).replaceAll("\n", " ") || "（空）";
+	if (width <= prefixWidth) return [truncateMiddleToWidth(clean, width)];
+	const available = width - prefixWidth;
+	if (visibleWidth(clean) <= available) return [prefix + clean];
+	// A wide character can straddle the line boundary. Reserve one cell only
+	// when necessary so a path that fits exactly still appears in full.
+	let text = truncateMiddleToWidth(clean, available * 2);
+	let head = sliceByColumn(text, 0, available, true);
+	if (visibleWidth(text.slice(head.length)) > available) {
+		text = truncateMiddleToWidth(clean, available * 2 - 1);
+		head = sliceByColumn(text, 0, available, true);
+	}
+	return [prefix + head, " ".repeat(prefixWidth) + text.slice(head.length)];
 }
 
 /**
@@ -77,15 +75,14 @@ export class InkApproval implements Component, Focusable {
 					width,
 				),
 			),
-			...wrapField(facts.targetLabel, facts.target, width, 2),
+			...targetRows(facts.targetLabel, facts.target, width),
 			truncateToWidth(`影响 · ${clean(facts.impact)}`, width),
 			theme.fg("dim", truncateToWidth(`审核 · ${clean(facts.review)}`, width)),
 		];
 	}
 
 	#detailRows(width: number): string[] {
-		return sanitizeText(this.body)
-			.replaceAll("\t", "    ")
+		return replaceTabs(sanitizeText(this.body))
 			.split("\n")
 			.flatMap(line => wrapTextWithAnsi(line, Math.max(1, width)));
 	}

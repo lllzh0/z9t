@@ -117,7 +117,13 @@ export interface SourceSearchResult extends SourceInfo {
 	complete: boolean;
 }
 
-/** Claims from one report that cite a source; kept for the current process. */
+/** Bounded citation records saved with the session after a successful report write. */
+export interface StoredReport {
+	at: string;
+	claims: { text: string; sourceIds: string[]; inference: boolean }[];
+}
+
+/** Only claims citing the requested source are shown to the user. */
 export interface SourceReportReference {
 	at: string;
 	claims: { text: string; inference: boolean }[];

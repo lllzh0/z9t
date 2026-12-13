@@ -5,7 +5,7 @@ import { digest, readJson, record } from "../storage";
 import {
 	type Source,
 	type SourceBody,
-	type SourceReportReference,
+	type StoredReport,
 	type SourceInfo,
 	type StoredSource,
 	type ResearchStats,
@@ -238,7 +238,7 @@ export class SourceStore {
 		return this.#db.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM sources").get()!.count;
 	}
 	/** Report claims survive a worker restart in the same session's source store. */
-	recordReport(report: SourceReportReference): void {
+	recordReport(report: StoredReport): void {
 		this.#db
 			.transaction(() => {
 				this.#db.run("INSERT INTO source_reports(at, claims) VALUES (?, ?)", [
@@ -251,13 +251,11 @@ export class SourceStore {
 			})
 			.immediate();
 	}
-	reports(): SourceReportReference[] {
+	reports(): StoredReport[] {
 		return this.#db
-			.query<{ at: string; claims: string }, []>(
-				"SELECT at, claims FROM source_reports ORDER BY sequence DESC",
-			)
+			.query<{ at: string; claims: string }, []>("SELECT at, claims FROM source_reports ORDER BY sequence DESC")
 			.all()
-			.map(row => ({ at: row.at, claims: JSON.parse(row.claims) as SourceReportReference["claims"] }));
+			.map(row => ({ at: row.at, claims: JSON.parse(row.claims) as StoredReport["claims"] }));
 	}
 	stats(): ResearchStats {
 		const sourceCount = this.#db.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM sources").get()!.count;

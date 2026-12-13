@@ -484,10 +484,14 @@ export function stopCommand(state: WorkbenchState, context: CommandContext): Gui
 }
 
 /** Retry/continue the last failed or stopped turn; only sent after an explicit click. */
-export function retryCommand(state: WorkbenchState, context: CommandContext): GuiCommand | undefined {
+export function retryCommand(
+	state: WorkbenchState,
+	context: CommandContext,
+	recoveryId?: string,
+): GuiCommand | undefined {
 	const scope = runtimeScope(state);
 	if (!scope) return undefined;
-	return { ...meta(context), type: "chat.retry", target: scope };
+	return { ...meta(context), type: "chat.retry", target: scope, recoveryId };
 }
 
 /** Manually compact the active session through the existing session API. */

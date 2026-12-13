@@ -1124,7 +1124,7 @@ export type GuiCommand = GuiCommandMeta &
 		| { type: "chat.paused.resume"; target: RuntimeScope; pauseId: string }
 		| { type: "chat.paused.discard"; target: RuntimeScope; pauseId: string }
 		| { type: "chat.stop"; target: RuntimeScope }
-		| { type: "chat.retry"; target: RuntimeScope }
+		| { type: "chat.retry"; target: RuntimeScope; recoveryId?: string }
 		| { type: "chat.compact"; target: RuntimeScope }
 		| { type: "chat.recovery.dismiss"; target: RuntimeScope; recoveryId: string }
 		| { type: "goal.read"; target: RuntimeScope }
@@ -1240,7 +1240,7 @@ export type ModelLoginRequest =
 	| { action: "start"; provider: string; manage?: boolean }
 	| { action: "logout"; provider: string }
 	| { action: "refresh" }
-	| { action: "answer"; id: string; value: string };
+	| { action: "answer"; id: string; value: string; manage?: boolean };
 
 /** Current model account state, derived from the worker's credential store. */
 export interface ModelAccessWire {
@@ -1280,4 +1280,14 @@ export interface ModelLogoutResultWire {
 	currentAvailable: boolean;
 	/** Auth source that still supplies a key after the stored rows were removed. */
 	remainingSource?: string;
+}
+
+/** The last failure that still belongs to the current turn. */
+export function latestRecoveryEntry(entries: readonly TranscriptEntry[]): TranscriptEntry | undefined {
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const entry = entries[index]!;
+		if (entry.recovery) return entry;
+		if (entry.role === "user" || entry.role === "assistant") return undefined;
+	}
+	return undefined;
 }

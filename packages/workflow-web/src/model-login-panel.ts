@@ -1,4 +1,4 @@
-import type { ModelLoginRequest, ModelLoginView, ModelProviderWire } from "@z9t/workflow-ui-protocol";
+import type { ModelLoginRequest, ModelLoginView } from "@z9t/workflow-ui-protocol";
 import { OFFLINE_DEMO_ENTRY } from "@z9t/workflow-ui-protocol";
 import { escapeHtml as esc } from "./markdown";
 import { groupProviderChoices, pickProvider } from "./provider-catalog";
@@ -21,11 +21,10 @@ export interface ModelLoginPanelOptions {
  * selected, and never claims a provider is usable before authorization.
  */
 export class ModelLoginPanel {
-	readonly #root: HTMLElement;
 	readonly #options: ModelLoginPanelOptions;
 	readonly #controls: HTMLElement;
 	readonly #notice: HTMLElement;
-	#timer: ReturnType<typeof setTimeout> | undefined;
+	#timer: Timer | undefined;
 	#lastView = "";
 	#pending: Promise<void> = Promise.resolve();
 	#finished = false;
@@ -35,7 +34,6 @@ export class ModelLoginPanel {
 	#selectedId?: string;
 
 	constructor(root: HTMLElement, options: ModelLoginPanelOptions) {
-		this.#root = root;
 		this.#options = options;
 		root.innerHTML = `<section class="model-login-panel" aria-labelledby="model-login-heading">
 			<h1 id="model-login-heading">登录模型供应商</h1>
@@ -52,7 +50,7 @@ export class ModelLoginPanel {
 		if (this.#options.cancelOnPageHide) {
 			window.addEventListener("pagehide", this.#cancelOnLeave, { once: true });
 		}
-		this.#request({ action: "read", ...(this.#options.manage ? { manage: true } : {}) });
+		this.#request({ action: "read" });
 	}
 
 	dispose(): void {
@@ -71,8 +69,7 @@ export class ModelLoginPanel {
 	};
 
 	#render(view: ModelLoginView): void {
-		this.#notice.textContent =
-			view.message ?? (view.status === "starting" ? "已完成授权，正在刷新工作台…" : "");
+		this.#notice.textContent = view.message ?? (view.status === "starting" ? "已完成授权，正在刷新工作台…" : "");
 		const key = JSON.stringify({ view, query: this.#query });
 		if (this.#lastView === key) return;
 		this.#lastView = key;
@@ -119,17 +116,13 @@ export class ModelLoginPanel {
 			this.#renderGroups(view);
 		});
 		this.#controls.querySelector("[data-model-login-retry]")?.addEventListener("click", () => {
-			void this.#request({ action: "retry", ...(this.#options.manage ? { manage: true } : {}) });
+			void this.#request({ action: "retry" });
 		});
 		this.#controls.querySelector<HTMLFormElement>("[data-provider-form]")?.addEventListener("submit", event => {
 			event.preventDefault();
 			const selected = pickProvider(view.providers, this.#selectedId);
 			if (!selected) return;
-			void this.#request({
-				action: "start",
-				provider: selected.id,
-				...(this.#options.manage ? { manage: true } : {}),
-			});
+			void this.#request({ action: "start", provider: selected.id });
 		});
 		this.#selectedId = pickProvider(view.providers, view.provider ?? this.#selectedId)?.id;
 		this.#renderGroups(view);
@@ -188,7 +181,9 @@ export class ModelLoginPanel {
 				authorization: `Bearer ${this.#options.token}`,
 				...(control ? { "x-z9t-control": control } : {}),
 			},
-			body: JSON.stringify(body),
+			// Every step, including prompt answers and cancellation, must request
+			// the management view even while the workbench is already running.
+			body: JSON.stringify(this.#options.manage ? { ...body, manage: true } : body),
 			keepalive,
 			signal: AbortSignal.timeout(30_000),
 		});
@@ -199,6 +194,7 @@ export class ModelLoginPanel {
 		try {
 			const response = await this.#send(body);
 			const data = (await response.json()) as ModelLoginView | { error: string };
+			if (this.#finished) return;
 			if ("error" in data) {
 				this.#notice.textContent = data.error;
 				if (response.status === 401) this.#finished = true;
@@ -211,13 +207,16 @@ export class ModelLoginPanel {
 				return;
 			}
 			if (data.status === "ready") {
+				if (this.#options.manage) {
+					this.#shouldPoll = true;
+					return;
+				}
 				this.#finished = true;
 				window.removeEventListener("pagehide", this.#cancelOnLeave);
 				this.#options.onReady();
 				return;
 			}
-			this.#shouldPoll =
-				!this.#options.manage || data.status === "waiting" || data.status === "starting";
+			this.#shouldPoll = !this.#options.manage || data.status === "waiting" || data.status === "starting";
 			this.#render(data);
 		} catch {
 			this.#notice.textContent = "无法读取登录状态，正在重试。";
@@ -226,7 +225,7 @@ export class ModelLoginPanel {
 
 	#request(body: ModelLoginRequest): void {
 		clearTimeout(this.#timer);
-		if (this.#options.manage && body.action === "start") this.#loginStarted = true;
+		if (this.#options.manage && (body.action === "start" || body.action === "retry")) this.#loginStarted = true;
 		const next = this.#pending.then(() => this.#update(body));
 		this.#pending = next;
 		void next.then(() => {
@@ -236,7 +235,7 @@ export class ModelLoginPanel {
 	}
 
 	#poll(): void {
-		this.#request({ action: "read", ...(this.#options.manage ? { manage: true } : {}) });
+		this.#request({ action: "read" });
 	}
 }
 

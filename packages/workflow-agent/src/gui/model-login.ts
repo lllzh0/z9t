@@ -118,8 +118,7 @@ export class GuiModelLogin {
 			if (this.#loggingOut) return { status: 409, body: { error: "正在退出供应商账号；请完成后再登录。" } };
 			if (this.#refreshing) return { status: 409, body: { error: "正在重新读取账号；请完成后再登录。" } };
 			const provider = input.action === "start" ? this.#findProvider(input.provider) : undefined;
-			const displayProvider =
-				provider ?? this.#findProvider(this.#notice?.provider) ?? this.options.providers[0];
+			const displayProvider = provider ?? this.#findProvider(this.#notice?.provider) ?? this.options.providers[0];
 			if (input.action === "start" && !provider) return { status: 400, body: { error: "请选择可用的模型供应商。" } };
 			if (input.action === "retry" && !(this.#notice?.owner === owner && this.#notice.canRetry))
 				return { status: 409, body: { error: "当前没有待重试的启动。" } };
@@ -136,7 +135,8 @@ export class GuiModelLogin {
 			this.#notice = undefined;
 			this.#running = this.#run(attempt, provider);
 		} else if (input.action === "logout") {
-			if (!this.options.signOut) return { status: 501, body: { error: "当前入口不支持在工作台退出供应商，请使用终端 /logout。" } };
+			if (!this.options.signOut)
+				return { status: 501, body: { error: "当前入口不支持在工作台退出供应商，请使用终端 /logout。" } };
 			const provider = this.#logoutTarget(input.provider);
 			if (!provider) return { status: 400, body: { error: "请选择要退出的供应商。" } };
 			if (flow) return { status: 409, body: { error: "登录进行中，完成或取消后再退出账号。" } };
@@ -210,6 +210,13 @@ export class GuiModelLogin {
 			}
 		} else return { status: 400, body: { error: "未知的登录操作。" } };
 		return { status: 200, body: this.#view(owner, manage) };
+	}
+
+	/** A management prompt belongs to the current controller. Credentials
+	 * already stored must finish refreshing the worker, even on disconnect. */
+	cancelWaitingManagement(): void {
+		const flow = this.#active;
+		if (flow?.manage && flow.status === "waiting") flow.abort.abort();
 	}
 
 	/** Refresh connected/account labels after an external CLI login/logout. */
@@ -314,14 +321,10 @@ export class GuiModelLogin {
 		this.#closed = true;
 		this.#active?.abort.abort();
 		if (!this.#running) return;
-		let timer: ReturnType<typeof setTimeout> | undefined;
+		const timeout = Promise.withResolvers<void>();
+		const timer = setTimeout(timeout.resolve, 5_000);
 		try {
-			await Promise.race([
-				this.#running,
-				new Promise<void>(resolve => {
-					timer = setTimeout(resolve, 5_000);
-				}),
-			]);
+			await Promise.race([this.#running, timeout.promise]);
 		} finally {
 			clearTimeout(timer);
 		}
@@ -329,9 +332,11 @@ export class GuiModelLogin {
 }
 
 function logoutMessage(name: string, result: ModelLogoutResultWire): string {
-	const removed = result.removed > 0 ? `已退出 ${name} 的账号（移除 ${result.removed} 个凭据）。` : `没有删除 ${name} 的凭据。`;
+	const removed =
+		result.removed > 0 ? `已退出 ${name} 的账号（移除 ${result.removed} 个凭据）。` : `没有删除 ${name} 的凭据。`;
 	const switched = result.switchedTo ? `已切换到 ${result.switchedTo}。` : "";
-	const unavailable = !result.switchedTo && !result.currentAvailable ? "当前模型已不可用，请登录其他供应商或切换模型。" : "";
+	const unavailable =
+		!result.switchedTo && !result.currentAvailable ? "当前模型已不可用，请登录其他供应商或切换模型。" : "";
 	const remaining = result.remainingSource ? `仍有凭据来自 ${result.remainingSource}。` : "";
 	return `${removed}${switched}${unavailable}${remaining}`;
 }

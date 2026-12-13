@@ -30,6 +30,7 @@ import {
 	MAX_IMAGE_ATTACHMENT_TOTAL_BYTES,
 	MAX_INTERACTION_DETAIL_CHARS,
 	steeringAuthorizationNotice,
+	latestRecoveryEntry,
 	type ImageAttachmentWire,
 	type ResearchSourceDetailWire,
 	type ResearchSourceListWire,
@@ -489,6 +490,7 @@ class WorkerRuntime implements RuntimePort {
 		actions: ProductActions,
 		sidechat: SideChatService,
 		activity: RuntimeActivityTracker,
+		readonly latestRecoveryId: () => string | undefined,
 	) {
 		this.#host = host;
 		this.#scope = scope;
@@ -666,7 +668,9 @@ class WorkerRuntime implements RuntimePort {
 	}
 
 	/** Retry/continue the last failed or interrupted reply after an explicit click. */
-	async retry(): Promise<{ started: true }> {
+	async retry(recoveryId?: string): Promise<{ started: true }> {
+		if (recoveryId !== undefined && recoveryId !== this.latestRecoveryId())
+			throw new Error("待重试的回答已变化，请重新核对最近消息。");
 		if (this.#manualCompaction) throw new Error("正在整理上下文；请等待完成后再重试。");
 		if (this.status() !== "idle")
 			throw new Error("回答仍在运行或正在自动重试；先停止或等待完成后再重试。");
@@ -2164,7 +2168,14 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 		},
 	});
 	const activity = new RuntimeActivityTracker();
-	const runtime = new WorkerRuntime(host, () => workspace.scope(), actions, sidechat, activity);
+	const runtime = new WorkerRuntime(
+		host,
+		() => workspace.scope(),
+		actions,
+		sidechat,
+		activity,
+		() => latestRecoveryEntry(liveTranscript())?.recovery?.key,
+	);
 	workspace.pausedMessagesPending = key => runtime.pausedMessagesPending(key);
 	workspace.onSessionActivated = () => runtime.sessionActivated();
 	const runtimeSnapshot = (): RuntimeSnapshot => {

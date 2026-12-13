@@ -104,14 +104,16 @@ export function productTools(state: RunState, context: ToolSession, includeCodeM
 		state.team?.cases?.assertWriteAllowed(target);
 		const revision = policy.revision;
 		let observed: Change | undefined;
-		let turnChange: {
-			changeId: string;
-			turn: string;
-			turnKind: "added" | "modified";
-			turnOperations: number;
-			turnDiff?: string;
-			turnDiffTruncated?: boolean;
-		} | undefined;
+		let turnChange:
+			| {
+					changeId: string;
+					turn: string;
+					turnKind: "added" | "modified";
+					turnOperations: number;
+					turnDiff?: string;
+					turnDiffTruncated?: boolean;
+			  }
+			| undefined;
 		const output = await state.journal.capture(
 			state.turn,
 			target,
@@ -152,9 +154,7 @@ export function productTools(state: RunState, context: ToolSession, includeCodeM
 					turnOperations: pathChanges.length || 1,
 					...(whole
 						? {
-								turnDiff: String(
-									redact(whole.previewTruncated ? `${whole.diff}\n…（已截断）` : whole.diff),
-								),
+								turnDiff: String(redact(whole.previewTruncated ? `${whole.diff}\n…（已截断）` : whole.diff)),
 								...(whole.previewTruncated ? { turnDiffTruncated: true } : {}),
 							}
 						: {}),
@@ -182,7 +182,7 @@ export function productTools(state: RunState, context: ToolSession, includeCodeM
 					path: observed.path,
 					relativePath,
 					...(diff ? { diff } : {}),
-					...(turnChange ?? {}),
+					...turnChange,
 				},
 			},
 		};
@@ -578,7 +578,7 @@ export function productTools(state: RunState, context: ToolSession, includeCodeM
 			),
 		}),
 		async execute(id, input, signal, update) {
-			const content = state.research.report(input.claims);
+			const { content, recordSaved } = state.research.prepareReport(input.claims);
 			const path = plainPath(await policy.resolvePath(plainPath(input.path), "write"));
 			const revision = policy.revision;
 			const before = await state.journal.inspect(path);
@@ -596,7 +596,19 @@ export function productTools(state: RunState, context: ToolSession, includeCodeM
 				signal,
 			);
 			policy.assertCurrent(revision);
-			return captureFile(path, signal, before, () => write.execute(id, { path, content }, signal, update));
+			const output = await captureFile(path, signal, before, () =>
+				write.execute(id, { path, content }, signal, update),
+			);
+			if (output.isError) return output;
+			try {
+				recordSaved();
+			} catch {
+				// The file is already on disk. A citation-store error must not invite a duplicate write.
+				const message = "研究报告已写入，但未能保存来源引用记录。请直接查阅报告中的来源。";
+				state.ui?.notify({ level: "warning", message });
+				return { ...output, content: [...output.content, { type: "text" as const, text: message }] };
+			}
+			return output;
 		},
 	});
 	pi.registerTool({

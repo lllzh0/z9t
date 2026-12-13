@@ -2439,12 +2439,32 @@ test(
 			expect((await client.snapshot()).runtime?.status).toBe("idle");
 			expect((await client.snapshot()).runtime?.retry).toBeUndefined();
 
+			const history = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "recovery-test",
+				type: "sessions.read",
+				target: { kind: "workspace", projectId: target.projectId },
+				session: { presetId: target.presetId, sessionId: target.sessionId },
+			});
+			const page = history.data?.page as { entries: TranscriptEntry[] };
+			expect(page.entries.findLast(entry => entry.recovery)?.recovery?.key).toBe(failed.recovery?.key);
 			f.recoverModel();
+			const stale = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "recovery-test",
+				type: "chat.retry",
+				target,
+				recoveryId: "a-different-turn",
+			});
+			expect(stale.ok).toBe(false);
 			const retry = await client.execute({
 				v: GUI_PROTOCOL_VERSION,
 				commandId: Bun.randomUUIDv7(),
 				controllerId: "recovery-test",
 				type: "chat.retry",
+				recoveryId: failed.recovery!.key,
 				target,
 			});
 			expect(retry.ok, retry.message).toBe(true);

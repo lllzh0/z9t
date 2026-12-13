@@ -25,6 +25,7 @@ import {
 	type ResearchStats,
 	type SourcePage,
 	type SourceReportReference,
+	type StoredReport,
 	type McpCaptureInput,
 	MCP_CAPTURE_LIMITS,
 	SOURCE_LIMITS,
@@ -32,6 +33,12 @@ import {
 	SOURCE_RECENT_LIMIT,
 } from "./types";
 export * from "./types";
+interface ReportClaim {
+	text: string;
+	sourceIds: string[];
+	inference?: boolean;
+}
+
 export interface HttpResult {
 	status: number;
 	headers: Record<string, string>;
@@ -212,7 +219,6 @@ export class Research {
 	#opening?: Promise<SourceStore>;
 	#closing?: Promise<void>;
 	#closed = false;
-	#reports: { at: string; claims: { text: string; sourceIds: string[]; inference: boolean }[] }[] = [];
 	constructor(
 		home: string,
 		config: { apiKeyEnv: string; maxResults: number },
@@ -314,12 +320,7 @@ export class Research {
 	}
 	/** Report claims that cited a source; persisted in the session's source store. */
 	reportReferences(id: string): SourceReportReference[] {
-		const stored = this.#store?.reports();
-		const reports = (stored?.length ? stored : this.#reports) as {
-			at: string;
-			claims: { text: string; inference: boolean; sourceIds?: string[] }[];
-		}[];
-		return reports
+		return (this.#store?.reports() ?? [])
 			.map(report => ({
 				at: report.at,
 				claims: report.claims
@@ -633,10 +634,15 @@ export class Research {
 			signal,
 		);
 	}
-	report(claims: { text: string; sourceIds: string[]; inference?: boolean }[]): string {
+	/** Rendering a preview alone must not create a citation record. */
+	report(claims: ReportClaim[]): string {
+		return this.prepareReport(claims).content;
+	}
+	/** Keep the validated claims and their original session together across approval. */
+	prepareReport(claims: ReportClaim[]): { content: string; recordSaved(): void } {
 		if (this.#closed) throw new Error("资料存储已关闭");
 		const cited = new Map<string, SourceInfo>();
-		const records: { text: string; sourceIds: string[]; inference: boolean }[] = [];
+		const records: StoredReport["claims"] = [];
 		const rows = claims.map(claim => {
 			if (!claim.text.trim() || (!claim.sourceIds.length && !claim.inference))
 				throw new Error("事实结论必须有已读取来源；推断需显式标记");
@@ -653,15 +659,18 @@ export class Research {
 			});
 			return `${claim.inference ? "**推断：** " : ""}${claim.text} ${sources.map(source => `[${source.id}](${(source.finalUrl ?? source.url ?? source.path ?? "").replace(/\)/g, "%29")})`).join(" ")}\n`;
 		});
-		const report = { at: new Date().toISOString(), claims: records };
-		this.#store?.recordReport(report);
-		this.#reports.push(report);
-		if (this.#reports.length > 10) this.#reports.shift();
-		return `# 研究报告\n\n${rows.join("\n")}\n## 来源记录\n\n${[...cited.values()]
+		const content = `# 研究报告\n\n${rows.join("\n")}\n## 来源记录\n\n${[...cited.values()]
 			.map(
 				source =>
 					`- ${source.id}：${source.title}；访问于 ${source.retrievedAt}${source.publishedAt ? `；发布于 ${source.publishedAt}` : "；发布日期未知"}${source.provenance ? `；外部 MCP ${source.provenance.server}/${source.provenance.tool}；原始获取于 ${source.provenance.acquiredAt}；真实性未独立验证${source.provenance.truncated ? "；正文已截断" : ""}${source.coverage.mcp?.omittedNonTextBlocks ? `；${source.coverage.mcp.omittedNonTextBlocks} 个非文本附件或链接未保存` : source.coverage.mcp?.omittedNonTextBlocks === null ? "；旧捕获结果的内容覆盖范围未验证" : ""}` : ""}`,
 			)
 			.join("\n")}\n`;
+		return {
+			content,
+			recordSaved: () => {
+				if (this.#closed || !this.#store) throw new Error("资料存储不可用");
+				this.#store.recordReport({ at: new Date().toISOString(), claims: records });
+			},
+		};
 	}
 }

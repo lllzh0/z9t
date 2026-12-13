@@ -270,6 +270,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 	};
 	const takeControl = (socket: ServerWebSocket<SocketData>): void => {
 		const previous = controller;
+		if (previous && previous !== socket) modelLogin?.cancelWaitingManagement();
 		for (const other of sockets) other.data.control = other === socket;
 		controller = socket;
 		controlToken = Bun.randomUUIDv7();
@@ -284,6 +285,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 		const wasController = controller === socket;
 		socket.data.control = false;
 		if (!wasController) return;
+		modelLogin?.cancelWaitingManagement();
 		controller = undefined;
 		controlToken = undefined;
 		// Mirror close(): a vanished controller must not leave approvals actionable.

@@ -6,6 +6,7 @@ import {
 	CHAT_SOULS,
 	fullAccessConfirmation,
 	isChatSoul,
+	latestRecoveryEntry,
 	MAX_APPROVAL_REASON_CHARS,
 	MAX_PERSONAL_MEMORY_CHARS,
 	MAX_PROJECT_MEMORY_CHARS,
@@ -121,7 +122,6 @@ import {
 import {
 	failureKindLabel,
 	failureNextSteps,
-	latestRecoveryEntry,
 	promptForRecovery,
 	recoveryDiagnostic,
 	recoveryNeedsConfirmation,
@@ -327,7 +327,13 @@ let researchLoading = false;
 let researchError: string | undefined;
 let researchRequest = 0;
 const historyImages = new HistoryImageStore(32 * 1024 * 1024);
-let unconfirmedSession: SessionKey | undefined;
+// Receipts belong to one project/session. Losing a second receipt in a
+// different session must not release the first one.
+const unconfirmedSubmits = new Map<string, string>();
+
+function unconfirmedSubmit(): string | undefined {
+	return draftKey ? unconfirmedSubmits.get(draftStorageKey(draftKey, draftProjectId)) : undefined;
+}
 let readerCommand: string | undefined;
 let reconnectAttempts = 0;
 let commandSeq = 0;
@@ -527,6 +533,8 @@ let previewCommand:
 			id: string;
 			/** The project the read belongs to; a late result in another project is stale. */
 			projectId: string;
+			recoveryCheck?: string;
+			submitCheck?: string;
 			session: SessionKey;
 			direction?: "older" | "newer";
 			title?: string;
@@ -643,7 +651,8 @@ async function connect(): Promise<void> {
 		pendingResults.clear();
 		state = { ...state, status: "closed" };
 		const lostSubmitReceipt = submitPending !== undefined;
-		if (submitPending?.key) unconfirmedSession = submitPending.key;
+		if (submitPending?.key)
+			unconfirmedSubmits.set(draftStorageKey(submitPending.key, submitPending.projectId), submitPending.commandId);
 		submitPending = undefined;
 		previewCommand = undefined;
 		searchRequest = undefined;
@@ -1139,7 +1148,7 @@ function handleResult(result: CommandResult): void {
 		return;
 	}
 	if (previewCommand && result.commandId === previewCommand.id) {
-		const { direction, returnToTask, title, projectId } = previewCommand;
+		const { direction, returnToTask, title, projectId, recoveryCheck, submitCheck } = previewCommand;
 		previewCommand = undefined;
 		// A read issued before the project changed must not paint into the new
 		// project's preview. The snapshot/project handlers already reset the
@@ -1147,6 +1156,25 @@ function handleResult(result: CommandResult): void {
 		if (projectId !== state.projectId) return;
 		const page = result.ok ? (result.data as { page?: TranscriptPage } | undefined)?.page : undefined;
 		if (page) {
+			if (submitCheck) {
+				if (!draftKey || !sameSession(draftKey, page.session) || unconfirmedSubmit() !== submitCheck) return;
+				unconfirmedSubmits.delete(draftStorageKey(draftKey, projectId));
+			}
+			if (recoveryCheck) {
+				const latest = latestRecoveryEntry(state.transcript);
+				const shown = latestRecoveryEntry(page.entries);
+				if (
+					!sameSession(state.session, page.session) ||
+					!latest ||
+					!shown ||
+					recoveryKeyOf(shown) !== recoveryKeyOf(latest) ||
+					recoveryStorageKey(recoveryKeyOf(latest)) !== recoveryCheck
+				) {
+					pushNotice("warning", "会话或待恢复消息已变化，请重新查看最近消息。");
+					return;
+				}
+				recoveryChecked.add(recoveryCheck);
+			}
 			const current = previewPage;
 			const oldTop = appRoot.querySelector(".preview-transcript")?.scrollTop ?? 0;
 			const anchor = appRoot.querySelector(".preview-transcript")?.scrollHeight ?? 0;
@@ -1194,7 +1222,9 @@ function handleResult(result: CommandResult): void {
 		const { text, key, projectId, imageIds } = submitPending;
 		submitPending = undefined;
 		if (result.ok && key) void markTaskStarted(projectId, key);
-		if (!sameSession(key, draftKey)) {
+		if (key && result.code === "unconfirmed")
+			unconfirmedSubmits.set(draftStorageKey(key, projectId), result.commandId);
+		if (state.projectId !== projectId || !sameSession(key, draftKey)) {
 			render();
 			return;
 		}
@@ -1210,10 +1240,9 @@ function handleResult(result: CommandResult): void {
 				const sent = new Set(imageIds);
 				composerImages = composerImages.filter(image => !sent.has(image.id));
 			}
-			unconfirmedSession = undefined;
+			if (key) unconfirmedSubmits.delete(draftStorageKey(key, projectId));
 		} else {
 			if (result.code === "unconfirmed") {
-				unconfirmedSession = key;
 				pushNotice("warning", "发送结果未确认，草稿已保留。请先查看会话历史，再决定是否重新发送。");
 			} else pushNotice("error", result.message ?? "消息未被接纳，草稿已保留");
 			return;
@@ -2124,6 +2153,10 @@ function hydrateTranscript(): void {
 }
 
 function submit(delivery?: "steer"): void {
+	if (unconfirmedSubmit()) {
+		pushNotice("warning", "上次发送结果未确认，请先查看最近消息，核对后再发送。");
+		return;
+	}
 	if (taskDraftChoicePending()) {
 		pushNotice("warning", "请先选择保留现有草稿还是改用任务说明，再发送。");
 		return;
@@ -2352,7 +2385,9 @@ function requestRecoveryRetry(entryId: string): void {
 
 async function sendRecoveryRetry(entryId: string): Promise<void> {
 	if (retryPending) return;
-	const command = retryCommand(state, context());
+	const latest = latestRecoveryEntry(state.transcript);
+	if (!latest || latest.id !== entryId) return;
+	const command = retryCommand(state, context(), latest.recovery?.key);
 	if (!command) return;
 	recoveryConfirm = undefined;
 	retryPending = entryId;
@@ -2386,9 +2421,8 @@ async function dismissRecovery(entryId: string): Promise<void> {
 function checkRecoveryHistory(entryId: string): void {
 	if (!canSend() || !state.session) return;
 	const entry = state.transcript.find(item => item.id === entryId);
-	recoveryChecked.add(recoveryStorageKey(entry ? recoveryKeyOf(entry) : entryId));
-	render();
-	openPreview(state.session);
+	if (!entry?.recovery) return;
+	openPreview(state.session, { recoveryCheck: recoveryStorageKey(recoveryKeyOf(entry)) });
 }
 
 function copyRecoveryDiagnostic(entryId: string): void {
@@ -3299,7 +3333,7 @@ function openProviderLoginDialog(): void {
 		dialog.remove();
 		if (providerLoginDialog === dialog) providerLoginDialog = undefined;
 		if (providerLoginPanel === panel) providerLoginPanel = undefined;
-		if (!completed) accountFeedback = { text: "已关闭供应商登录，当前账号未改变。" };
+		if (!completed) accountFeedback = { text: "已关闭供应商登录。可重新读取账号信息核对登录结果。" };
 		render();
 	});
 	document.body.append(dialog);
@@ -4163,14 +4197,14 @@ function shell(): string {
 						<button type="button" id="open-history" ${state.session && canRead() && !previewCommand ? "" : "disabled"}>历史消息</button>
 						<button type="button" id="find-in-session" aria-keyshortcuts="Control+F Meta+F" ${state.session && canRead() ? "" : "disabled"}>查找本会话</button>
 						${runtime?.jobs.length ? `<button type="button" id="open-job-logs" data-panel="jobs" aria-expanded="${activePanel === "jobs"}">命令日志</button>` : ""}
-						${unconfirmedSession ? `<button type="button" id="check-submit-history" ${canSend() ? "" : "disabled"}>查看最近消息</button>` : ""}
+						${unconfirmedSubmit() ? `<button type="button" id="check-submit-history" ${canSend() ? "" : "disabled"}>查看最近消息</button>` : ""}
 						${draftStatus === "failed" && canSend() && !draftConflict ? '<button type="button" id="retry-draft-save">重试保存</button>' : ""}
 					</div>
 					<div class="composer-send">
 						<span class="draft-status">${draftConflict ? "请先处理草稿冲突" : control !== true && draftDirty ? "草稿仅保存在本标签页（未接管）" : draftStatus === "saved" ? "草稿已保存" : draftStatus === "saving" ? "保存中…" : draftStatus === "failed" ? "草稿尚未保存" : ""}</span>
 						${running ? `<button type="button" id="stop" aria-keyshortcuts="Escape" ${canSend() ? "" : "disabled"}>停止</button>` : ""}
-						${running && runtime?.steeringRunId && !runtime.chatWorkRunning ? `<button type="button" id="steer-current-task" aria-keyshortcuts="Control+Enter Meta+Enter" title="在当前任务的下一次可接收时机应用这条消息" ${canSend() && !submitPending && !switchingSession && !modelChangePending && !draftConflict && !taskDraftChoicePending() ? "" : "disabled"}>引导当前任务</button>` : ""}
-						<button type="submit" class="primary" ${runtime && canSend() && !submitPending && !switchingSession && !modelChangePending && !runtime.chatWorkRunning && !draftConflict && !taskDraftChoicePending() ? "" : "disabled"}>${submitPending ? "发送中…" : runtime?.chatWorkRunning ? "正在处理聊天派单" : running ? "排队发送" : "发送"}</button>
+						${running && runtime?.steeringRunId && !runtime.chatWorkRunning ? `<button type="button" id="steer-current-task" aria-keyshortcuts="Control+Enter Meta+Enter" title="在当前任务的下一次可接收时机应用这条消息" ${canSend() && !unconfirmedSubmit() && !submitPending && !switchingSession && !modelChangePending && !draftConflict && !taskDraftChoicePending() ? "" : "disabled"}>引导当前任务</button>` : ""}
+						<button type="submit" class="primary" ${runtime && canSend() && !unconfirmedSubmit() && !submitPending && !switchingSession && !modelChangePending && !runtime.chatWorkRunning && !draftConflict && !taskDraftChoicePending() ? "" : "disabled"}>${submitPending ? "发送中…" : runtime?.chatWorkRunning ? "正在处理聊天派单" : running ? "排队发送" : "发送"}</button>
 					</div>
 				</div>
 			</form>
@@ -4249,6 +4283,7 @@ function renameSession(key: SessionKey): void {
 }
 
 function forgetLocalSessionCopies(projectId: string, key: SessionKey): boolean {
+	unconfirmedSubmits.delete(draftStorageKey({ ...key, channelId: "main" }, projectId));
 	const draftPrefix = "my-agent-draft:";
 	const keys = new Set(unsavedDrafts.keys());
 	let cleared = true;
@@ -4840,7 +4875,7 @@ function renderResearchPanel(): string {
 		: "";
 	const detail = researchDetail ? renderResearchDetail(researchDetail) : "";
 	return `<h2>研究来源 · 只读</h2>
-		<p class="task-meta">来源列表来自当前会话的本地记录。搜索摘要与已取得正文分开显示；报告引用只反映本次运行生成的报告。读取不会请求模型。</p>
+		<p class="task-meta">来源列表来自当前会话的本地记录。搜索摘要与已取得正文分开显示；报告引用来自当前会话最近 20 份报告记录，旧版本记录可能包含未写入的报告。读取不会请求模型。</p>
 		<div class="project-actions"><button type="button" id="reload-research" ${disabled}>重新读取</button></div>
 		${feedback}${list}${detail}`;
 }
@@ -4857,7 +4892,7 @@ function renderResearchDetail(detail: ResearchSourceDetailWire): string {
 			? ""
 			: `<p class="task-meta">PDF 页：已提取 ${coverage.extractedPages ?? "未知"} / 共 ${coverage.totalPages}${coverage.truncatedPages?.length ? `；截断页 ${esc(coverage.truncatedPages.join("、"))}` : ""}</p>`;
 	const references = detail.reportReferences.length
-		? `<section aria-label="报告引用"><h4>报告引用（本次运行）</h4><ul>${detail.reportReferences
+		? `<section aria-label="报告引用"><h4>报告引用（当前会话最近 20 份记录）</h4><ul>${detail.reportReferences
 				.flatMap(report => report.claims)
 				.map(claim => `<li>${claim.inference ? "推断：" : ""}${esc(claim.text)}</li>`)
 				.join("")}</ul></section>`
@@ -6114,7 +6149,7 @@ function recoveryKeyOf(entry: TranscriptEntry): string {
 }
 
 function recoveryStorageKey(recoveryId: string): string {
-	return `${state.session?.presetId ?? ""}/${state.session?.sessionId ?? ""}:${recoveryId}`;
+	return JSON.stringify([state.projectId, state.session?.presetId, state.session?.sessionId, recoveryId]);
 }
 
 function renderRecoveryBlock(entry: TranscriptEntry): string {
@@ -7415,6 +7450,8 @@ function openPreview(
 	session: SessionKey,
 	options: {
 		match?: TranscriptMatch;
+		recoveryCheck?: string;
+		submitCheck?: string;
 		sourceId?: string;
 		title?: string;
 		direction?: "older" | "newer";
@@ -7440,6 +7477,8 @@ function openPreview(
 		projectId: state.projectId,
 		direction: options.direction,
 		session,
+		recoveryCheck: options.recoveryCheck,
+		submitCheck: options.submitCheck,
 		title: options.title,
 		returnToTask: options.returnToTask,
 	};
@@ -8789,7 +8828,8 @@ function bind(): void {
 		});
 	}
 	appRoot.querySelector("#check-submit-history")?.addEventListener("click", () => {
-		if (unconfirmedSession) openPreview(unconfirmedSession);
+		const submitCheck = unconfirmedSubmit();
+		if (state.session && submitCheck) openPreview(state.session, { submitCheck });
 	});
 	appRoot.querySelector("#retry-draft-save")?.addEventListener("click", () => void flushDraft());
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-continue-session]")) {

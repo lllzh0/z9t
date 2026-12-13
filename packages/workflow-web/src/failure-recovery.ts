@@ -28,16 +28,6 @@ export function failureNextSteps(kind: ModelFailureKind): string {
 	return NEXT_STEPS[kind] ?? NEXT_STEPS.unknown;
 }
 
-/** The last failure that still belongs to the current turn. */
-export function latestRecoveryEntry(entries: readonly TranscriptEntry[]): TranscriptEntry | undefined {
-	for (let index = entries.length - 1; index >= 0; index--) {
-		const entry = entries[index]!;
-		if (entry.recovery) return entry;
-		if (entry.role === "user" || entry.role === "assistant") return undefined;
-	}
-	return undefined;
-}
-
 /** The user prompt that produced this failed/stopped reply, when it is visible. */
 export function promptForRecovery(entries: readonly TranscriptEntry[], entryId: string): string | undefined {
 	const entry = entries.find(item => item.id === entryId);

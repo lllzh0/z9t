@@ -136,7 +136,7 @@ export interface RuntimePort {
 		images?: ImageAttachmentWire[],
 	): Promise<{ admitted: boolean; error?: string }>;
 	/** Retry/continue the last failed reply only after an explicit user action. */
-	retry?(): Promise<{ started: boolean }>;
+	retry?(recoveryId?: string): Promise<{ started: boolean }>;
 	/** Manually compact the session, refusing a duplicate while one runs. */
 	compact?(): Promise<{ started: boolean }>;
 	dismissRecovery?(entryId: string): void;
@@ -483,7 +483,7 @@ export class GuiController {
 				return undefined;
 			case "chat.retry":
 				if (!runtime.retry) fail("unsupported", "当前运行不支持重试失败回答");
-				return { ...(await runtime.retry()) };
+				return { ...(await runtime.retry(command.recoveryId)) };
 			case "chat.compact":
 				if (!runtime.compact) fail("unsupported", "当前运行不支持手动整理上下文");
 				return { ...(await runtime.compact()) };

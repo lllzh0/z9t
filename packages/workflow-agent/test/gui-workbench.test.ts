@@ -1,5 +1,6 @@
 import { beforeAll, expect, test } from "bun:test";
 import { resolve } from "node:path";
+import { browserScript } from "./gui-browser-bundle";
 import { runInNewContext } from "node:vm";
 import {
 	type CommandResult,
@@ -51,12 +52,7 @@ let script: string;
 let html: string;
 beforeAll(async () => {
 	html = await Bun.file(resolve(import.meta.dir, "../../workflow-web/index.html")).text();
-	const build = await Bun.build({
-		entrypoints: [resolve(import.meta.dir, "../../workflow-web/src/main.ts")],
-		target: "browser",
-		format: "iife",
-	});
-	script = await build.outputs[0]!.text();
+	script = await browserScript("main");
 });
 
 async function workbench(
@@ -127,6 +123,7 @@ async function workbench(
 		};
 
 	runInNewContext(script, {
+		module: { exports: {} },
 		window,
 		document,
 		Element: window.Element,
@@ -1772,6 +1769,15 @@ test("sending waits for control, retains an unconfirmed draft, and permits retry
 	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("本轮草稿");
 	await gui.reconnect();
 	gui.control(true);
+	send();
+	expect(submits()).toHaveLength(1);
+	expect(sendButton().disabled).toBe(true);
+	gui.select("#check-submit-history").click();
+	gui.reply({ commandId: gui.commands.at(-1)!.commandId, ok: false, code: "timeout" });
+	expect(sendButton().disabled).toBe(true);
+	gui.select("#check-submit-history").click();
+	gui.reply({ commandId: gui.commands.at(-1)!.commandId, ok: true, data: { page: { session, entries: [] } } });
+	gui.select("#close-preview").click();
 	expect(sendButton().disabled).toBe(false);
 	expect(submits()).toHaveLength(1);
 	send();
@@ -4565,8 +4571,39 @@ test("an unconfirmed delivery requires checking history before retry, and unknow
 	expect(gui.select<HTMLButtonElement>('[data-recovery-retry="3:error"]').disabled).toBe(true);
 	expect(gui.select(".entry-recovery").textContent).toContain("请求可能尚未送达模型");
 	expect(gui.select(".entry-recovery").textContent).toContain("bash");
-	gui.select<HTMLButtonElement>('[data-recovery-history="3:error"]').click();
-	expect(gui.commands.some(command => command.type === "sessions.read")).toBe(true);
+	const checkHistory = () => {
+		gui.select<HTMLButtonElement>('[data-recovery-history="3:error"]').click();
+		return gui.commands.findLast(command => command.type === "sessions.read")!.commandId;
+	};
+	const retryDisabled = () => gui.select<HTMLButtonElement>('[data-recovery-retry="3:error"]').disabled;
+	const first = checkHistory();
+	expect(retryDisabled()).toBe(true);
+	gui.reply({ commandId: first, ok: false, code: "timeout" });
+	expect(retryDisabled()).toBe(true);
+	gui.reply({
+		commandId: checkHistory(),
+		ok: true,
+		data: {
+			page: {
+				session: { ...session, sessionId: "another-session" },
+				entries: initial.transcript,
+			},
+		},
+	});
+	expect(retryDisabled()).toBe(true);
+	gui.reply({
+		commandId: checkHistory(),
+		ok: true,
+		data: {
+			page: {
+				session,
+				entries: [{ ...failed, recovery: { ...failed.recovery, key: "other-turn" } }],
+			},
+		},
+	});
+	expect(retryDisabled()).toBe(true);
+	gui.reply({ commandId: checkHistory(), ok: true, data: { page: { session, entries: initial.transcript } } });
+	gui.select("#close-preview").click();
 	expect(gui.select<HTMLButtonElement>('[data-recovery-retry="3:error"]').disabled).toBe(false);
 	gui.select<HTMLButtonElement>('[data-recovery-retry="3:error"]').click();
 	expect(gui.commands.some(command => command.type === "chat.retry")).toBe(false);
@@ -4735,7 +4772,10 @@ test("a stopped reply uses a stopped heading and gates edit on the history check
 	expect(block()).not.toContain("模型请求失败");
 	expect(gui.select<HTMLButtonElement>('[data-recovery-edit="3:stopped"]').disabled).toBe(true);
 	gui.select<HTMLButtonElement>('[data-recovery-history="3:stopped"]').click();
-	expect(gui.commands.some(command => command.type === "sessions.read")).toBe(true);
+	const history = gui.commands.findLast(command => command.type === "sessions.read")!;
+	expect(gui.select<HTMLButtonElement>('[data-recovery-edit="3:stopped"]').disabled).toBe(true);
+	gui.reply({ commandId: history.commandId, ok: true, data: { page: { session, entries: [stopped] } } });
+	gui.select("#close-preview").click();
 	expect(gui.select<HTMLButtonElement>('[data-recovery-edit="3:stopped"]').disabled).toBe(false);
 	gui.select<HTMLButtonElement>('[data-recovery-edit="3:stopped"]').click();
 	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("INTERRUPTED_TASK");
