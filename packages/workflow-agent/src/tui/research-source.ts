@@ -1,4 +1,4 @@
-import type { Source, SourceReadResult, SourceReportReference } from "../research/types";
+import type { Source, SourcePage, SourceReadResult, SourceReportReference } from "../research/types";
 
 type InspectableSource = Source | SourceReadResult;
 
@@ -112,7 +112,25 @@ export function sourceChoiceDescription(source: Source): string {
 	return `${sourceAcquisitionLabel(source)} · 显示 ${range.end}/${range.totalChars} 字符${truncated}`;
 }
 
-export function sourceListNotice(shown: number, total: number): string | undefined {
-	if (total <= shown) return undefined;
-	return `这里只列出最近 ${shown} 条来源；更早的 ${total - shown} 条未显示，也不能从本界面定位。`;
+/** Menu entries for one bounded source page, including older/newer page actions. */
+export function sourcePageChoices(page: SourcePage): { value: string; label: string; description: string }[] {
+	return [
+		...page.sources.map(source => ({
+			value: source.id,
+			label: sourceChoiceLabel(source),
+			description: sourceChoiceDescription(source),
+		})),
+		...(page.nextOffset === undefined
+			? []
+			: [
+					{
+						value: "older",
+						label: "更早来源（更小编号）",
+						description: `读取第 ${page.nextOffset + 1} 条起的来源`,
+					},
+				]),
+		...(page.offset === 0
+			? []
+			: [{ value: "newer", label: "较新来源（较大编号）", description: "返回上一页" }]),
+	];
 }

@@ -1739,8 +1739,8 @@ class WorkerWorkspace implements WorkspacePort {
 		broker.cancel(requestId);
 	}
 
-	async research(): Promise<ResearchSourceListWire> {
-		return researchSourceList(this.#host.state.research);
+	async research(options: { offset?: number; limit?: number } = {}): Promise<ResearchSourceListWire> {
+		return researchSourceList(this.#host.state.research, options);
 	}
 
 	async researchRead(

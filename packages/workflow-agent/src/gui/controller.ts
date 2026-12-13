@@ -80,7 +80,7 @@ export interface WorkspacePort {
 	pending(): PendingInteraction[];
 	answer(requestId: string, scope: RuntimeScope, answer: GuiInteractionAnswer): Promise<void>;
 	revokeResource(kind: "tool" | "skill" | "mcp", key: string): Promise<ResourceSummary[]>;
-	research(): Promise<ResearchSourceListWire>;
+	research(options?: { offset?: number; limit?: number }): Promise<ResearchSourceListWire>;
 	researchRead(
 		id: string,
 		options?: { offset?: number; limit?: number; page?: number },
@@ -387,7 +387,12 @@ export class GuiController {
 				// even when another event is delayed.
 				return { resources: await workspace.revokeResource(command.kind, command.key) };
 			case "research.list":
-				return { research: await workspace.research() };
+				return {
+					research: await workspace.research({
+						...(command.offset === undefined ? {} : { offset: command.offset }),
+						...(command.limit === undefined ? {} : { limit: command.limit }),
+					}),
+				};
 			case "research.read":
 				return {
 					source: await workspace.researchRead(command.sourceId, {

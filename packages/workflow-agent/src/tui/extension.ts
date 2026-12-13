@@ -329,7 +329,9 @@ export function productExtension(
 			} else if (choice === "研究来源")
 				await show(
 					ctx,
-					"搜索发现与已读来源 · 仅本地查看，不请求模型",
+					state.research.stats().sourceCount > state.research.sources.length
+						? `搜索发现与已读来源 · 最近 ${state.research.sources.length} 条；更早来源请用操作面板 → 研究来源`
+						: "搜索发现与已读来源 · 仅本地查看，不请求模型",
 					state.research.sources.map(source => ({
 						id: source.id,
 						title: source.title,

@@ -20,10 +20,10 @@ import {
 	sourceChoiceDescription,
 	sourceChoiceLabel,
 	sourceDetail,
-	sourceListNotice,
 	sourceOpenTarget,
+	sourcePageChoices,
 } from "./research-source";
-import type { SourceReadResult } from "../research/types";
+import { SOURCE_RECENT_LIMIT, type SourceReadResult } from "../research/types";
 
 /** Persistent while running: the same three effects the placeholder names. */
 class RunInputHintLine implements Component {
@@ -374,22 +374,31 @@ export class InkShell {
 					break;
 				}
 				case "sources": {
-					const sources = this.state.research.sources;
-					const stats = this.state.research.stats();
-					if (!sources.length) {
+					const limit = SOURCE_RECENT_LIMIT;
+					let sourcePage = await this.state.research.listSources(0, limit);
+					if (!sourcePage.sources.length) {
 						await this.#document("研究来源", "当前会话尚无来源记录。");
 						break;
 					}
-					const notice = sourceListNotice(sources.length, stats.sourceCount);
-					const id = await this.#choose(
-						notice ? `研究来源 · ${notice}` : "研究来源",
-						sources.map(source => ({
-							value: source.id,
-							label: sourceChoiceLabel(source),
-							description: sourceChoiceDescription(source),
-						})),
-					);
-					const source = sources.find(item => item.id === id);
+					let source;
+					for (;;) {
+						const first = sourcePage.offset + 1;
+						const last = sourcePage.offset + sourcePage.sources.length;
+						const id = await this.#choose(
+							`研究来源 · 第 ${first}–${last} 条 / 共 ${sourcePage.total} 条`,
+							sourcePageChoices(sourcePage),
+						);
+						if (id === "older" && sourcePage.nextOffset !== undefined) {
+							sourcePage = await this.state.research.listSources(sourcePage.nextOffset, limit);
+							continue;
+						}
+						if (id === "newer") {
+							sourcePage = await this.state.research.listSources(Math.max(0, sourcePage.offset - limit), limit);
+							continue;
+						}
+						source = sourcePage.sources.find(item => item.id === id);
+						break;
+					}
 					if (!source) break;
 					let offset: number | undefined;
 					let page: number | undefined;

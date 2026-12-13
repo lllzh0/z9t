@@ -49,6 +49,7 @@ interface Calls {
 	dismissedRecovery: string[];
 	changePreviews: { turn: string; path?: string }[];
 	changeRestores: { turn: string; path?: string; revision: string; confirmed: true }[];
+	researchPages: { offset?: number; limit?: number }[];
 }
 
 function fixture(
@@ -80,6 +81,7 @@ function fixture(
 		dismissedRecovery: [],
 		changePreviews: [],
 		changeRestores: [],
+		researchPages: [],
 	};
 	const sessions: SessionSummary[] = [
 		{ key: { presetId: "default", sessionId: "session-1" }, title: "当前", updatedAt: 1, active: true },
@@ -139,7 +141,10 @@ function fixture(
 			calls.refused.push(`revoke:${kind}:${key}`);
 			return [];
 		},
-		research: async () => ({
+		research: async options => {
+			calls.researchPages.push(options ?? {});
+			return {
+				offset: options?.offset ?? 0,
 			sources: [
 				{
 					id: "S1",
@@ -158,10 +163,11 @@ function fixture(
 					reportReferences: [],
 				},
 			],
-			total: 1,
-			limit: 50,
-			truncated: false,
-		}),
+				total: 1,
+				limit: options?.limit ?? 50,
+				truncated: false,
+			};
+		},
 		researchRead: async (id, options) => ({
 			id,
 			title: "来源一",
@@ -708,9 +714,15 @@ test("a controller restore forwards the preview revision and keeps per-file conf
 });
 
 test("research list and detail are workspace reads with the real excerpt range", async () => {
-	const { controller } = fixture();
+	const { controller, calls } = fixture();
 	const listed = await controller.execute(command({ type: "research.list", target: workspaceScope }));
 	expect(listed.ok).toBe(true);
+	const paged = await controller.execute(
+		command({ type: "research.list", target: workspaceScope, offset: 50, limit: 50 }),
+	);
+	expect(paged.ok).toBe(true);
+	expect((paged.data?.research as { offset: number }).offset).toBe(50);
+	expect(calls.researchPages).toEqual([{}, { offset: 50, limit: 50 }]);
 	const list = listed.data?.research as {
 		sources: { id: string; range: { end: number; totalChars: number; truncated: boolean } }[];
 		total: number;

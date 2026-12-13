@@ -58,13 +58,20 @@ export function researchSourceDetail(source: SourceReadResult, research: Researc
 	};
 }
 
-/** Recent records only: older sources stay out of the browser, matching the TUI list limit. */
-export function researchSourceList(research: Research): ResearchSourceListWire {
-	const total = research.stats().sourceCount;
+/** One bounded page of stored sources, newest first; older pages remain reachable by offset. */
+export async function researchSourceList(
+	research: Research,
+	options: { offset?: number; limit?: number } = {},
+): Promise<ResearchSourceListWire> {
+	const offset = options.offset ?? 0;
+	const limit = options.limit ?? SOURCE_RECENT_LIMIT;
+	const sources = await research.listSources(offset, limit);
 	return {
-		sources: research.sources.map(source => researchSourceSummary(source, research)),
-		total,
-		limit: SOURCE_RECENT_LIMIT,
-		truncated: total > research.sources.length,
+		sources: sources.sources.map(source => researchSourceSummary(source, research)),
+		total: sources.total,
+		limit: sources.limit,
+		offset: sources.offset,
+		...(sources.nextOffset === undefined ? {} : { nextOffset: sources.nextOffset }),
+		truncated: sources.nextOffset !== undefined,
 	};
 }

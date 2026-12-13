@@ -826,9 +826,13 @@ export interface ResearchSourceSummaryWire {
 
 export interface ResearchSourceListWire {
 	sources: ResearchSourceSummaryWire[];
-	/** Total sources in this session's store, including ones outside the recent limit. */
+	/** Total sources in this session's store, including ones outside this page. */
 	total: number;
 	limit: number;
+	/** Zero-based offset of this page, newest first. */
+	offset: number;
+	/** Offset for the next older page, when one exists. */
+	nextOffset?: number;
 	truncated: boolean;
 }
 
@@ -1058,7 +1062,7 @@ export type GuiCommand = GuiCommandMeta &
 		| { type: "sessions.organize"; target: WorkspaceScope; session: SessionKey; action: SessionOrganizationAction }
 		| { type: "resources.read"; target: WorkspaceScope }
 		| { type: "resources.revoke"; target: WorkspaceScope; kind: "tool" | "skill" | "mcp"; key: string }
-		| { type: "research.list"; target: WorkspaceScope }
+		| { type: "research.list"; target: WorkspaceScope; offset?: number; limit?: number }
 		| {
 				type: "research.read";
 				target: WorkspaceScope;

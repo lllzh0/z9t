@@ -4706,7 +4706,7 @@ function panelTabs(inPanel = false): string {
 		.join("");
 }
 
-async function loadResearchList(): Promise<void> {
+async function loadResearchList(offset = 0, append = false): Promise<void> {
 	const projectId = state.projectId;
 	if (!projectId || !canRead()) return;
 	const request = ++researchRequest;
@@ -4714,13 +4714,24 @@ async function loadResearchList(): Promise<void> {
 	researchError = undefined;
 	render();
 	const result = await awaitCommand(
-		manualCommand({ type: "research.list", target: { kind: "workspace", projectId } }, "research-"),
+		manualCommand(
+			{ type: "research.list", target: { kind: "workspace", projectId }, offset, limit: 50 },
+			"research-",
+		),
 		15_000,
 	);
 	if (request !== researchRequest || projectId !== state.projectId) return;
 	researchLoading = false;
-	if (result?.ok) researchList = result.data?.research as ResearchSourceListWire | undefined;
-	else researchError = result?.message ?? "未收到来源列表，请重试。";
+	const page = result?.ok ? (result.data?.research as ResearchSourceListWire | undefined) : undefined;
+	if (!page) researchError = result?.message ?? "未收到来源列表，请重试。";
+	else if (append && researchList) {
+		const seen = new Set(researchList.sources.map(source => source.id));
+		researchList = {
+			...page,
+			offset: researchList.offset,
+			sources: [...researchList.sources, ...page.sources.filter(source => !seen.has(source.id))],
+		};
+	} else researchList = page;
 	render();
 }
 
@@ -4795,9 +4806,12 @@ function renderResearchPanel(): string {
 				</button></li>`;
 			})
 			.join("") ?? "";
+	const shown = researchList?.sources.length ?? 0;
+	const first = shown ? (researchList?.offset ?? 0) + 1 : 0;
 	const list = researchList
 		? `<ul class="research-sources" aria-label="当前会话研究来源">${rows || '<li class="empty">当前会话尚无来源记录。</li>'}</ul>
-			${researchList.truncated ? `<p class="files-note">只显示最近 ${researchList.limit} 条来源；本会话共有 ${researchList.total} 条，更早的 ${researchList.total - researchList.limit} 条未列出，也不能从这里定位。</p>` : ""}`
+			<p class="files-note">${shown ? `显示第 ${first}–${first + shown - 1} 条来源，共 ${researchList.total} 条。` : `本会话共有 ${researchList.total} 条来源。`}</p>
+			${researchList.nextOffset === undefined ? "" : `<div class="project-actions"><button type="button" data-research-more="${researchList.nextOffset}" ${disabled}>加载更早来源</button></div>`}`
 		: "";
 	const detail = researchDetail ? renderResearchDetail(researchDetail) : "";
 	return `<h2>研究来源 · 只读</h2>
@@ -8479,7 +8493,7 @@ function bind(): void {
 		appRoot.querySelector<HTMLElement>("#close-panel")?.focus({ preventScroll: true });
 	});
 	appRoot.querySelector("#load-traces")?.addEventListener("click", () => void loadTraces());
-	appRoot.querySelector("#reload-research")?.addEventListener("click", () => void loadResearchList());
+	appRoot.querySelector("#reload-research")?.addEventListener("click", () => void loadResearchList(0, false));
 	appRoot.querySelector("#compare-traces")?.addEventListener("click", () => void compareTraces());
 	for (const checkbox of appRoot.querySelectorAll<HTMLInputElement>("[data-compare]")) {
 		checkbox.addEventListener("change", () => {
@@ -9288,6 +9302,7 @@ appRoot.addEventListener("click", event => {
 		render();
 	} else if (target.id === "changes-refresh") void loadChanges();
 	else if (data.fileReference !== undefined) void insertFileReferenceIntoDraft(data.fileReference);
+	else if (data.researchMore !== undefined) void loadResearchList(Number(data.researchMore), true);
 	else if (data.researchSource !== undefined) void loadResearchSource(data.researchSource);
 	else if (data.researchContinue !== undefined) {
 		const page = data.researchPage ? Number(data.researchPage) : undefined;

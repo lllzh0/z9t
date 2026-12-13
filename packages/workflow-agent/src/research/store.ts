@@ -210,12 +210,15 @@ export class SourceStore {
 		const row = this.#db.query<{ metadata: string }, [string]>("SELECT metadata FROM sources WHERE id = ?").get(id);
 		return row ? (JSON.parse(row.metadata) as SourceInfo) : undefined;
 	}
-	recent(): Source[] {
+	recent(limit = SOURCE_RECENT_LIMIT, offset = 0): Source[] {
+		if (!Number.isSafeInteger(limit) || limit < 1 || limit > SOURCE_RECENT_LIMIT)
+			throw new Error(`来源分页 limit 范围为 1–${SOURCE_RECENT_LIMIT}`);
+		if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("来源分页 offset 必须是非负整数");
 		return this.#db
-			.query<{ metadata: string; excerpt: string }, [number]>(
-				"SELECT metadata, excerpt FROM sources ORDER BY sequence DESC LIMIT ?",
+			.query<{ metadata: string; excerpt: string }, [number, number]>(
+				"SELECT metadata, excerpt FROM sources ORDER BY sequence DESC LIMIT ? OFFSET ?",
 			)
-			.all(SOURCE_RECENT_LIMIT)
+			.all(limit, offset)
 			.map(row => {
 				const info = JSON.parse(row.metadata) as SourceInfo;
 				return {
@@ -230,6 +233,9 @@ export class SourceStore {
 					},
 				};
 			});
+	}
+	count(): number {
+		return this.#db.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM sources").get()!.count;
 	}
 	/** Report claims survive a worker restart in the same session's source store. */
 	recordReport(report: SourceReportReference): void {

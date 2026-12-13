@@ -23,6 +23,7 @@ import {
 	type SourceSearchOptions,
 	type SourceSearchResult,
 	type ResearchStats,
+	type SourcePage,
 	type SourceReportReference,
 	type McpCaptureInput,
 	MCP_CAPTURE_LIMITS,
@@ -288,13 +289,28 @@ export class Research {
 		return readWindow(source, options);
 	}
 	/**
-	 * User-facing read of a source that is already in the visible recent list.
-	 * It cannot address another session's record id and is not a model request.
+	 * User-facing read of any source in this session's store. Ids are resolved
+	 * against the current session only; another session's record is simply
+	 * missing from this store. This is not a model request.
 	 */
 	async inspectSource(id: string, options: SourceReadOptions = {}): Promise<SourceReadResult> {
-		if (!this.sources.some(source => source.id === id))
-			throw new Error(`来源 ${id} 不在当前会话最近的 ${SOURCE_RECENT_LIMIT} 条记录中`);
+		const store = await this.#ensureStore();
+		if (!store.info(id)) throw new Error(`来源 ${id} 不存在于当前会话`);
 		return this.readSource(id, options);
+	}
+	/** Bounded page of stored sources, newest first, without replacing this.sources. */
+	async listSources(offset = 0, limit = SOURCE_RECENT_LIMIT): Promise<SourcePage> {
+		const store = await this.#ensureStore();
+		const total = store.count();
+		const sources = store.recent(limit, offset);
+		const nextOffset = offset + sources.length < total ? offset + sources.length : undefined;
+		return {
+			sources,
+			total,
+			offset,
+			limit,
+			...(nextOffset === undefined ? {} : { nextOffset }),
+		};
 	}
 	/** Report claims that cited a source; persisted in the session's source store. */
 	reportReferences(id: string): SourceReportReference[] {

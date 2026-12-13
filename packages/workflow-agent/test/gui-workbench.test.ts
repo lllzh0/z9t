@@ -5089,3 +5089,70 @@ test("a live-appended history image button requests exactly one attachment and p
 	expect(gui.document.querySelector("[data-history-image]")).toBeNull();
 	expect(gui.document.body.textContent).toContain("正在从本机会话读取");
 });
+
+test("the research panel pages to older sources and opens one beyond the first 50", async () => {
+	const gui = await workbench(new Map(), {
+		...snapshot,
+		runtime: { ...snapshot.runtime!, status: "idle", jobs: [] },
+		pending: [],
+		transcript: [],
+	});
+	gui.control(true);
+	const source = (id: string, title: string) => ({
+		id,
+		title,
+		retrievedAt: "2026-12-13T08:00:00.000Z",
+		read: true,
+		coverage: {
+			acquisition: "local" as const,
+			fetchedBytes: 100,
+			fetchTruncated: false,
+			extractedChars: 10,
+			totalChars: 10,
+			extractionTruncated: false,
+		},
+		range: { offset: 1, end: 10, totalChars: 10, truncated: false },
+		reportReferences: [],
+	});
+	gui.select("#open-panel-sources").click();
+	const first = gui.commands.findLast(command => command.type === "research.list")!;
+	expect(first).toMatchObject({ offset: 0, limit: 50 });
+	gui.reply({
+		commandId: first.commandId,
+		ok: true,
+		data: {
+			research: {
+				sources: [source("S51", "最新来源")],
+				total: 51,
+				limit: 50,
+				offset: 0,
+				nextOffset: 50,
+				truncated: true,
+			},
+		},
+	});
+	await Bun.sleep(0);
+	const more = gui.select<HTMLButtonElement>('[data-research-more="50"]');
+	more.click();
+	const second = gui.commands.findLast(command => command.type === "research.list")!;
+	expect(second).toMatchObject({ offset: 50, limit: 50 });
+	gui.reply({
+		commandId: second.commandId,
+		ok: true,
+		data: {
+			research: {
+				sources: [source("S1", "最旧来源")],
+				total: 51,
+				limit: 50,
+				offset: 50,
+				truncated: false,
+			},
+		},
+	});
+	await Bun.sleep(0);
+	expect(gui.document.body.textContent).toContain("S1 · 最旧来源");
+	expect(gui.document.body.textContent).toContain("显示第 1–2 条来源，共 51 条");
+	gui.select('[data-research-source="S1"]').click();
+	const read = gui.commands.findLast(command => command.type === "research.read")!;
+	expect(read).toMatchObject({ sourceId: "S1", target: { kind: "workspace", projectId: "project" } });
+});

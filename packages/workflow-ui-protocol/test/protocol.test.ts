@@ -950,6 +950,16 @@ test("the display target is bounded while detail can carry the full value", () =
 
 test("research inspection commands are workspace reads with bounded ranges", () => {
 	expect(parseGuiCommand(command({ type: "research.list", target: workspace })).type).toBe("research.list");
+	const paged = parseGuiCommand(command({ type: "research.list", target: workspace, offset: 50, limit: 50 }));
+	expect(paged).toMatchObject({ offset: 50, limit: 50 });
+	expectProtocolError(
+		() => parseGuiCommand(command({ type: "research.list", target: workspace, offset: -1 })),
+		"bad_field",
+	);
+	expectProtocolError(
+		() => parseGuiCommand(command({ type: "research.list", target: workspace, limit: 51 })),
+		"bad_field",
+	);
 	const read = parseGuiCommand(
 		command({ type: "research.read", target: workspace, sourceId: "S51", offset: 801, limit: 12_000 }),
 	);

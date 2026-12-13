@@ -453,7 +453,6 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 	switch (type) {
 		case "sessions.list":
 		case "resources.read":
-		case "research.list":
 		case "traces.list":
 		case "project.read":
 		case "settings.read":
@@ -534,6 +533,24 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 			// even if a caller constructs the command by hand.
 			if (input.confirmed !== true) fail("bad_field", "confirmed", "恢复文件需要先预览并确认");
 			break;
+		case "research.list": {
+			requireTarget(input, "workspace");
+			requireOnlyKeys(input, ["v", "type", "commandId", "controllerId", "target", "offset", "limit"], "");
+			if (input.offset !== undefined) {
+				if (typeof input.offset !== "number" || !Number.isSafeInteger(input.offset) || input.offset < 0)
+					fail("bad_field", "offset", "offset 必须是非负整数");
+			}
+			if (input.limit !== undefined) {
+				if (
+					typeof input.limit !== "number" ||
+					!Number.isSafeInteger(input.limit) ||
+					input.limit < 1 ||
+					input.limit > 50
+				)
+					fail("bad_field", "limit", "limit 范围为 1–50");
+			}
+			break;
+		}
 		case "research.read":
 			requireTarget(input, "workspace");
 			requireOnlyKeys(

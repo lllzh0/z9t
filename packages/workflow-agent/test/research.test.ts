@@ -7,7 +7,12 @@ const { join } = path;
 import * as os from "node:os";
 const { tmpdir } = os;
 import { Research, assertPublicUrl } from "../src/research/research.ts";
-import { sourceChoiceDescription, sourceChoiceLabel, sourceDetail } from "../src/tui/research-source.ts";
+import {
+	sourceChoiceDescription,
+	sourceChoiceLabel,
+	sourceDetail,
+	sourcePageChoices,
+} from "../src/tui/research-source.ts";
 import { researchSourceDetail, researchSourceList } from "../src/gui/research.ts";
 
 test("fetch rejects private addresses and redirect to local service before second request", async () => {
@@ -194,30 +199,68 @@ test("source inspection exposes real ranges, continues without a model request a
 	}
 });
 
-test("source inspection lists only the recent 50 records and explains older ids as missing", async () => {
+test("source paging reaches the oldest 51st record and old ids remain inspectable", async () => {
 	const home = await mkdtemp(join(tmpdir(), "agent-recent-"));
-	const research = new Research(home, { apiKeyEnv: "UNSET_TEST_KEY", maxResults: 3 });
+	const otherHome = await mkdtemp(join(tmpdir(), "agent-recent-other-"));
+	let research: Research | undefined;
+	let other: Research | undefined;
 	try {
+		research = new Research(home, { apiKeyEnv: "UNSET_TEST_KEY", maxResults: 3 });
 		for (let index = 1; index <= 51; index++) {
 			const path = join(home, `source-${index}.md`);
-			await writeFile(path, `source ${index}`);
+			const body =
+				index === 1
+					? `${"前".repeat(800)}OLDEST_EVIDENCE_801${"后".repeat(1004 - 800 - "OLDEST_EVIDENCE_801".length)}`
+					: `source ${index}`;
+			await writeFile(path, body);
 			await research.document(path);
 		}
 		assert.equal(research.stats().sourceCount, 51);
 		assert.equal(research.sources.length, 50);
-		const ids = new Set(research.sources.map(source => source.id));
-		assert.equal(ids.has("S1"), false);
-		assert.equal(ids.has("S51"), true);
-		await assert.rejects(research.inspectSource("S1"), /50 条记录/);
-		const list = researchSourceList(research);
-		assert.equal(list.sources.length, 50);
-		assert.equal(list.total, 51);
-		assert.equal(list.limit, 50);
-		assert.equal(list.truncated, true);
-		assert.ok(list.sources[0]!.range.end <= 800);
+		const recentIds = new Set(research.sources.map(source => source.id));
+		assert.equal(recentIds.has("S1"), false);
+		assert.equal(recentIds.has("S51"), true);
+
+		const firstPage = await research.listSources(0, 50);
+		assert.equal(firstPage.total, 51);
+		assert.equal(firstPage.sources.length, 50);
+		assert.equal(firstPage.nextOffset, 50);
+		const oldestPage = await research.listSources(firstPage.nextOffset!, 50);
+		assert.equal(oldestPage.sources.length, 1);
+		assert.equal(oldestPage.sources[0]!.id, "S1");
+		assert.equal(oldestPage.nextOffset, undefined);
+		assert.ok(sourceChoiceLabel(oldestPage.sources[0]!).startsWith("S1 · "));
+		assert.equal(oldestPage.sources[0]!.range.end, 800);
+		assert.equal(oldestPage.sources[0]!.range.nextOffset, 801);
+		const firstChoices = sourcePageChoices(firstPage);
+		assert.ok(firstChoices.some(choice => choice.value === "older"));
+		const oldestChoices = sourcePageChoices(oldestPage);
+		assert.ok(oldestChoices.some(choice => choice.value === "S1"));
+		assert.ok(oldestChoices.some(choice => choice.value === "newer"));
+		assert.ok(!oldestChoices.some(choice => choice.value === "older"));
+
+		const inspected = await research.inspectSource("S1", { offset: 801 });
+		assert.ok(inspected.text.includes("OLDEST_EVIDENCE_801"));
+		assert.equal(inspected.range.offset, 801);
+		assert.equal(inspected.range.end, 1004);
+
+		const guiOldest = await researchSourceList(research, { offset: 50, limit: 50 });
+		assert.equal(guiOldest.total, 51);
+		assert.equal(guiOldest.offset, 50);
+		assert.equal(guiOldest.nextOffset, undefined);
+		assert.equal(guiOldest.sources[0]!.id, "S1");
+		assert.equal(guiOldest.truncated, false);
+
+		other = new Research(otherHome, { apiKeyEnv: "UNSET_TEST_KEY", maxResults: 3 });
+		const otherPath = join(otherHome, "only.md");
+		await writeFile(otherPath, "other session source");
+		await other.document(otherPath);
+		await assert.rejects(other.inspectSource("S51"), /不存在于当前会话/);
 	} finally {
-		await research.close();
+		await research?.close();
+		await other?.close();
 		await rm(home, { recursive: true, force: true });
+		await rm(otherHome, { recursive: true, force: true });
 	}
 });
 

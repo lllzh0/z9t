@@ -123,6 +123,15 @@ export interface SourceReportReference {
 	claims: { text: string; inference: boolean }[];
 }
 
+/** One bounded page of recent sources; `nextOffset` pages toward older records. */
+export interface SourcePage {
+	sources: Source[];
+	total: number;
+	offset: number;
+	limit: number;
+	nextOffset?: number;
+}
+
 export interface ResearchStats {
 	sourceCount: number;
 	contentCount: number;
