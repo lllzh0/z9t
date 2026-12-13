@@ -61,7 +61,7 @@ export async function loginModel(home: string, provider: string, callbacks: Mode
 	}
 }
 
-function emptyLoginFallback(provider: string): string | undefined {
+export function emptyLoginFallback(provider: string): string | undefined {
 	const login = authPolicyFor(provider)?.login;
 	return login?.kind === "api-key" ? login.emptyFallback : undefined;
 }

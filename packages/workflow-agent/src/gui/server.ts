@@ -600,6 +600,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 				sockets.delete(socket);
 				if (controller !== socket) return;
 				controller = undefined;
+				controlToken = undefined;
 				// A window that held control is gone: pending approvals must not stay
 				// approvable, and a late click from another window must not land.
 				for (const requestId of pendingInteractions) {
@@ -628,6 +629,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 			unsubscribeWorker?.();
 			unsubscribeRecovered?.();
 			controller = undefined;
+			controlToken = undefined;
 			pendingInteractions.clear();
 			commandResults.clear();
 			for (const socket of sockets) socket.terminate();

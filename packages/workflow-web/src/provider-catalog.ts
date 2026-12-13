@@ -4,6 +4,7 @@ import {
 	MODEL_PROVIDER_GROUP_ORDER,
 	modelProviderGroupLabel,
 } from "@z9t/workflow-ui-protocol";
+import { escapeHtml } from "./markdown";
 
 export interface ProviderGroupView {
 	group: ModelProviderGroup;
@@ -58,4 +59,19 @@ export function modelsSurvivingProviderLogout(
 	return models.filter(
 		model => model.configured && model.key !== access?.key && model.provider !== access?.provider,
 	);
+}
+
+/**
+ * Human-readable sign-out scope. Account labels come from OAuth metadata
+ * (email/org/project) and must be escaped before they reach innerHTML.
+ */
+export function accountScopeText(
+	credentialCount: number,
+	accounts: readonly string[] | undefined,
+): string {
+	const scope = credentialCount > 1 ? `全部 ${credentialCount} 个凭据` : "当前账号";
+	if (!accounts?.length) return scope;
+	const labels = accounts.map(escapeHtml).join("、");
+	if (credentialCount > 1 && accounts.length < credentialCount) return `${scope}（已识别：${labels}）`;
+	return `${scope}（${labels}）`;
 }

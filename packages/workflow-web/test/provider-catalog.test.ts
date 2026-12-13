@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { ModelProviderWire } from "@z9t/workflow-ui-protocol";
 import { OFFLINE_DEMO_ENTRY } from "@z9t/workflow-ui-protocol";
-import { groupProviderChoices, modelsSurvivingProviderLogout, pickProvider, providerMatches } from "../src/provider-catalog";
+import { accountScopeText, groupProviderChoices, modelsSurvivingProviderLogout, pickProvider, providerMatches } from "../src/provider-catalog";
 
 const providers: ModelProviderWire[] = [
 	{
@@ -75,6 +75,16 @@ test("logout confirmation counts only models that survive the provider removal",
 		"a/one",
 		"a/two",
 	]);
+});
+
+test("account labels are escaped before the sign-out scope reaches innerHTML", () => {
+	const payload = '<img src=x onerror="alert(1)">';
+	const text = accountScopeText(2, [payload, "user@example.test"]);
+	expect(text).not.toContain("<img");
+	expect(text).toContain("&lt;img");
+	expect(text).toContain("全部 2 个凭据");
+	expect(text).toContain("user@example.test");
+	expect(accountScopeText(1, undefined)).toBe("当前账号");
 });
 
 test("a failed provider stays selected and the offline demo entry is always visible copy", () => {

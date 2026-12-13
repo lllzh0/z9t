@@ -131,9 +131,14 @@ test("login errors are redacted and bounded for both surfaces", () => {
 	process.env.Z9T_TEST_API_KEY = "provider-secret-value-123456";
 	try {
 		const text = loginErrorMessage(
-			new Error(`authorization failed: sk-live-abcdef123456 provider-secret-value-123456 ${"x".repeat(400)}`),
+			new Error(
+				`authorization failed: sk-live-abcdef123456 gsk_live_abcdef123456 AIzaSyABCDEF123456 xai-abcdef123456 provider-secret-value-123456 ${"x".repeat(400)}`,
+			),
 		);
 		expect(text).not.toContain("sk-live-abcdef123456");
+		expect(text).not.toContain("gsk_live_abcdef123456");
+		expect(text).not.toContain("AIzaSyABCDEF123456");
+		expect(text).not.toContain("xai-abcdef123456");
 		expect(text).not.toContain("provider-secret-value-123456");
 		expect(text.length).toBeLessThanOrEqual(300);
 		expect(text).toContain("authorization failed");

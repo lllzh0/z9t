@@ -44,6 +44,7 @@ export class GuiModelLogin {
 	#completedOwner?: string;
 	#ready = false;
 	#loggingOut = false;
+	#refreshing = false;
 	#closed = false;
 	constructor(
 		readonly options: GuiModelLoginOptions,
@@ -115,6 +116,7 @@ export class GuiModelLogin {
 			if (this.#isReady() && !manage) return { status: 200, body: this.#view(owner, false) };
 			if (flow) return { status: 409, body: { error: "已有登录正在进行。" } };
 			if (this.#loggingOut) return { status: 409, body: { error: "正在退出供应商账号；请完成后再登录。" } };
+			if (this.#refreshing) return { status: 409, body: { error: "正在重新读取账号；请完成后再登录。" } };
 			const provider = input.action === "start" ? this.#findProvider(input.provider) : undefined;
 			const displayProvider =
 				provider ?? this.#findProvider(this.#notice?.provider) ?? this.options.providers[0];
@@ -139,6 +141,7 @@ export class GuiModelLogin {
 			if (!provider) return { status: 400, body: { error: "请选择要退出的供应商。" } };
 			if (flow) return { status: 409, body: { error: "登录进行中，完成或取消后再退出账号。" } };
 			if (this.#loggingOut) return { status: 409, body: { error: "正在退出供应商账号，请稍候。" } };
+			if (this.#refreshing) return { status: 409, body: { error: "正在重新读取账号，请稍候。" } };
 			if (!this.#isReady()) return { status: 409, body: { error: "工作台尚未启动，没有可退出的账号。" } };
 			this.#loggingOut = true;
 			let message: string;
@@ -161,12 +164,16 @@ export class GuiModelLogin {
 		} else if (input.action === "refresh") {
 			if (flow) return { status: 409, body: { error: "登录进行中，完成或取消后再重新读取账号。" } };
 			if (this.#loggingOut) return { status: 409, body: { error: "正在退出供应商账号，请稍候。" } };
+			if (this.#refreshing) return { status: 409, body: { error: "正在重新读取账号，请稍候。" } };
 			if (!this.#isReady()) return { status: 409, body: { error: "工作台尚未启动，没有可读取的账号。" } };
+			this.#refreshing = true;
 			try {
 				await this.options.refresh?.();
 				await this.#reloadProviders();
 			} catch (error) {
 				return { status: 409, body: { error: loginErrorMessage(error) } };
+			} finally {
+				this.#refreshing = false;
 			}
 			return {
 				status: 200,

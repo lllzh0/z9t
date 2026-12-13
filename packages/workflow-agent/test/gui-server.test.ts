@@ -45,9 +45,11 @@ class FakeWorker implements GuiWorkerHandle {
 	refreshCalls: (string | undefined)[] = [];
 	logoutCalls: string[] = [];
 	logoutDelayMs = 0;
+	refreshDelayMs = 0;
 
 	async refreshModels(provider?: string): Promise<void> {
 		this.refreshCalls.push(provider);
+		if (this.refreshDelayMs) await Bun.sleep(this.refreshDelayMs);
 	}
 
 	async logoutProvider(provider: string): Promise<ModelLogoutResultWire> {
@@ -1309,8 +1311,100 @@ test("a reconnect and the explicit refresh action pick up external CLI credentia
 		expect((await request(token, { action: "refresh" }, controlToken)).status).toBe(200);
 		expect(worker.refreshCalls).toEqual([undefined]);
 		expect(reloads).toBe(beforeRefresh + 1);
+
+		// A refresh in flight blocks logout until it settles.
+		worker.refreshDelayMs = 40;
+		const pendingRefresh = request(token, { action: "refresh" }, controlToken).then(response => response.status);
+		await Bun.sleep(5);
+		expect((await request(token, { action: "logout", provider: "fixture-b" }, controlToken)).status).toBe(409);
+		expect(await pendingRefresh).toBe(200);
+		worker.refreshDelayMs = 0;
+		expect(worker.refreshCalls).toEqual([undefined, undefined]);
 	} finally {
 		client?.close();
+		await server.stop();
+	}
+});
+
+test("the control nonce rotates on takeover and is cleared when the controller closes", async () => {
+	const worker = new FakeWorker();
+	const providers: ModelProviderWire[] = [
+		{
+			id: "fixture-a",
+			name: "Fixture 订阅",
+			group: "subscription",
+			description: "测试订阅",
+			credential: "测试账号",
+			enables: "测试模型",
+		},
+	];
+	const server = await startGuiServer({
+		worker,
+		modelLogin: {
+			providers,
+			async signIn() {},
+			async startWorker() {
+				throw new Error("the worker is already running");
+			},
+			async reloadProviders() {
+				return providers;
+			},
+		},
+	});
+	const signIn = async () => {
+		const response = await fetch(new URL("api/session", server.url), {
+			method: "POST",
+			headers: { "content-type": "application/json", origin: originOf(server) },
+			body: JSON.stringify({ mode: "local" }),
+		});
+		return (await response.json()) as { token: string };
+	};
+	const manage = (token: string, control: string) =>
+		fetch(new URL("api/model-login", server.url), {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				origin: originOf(server),
+				authorization: `Bearer ${token}`,
+				"x-z9t-control": control,
+			},
+			body: JSON.stringify({ action: "read", manage: true }),
+		});
+	let first: SocketClient | undefined;
+	let second: SocketClient | undefined;
+	let third: SocketClient | undefined;
+	try {
+		const one = await signIn();
+		first = await connect(`ws://127.0.0.1:${server.port}/ws`, ["gui.v1", one.token]);
+		const firstHello = await first.next(frame => frame.type === "hello");
+		const firstToken = firstHello.controlToken as string;
+		expect((await manage(one.token, firstToken)).status).toBe(200);
+
+		const two = await signIn();
+		second = await connect(`ws://127.0.0.1:${server.port}/ws`, ["gui.v1", two.token]);
+		second.socket.send(JSON.stringify({ type: "takeControl" }));
+		const secondHello = await second.next(frame => frame.type === "hello" && frame.control === true);
+		const secondToken = secondHello.controlToken as string;
+		expect(secondToken).not.toBe(firstToken);
+		expect((await manage(one.token, firstToken)).status).toBe(403);
+		expect((await manage(one.token, secondToken)).status).toBe(200);
+
+		second.close();
+		await Bun.sleep(50);
+		// The closed controller leaves no nonce behind.
+		expect((await manage(one.token, secondToken)).status).toBe(403);
+
+		// A new controller gets a fresh nonce; the old one stays invalid.
+		third = await connect(`ws://127.0.0.1:${server.port}/ws`, ["gui.v1", one.token]);
+		const thirdHello = await third.next(frame => frame.type === "hello" && frame.control === true);
+		const thirdToken = thirdHello.controlToken as string;
+		expect(thirdToken).not.toBe(secondToken);
+		expect((await manage(one.token, secondToken)).status).toBe(403);
+		expect((await manage(one.token, thirdToken)).status).toBe(200);
+	} finally {
+		first?.close();
+		second?.close();
+		third?.close();
 		await server.stop();
 	}
 });

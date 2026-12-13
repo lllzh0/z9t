@@ -146,7 +146,7 @@ import { escapeHtml as esc, renderMarkdown, renderStreamingMarkdown } from "./ma
 import { showFirstLogin } from "./first-login";
 import { ModelLoginPanel } from "./model-login-panel";
 import { ModelPicker, modelSelectionKey, shortModelName, thinkingLabel } from "./model-picker";
-import { modelsSurvivingProviderLogout } from "./provider-catalog";
+import { accountScopeText, modelsSurvivingProviderLogout } from "./provider-catalog";
 import {
 	folderName,
 	renderWorkspaceGroups,
@@ -310,6 +310,7 @@ let accountConfirm:
 	  }
 	| undefined;
 let accountFeedback: { text: string; error?: boolean } | undefined;
+let refreshPending = false;
 let providerLoginDialog: HTMLDialogElement | undefined;
 let providerLoginPanel: ModelLoginPanel | undefined;
 let filesView: WorkspaceFilesView = {};
@@ -3297,6 +3298,7 @@ function openProviderLoginDialog(): void {
 }
 
 async function refreshModelAccounts(): Promise<void> {
+	if (refreshPending) return;
 	if (!canSend() || !controlToken || (state.modelAccess && state.modelAccess.mode !== "native")) {
 		accountFeedback = {
 			text: "只读窗口、离线演示或显式连接不能重新读取供应商账号。",
@@ -3305,6 +3307,7 @@ async function refreshModelAccounts(): Promise<void> {
 		render();
 		return;
 	}
+	refreshPending = true;
 	accountFeedback = { text: "正在重新读取本机账号…" };
 	render();
 	try {
@@ -3315,6 +3318,8 @@ async function refreshModelAccounts(): Promise<void> {
 				: { text: data.message ?? "已重新读取本机账号和模型列表。" };
 	} catch {
 		accountFeedback = { text: "无法重新读取账号，当前状态未改变。", error: true };
+	} finally {
+		refreshPending = false;
 	}
 	render();
 }
@@ -4587,6 +4592,10 @@ function runWorkbenchCommand(name: string, args = "", consume = false): void {
 			findInSession();
 			break;
 		case "model": {
+			if (accountConfirm) {
+				pushNotice("warning", "先取消退出供应商的确认，再切换模型。");
+				break;
+			}
 			if (!canChangeModel()) {
 				pushNotice("warning", "会话空闲后可切换模型。");
 				break;
@@ -5465,20 +5474,27 @@ function renderModelAccountSection(): string {
 	const confirmSurvivors = confirm
 		? modelsSurvivingProviderLogout(state.models, { key: confirm.modelKey, provider: confirm.provider })
 		: [];
-	const accountsText =
-		confirm && confirm.credentialCount > 1
-			? `全部 ${confirm.credentialCount} 个账号${confirm.accounts?.length ? `（${confirm.accounts.join("、")}）` : ""}`
-			: "当前账号";
+	const accountsText = confirm ? accountScopeText(confirm.credentialCount, confirm.accounts) : "当前账号";
+	const survivingAuthNotice =
+		confirm &&
+		access &&
+		confirm.provider === access.provider &&
+		access.canSignOut &&
+		access.authSource !== "oauth" &&
+		access.authSource !== "api_key"
+			? `<p class="hint">删除本机保存的凭据后，${esc(access.authLabel)}仍可能继续为同一供应商提供模型；退出不一定能让这些模型立即不可用。</p>`
+			: "";
 	const currentWarning =
 		access && !access.currentAvailable
 			? '<p class="task-meta">当前模型没有可用凭据；下一次请求会失败。请登录供应商或切换到其他已配置模型。</p>'
 			: "";
 	const signOutDisabled = !access?.canSignOut || !!confirm || !canSend();
 	const signOutLabel =
-		access && access.credentialCount > 1 ? `退出该供应商的全部 ${access.credentialCount} 个账号…` : "退出当前供应商账号…";
+		access && access.credentialCount > 1 ? `退出该供应商的全部 ${access.credentialCount} 个凭据…` : "退出当前供应商账号…";
 	const canAddProvider =
 		canSend() && !!sessionToken && !!controlToken && !confirm && (!access || access.mode === "native");
-	const canRefreshAccounts = canSend() && !!controlToken && !confirm && (!access || access.mode === "native");
+	const canRefreshAccounts =
+		canSend() && !!controlToken && !confirm && !refreshPending && (!access || access.mode === "native");
 	const reason = access?.signOutReason
 		? `<p class="hint">${esc(access.signOutReason)}</p>`
 		: "";
@@ -5493,7 +5509,7 @@ function renderModelAccountSection(): string {
 	<div class="task-actions">
 		<button type="button" id="settings-model" aria-haspopup="dialog" ${canChangeModel() && !confirm ? "" : "disabled"}>切换模型</button>
 		<button type="button" id="settings-add-provider" ${canAddProvider ? "" : "disabled"}>新增供应商/登录</button>
-		<button type="button" id="settings-refresh-accounts" ${canRefreshAccounts ? "" : "disabled"}>重新读取账号</button>
+		<button type="button" id="settings-refresh-accounts" ${canRefreshAccounts ? "" : "disabled"}>${refreshPending ? "正在重新读取…" : "重新读取账号"}</button>
 		<button type="button" id="settings-logout-provider" ${signOutDisabled ? "disabled" : ""}>${esc(signOutLabel)}</button>
 	</div>
 	${!access || access.mode === "native" ? '<p class="hint">在终端运行 <code>z9t login</code> 或 <code>/logout</code> 后，点「重新读取账号」会让工作台读取新的凭据和模型；只刷新页面只会更新连接标签。</p>' : ""}
@@ -5513,10 +5529,11 @@ function renderModelAccountSection(): string {
 	${
 		confirm
 			? `<section class="trace-consent" role="alertdialog" aria-label="确认退出供应商账号">
-				<strong>退出 ${esc(confirm.provider)} 的${confirm.credentialCount > 1 ? `${confirm.credentialCount} 个` : ""}账号？</strong>
-				<p>会删除本机保存的${accountsText}凭据；不会删除会话、项目记录、预设或当前草稿。</p>
+				<strong>退出 ${esc(confirm.provider)} 的${confirm.credentialCount > 1 ? `${confirm.credentialCount} 个凭据` : "账号"}？</strong>
+				<p>会删除本机保存的供应商凭据：${accountsText}；不会删除会话、项目记录、预设或当前草稿。</p>
+				${survivingAuthNotice}
 				<ul>
-					<li>当前模型：${esc(confirm.title)}${confirm.modelKey === access?.key && access?.currentAvailable === false ? "（已不可用）" : ""}；${confirmSurvivors.length ? `如果仍有其他可用模型，工作台会先切换到 ${esc(shortModelName(confirmSurvivors[0]!))}。` : "退出后当前模型将不可用（同一供应商的其他模型也会一并移除），需要重新登录或切换到其他供应商。"}</li>
+					<li>当前模型：${esc(confirm.title)}${confirm.modelKey === access?.key && access?.currentAvailable === false ? "（已不可用）" : ""}；${confirmSurvivors.length ? `如果仍有其他可用模型，工作台会先切换到 ${esc(shortModelName(confirmSurvivors[0]!))}。` : "同一供应商的其他模型也会随本机凭据一并移除；若仍有环境变量或配置等其他来源，当前模型可能继续可用，否则会不可用，需要重新登录或切换到其他供应商。"}</li>
 					<li>预设：各预设保留原来的默认模型；默认模型属于该供应商的预设，在重新登录前启动会失败。</li>
 					<li>会话与草稿：会话历史保留；正在编辑的草稿会保留。其他会话仍显示原来的模型，直到你切换。</li>
 				</ul>

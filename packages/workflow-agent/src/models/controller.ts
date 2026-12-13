@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import type { ApiKeyResolver, Model, Api, ResolvedApiKey } from "@oh-my-pi/pi-ai";
+import { NO_AUTH_SENTINEL, type ApiKeyResolver, type Model, type Api, type ResolvedApiKey } from "@oh-my-pi/pi-ai";
 import { AuthStorage, SqliteAuthCredentialStore, type AuthApiKeyOptions } from "@oh-my-pi/pi-ai/auth-storage";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel, isGeneratedProvider } from "@oh-my-pi/pi-catalog/models";
@@ -7,6 +7,7 @@ import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-refere
 import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import type { ModelAccessWire, ModelLogoutResultWire } from "@z9t/workflow-ui-protocol";
 import { ModelLoginRequiredError } from "./login-required";
+import { emptyLoginFallback } from "./login";
 import { credentialAccountLabel } from "./providers";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { modelKind, type ModelKind } from "@oh-my-pi/pi-catalog/types";
@@ -438,8 +439,15 @@ export class ProductModels {
 		const resolve = registry.resolver(model);
 		return async context => {
 			const credential = await resolve(context);
-			if (authStorage.keys.source(model.provider, { env: "none" }) !== undefined && credential !== undefined)
+			if (authStorage.keys.source(model.provider, { env: "none" }) !== undefined && credential !== undefined) {
+				// Empty-fallback local providers (Ollama) authenticate with an empty
+				// paste. The transport must run without an Authorization header, so
+				// convert the empty credential into the shared no-auth sentinel
+				// instead of letting the stream layer report a missing API key.
+				const bearer = typeof credential === "string" ? credential : credential.apiKey;
+				if (bearer === "" && emptyLoginFallback(model.provider) === "") return NO_AUTH_SENTINEL;
 				return credential;
+			}
 			if (context.error === undefined)
 				throw new Error(
 					`模型 ${model.provider}/${model.id} 当前没有可用凭据。请在「设置 → 模型/账号」登录供应商、用 /model 切换模型，或在终端运行 z9t login 后重启。`,

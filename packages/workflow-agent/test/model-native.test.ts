@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai";
+import { resolveApiKeyOnce, streamSimple, type AssistantMessageEvent } from "@oh-my-pi/pi-ai";
 import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -315,6 +315,41 @@ test("an empty optional credential for a no-auth local provider completes and be
 			if (url.pathname.endsWith("/models")) return Response.json({ data: [{ id: "llama3.2", object: "model" }] });
 			if (url.pathname.endsWith("/api/tags")) return Response.json({ models: [{ name: "llama3.2" }] });
 			if (url.pathname.endsWith("/api/show")) return Response.json({ model_info: { "general.context_length": 8192 } });
+			if (url.pathname.endsWith("/responses")) {
+				const events = [
+					{
+						type: "response.output_item.added",
+						item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] },
+					},
+					{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
+					{ type: "response.output_text.delta", delta: "ok" },
+					{
+						type: "response.output_item.done",
+						item: {
+							type: "message",
+							id: "msg_1",
+							role: "assistant",
+							status: "completed",
+							content: [{ type: "output_text", text: "ok" }],
+						},
+					},
+					{
+						type: "response.completed",
+						response: {
+							status: "completed",
+							usage: {
+								input_tokens: 3,
+								output_tokens: 1,
+								total_tokens: 4,
+								input_tokens_details: { cached_tokens: 0 },
+							},
+						},
+					},
+				];
+				return new Response(`${events.map(event => `data: ${JSON.stringify(event)}`).join("\n\n")}\n\n`, {
+					headers: { "content-type": "text/event-stream" },
+				});
+			}
 			return new Response("not found", { status: 404 });
 		},
 	});
@@ -341,6 +376,16 @@ test("an empty optional credential for a no-auth local provider completes and be
 			expect(choices.some(choice => choice.provider === "ollama")).toBe(true);
 			expect(models.activeModel().provider).toBe("ollama");
 			expect(requests.length).toBeGreaterThan(0);
+			const events: AssistantMessageEvent[] = [];
+			for await (const event of streamSimple(
+				models.activeModel(),
+				{ systemPrompt: [], messages: [{ role: "user", content: "hello", timestamp: 0 }] },
+				{ apiKey: models.rootBinding().apiKey, fetch: (input, init) => fetch(input, init) },
+			))
+				events.push(event);
+			expect(events.some(event => event.type === "text_delta" && event.delta === "ok")).toBe(true);
+			expect(events.at(-1)?.type).toBe("done");
+			expect(requests.some(request => request.includes("/responses"))).toBe(true);
 		} finally {
 			await models.dispose();
 			authStorage.close();
