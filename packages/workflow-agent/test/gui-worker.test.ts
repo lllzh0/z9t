@@ -14,6 +14,7 @@ import {
 	type SessionOrganizationAction,
 	type SideChatReplyWire,
 	type SideChatWorkWire,
+	type RuntimeCompactionSnapshot,
 	type TranscriptEntry,
 	type TranscriptEntryText,
 } from "@z9t/workflow-ui-protocol";
@@ -21,7 +22,7 @@ import { guiWorkerEnvironment, GuiWorkerClient } from "../src/gui/worker-client"
 import { GuiWorkerSupervisor } from "../src/gui/worker-supervisor";
 import { chatGroupKey } from "../src/gui/chat-work";
 import { workspaceSessionRoot } from "../src/gui/history";
-import { removeSessionStateDirectory } from "../src/gui/worker";
+import { lateSourceEntries, removeSessionStateDirectory } from "../src/gui/worker";
 import { ProjectStore } from "../src/project/store";
 import { sessionStateDirectory } from "../src/runtime/session-state";
 import { fixture, HOST_TEST_TIMEOUT } from "./helpers";
@@ -1894,6 +1895,15 @@ function resourceGrantFixture() {
 	};
 }
 
+async function setFixtureKey(): Promise<() => void> {
+	const previous = process.env.PRODUCT_TEST_KEY;
+	process.env.PRODUCT_TEST_KEY = "local-fixture-key";
+	return () => {
+		if (previous === undefined) delete process.env.PRODUCT_TEST_KEY;
+		else process.env.PRODUCT_TEST_KEY = previous;
+	};
+}
+
 test(
 	"temporary MCP grants publish resource rows and revoke them without a snapshot or reconnect",
 	async () => {
@@ -2260,8 +2270,333 @@ test(
 			await client.close();
 			if (keyBefore === undefined) delete process.env.PRODUCT_TEST_KEY;
 			else process.env.PRODUCT_TEST_KEY = keyBefore;
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
+	"a credential failure stays in place and chat.retry is the only replay path",
+	async () => {
+		const f = await fixture();
+		const restoreKey = await setFixtureKey();
+		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+		f.failModel(401, "401 Unauthorized: invalid API key");
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		const waitFor = async <T>(read: () => Promise<T | undefined>, message: string): Promise<T> => {
+			for (let n = 0; n < 500; n++) {
+				const value = await read();
+				if (value !== undefined) return value;
+				await Bun.sleep(20);
+			}
+			throw new Error(message);
+		};
+		try {
+			const { runtime: target } = await client.waitReady();
+			const submit = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "recovery-test",
+				type: "chat.submit",
+				target,
+				text: "DEPLOY_FAILED_APP",
+			});
+			expect(submit.ok, submit.message).toBe(true);
+			const failed = await waitFor(
+				async () => (await client.snapshot()).transcript?.find(entry => entry.recovery),
+				"失败消息没有出现在会话记录",
+			);
+			expect(failed.recovery).toMatchObject({
+				kind: "credential",
+				delivery: "unconfirmed",
+				retryable: true,
+			});
+			expect(failed.text).toContain("401");
+			// The failed request alone is not replayed, not even by snapshot reads.
+			await Bun.sleep(300);
+			expect(f.requests).toHaveLength(1);
+			expect((await client.snapshot()).runtime?.status).toBe("idle");
+			expect((await client.snapshot()).runtime?.retry).toBeUndefined();
+
+			f.recoverModel();
+			const retry = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "recovery-test",
+				type: "chat.retry",
+				target,
+			});
+			expect(retry.ok, retry.message).toBe(true);
+			expect(retry.data).toEqual({ started: true });
+			for (let n = 0; n < 300 && f.requests.length < 2; n++) await Bun.sleep(20);
+			expect(f.requests).toHaveLength(2);
+			await waitFor(
+				async () =>
+					(await client.snapshot()).transcript?.some(
+						entry => entry.role === "assistant" && entry.text.includes("LOCAL_PRODUCT_OK"),
+					) || undefined,
+				"重试后没有成功回复",
+			);
+		} finally {
+			await client.close();
+			restoreKey();
 			await f.close();
 		}
 	},
 	HOST_TEST_TIMEOUT,
 );
+
+test(
+	"manual compaction returns immediately, records a result, and does not report idle while it runs",
+	async () => {
+		const f = await fixture();
+		const restoreKey = await setFixtureKey();
+		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		try {
+			const { runtime: target } = await client.waitReady();
+			const compact = () =>
+				client.execute({
+					v: GUI_PROTOCOL_VERSION,
+					commandId: Bun.randomUUIDv7(),
+					controllerId: "compact-test",
+					type: "chat.compact",
+					target,
+				});
+			const started = await compact();
+			expect(started.ok, started.message).toBe(true);
+			expect(started.data).toEqual({ started: true });
+			let result: RuntimeCompactionSnapshot | undefined;
+			for (let n = 0; n < 300; n++) {
+				const snapshot = await client.snapshot();
+				if (snapshot.runtime?.compaction?.result) {
+					result = snapshot.runtime.compaction;
+					break;
+				}
+				if (snapshot.runtime?.compaction?.running) expect(snapshot.runtime.status).toBe("running");
+				await Bun.sleep(20);
+			}
+			expect(result?.result).toBeDefined();
+			expect(result?.running).toBe(false);
+			expect(result?.result?.ok).toBe(false);
+			expect(result?.result?.skipped).toBe(true);
+			expect(result?.result?.message).toBeTruthy();
+		} finally {
+			await client.close();
+			restoreKey();
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
+	"a live write followed by a model failure reports the completed operation in place",
+	async () => {
+		const f = await fixture();
+		const restoreKey = await setFixtureKey();
+		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+		f.callTool("write", { path: "live-write.txt", content: "LIVE_WRITE_OK" });
+		f.failAfterTools(1);
+		f.reviewReply("allow");
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		try {
+			const { runtime: target } = await client.waitReady();
+			const permissions = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "live-recovery-test",
+				type: "permissions.set",
+				target,
+				mode: "auto",
+			});
+			expect(permissions.ok, permissions.message).toBe(true);
+			const submit = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "live-recovery-test",
+				type: "chat.submit",
+				target,
+				text: "WRITE_THEN_FAIL_LIVE",
+			});
+			expect(submit.ok, submit.message).toBe(true);
+			let recovery: TranscriptEntry["recovery"] | undefined;
+			for (let n = 0; n < 500; n++) {
+				const snapshot = await client.snapshot();
+				recovery = snapshot.transcript?.find(entry => entry.recovery)?.recovery;
+				if (recovery) break;
+				await Bun.sleep(20);
+			}
+			expect(recovery).toMatchObject({
+				kind: "credential",
+				completed: [{ name: "write", status: "succeeded" }],
+				unknown: [],
+			});
+			expect(await Bun.file(path.join(f.cwd, "live-write.txt")).text()).toBe("LIVE_WRITE_OK");
+			const requestsAfterFailure = f.requests.length;
+			await Bun.sleep(300);
+			expect(f.requests).toHaveLength(requestsAfterFailure);
+		} finally {
+			await client.close();
+			restoreKey();
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
+	"a live interrupted bash call stays unknown in the in-place recovery block",
+	async () => {
+		const f = await fixture();
+		const restoreKey = await setFixtureKey();
+		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+		f.callTool("bash", { command: "sleep 30" });
+		f.reviewReply("allow");
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		try {
+			const { runtime: target } = await client.waitReady();
+			await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "live-interrupt-test",
+				type: "permissions.set",
+				target,
+				mode: "auto",
+			});
+			const submit = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "live-interrupt-test",
+				type: "chat.submit",
+				target,
+				text: "INTERRUPT_BASH_LIVE",
+			});
+			expect(submit.ok, submit.message).toBe(true);
+			for (let n = 0; n < 300; n++) {
+				const snapshot = await client.snapshot();
+				if (snapshot.runtime?.activity?.kind === "tool") break;
+				await Bun.sleep(20);
+			}
+			const stop = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "live-interrupt-test",
+				type: "chat.stop",
+				target,
+			});
+			expect(stop.ok, stop.message).toBe(true);
+			let recovery: TranscriptEntry["recovery"] | undefined;
+			for (let n = 0; n < 500; n++) {
+				const snapshot = await client.snapshot();
+				recovery = snapshot.transcript?.find(entry => entry.recovery)?.recovery;
+				if (recovery) break;
+				await Bun.sleep(20);
+			}
+			expect(recovery).toMatchObject({ kind: "cancelled", completed: [] });
+			expect(recovery?.unknown.map(item => item.name)).toContain("bash");
+		} finally {
+			await client.close();
+			restoreKey();
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
+	"parallel interrupted calls render one actionable stopped card",
+	async () => {
+		const f = await fixture();
+		const restoreKey = await setFixtureKey();
+		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+		f.callTools([
+			{ name: "bash", arguments: { command: "sleep 30" } },
+			{ name: "bash", arguments: { command: "sleep 30" } },
+		]);
+		f.reviewReply("allow");
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		const liveEntries = new Map<string, TranscriptEntry>();
+		const off = client.onEvent(event => {
+			if (event.type === "transcript.append") {
+				for (const entry of event.payload.entries) liveEntries.set(entry.id, entry);
+			} else if (event.type === "transcript.remove") {
+				for (const id of event.payload.entryIds) liveEntries.delete(id);
+			}
+		});
+		try {
+			const { runtime: target } = await client.waitReady();
+			await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "parallel-stop-test",
+				type: "permissions.set",
+				target,
+				mode: "auto",
+			});
+			const submit = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "parallel-stop-test",
+				type: "chat.submit",
+				target,
+				text: "PARALLEL_BASH_STOP",
+			});
+			expect(submit.ok, submit.message).toBe(true);
+			for (let n = 0; n < 300; n++) {
+				const snapshot = await client.snapshot();
+				if (snapshot.runtime?.activity?.kind === "tool") break;
+				await Bun.sleep(20);
+			}
+			expect(
+				(
+					await client.execute({
+						v: GUI_PROTOCOL_VERSION,
+						commandId: Bun.randomUUIDv7(),
+						controllerId: "parallel-stop-test",
+						type: "chat.stop",
+						target,
+					})
+				).ok,
+			).toBe(true);
+			let stopped: TranscriptEntry[] = [];
+			for (let n = 0; n < 500; n++) {
+				const snapshot = await client.snapshot();
+				stopped = (snapshot.transcript ?? []).filter(entry => entry.id.endsWith(":stopped"));
+				if (stopped.length) {
+					await Bun.sleep(200);
+					stopped = ((await client.snapshot()).transcript ?? []).filter(entry => entry.id.endsWith(":stopped"));
+					break;
+				}
+				await Bun.sleep(20);
+			}
+			expect(stopped).toHaveLength(1);
+			// The live event stream (not just a later snapshot) must also contain
+			// exactly one stopped card after two interrupted results.
+			expect([...liveEntries.values()].filter(entry => entry.id.endsWith(":stopped"))).toHaveLength(1);
+		} finally {
+			off();
+			await client.close();
+			restoreKey();
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test("a late source-id append cannot resurrect a removed stopped card", () => {
+	const projected: TranscriptEntry[] = [
+		{ id: "m3:result", role: "tool", text: "Interrupted by user", at: 1 },
+		{ id: "m3:stopped", role: "notice", text: "回答已停止", at: 1 },
+	];
+	// The next parallel interrupted result ran transcript.remove for m3:stopped
+	// before this message's persistence callback settled.
+	const completed: TranscriptEntry[] = [
+		{ id: "m3:result", role: "tool", text: "Interrupted by user", at: 1 },
+		{ id: "m4:stopped", role: "notice", text: "回答已停止", at: 2 },
+	];
+	const updated = lateSourceEntries(projected, "leaf-source", completed);
+	expect(updated.map(entry => entry.id)).toEqual(["m3:result"]);
+	expect(updated[0]?.sourceId).toBe("leaf-source");
+	expect(updated.some(entry => entry.id.endsWith(":stopped"))).toBe(false);
+});

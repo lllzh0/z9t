@@ -4124,3 +4124,505 @@ test("file search and path jump forms ignore Enter that confirms an IME candidat
 		path: "docs/报告.md",
 	});
 });
+
+test("the usage strip shows estimates, explicit unknown pricing, manual compact state and goal controls", async () => {
+	const usage = {
+		context: { tokens: 9_830, contextWindow: 81_920, percent: 12, estimated: true as const },
+		inputTokens: 900,
+		outputTokens: 124,
+		cacheReadTokens: 0,
+		cacheWriteTokens: 0,
+		totalTokens: 1_024,
+		costUsd: 0.012,
+		pricing: "fixed" as const,
+	};
+	const goal = { objective: "把长任务跑完并交付", status: "active" as const, tokensUsed: 1_200, tokenBudget: 5_000 };
+	const idle = {
+		...snapshot,
+		runtime: { ...snapshot.runtime!, status: "idle" as const, usage, goal },
+		transcript: [],
+	};
+	const gui = await workbench(new Map(), idle);
+	gui.control(true);
+	const strip = () => gui.select(".runtime-strip").textContent ?? "";
+	expect(strip()).toContain("上下文");
+	expect(strip()).toContain("12%");
+	expect(strip()).toContain("输入 900");
+	expect(strip()).toContain("$0.0120");
+	expect(strip()).toContain("按目录价格");
+	expect(strip()).toContain("持续目标");
+	expect(strip()).toContain("进行中");
+	expect(strip()).toContain("tokens 1,200 / 5,000");
+	expect(gui.select<HTMLInputElement>("#plan-toggle").disabled).toBe(true);
+
+	const compact = gui.select<HTMLButtonElement>("#compact-context");
+	expect(compact.disabled).toBe(false);
+	compact.click();
+	const compactCommand = gui.commands.findLast(command => command.type === "chat.compact")!;
+	expect(compactCommand).toBeDefined();
+	expect(gui.select<HTMLButtonElement>("#compact-context").disabled).toBe(true);
+	gui.select<HTMLButtonElement>("#compact-context").click();
+	expect(gui.commands.filter(command => command.type === "chat.compact")).toHaveLength(1);
+	gui.reply({ commandId: compactCommand.commandId, ok: true, data: { started: true } });
+	await Bun.sleep(0);
+	gui.emit("runtime", {
+		...idle.runtime,
+		status: "running",
+		activity: { kind: "compacting", since: Date.now(), reason: "manual" },
+		compaction: { running: true, since: Date.now(), reason: "manual" },
+	});
+	expect(strip()).toContain("正在整理上下文");
+	expect(gui.select<HTMLButtonElement>("#compact-context").disabled).toBe(true);
+	gui.emit("runtime", {
+		...idle.runtime,
+		compaction: { running: false, since: 1, reason: "manual", result: { at: Date.now(), ok: false, message: "没有可压缩内容" } },
+	});
+	expect(strip()).toContain("上次整理失败：没有可压缩内容");
+
+	gui.select<HTMLButtonElement>('[data-goal-action="pause"]').click();
+	const pause = gui.commands.findLast(command => command.type === "goal.pause")!;
+	gui.reply({ commandId: pause.commandId, ok: true });
+	await Bun.sleep(0);
+	const pausedRuntime = { ...idle.runtime, goal: { ...goal, status: "paused" as const } };
+	gui.emit("runtime", pausedRuntime);
+	expect(gui.select<HTMLInputElement>("#plan-toggle").disabled).toBe(false);
+	expect(strip()).toContain("已暂停");
+	expect(gui.select(".runtime-goal").textContent).toContain("已恢复");
+	// Continuing a goal starts a new turn, so it stays disabled while busy.
+	gui.emit("runtime", { ...pausedRuntime, status: "running" });
+	const busyResume = gui.select<HTMLButtonElement>('[data-goal-action="resume"]');
+	expect(busyResume.disabled).toBe(true);
+	expect(busyResume.title).toContain("先停止");
+	gui.emit("runtime", pausedRuntime);
+	gui.select<HTMLButtonElement>('[data-goal-action="resume"]').click();
+	const resume = gui.commands.findLast(command => command.type === "goal.resume")!;
+	expect(resume).toBeDefined();
+	gui.reply({ commandId: resume.commandId, ok: true });
+	await Bun.sleep(0);
+	gui.select<HTMLButtonElement>('[data-goal-action="drop"]').click();
+	expect(gui.commands.some(command => command.type === "goal.drop")).toBe(true);
+});
+
+test("a missing price is shown as unknown and never as a zero cost", async () => {
+	const gui = await workbench(new Map(), {
+		...snapshot,
+		runtime: {
+			...snapshot.runtime!,
+			status: "idle",
+			usage: {
+				inputTokens: 10,
+				outputTokens: 2,
+				cacheReadTokens: 0,
+				cacheWriteTokens: 0,
+				totalTokens: 12,
+				pricing: "unknown",
+			},
+		},
+		transcript: [],
+	});
+	gui.control(true);
+	const text = gui.select(".runtime-strip").textContent ?? "";
+	expect(text).toContain("价格未知");
+	expect(text).toContain("未知（缺少定价数据）");
+	expect(text).toContain("上下文 未知");
+});
+
+test("failed replies offer in-place edit, guarded retry and dismiss without replaying automatically", async () => {
+	const failed: TranscriptEntry = {
+		id: "1:error",
+		role: "notice",
+		text: "401 Unauthorized: invalid API key",
+		at: 2,
+		error: true,
+		recovery: {
+			kind: "credential",
+			delivery: "confirmed",
+			retryable: true,
+			completed: [{ name: "write", status: "succeeded", summary: "wrote out.txt" }],
+			unknown: [],
+			key: "stable-error-key",
+		},
+	};
+	const initial = {
+		...snapshot,
+		runtime: { ...snapshot.runtime!, status: "idle" as const },
+		transcript: [{ id: "0:user", role: "user" as const, text: "DEPLOY_APP", at: 1 }, failed],
+	};
+	const gui = await workbench(new Map(), initial);
+	gui.control(true);
+	expect(gui.commands.some(command => command.type === "chat.retry" || command.type === "chat.submit")).toBe(false);
+	expect(gui.select(".entry-recovery").textContent).toContain("凭据失效或被拒绝");
+	expect(gui.select(".entry-recovery").textContent).toContain("已完成的操作");
+	expect(gui.select(".entry-recovery").textContent).toContain("write");
+
+	gui.select<HTMLButtonElement>('[data-recovery-edit="1:error"]').click();
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("DEPLOY_APP");
+	expect(gui.commands.some(command => command.type === "chat.retry" || command.type === "chat.submit")).toBe(false);
+	// Leaving the draft untouched (cancel) keeps the editable original.
+	gui.emit("runtime", initial.runtime);
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("DEPLOY_APP");
+
+	// Reconnect re-renders the persisted failure but never issues a retry by itself.
+	gui.disconnect();
+	await gui.reconnect();
+	gui.control(true);
+	expect(gui.commands.some(command => command.type === "chat.retry")).toBe(false);
+
+	gui.select<HTMLButtonElement>('[data-recovery-retry="1:error"]').click();
+	const retry = gui.commands.findLast(command => command.type === "chat.retry")!;
+	expect(retry).toBeDefined();
+	gui.reply({ commandId: retry.commandId, ok: true, data: { started: true } });
+	await Bun.sleep(0);
+
+	gui.select<HTMLButtonElement>('[data-recovery-dismiss="1:error"]').click();
+	const dismiss = gui.commands.findLast(command => command.type === "chat.recovery.dismiss")!;
+	expect(dismiss).toMatchObject({ recoveryId: "stable-error-key" });
+	gui.reply({ commandId: dismiss.commandId, ok: true, data: { dismissed: true } });
+	await Bun.sleep(0);
+	expect(gui.document.querySelector(".entry-recovery")).toBeNull();
+});
+
+test("an unconfirmed delivery requires checking history before retry, and unknown side effects need confirmation", async () => {
+	const failed: TranscriptEntry = {
+		id: "3:error",
+		role: "notice",
+		text: "fetch failed: socket hang up",
+		at: 4,
+		error: true,
+		recovery: {
+			kind: "network",
+			delivery: "unconfirmed",
+			retryable: true,
+			completed: [],
+			unknown: [{ name: "bash" }],
+		},
+	};
+	const initial = {
+		...snapshot,
+		runtime: { ...snapshot.runtime!, status: "idle" as const },
+		transcript: [{ id: "0:user", role: "user" as const, text: "RUN_AND_WRITE", at: 1 }, failed],
+	};
+	const gui = await workbench(new Map(), initial);
+	gui.control(true);
+	expect(gui.select<HTMLButtonElement>('[data-recovery-retry="3:error"]').disabled).toBe(true);
+	expect(gui.select(".entry-recovery").textContent).toContain("请求可能尚未送达模型");
+	expect(gui.select(".entry-recovery").textContent).toContain("bash");
+	gui.select<HTMLButtonElement>('[data-recovery-history="3:error"]').click();
+	expect(gui.commands.some(command => command.type === "sessions.read")).toBe(true);
+	expect(gui.select<HTMLButtonElement>('[data-recovery-retry="3:error"]').disabled).toBe(false);
+	gui.select<HTMLButtonElement>('[data-recovery-retry="3:error"]').click();
+	expect(gui.commands.some(command => command.type === "chat.retry")).toBe(false);
+	expect(gui.select(".recovery-confirm").textContent).toContain("结果未知");
+	gui.select<HTMLButtonElement>('[data-recovery-cancel="3:error"]').click();
+	expect(gui.document.querySelector(".recovery-confirm")).toBeNull();
+	gui.select<HTMLButtonElement>('[data-recovery-retry="3:error"]').click();
+	gui.select<HTMLButtonElement>('[data-recovery-confirm="3:error"]').click();
+	expect(gui.commands.filter(command => command.type === "chat.retry")).toHaveLength(1);
+});
+
+test("compacting and auto-retrying report running, gate actions, and explain blocked switches", async () => {
+	const compacting = {
+		...snapshot,
+		pending: [] as typeof snapshot.pending,
+		runtime: {
+			...snapshot.runtime!,
+			status: "running" as const,
+			activity: { kind: "compacting" as const, since: Date.now() - 5_000, reason: "threshold" as const },
+			compaction: { running: true, since: Date.now() - 5_000, reason: "threshold" as const },
+		},
+		transcript: [],
+	};
+	const gui = await workbench(new Map(), compacting);
+	gui.control(true);
+	expect(gui.select("#reply-status").textContent).toContain("正在整理上下文");
+	expect(gui.select("#run-status").textContent).toContain("消息会排队");
+	expect(gui.select<HTMLButtonElement>("#stop").disabled).toBe(false);
+	expect(gui.select<HTMLButtonElement>("#new-session").disabled).toBe(true);
+	expect(gui.select<HTMLButtonElement>("#compact-context").disabled).toBe(true);
+	const send = gui.select<HTMLButtonElement>("#composer button[type=submit]");
+	expect(send.textContent).toBe("排队发送");
+	const draft = gui.select<HTMLTextAreaElement>("#draft");
+	draft.value = "整理期间排队";
+	gui.dispatch(draft, "input");
+	gui.dispatch(gui.select("#composer"), "submit");
+	const queued = gui.commands.findLast(command => command.type === "chat.submit")!;
+	expect(queued).toBeDefined();
+	gui.reply({ commandId: queued.commandId, ok: true, data: { admitted: true } });
+	await Bun.sleep(0);
+	gui.select<HTMLButtonElement>("#stop").click();
+	expect(gui.commands.some(command => command.type === "chat.stop")).toBe(true);
+
+	// A reconnect snapshot restores the compacting state instead of showing idle.
+	gui.disconnect();
+	await gui.reconnect();
+	gui.control(true);
+	expect(gui.select("#reply-status").textContent).toContain("正在整理上下文");
+	expect(gui.select<HTMLButtonElement>("#new-session").disabled).toBe(true);
+
+	const retryAt = Date.now() + 30_000;
+	gui.emit("runtime", {
+		...compacting.runtime,
+		status: "running",
+		activity: {
+			kind: "retry",
+			since: Date.now(),
+			attempt: 2,
+			maxAttempts: 4,
+			retryAt,
+			errorMessage: "429 rate limit",
+		},
+		compaction: undefined,
+		retry: { since: Date.now(), attempt: 2, maxAttempts: 4, retryAt, errorMessage: "429 rate limit" },
+	});
+	expect(gui.select("#reply-status").textContent).toContain("正在重试模型请求");
+	expect(gui.select("#reply-status").textContent).toContain("第 2/4 次尝试");
+	expect(gui.select<HTMLButtonElement>("#compact-context").disabled).toBe(true);
+	expect(gui.select<HTMLButtonElement>("#new-session").disabled).toBe(true);
+
+	gui.emit("runtime", { ...compacting.runtime, status: "idle", activity: undefined, compaction: undefined });
+	expect(gui.select<HTMLButtonElement>("#compact-context").disabled).toBe(false);
+	expect(gui.select<HTMLButtonElement>("#new-session").disabled).toBe(false);
+	expect(gui.select("#composer button[type=submit]").textContent).toBe("发送");
+});
+
+test("edit and resend restores the full recovery prompt instead of the clipped display text", async () => {
+	const prompt = `FULL_PROMPT_${"z".repeat(9_000)}`;
+	const failed: TranscriptEntry = {
+		id: "1:error",
+		role: "notice",
+		text: "401 Unauthorized",
+		at: 2,
+		error: true,
+		recovery: {
+			kind: "credential",
+			delivery: "confirmed",
+			retryable: true,
+			completed: [],
+			unknown: [],
+			prompt,
+			key: "long-prompt-key",
+		},
+	};
+	const gui = await workbench(new Map(), {
+		...snapshot,
+		runtime: { ...snapshot.runtime!, status: "idle" as const },
+		transcript: [
+			{ id: "0:user", role: "user" as const, text: `${prompt.slice(0, 8_000)}\n…（已截断）`, at: 1, truncated: true },
+			failed,
+		],
+	});
+	gui.control(true);
+	gui.select<HTMLButtonElement>('[data-recovery-edit="1:error"]').click();
+	const draft = gui.select<HTMLTextAreaElement>("#draft");
+	expect(draft.value).toBe(prompt);
+	expect(draft.value).not.toContain("已截断");
+	expect(gui.document.querySelector(".notices")?.textContent).toContain("可编辑文字");
+});
+
+test("a capped recovery prompt is restored with an explicit truncation warning", async () => {
+	const failed: TranscriptEntry = {
+		id: "1:error",
+		role: "notice",
+		text: "upstream error",
+		at: 2,
+		error: true,
+		recovery: {
+			kind: "unknown",
+			delivery: "confirmed",
+			retryable: true,
+			completed: [],
+			unknown: [],
+			prompt: "PARTIAL_PROMPT",
+			promptTruncated: true,
+			key: "capped-key",
+		},
+	};
+	const gui = await workbench(new Map(), {
+		...snapshot,
+		runtime: { ...snapshot.runtime!, status: "idle" as const },
+		transcript: [{ id: "0:user", role: "user" as const, text: "PARTIAL_PROMPT", at: 1 }, failed],
+	});
+	gui.control(true);
+	gui.select<HTMLButtonElement>('[data-recovery-edit="1:error"]').click();
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("PARTIAL_PROMPT");
+	const notices = gui.document.querySelector(".notices")?.textContent ?? "";
+	expect(notices).toContain("截断");
+	expect(notices).not.toContain("可编辑文字已放回");
+});
+
+test("a stopped reply uses a stopped heading and gates edit on the history check", async () => {
+	const stopped: TranscriptEntry = {
+		id: "3:stopped",
+		role: "notice",
+		text: "回答已停止",
+		at: 4,
+		recovery: {
+			kind: "cancelled",
+			delivery: "unconfirmed",
+			retryable: true,
+			completed: [],
+			unknown: [{ name: "bash" }],
+			prompt: "INTERRUPTED_TASK",
+			key: "stopped-key",
+		},
+	};
+	const gui = await workbench(new Map(), {
+		...snapshot,
+		runtime: { ...snapshot.runtime!, status: "idle" as const },
+		transcript: [{ id: "0:user", role: "user" as const, text: "INTERRUPTED_TASK", at: 1 }, stopped],
+	});
+	gui.control(true);
+	const block = () => gui.select(".entry-recovery").textContent ?? "";
+	expect(block()).toContain("回答已停止");
+	expect(block()).not.toContain("模型请求失败");
+	expect(gui.select<HTMLButtonElement>('[data-recovery-edit="3:stopped"]').disabled).toBe(true);
+	gui.select<HTMLButtonElement>('[data-recovery-history="3:stopped"]').click();
+	expect(gui.commands.some(command => command.type === "sessions.read")).toBe(true);
+	expect(gui.select<HTMLButtonElement>('[data-recovery-edit="3:stopped"]').disabled).toBe(false);
+	gui.select<HTMLButtonElement>('[data-recovery-edit="3:stopped"]').click();
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("INTERRUPTED_TASK");
+});
+
+test("a dismissed recovery stays hidden when history gives the entry a new id", async () => {
+	const failed: TranscriptEntry = {
+		id: "history:7:error",
+		role: "notice",
+		text: "upstream error",
+		at: 8,
+		error: true,
+		recovery: {
+			kind: "unknown",
+			delivery: "confirmed",
+			retryable: true,
+			completed: [],
+			unknown: [],
+			key: "stable-history-key",
+		},
+	};
+	const gui = await workbench(new Map(), {
+		...snapshot,
+		runtime: { ...snapshot.runtime!, status: "idle" as const, dismissedRecovery: ["stable-history-key"] },
+		transcript: [{ id: "history:6:user", role: "user" as const, text: "OLD_TASK", at: 7 }, failed],
+	});
+	gui.control(true);
+	expect(gui.document.querySelector(".entry-recovery")).toBeNull();
+});
+
+test("a finished compaction keeps its result while the runtime drains, then clears the controls", async () => {
+	const since = Date.now() - 5_000;
+	const compaction = { running: false, since, reason: "threshold" as const, result: { at: Date.now(), ok: false, skipped: true } };
+	const draining = {
+		...snapshot,
+		pending: [] as typeof snapshot.pending,
+		runtime: {
+			...snapshot.runtime!,
+			status: "running" as const,
+			activity: { kind: "preparing" as const, since: Date.now() },
+			compaction,
+		},
+		transcript: [],
+	};
+	const gui = await workbench(new Map(), draining);
+	gui.control(true);
+	expect(gui.select("#reply-status").textContent).toContain("正在准备下一步");
+	expect(gui.select(".runtime-strip").textContent).toContain("上次整理被跳过");
+	expect(gui.select<HTMLButtonElement>("#stop").disabled).toBe(false);
+	expect(gui.select<HTMLButtonElement>("#compact-context").disabled).toBe(true);
+	gui.emit("runtime", { ...draining.runtime, status: "idle", activity: undefined });
+	expect(gui.select("#reply-status").textContent).toBe("");
+	expect(gui.select(".runtime-strip").textContent).toContain("上次整理被跳过");
+	expect(gui.select<HTMLButtonElement>("#compact-context").disabled).toBe(false);
+	expect(gui.select("#composer button[type=submit]").textContent).toBe("发送");
+});
+
+test("an image prompt is flagged instead of claiming the full input was restored", async () => {
+	const failed: TranscriptEntry = {
+		id: "1:error",
+		role: "notice",
+		text: "timeout",
+		at: 2,
+		error: true,
+		recovery: {
+			kind: "timeout",
+			delivery: "confirmed",
+			retryable: true,
+			completed: [],
+			unknown: [],
+			prompt: "看图调整布局",
+			promptHasImages: true,
+			key: "image-key",
+		},
+	};
+	const gui = await workbench(new Map(), {
+		...snapshot,
+		runtime: { ...snapshot.runtime!, status: "idle" as const },
+		transcript: [{ id: "0:user", role: "user" as const, text: "看图调整布局\n[图片]", at: 1 }, failed],
+	});
+	gui.control(true);
+	gui.select<HTMLButtonElement>('[data-recovery-edit="1:error"]').click();
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("看图调整布局");
+	const notices = gui.document.querySelector(".notices")?.textContent ?? "";
+	expect(notices).toContain("包含图片");
+	expect(notices).not.toContain("可编辑文字已放回");
+});
+
+test("an image-only prompt never restores the transcript placeholder or claims success", async () => {
+	const failed: TranscriptEntry = {
+		id: "1:error",
+		role: "notice",
+		text: "401 Unauthorized",
+		at: 2,
+		error: true,
+		recovery: {
+			kind: "credential",
+			delivery: "confirmed",
+			retryable: true,
+			completed: [],
+			unknown: [],
+			prompt: "",
+			promptHasImages: true,
+			key: "image-only-key",
+		},
+	};
+	const gui = await workbench(new Map(), {
+		...snapshot,
+		runtime: { ...snapshot.runtime!, status: "idle" as const },
+		transcript: [{ id: "0:user", role: "user" as const, text: "[图片]", at: 1 }, failed],
+	});
+	gui.control(true);
+	gui.select<HTMLButtonElement>('[data-recovery-edit="1:error"]').click();
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("");
+	const notices = gui.document.querySelector(".notices")?.textContent ?? "";
+	expect(notices).toContain("只有图片");
+	expect(notices).toContain("重新附上图片");
+	expect(notices).not.toContain("可编辑文字已放回");
+});
+
+test("the live client removes an earlier stopped card when a parallel result replaces it", async () => {
+	const stopped = (id: string, key: string): TranscriptEntry => ({
+		id,
+		role: "notice",
+		text: "回答已停止",
+		at: 10,
+		recovery: {
+			kind: "cancelled",
+			delivery: "confirmed",
+			retryable: true,
+			completed: [],
+			unknown: [{ name: "bash" }],
+			key,
+		},
+	});
+	const gui = await workbench(new Map(), {
+		...snapshot,
+		runtime: { ...snapshot.runtime!, status: "idle" as const },
+		transcript: [],
+	});
+	gui.control(true);
+	gui.emit("transcript.append", { session, entries: [stopped("m3:stopped", "stop-1")] });
+	expect(gui.document.querySelectorAll(".entry-recovery")).toHaveLength(1);
+	gui.emit("transcript.remove", { session, entryIds: ["m3:stopped"] });
+	gui.emit("transcript.append", { session, entries: [stopped("m4:stopped", "stop-2")] });
+	expect(gui.document.querySelectorAll(".entry-recovery")).toHaveLength(1);
+	expect(gui.document.querySelector(".entry-recovery")?.textContent).toContain("回答已停止");
+});

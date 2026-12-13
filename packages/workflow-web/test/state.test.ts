@@ -372,3 +372,22 @@ test("project apply and ui save commands use the loaded revisions", () => {
 		projectApplyCommand({ ...state, project: undefined }, { type: "create", title: "x" }, context),
 	).toBeUndefined();
 });
+
+test("transcript.remove deletes only the named entries in the active session", () => {
+	let state = open();
+	state = applyEvent(state, event({ type: "transcript.append", payload: { session, entries: [entry("a", "1"), entry("b", "2")] } }));
+	state = applyEvent(
+		state,
+		event({ type: "transcript.remove", seq: 6, payload: { session, entryIds: ["a"] } }),
+	);
+	expect(state.transcript.map(item => item.id)).toEqual(["b"]);
+	const foreign = applyEvent(
+		state,
+		event({
+			type: "transcript.remove",
+			seq: 7,
+			payload: { session: { presetId: "default", sessionId: "session-other" }, entryIds: ["b"] },
+		}),
+	);
+	expect(foreign.transcript.map(item => item.id)).toEqual(["b"]);
+});

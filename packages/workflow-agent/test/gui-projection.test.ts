@@ -286,3 +286,446 @@ test("skill prompts show and search the authored command without exposing the ex
 		expect(JSON.stringify(result)).not.toContain("PRIVATE_");
 	}
 });
+
+test("a 401 reply is classified as a credential failure with next-step recovery metadata", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{ role: "user", content: "DEPLOY_APP", timestamp: 1 },
+			{
+				role: "assistant",
+				content: [],
+				stopReason: "error",
+				errorMessage: "401 Unauthorized: invalid API key",
+				timestamp: 2,
+			},
+		]),
+	);
+	expect(entries[1]).toMatchObject({
+		role: "notice",
+		error: true,
+		recovery: {
+			kind: "credential",
+			delivery: "unconfirmed",
+			retryable: true,
+			completed: [],
+			unknown: [],
+			prompt: "DEPLOY_APP",
+		},
+	});
+});
+
+test("a rate-limited reply keeps its provider text and exposes retry", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{ role: "user", content: "LONG_TASK", timestamp: 1 },
+			{
+				role: "assistant",
+				content: [],
+				stopReason: "error",
+				errorMessage: "429 Too Many Requests: rate limit exceeded, retry later",
+				timestamp: 2,
+			},
+		]),
+	);
+	expect(entries[1]?.recovery?.kind).toBe("rate-limit");
+	expect(entries[1]?.recovery?.delivery).toBe("unconfirmed");
+	expect(entries[1]?.text).toContain("429");
+});
+
+test("a stream disconnect after a completed write lists the side effect and marks delivery unconfirmed", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{ role: "user", content: "WRITE_THEN_FAIL", timestamp: 1 },
+			{
+				role: "assistant",
+				content: [{ type: "toolCall", id: "call-write", name: "write", arguments: { path: "out.txt" } }],
+				stopReason: "toolUse",
+				timestamp: 2,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "call-write",
+				toolName: "write",
+				content: [{ type: "text", text: "wrote 12 bytes" }],
+				timestamp: 3,
+			},
+			{
+				role: "assistant",
+				content: [],
+				stopReason: "error",
+				errorMessage: "fetch failed: socket hang up",
+				timestamp: 4,
+			},
+		]),
+	);
+	expect(entries.at(-1)?.recovery).toMatchObject({
+		kind: "network",
+		delivery: "unconfirmed",
+		completed: [{ name: "write", status: "succeeded" }],
+		unknown: [],
+	});
+});
+
+test("an interrupted tool call stays unknown so a retry cannot silently replay it", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{ role: "user", content: "RUN_IT", timestamp: 1 },
+			{
+				role: "assistant",
+				content: [{ type: "toolCall", id: "call-bash", name: "bash", arguments: { command: "rm data.txt" } }],
+				stopReason: "toolUse",
+				timestamp: 2,
+			},
+			{
+				role: "assistant",
+				content: [],
+				stopReason: "aborted",
+				errorMessage: "Interrupted by user",
+				timestamp: 3,
+			},
+		]),
+	);
+	expect(entries.at(-1)).toMatchObject({
+		text: "回答已停止",
+		recovery: {
+			kind: "cancelled",
+			delivery: "unconfirmed",
+			completed: [],
+			unknown: [{ name: "bash" }],
+		},
+	});
+});
+
+test("an error without a provider message still becomes a recoverable notice", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{ role: "user", content: "NO_MESSAGE", timestamp: 1 },
+			{ role: "assistant", content: [], stopReason: "error", timestamp: 2 },
+		]),
+	);
+	expect(entries[1]).toMatchObject({ role: "notice", error: true, text: "模型请求失败（未返回原因）" });
+	expect(entries[1]?.recovery?.retryable).toBe(true);
+});
+
+test("a restored process-exit result with an unknown outcome is not treated as completed", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{ role: "user", content: "RESTORED_TURN", timestamp: 1 },
+			{
+				role: "assistant",
+				content: [{ type: "toolCall", id: "call-restored", name: "bash", arguments: { command: "rm out.txt" } }],
+				stopReason: "toolUse",
+				timestamp: 2,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "call-restored",
+				toolName: "bash",
+				content: [
+					{
+						type: "text",
+						text: "Previous OMP process exited before this tool returned; its outcome is unknown.",
+					},
+				],
+				isError: true,
+				timestamp: 3,
+			},
+			{ role: "assistant", content: [], stopReason: "error", errorMessage: "interrupted", timestamp: 4 },
+		]),
+	);
+	expect(entries.at(-1)?.recovery).toMatchObject({
+		kind: "cancelled",
+		completed: [],
+		unknown: [{ name: "bash" }],
+	});
+});
+
+test("unknown calls are prioritized over completed operations when the recovery list is capped", () => {
+	const calls = Array.from({ length: 30 }, (_, index) => ({
+		type: "toolCall" as const,
+		id: `call-${index}`,
+		name: "read",
+		arguments: {},
+	}));
+	const results = Array.from({ length: 30 }, (_, index) => ({
+		role: "toolResult" as const,
+		toolCallId: `call-${index}`,
+		toolName: "read",
+		content: [{ type: "text" as const, text: `ok-${index}` }],
+		timestamp: 2,
+	}));
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{ role: "user", content: "MANY_CALLS", timestamp: 1 },
+			{
+				role: "assistant",
+				content: [
+					...calls,
+					{ type: "toolCall", id: "call-unknown", name: "bash", arguments: { command: "sleep 1" } },
+				],
+				stopReason: "toolUse",
+				timestamp: 2,
+			},
+			...results,
+			{ role: "assistant", content: [], stopReason: "error", errorMessage: "fetch failed", timestamp: 3 },
+		]),
+	);
+	const recovery = entries.at(-1)?.recovery;
+	expect(recovery?.completed).toHaveLength(24);
+	expect(recovery?.unknown).toEqual([{ name: "bash" }]);
+	expect(recovery?.truncated).toBe(true);
+});
+
+test("the recovery prompt keeps the full long input separate from the clipped entry text", () => {
+	const prompt = `LONG_PROMPT_${"x".repeat(12_000)}`;
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{ role: "user", content: prompt, timestamp: 1 },
+			{ role: "assistant", content: [], stopReason: "error", errorMessage: "401 Unauthorized", timestamp: 2 },
+		]),
+	);
+	expect(entries[0]?.truncated).toBe(true);
+	expect(entries[0]?.text).toContain("…（已截断）");
+	expect(entries[1]?.recovery?.prompt).toBe(prompt);
+	expect(entries[1]?.recovery?.promptTruncated).toBeUndefined();
+});
+
+test("an interrupted tool result becomes a stopped reply with the call left unknown", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{ role: "user", content: "INTERRUPTED_TOOL", timestamp: 1 },
+			{
+				role: "assistant",
+				content: [{ type: "toolCall", id: "call-interrupted", name: "bash", arguments: { command: "sleep 30" } }],
+				stopReason: "toolUse",
+				timestamp: 2,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "call-interrupted",
+				toolName: "bash",
+				content: [{ type: "text", text: "Interrupted by user" }],
+				isError: true,
+				timestamp: 3,
+			},
+		]),
+	);
+	expect(entries.at(-1)).toMatchObject({
+		role: "notice",
+		text: "回答已停止",
+		recovery: {
+			kind: "cancelled",
+			delivery: "unconfirmed",
+			completed: [],
+			unknown: [{ name: "bash" }],
+			prompt: "INTERRUPTED_TOOL",
+		},
+	});
+});
+
+test("a synthetic goal continuation is not offered as the recovery prompt", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{ role: "user", content: "REAL_GOAL_OBJECTIVE", timestamp: 1 },
+			{ role: "user", content: "Continue working on the goal.", synthetic: true, timestamp: 2 },
+			{ role: "assistant", content: [], stopReason: "error", errorMessage: "fetch failed", timestamp: 3 },
+		]),
+	);
+	expect(entries.at(-1)?.recovery?.prompt).toBe("REAL_GOAL_OBJECTIVE");
+});
+
+test("a mid-session skill prompt is preferred over the earlier user prompt", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{ role: "user", content: "FIRST_USER_PROMPT", timestamp: 1 },
+			{ role: "assistant", content: [{ type: "text", text: "working" }], stopReason: "stop", timestamp: 2 },
+			{
+				role: "custom",
+				customType: "skill-prompt",
+				content: "EXPANDED_SKILL_BODY",
+				attribution: "user",
+				details: { prompt: "$browser-skill 梳理接口" },
+				timestamp: 3,
+			},
+			{ role: "assistant", content: [], stopReason: "error", errorMessage: "timeout", timestamp: 4 },
+		]),
+	);
+	expect(entries.at(-1)?.recovery?.prompt).toBe("$browser-skill 梳理接口");
+});
+
+test("a first-message skill prompt is offered when there is no user message", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{
+				role: "custom",
+				customType: "skill-prompt",
+				content: "EXPANDED_SKILL_BODY",
+				attribution: "user",
+				details: { prompt: "$first-skill 首次调用" },
+				timestamp: 1,
+			},
+			{ role: "assistant", content: [], stopReason: "error", errorMessage: "401 Unauthorized", timestamp: 2 },
+		]),
+	);
+	expect(entries.at(-1)?.recovery?.prompt).toBe("$first-skill 首次调用");
+});
+
+test("prose containing interrupted words stays a completed operation", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{ role: "user", content: "READ_PROSE", timestamp: 1 },
+			{
+				role: "assistant",
+				content: [{ type: "toolCall", id: "call-read", name: "read", arguments: { path: "notes.txt" } }],
+				stopReason: "toolUse",
+				timestamp: 2,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "call-read",
+				toolName: "read",
+				content: [
+					{
+						type: "text",
+						text: "The run was uninterrupted; no job was aborted or cancelled and no stream was interrupted.",
+					},
+				],
+				isError: false,
+				timestamp: 3,
+			},
+			{ role: "assistant", content: [], stopReason: "error", errorMessage: "timeout", timestamp: 4 },
+		]),
+	);
+	expect(entries.at(-1)?.recovery).toMatchObject({
+		completed: [{ name: "read", status: "succeeded" }],
+		unknown: [],
+	});
+});
+
+test("image-only prompt content is flagged instead of restored as a placeholder", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{
+				role: "user",
+				content: [
+					{ type: "text", text: "看图调整布局" },
+					{ type: "image", data: "BASE64" },
+				],
+				timestamp: 1,
+			},
+			{ role: "assistant", content: [], stopReason: "error", errorMessage: "timeout", timestamp: 2 },
+		]),
+	);
+	expect(entries.at(-1)?.recovery).toMatchObject({
+		prompt: "看图调整布局",
+		promptHasImages: true,
+	});
+	expect(entries.at(-1)?.recovery?.prompt).not.toContain("[图片]");
+});
+
+test("parallel interrupted results produce one stopped card and it is the last result", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{ role: "user", content: "PARALLEL_INTERRUPT", timestamp: 1 },
+			{
+				role: "assistant",
+				content: [
+					{ type: "toolCall", id: "call-a", name: "bash", arguments: { command: "sleep 30" } },
+					{ type: "toolCall", id: "call-b", name: "bash", arguments: { command: "sleep 30" } },
+				],
+				stopReason: "toolUse",
+				timestamp: 2,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "call-a",
+				toolName: "bash",
+				content: [{ type: "text", text: "Interrupted by user" }],
+				isError: true,
+				timestamp: 3,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "call-b",
+				toolName: "bash",
+				content: [{ type: "text", text: "Interrupted by user" }],
+				isError: true,
+				timestamp: 4,
+			},
+		]),
+	);
+	const stopped = entries.filter(entry => entry.id.endsWith(":stopped"));
+	expect(stopped).toHaveLength(1);
+	expect(stopped[0]?.recovery?.unknown.map(item => item.name)).toEqual(["bash", "bash"]);
+});
+
+test("same-millisecond failures with different text keep distinct recovery keys", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{ role: "user", content: "TWO_FAILURES", timestamp: 1 },
+			{ role: "assistant", content: [], stopReason: "error", errorMessage: "aaaa", timestamp: 5 },
+			{ role: "assistant", content: [], stopReason: "error", errorMessage: "bbbb", timestamp: 5 },
+		]),
+	);
+	const keys = entries.filter(entry => entry.recovery).map(entry => entry.recovery?.key);
+	expect(keys).toHaveLength(2);
+	expect(keys[0]).not.toBe(keys[1]);
+	expect(keys[0]).toBeTruthy();
+});
+
+test("an image-only first prompt is a recovery state, not a missing prompt", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{ role: "user", content: [{ type: "image", data: "BASE64" }], timestamp: 1 },
+			{ role: "assistant", content: [], stopReason: "error", errorMessage: "401 Unauthorized", timestamp: 2 },
+		]),
+	);
+	expect(entries.at(-1)?.recovery).toMatchObject({
+		prompt: "",
+		promptHasImages: true,
+	});
+	expect(entries.at(-1)?.recovery?.prompt).not.toContain("[图片]");
+});
+
+test("an image-only mid-session prompt does not fall back to the earlier text turn", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{ role: "user", content: "EARLIER_TEXT_TURN", timestamp: 1 },
+			{ role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop", timestamp: 2 },
+			{ role: "user", content: [{ type: "image", data: "BASE64" }], timestamp: 3 },
+			{ role: "assistant", content: [], stopReason: "error", errorMessage: "timeout", timestamp: 4 },
+		]),
+	);
+	expect(entries.at(-1)?.recovery).toMatchObject({
+		prompt: "",
+		promptHasImages: true,
+	});
+});
+
+test("a started-then-interrupted structured result is unknown, not failed", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{ role: "user", content: "INTERRUPTED_STARTED", timestamp: 1 },
+			{
+				role: "assistant",
+				content: [{ type: "toolCall", id: "call-started", name: "bash", arguments: { command: "sleep 5" } }],
+				stopReason: "toolUse",
+				timestamp: 2,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "call-started",
+				toolName: "bash",
+				content: [{ type: "text", text: "Skipped due to an interrupt; inspect before retrying." }],
+				details: { __interrupted: true, source: "interrupt_skipped", execution: "started" },
+				isError: true,
+				timestamp: 3,
+			},
+			{ role: "assistant", content: [], stopReason: "aborted", errorMessage: "Interrupted by user", timestamp: 4 },
+		]),
+	);
+	expect(entries.at(-1)?.recovery).toMatchObject({
+		completed: [],
+		unknown: [{ name: "bash" }],
+	});
+});

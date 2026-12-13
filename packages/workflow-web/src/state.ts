@@ -162,6 +162,14 @@ export function applyEvent(state: WorkbenchState, event: GuiEvent): WorkbenchSta
 				),
 			};
 		}
+		case "transcript.remove": {
+			if (state.session && !sameSession(state.session, event.payload.session)) return next;
+			const removed = new Set(event.payload.entryIds);
+			return {
+				...next,
+				transcript: state.transcript.filter(entry => !removed.has(entry.id)),
+			};
+		}
 		case "transcript.delta": {
 			if (state.session && !sameSession(state.session, event.payload.session)) return next;
 			return {
@@ -292,6 +300,40 @@ export function stopCommand(state: WorkbenchState, context: CommandContext): Gui
 	const scope = runtimeScope(state);
 	if (!scope) return undefined;
 	return { ...meta(context), type: "chat.stop", target: scope };
+}
+
+/** Retry/continue the last failed or stopped turn; only sent after an explicit click. */
+export function retryCommand(state: WorkbenchState, context: CommandContext): GuiCommand | undefined {
+	const scope = runtimeScope(state);
+	if (!scope) return undefined;
+	return { ...meta(context), type: "chat.retry", target: scope };
+}
+
+/** Manually compact the active session through the existing session API. */
+export function compactCommand(state: WorkbenchState, context: CommandContext): GuiCommand | undefined {
+	const scope = runtimeScope(state);
+	if (!scope) return undefined;
+	return { ...meta(context), type: "chat.compact", target: scope };
+}
+
+export function dismissRecoveryCommand(
+	state: WorkbenchState,
+	recoveryId: string,
+	context: CommandContext,
+): GuiCommand | undefined {
+	const scope = runtimeScope(state);
+	if (!scope || !recoveryId) return undefined;
+	return { ...meta(context), type: "chat.recovery.dismiss", target: scope, recoveryId };
+}
+
+export function goalCommand(
+	state: WorkbenchState,
+	action: "pause" | "resume" | "drop",
+	context: CommandContext,
+): GuiCommand | undefined {
+	const scope = runtimeScope(state);
+	if (!scope) return undefined;
+	return { ...meta(context), type: `goal.${action}` as "goal.pause" | "goal.resume" | "goal.drop", target: scope };
 }
 
 export function newSessionCommand(state: WorkbenchState, context: CommandContext): GuiCommand | undefined {

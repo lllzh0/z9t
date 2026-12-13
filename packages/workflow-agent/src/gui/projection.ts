@@ -2,7 +2,15 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { isTerminalTextAssistantAnswer } from "@oh-my-pi/pi-coding-agent/session/queued-messages";
 import { isUserInterruptAbort, operatorTitleText } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
-import type { JobSummary, SessionSummary, TranscriptEntry } from "@z9t/workflow-ui-protocol";
+import {
+	MAX_CHAT_MESSAGE_CHARS,
+	type JobSummary,
+	type RecoveryOperation,
+	type RecoveryUnknownOperation,
+	type SessionSummary,
+	type TranscriptEntry,
+	type TranscriptRecovery,
+} from "@z9t/workflow-ui-protocol";
 import type { Job } from "../processes/supervisor";
 import { CODE_RUN_TOOL, codeRunSteps } from "../code-mode/control";
 import type { CodeCall } from "../code-mode/runner";
@@ -10,6 +18,7 @@ import { CHAT_WORK_MESSAGE_TYPE } from "./chat-work";
 import { redact } from "../storage";
 import { sessionDisplayTitle } from "../runtime/session-organization";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { classifyModelFailure } from "./failure-recovery";
 
 /** Keep one transcript entry readable without shipping unbounded tool output to the browser. */
 export const MAX_ENTRY_CHARS = 8_000;
@@ -151,6 +160,220 @@ function entry(
 	};
 }
 
+/** Keep recovery lists bounded; unknown calls take priority over completed ones. */
+const MAX_RECOVERY_OPERATIONS = 25;
+
+interface TurnOperations {
+	completed: RecoveryOperation[];
+	unknown: RecoveryUnknownOperation[];
+	truncated: boolean;
+}
+
+/**
+ * A restored process-exit/fork result says the side effect was not observed.
+ * An interrupted tool result is also not a completed operation, so both stay
+ * in `unknown` where retry must ask for confirmation. Match only structured
+ * markers, never prose that merely contains "interrupted" or "cancelled".
+ */
+function unknownToolOutcome(message: ReadableMessage, text: string): boolean {
+	if (message.isError !== true) return false;
+	if (/^Interrupted by user\.?$/i.test(text)) return true;
+	if (/\boutcome is unknown\b/i.test(text)) return true;
+	if (/\bmay still be running\b/i.test(text)) return true;
+	const details = message.details as
+		| { outcome?: unknown; pendingToolCall?: unknown; __interrupted?: unknown; execution?: unknown }
+		| undefined;
+	return (
+		details?.outcome === "unknown" ||
+		details?.pendingToolCall === true ||
+		(details?.__interrupted === true && details.execution === "started")
+	);
+}
+
+/**
+ * Lists the tool work that happened after the last user prompt and before the
+ * failed assistant reply. Calls without a recorded result stay in `unknown` so
+ * the browser can warn that a retry may run them again.
+ */
+function turnOperations(messages: readonly AgentMessage[], endExclusive: number): TurnOperations {
+	let start = 0;
+	for (let index = endExclusive - 1; index >= 0; index--) {
+		if (readable(messages[index]!).role === "user") {
+			start = index + 1;
+			break;
+		}
+	}
+	const calls = new Map<string, string>();
+	const results = new Map<string, RecoveryOperation>();
+	for (let index = start; index < endExclusive; index++) {
+		const message = readable(messages[index]!);
+		if (message.role === "assistant" && Array.isArray(message.content)) {
+			for (const block of message.content as ReadableContentBlock[]) {
+				if (block?.type !== "toolCall" || typeof block.name !== "string") continue;
+				const callId = typeof block.id === "string" ? block.id : undefined;
+				if (callId) calls.set(callId, block.name);
+			}
+			continue;
+		}
+		if (message.role !== "toolResult") continue;
+		const callId = typeof message.toolCallId === "string" ? message.toolCallId : undefined;
+		if (!callId) continue;
+		const text = textOfContent(message.content).trim();
+		if (unknownToolOutcome(message, text)) continue;
+		results.set(callId, {
+			name: typeof message.toolName === "string" ? message.toolName : (calls.get(callId) ?? "tool"),
+			status: message.isError === true ? "failed" : "succeeded",
+			...(text ? { summary: displayLine(text) } : {}),
+		});
+	}
+	const completedAll: RecoveryOperation[] = [];
+	const unknownAll: RecoveryUnknownOperation[] = [];
+	for (const [callId, name] of calls) {
+		const result = results.get(callId);
+		if (result) completedAll.push(result);
+		else unknownAll.push({ name });
+	}
+	// Unknown calls are the risky ones: include them first, then spend the
+	// remaining budget on completed operations. Both orderings stay stable.
+	const unknown = unknownAll.slice(0, MAX_RECOVERY_OPERATIONS);
+	const completed = completedAll.slice(0, Math.max(0, MAX_RECOVERY_OPERATIONS - unknown.length));
+	return {
+		completed,
+		unknown,
+		truncated: completed.length < completedAll.length || unknown.length < unknownAll.length,
+	};
+}
+
+/** The operator-authored prompt for the turn, without harness-only reminders or image placeholders. */
+function promptTextOf(message: ReadableMessage): { text: string; hasImages: boolean } | undefined {
+	let text = "";
+	let hasImages = false;
+	if (typeof message.content === "string") text = message.content;
+	else if (Array.isArray(message.content)) {
+		const parts: string[] = [];
+		for (const block of message.content as ReadableContentBlock[]) {
+			if (block?.type === "text" && typeof block.text === "string") parts.push(block.text);
+			else if (block?.type === "image") hasImages = true;
+		}
+		text = parts.join("\n");
+	}
+	text = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, "").trim();
+	// An image-only prompt still has a recovery state: the image cannot be
+	// restored, but the browser must not fall back to the "[图片]" transcript.
+	if (!text && !hasImages) return undefined;
+	return { text, hasImages };
+}
+
+/** Short stable hash so same-millisecond failures with different text do not share a key. */
+function stableTextHash(value: string): string {
+	let hash = 2166136261;
+	for (let index = 0; index < value.length; index++) {
+		hash ^= value.charCodeAt(index);
+		hash = Math.imul(hash, 16777619);
+	}
+	return (hash >>> 0).toString(36);
+}
+
+/** Recovery metadata for a failed or user-stopped assistant reply. */
+function turnRecovery(
+	messages: readonly AgentMessage[],
+	endExclusive: number,
+	classification: { kind: TranscriptRecovery["kind"]; delivery: TranscriptRecovery["delivery"] },
+	errorText: string,
+	messageAt: number,
+): TranscriptRecovery {
+	const operations = turnOperations(messages, endExclusive);
+	let prompt: string | undefined;
+	let promptHasImages = false;
+	for (let index = endExclusive - 1; index >= 0; index--) {
+		const raw = messages[index]!;
+		const previous = readable(raw);
+		if (previous.role === "custom") {
+			const title = operatorTitleText(raw)?.trim();
+			if (!title) continue;
+			prompt = title;
+			break;
+		}
+		if (previous.role !== "user" || previous.synthetic === true) continue;
+		const candidate = promptTextOf(previous);
+		if (!candidate) continue;
+		prompt = candidate.text;
+		promptHasImages = candidate.hasImages;
+		break;
+	}
+	const promptTruncated = prompt !== undefined && prompt.length > MAX_CHAT_MESSAGE_CHARS;
+	return {
+		kind: classification.kind,
+		delivery: classification.delivery,
+		retryable: true,
+		completed: operations.completed,
+		unknown: operations.unknown,
+		...(operations.truncated ? { truncated: true } : {}),
+		...(prompt === undefined
+			? {}
+			: {
+					prompt: promptTruncated ? prompt.slice(0, MAX_CHAT_MESSAGE_CHARS) : prompt,
+					...(promptTruncated ? { promptTruncated: true } : {}),
+					...(promptHasImages ? { promptHasImages: true } : {}),
+				}),
+		key: `${messageAt}:${classification.kind}:${stableTextHash(errorText)}:${stableTextHash(prompt ?? "")}`,
+	};
+}
+
+/** Recovery metadata for a failed or user-stopped assistant reply. */
+export function assistantRecovery(
+	messages: readonly AgentMessage[],
+	message: ReadableMessage,
+	endExclusive: number,
+): TranscriptRecovery | undefined {
+	const stopReason = message.stopReason;
+	if (stopReason !== "error" && stopReason !== "aborted") return undefined;
+	const text = typeof message.errorMessage === "string" ? message.errorMessage : "";
+	const hadContent = textOfContent(message.content).trim().length > 0;
+	const classification = classifyModelFailure(text, {
+		aborted: stopReason === "aborted",
+		hadContent,
+	});
+	return turnRecovery(messages, endExclusive, classification, text, at(message));
+}
+
+/**
+ * A stop during tool execution is persisted as an interrupted tool result, not
+ * an aborted assistant message. Surface it as a stopped reply so the user still
+ * gets edit/continue/abandon and sees the interrupted call as unknown.
+ */
+function interruptedToolRecovery(
+	messages: readonly AgentMessage[],
+	message: ReadableMessage,
+	text: string,
+	index: number,
+): TranscriptRecovery | undefined {
+	if (message.isError !== true) return undefined;
+	if (!/^Interrupted by user\.?$/i.test(text)) return undefined;
+	for (let cursor = index + 1; cursor < messages.length; cursor++) {
+		const next = readable(messages[cursor]!).role;
+		if (next === "assistant" || next === "user") return undefined;
+	}
+	return turnRecovery(
+		messages,
+		index,
+		classifyModelFailure(text, { aborted: true }),
+		text,
+		at(message),
+	);
+}
+
+/** Parallel interrupted calls share one stopped card; only the last result emits it. */
+function hasLaterInterruptedResult(messages: readonly AgentMessage[], from: number): boolean {
+	for (let cursor = from + 1; cursor < messages.length; cursor++) {
+		const next = readable(messages[cursor]!);
+		if (next.role === "user") return false;
+		if (next.role !== "toolResult" || next.isError !== true) continue;
+		if (/^Interrupted by user\.?$/i.test(textOfContent(next.content).trim())) return true;
+	}
+	return false;
+}
+
 /**
  * Projects persisted agent messages into the browser-safe transcript contract.
  * Thinking blocks and provider payloads never cross. A call can show its
@@ -261,15 +484,26 @@ export function transcriptEntriesFromMessages(
 				}
 				blockIndex++;
 			}
-			if (
-				!searchText &&
-				message.stopReason === "error" &&
-				typeof message.errorMessage === "string" &&
-				message.errorMessage.trim()
-			)
-				entries.push(entry(`${base}:error`, "notice", message.errorMessage, messageAt, { error: true }));
-			else if (!searchText && raw.role === "assistant" && raw.stopReason === "aborted" && isUserInterruptAbort(raw))
-				entries.push(entry(`${base}:stopped`, "notice", "回答已停止", messageAt));
+			if (!searchText && message.stopReason === "error") {
+				const text =
+					typeof message.errorMessage === "string" && message.errorMessage.trim()
+						? message.errorMessage
+						: "模型请求失败（未返回原因）";
+				const recovery = assistantRecovery(messages, message, index);
+				entries.push(
+					entry(`${base}:error`, "notice", text, messageAt, {
+						error: true,
+						...(recovery ? { recovery } : {}),
+					}),
+				);
+			} else if (!searchText && raw.role === "assistant" && raw.stopReason === "aborted" && isUserInterruptAbort(raw)) {
+				const recovery = assistantRecovery(messages, message, index);
+				entries.push(
+					entry(`${base}:stopped`, "notice", "回答已停止", messageAt, {
+						...(recovery ? { recovery } : {}),
+					}),
+				);
+			}
 			continue;
 		}
 		if (message.role === "toolResult") {
@@ -332,6 +566,15 @@ export function transcriptEntriesFromMessages(
 					...(message.isError === true ? { error: true } : {}),
 				}),
 			);
+			if (!searchText && !hasLaterInterruptedResult(messages, index)) {
+				const stopped = interruptedToolRecovery(messages, message, text, index);
+				if (stopped)
+					entries.push(
+						entry(`${base}:stopped`, "notice", "回答已停止", messageAt, {
+							recovery: stopped,
+						}),
+					);
+			}
 			continue;
 		}
 		// Custom agent messages carry product-specific bookkeeping; show the type only.

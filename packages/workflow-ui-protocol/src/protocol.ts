@@ -11,6 +11,8 @@ import type { PersonalMemoryKind } from "./personal-memory";
 import type { ChatSoul } from "./chat-soul";
 
 export const GUI_PROTOCOL_VERSION = 1;
+/** Maximum text accepted by `chat.submit`; recovery prompts share this bound. */
+export const MAX_CHAT_MESSAGE_CHARS = 100_000;
 export const GUI_LOOPBACK_HOST = "127.0.0.1";
 /** The browser never receives an API key or a model credential object. */
 export const GUI_FORBIDDEN_PAYLOAD_KEYS = ["apiKey", "auth", "credentials", "env", "token"] as const;
@@ -164,9 +166,57 @@ export interface JobSummary {
 
 export interface GoalSnapshot {
 	objective: string;
-	status: "active" | "paused" | "completed" | "dropped";
+	status: "active" | "paused" | "budget-limited" | "completed" | "dropped";
 	tokensUsed: number;
 	tokenBudget?: number;
+}
+
+/**
+ * Why a model request failed, derived from the assistant stop reason and the
+ * provider error text. The browser uses it to offer next steps; it never
+ * replays tool work on its own.
+ */
+export type ModelFailureKind =
+	| "credential"
+	| "rate-limit"
+	| "network"
+	| "timeout"
+	| "cancelled"
+	| "config"
+	| "unknown";
+
+export interface RecoveryOperation {
+	name: string;
+	status: "succeeded" | "failed";
+	summary?: string;
+}
+
+export interface RecoveryUnknownOperation {
+	name: string;
+}
+
+/**
+ * In-place recovery metadata attached to an error/stopped transcript entry.
+ * `unknown` calls have no recorded result, so a retry may execute them again;
+ * the browser shows both lists before it sends a retry.
+ */
+export interface TranscriptRecovery {
+	kind: ModelFailureKind;
+	/** False when the request may not have reached the provider. */
+	delivery: "confirmed" | "unconfirmed";
+	retryable: boolean;
+	completed: RecoveryOperation[];
+	unknown: RecoveryUnknownOperation[];
+	/** Full user prompt for edit-and-resend; entry text may be display-clipped. */
+	prompt?: string;
+	/** True when `prompt` itself was capped before crossing the wire. */
+	promptTruncated?: boolean;
+	/** True when the original prompt carried images that cannot be restored here. */
+	promptHasImages?: boolean;
+	/** True when completed or unknown operation lists were capped. */
+	truncated?: boolean;
+	/** Stable across live and restored history projections for dismissal. */
+	key?: string;
 }
 
 export interface TranscriptEntry {
@@ -204,6 +254,8 @@ export interface TranscriptEntry {
 	shownLength?: number;
 	error?: boolean;
 	forkable?: true;
+	/** Present on failed/stopped replies; drives the in-place recovery actions. */
+	recovery?: TranscriptRecovery;
 }
 
 export interface TranscriptPage {
@@ -423,7 +475,21 @@ export type CodeMode = "off" | "on" | "auto";
 
 export type RuntimeActivity =
 	| { kind: "preparing" | "model"; since: number; lastTool?: { name: string; failed: boolean } }
-	| { kind: "thinking" | "reply" | "retry"; since: number }
+	| {
+			kind: "thinking" | "reply" | "retry";
+			since: number;
+			/** Present on auto-retry activity so the browser can show the countdown. */
+			attempt?: number;
+			maxAttempts?: number;
+			retryAt?: number;
+			errorMessage?: string;
+	  }
+	| {
+			kind: "compacting";
+			since: number;
+			reason?: RuntimeCompactionReason;
+			action?: RuntimeCompactionAction;
+	  }
 	| { kind: "tool"; since: number; toolName: string; toolCallId: string };
 
 /** One run-scoped capability grant; it is not an operation approval. */
@@ -451,6 +517,53 @@ export interface AuthorizationSnapshot {
 	light?: boolean;
 }
 
+export type RuntimeCompactionReason = "manual" | "threshold" | "overflow" | "idle" | "incomplete";
+export type RuntimeCompactionAction = "context-full" | "remote" | "handoff" | "shake" | "snapcompact";
+
+/** Compaction runs that the browser must not report as idle. */
+export interface RuntimeCompactionSnapshot {
+	running: boolean;
+	since: number;
+	reason?: RuntimeCompactionReason;
+	action?: RuntimeCompactionAction;
+	/** The last finished compaction in this session; cleared when a new one starts. */
+	result?: {
+		at: number;
+		ok: boolean;
+		aborted?: boolean;
+		skipped?: boolean;
+		willRetry?: boolean;
+		message?: string;
+	};
+}
+
+/** Auto-retry state, including the wait before the next attempt. */
+export interface RuntimeRetrySnapshot {
+	since: number;
+	attempt: number;
+	maxAttempts: number;
+	/** Epoch ms when the next attempt is expected; absent once it is in flight. */
+	retryAt?: number;
+	errorMessage?: string;
+}
+
+export type ModelPricingStatus = "fixed" | "free" | "included" | "variable" | "unknown";
+
+/**
+ * Lightweight usage strip. Context numbers are local estimates; `costUsd` is
+ * absent when pricing data is missing, so a recorded 0 is never shown as free.
+ */
+export interface RuntimeUsageSnapshot {
+	context?: { tokens: number; contextWindow: number; percent: number; estimated: true };
+	inputTokens: number;
+	outputTokens: number;
+	cacheReadTokens: number;
+	cacheWriteTokens: number;
+	totalTokens: number;
+	costUsd?: number;
+	pricing: ModelPricingStatus;
+}
+
 export interface RuntimeSnapshot {
 	scope: RuntimeScope;
 	session: SessionKey;
@@ -473,6 +586,14 @@ export interface RuntimeSnapshot {
 	stopUnconfirmed?: boolean;
 	goal?: GoalSnapshot;
 	outcome?: SessionOutcome;
+	/** Token/context/cost estimate for the current session. */
+	usage?: RuntimeUsageSnapshot;
+	/** Compaction state, including the last completion or failure. */
+	compaction?: RuntimeCompactionSnapshot;
+	/** Auto-retry countdown; status is `running` while this is present. */
+	retry?: RuntimeRetrySnapshot;
+	/** Error/stopped entry ids whose recovery actions the user dismissed. */
+	dismissedRecovery?: string[];
 }
 
 export interface ProjectTaskSnapshot {
@@ -770,8 +891,12 @@ export type GuiCommand = GuiCommandMeta &
 		| { type: "chat.paused.resume"; target: RuntimeScope; pauseId: string }
 		| { type: "chat.paused.discard"; target: RuntimeScope; pauseId: string }
 		| { type: "chat.stop"; target: RuntimeScope }
+		| { type: "chat.retry"; target: RuntimeScope }
+		| { type: "chat.compact"; target: RuntimeScope }
+		| { type: "chat.recovery.dismiss"; target: RuntimeScope; recoveryId: string }
 		| { type: "goal.read"; target: RuntimeScope }
 		| { type: "goal.pause"; target: RuntimeScope }
+		| { type: "goal.resume"; target: RuntimeScope }
 		| { type: "goal.drop"; target: RuntimeScope }
 		| { type: "interaction.answer"; target: RuntimeScope; requestId: string; answer: GuiInteractionAnswer }
 		| { type: "model.select"; target: RuntimeScope; model: ModelSelection }
@@ -820,6 +945,7 @@ export type GuiEvent =
 	| GuiEventEnvelope<"transcript.replace", TranscriptPage>
 	| GuiEventEnvelope<"transcript.delta", { session: SessionKey; entries: TranscriptEntry[] }>
 	| GuiEventEnvelope<"transcript.append", { session: SessionKey; entries: TranscriptEntry[] }>
+	| GuiEventEnvelope<"transcript.remove", { session: SessionKey; entryIds: string[] }>
 	| GuiEventEnvelope<"runtime", RuntimeSnapshot>
 	| GuiEventEnvelope<"jobs", { jobs: JobSummary[] }>
 	| GuiEventEnvelope<"interaction", PendingInteraction>

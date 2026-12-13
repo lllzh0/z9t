@@ -45,6 +45,7 @@ import type {
 	ProjectTaskWire,
 	ResourceSummary,
 	RuntimeScope,
+	RuntimeUsageSnapshot,
 	SessionKey,
 	SessionOrganizationAction,
 	SessionSearchHit,
@@ -69,8 +70,11 @@ import {
 	activateSessionCommand,
 	applyEvent,
 	answerFor,
+	compactCommand,
 	discardPausedCommand,
+	dismissRecoveryCommand,
 	draftFor,
+	goalCommand,
 	initialState,
 	isRunning,
 	mainDraftKey,
@@ -84,6 +88,7 @@ import {
 	readSessionCommand,
 	removeQueuedCommand,
 	resumePausedCommand,
+	retryCommand,
 	runtimePending,
 	sameSession,
 	selectModelCommand,
@@ -97,6 +102,15 @@ import {
 	uiSaveCommand,
 	type WorkbenchState,
 } from "./state";
+import {
+	failureKindLabel,
+	failureNextSteps,
+	latestRecoveryEntry,
+	promptForRecovery,
+	recoveryDiagnostic,
+	recoveryNeedsConfirmation,
+	recoveryPromptTruncated,
+} from "./failure-recovery";
 import { sessionBadge, skillOptions, tasksForSession } from "./navigation";
 import {
 	acceptDraftUiRevision,
@@ -439,6 +453,14 @@ let taskReadingPosition: TaskReadingPosition | undefined;
 let fragmentSelection: { sourceId: string; taskId: string } | undefined;
 let fragmentBusy = false;
 let fragmentFeedback: { text: string; error?: boolean } | undefined;
+let compactPending = false;
+let retryPending: string | undefined;
+let recoveryConfirm: string | undefined;
+let goalActionPending: "pause" | "resume" | "drop" | undefined;
+/** Failures whose history was checked before resending. */
+const recoveryChecked = new Set<string>();
+/** Local echo of chat.recovery.dismiss before the runtime snapshot catches up. */
+const dismissedRecoveryLocal = new Set<string>();
 const pendingResults = new Map<string, (result: CommandResult | undefined) => void>();
 const WORKBENCH_TITLE = "z9t · 本地工作台";
 const modelPicker = new ModelPicker(model => void chooseModel(model));
@@ -2075,6 +2097,164 @@ function adoptPausedText(text: string): void {
 	appRoot.querySelector<HTMLTextAreaElement>("#draft")?.focus({ preventScroll: true });
 }
 
+/** Put the failed prompt back into the editable composer without sending it. */
+function adoptRecoveryPrompt(entryId: string): void {
+	if (!canSend()) return;
+	const entry = state.transcript.find(item => item.id === entryId);
+	if (!entry?.recovery) return;
+	if (entry.recovery.delivery === "unconfirmed" && !recoveryChecked.has(recoveryStorageKey(recoveryKeyOf(entry))))
+		return;
+	const prompt = promptForRecovery(state.transcript, entryId);
+	if (prompt === undefined) {
+		pushNotice("warning", "找不到这条失败消息对应的原输入，未填充草稿。");
+		return;
+	}
+	if (prompt === "" && entry.recovery.promptHasImages) {
+		pushNotice("warning", "原输入只有图片；图片无法在输入框恢复。请重新附上图片后再发送。");
+		render();
+		appRoot.querySelector<HTMLTextAreaElement>("#draft")?.focus({ preventScroll: true });
+		return;
+	}
+	if (draft.trim() && draft.trim() !== prompt.trim()) {
+		pushNotice("warning", "输入框已有草稿；未替换。请先处理当前草稿，再使用「编辑并重发」。");
+		return;
+	}
+	draft = prompt;
+	draftDirty = true;
+	draftStatus = "idle";
+	if (draftKey) cacheDraft(draftKey, draft);
+	scheduleDraftSave();
+	render();
+	appRoot.querySelector<HTMLTextAreaElement>("#draft")?.focus({ preventScroll: true });
+	if (entry.recovery.promptHasImages)
+		pushNotice("warning", "原输入包含图片；这里只能恢复可编辑的文字部分，请核对后再发送。");
+	else if (recoveryPromptTruncated(state.transcript, entryId))
+		pushNotice("warning", "原输入超过可恢复上限，只放回了截断内容；请核对后再发送。");
+	else pushNotice("info", "原输入的可编辑文字已放回输入框，尚未发送；可修改后决定是否重发。");
+}
+
+function requestRecoveryRetry(entryId: string): void {
+	if (!canSend() || isRunning(state) || retryPending) return;
+	const entry = state.transcript.find(item => item.id === entryId);
+	if (!entry?.recovery) return;
+	if (entry.recovery.delivery === "unconfirmed" && !recoveryChecked.has(recoveryStorageKey(recoveryKeyOf(entry)))) {
+		pushNotice("warning", "这次请求可能未送达。请先查看最近消息，确认没有已送达的回合，再决定是否重试。");
+		return;
+	}
+	if (recoveryNeedsConfirmation(entry.recovery) && recoveryConfirm !== entryId) {
+		recoveryConfirm = entryId;
+		render();
+		return;
+	}
+	void sendRecoveryRetry(entryId);
+}
+
+async function sendRecoveryRetry(entryId: string): Promise<void> {
+	if (retryPending) return;
+	const command = retryCommand(state, context());
+	if (!command) return;
+	recoveryConfirm = undefined;
+	retryPending = entryId;
+	render();
+	const result = await awaitCommand(command);
+	if (retryPending === entryId) retryPending = undefined;
+	if (!result) pushNotice("warning", "重试结果未确认；请检查是否出现了新的模型请求，不要再次点击。");
+	else if (!result.ok) pushNotice("warning", result.message ?? "没有可继续的失败或中断回答。");
+	else pushNotice("info", "已请求继续上一轮；没有自动重放工具操作。");
+	render();
+}
+
+async function dismissRecovery(entryId: string): Promise<void> {
+	if (!canSend()) return;
+	const entry = state.transcript.find(item => item.id === entryId);
+	const recoveryId = entry ? recoveryKeyOf(entry) : entryId;
+	const command = dismissRecoveryCommand(state, recoveryId, context());
+	if (!command) return;
+	const key = recoveryStorageKey(recoveryId);
+	dismissedRecoveryLocal.add(key);
+	recoveryConfirm = undefined;
+	render();
+	const result = await awaitCommand(command);
+	if (!result?.ok) {
+		dismissedRecoveryLocal.delete(key);
+		if (result) pushNotice("warning", result.message ?? "放弃失败恢复失败；恢复操作仍可用。");
+		render();
+	}
+}
+
+function checkRecoveryHistory(entryId: string): void {
+	if (!canSend() || !state.session) return;
+	const entry = state.transcript.find(item => item.id === entryId);
+	recoveryChecked.add(recoveryStorageKey(entry ? recoveryKeyOf(entry) : entryId));
+	render();
+	openPreview(state.session);
+}
+
+function copyRecoveryDiagnostic(entryId: string): void {
+	const entry = state.transcript.find(item => item.id === entryId);
+	if (!entry) return;
+	const model = state.runtime?.model;
+	const text = recoveryDiagnostic(entry, {
+		model: model ? `${model.provider}/${model.id}` : undefined,
+		session: state.session ? `${state.session.presetId}/${state.session.sessionId}` : undefined,
+		at: entry.at,
+	});
+	const copy = navigator.clipboard?.writeText(text);
+	if (!copy) {
+		pushNotice("warning", "浏览器未提供复制接口；诊断信息已输出到控制台。");
+		console.log(text);
+		return;
+	}
+	void copy.then(
+		() => pushNotice("success", "诊断信息已复制。"),
+		() => pushNotice("warning", "浏览器未允许复制；诊断信息已输出到控制台。"),
+	);
+	console.log(text);
+}
+
+function checkRecoveryConnection(): void {
+	pushNotice(
+		"info",
+		"工作台连接正常。模型请求由当前供应商处理；可在「设置 → 模型」切换模型，或在终端检查供应商登录与网络。",
+	);
+	if (canSend()) {
+		activePanel = "runtime";
+		render();
+	}
+}
+
+async function requestCompact(): Promise<void> {
+	if (!canSend() || compactPending || isRunning(state)) return;
+	const command = compactCommand(state, context());
+	if (!command) return;
+	compactPending = true;
+	render();
+	const result = await awaitCommand(command);
+	compactPending = false;
+	if (!result) pushNotice("warning", "整理上下文的结果未确认；稍后按实际运行状态核对。");
+	else if (!result.ok) pushNotice("warning", result.message ?? "整理上下文未开始。");
+	else pushNotice("info", "已开始整理上下文；期间发送的消息会排队。");
+	render();
+}
+
+async function runGoalAction(action: "pause" | "resume" | "drop"): Promise<void> {
+	if (!canSend() || goalActionPending) return;
+	const command = goalCommand(state, action, context());
+	if (!command) return;
+	goalActionPending = action;
+	render();
+	const result = await awaitCommand(command);
+	goalActionPending = undefined;
+	if (!result) pushNotice("warning", "目标操作结果未确认；请重新读取当前运行状态。");
+	else if (!result.ok) pushNotice("warning", result.message ?? "目标操作被拒绝。");
+	else
+		pushNotice(
+			"info",
+			action === "pause" ? "目标已暂停；计划、模式和预设控件已恢复。" : action === "resume" ? "目标已继续。" : "目标已放弃。",
+		);
+	render();
+}
+
 async function resumePaused(id: string): Promise<void> {
 	if (!canSend()) return;
 	const command = resumePausedCommand(state, id, context());
@@ -2200,7 +2380,7 @@ function liveTranscriptContent(): string {
 	return (
 		renderTranscript(
 			state.transcript.map(entry => displayEntry(state.session, entry)),
-			entry => renderEntry(entry, undefined, false, state.session),
+			renderLiveEntry,
 			{
 				jobs: state.runtime?.jobs,
 				canOpenLogs: canSend(),
@@ -2210,6 +2390,10 @@ function liveTranscriptContent(): string {
 			},
 		) || '<p class="empty">发送第一条消息开始。</p>'
 	);
+}
+
+function renderLiveEntry(entry: TranscriptEntry): string {
+	return renderEntry(entry, undefined, false, state.session, { live: true });
 }
 
 function renderLiveEntries(updates: TranscriptEntry[]): boolean {
@@ -2245,9 +2429,9 @@ function renderLiveEntries(updates: TranscriptEntry[]): boolean {
 			const current = transcript.querySelector(selector);
 			if (current) {
 				const focused = current === document.activeElement;
-				current.outerHTML = renderEntry(displayed, undefined, false, state.session);
+				current.outerHTML = renderLiveEntry(displayed);
 				if (focused) transcript.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true });
-			} else transcript.insertAdjacentHTML("beforeend", renderEntry(displayed, undefined, false, state.session));
+			} else transcript.insertAdjacentHTML("beforeend", renderLiveEntry(displayed));
 		}
 		if (!follow && !restoreTranscriptAnchor(transcript, anchor)) transcript.scrollTop = top;
 	}
@@ -2326,7 +2510,29 @@ function replyStatus(): ReplyStatus | undefined {
 			jump: { label: request.kind === "question" ? "查看问题" : "查看审批", requestId: request.requestId },
 		};
 	if (runtime?.status === "stopping") return { label: "正在停止" };
-	if (activity?.kind === "retry") return { label: "正在重试模型请求", since: activity.since };
+	if (activity?.kind === "retry") {
+		const attempt = activity.attempt ?? 1;
+		const max = activity.maxAttempts ?? 1;
+		const remaining =
+			activity.retryAt === undefined ? 0 : Math.max(0, Math.ceil((activity.retryAt - Date.now()) / 1000));
+		return {
+			label:
+				remaining > 0
+					? `正在重试模型请求 · ${remaining} 秒后进行第 ${attempt}/${max} 次尝试`
+					: `正在重试模型请求 · 第 ${attempt}/${max} 次尝试`,
+			since: activity.since,
+			...(activity.errorMessage
+				? { note: `上次错误 · ${activity.errorMessage.length > 120 ? `${activity.errorMessage.slice(0, 120)}…` : activity.errorMessage}` }
+				: {}),
+		};
+	}
+	if (activity?.kind === "compacting") {
+		return {
+			label: "正在整理上下文",
+			since: activity.since,
+			note: "整理期间发送的消息会排队；可以停止整理，或等待完成后再切换会话。",
+		};
+	}
 	if (!isRunning(state)) return;
 	if (activity?.kind === "tool") {
 		const entry = state.transcript.findLast(item => item.tool?.callId === activity.toolCallId);
@@ -3131,9 +3337,147 @@ function renderPresetSwitchStatus(): string {
 	</section>`;
 }
 
+function formatTokenCount(value: number): string {
+	if (!Number.isFinite(value)) return "未知";
+	if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(value >= 10_000_000 ? 0 : 1)}M`;
+	if (value >= 1_000) return `${(value / 1_000).toFixed(value >= 100_000 ? 0 : 1)}k`;
+	return String(Math.round(value));
+}
+
+function pricingLabel(pricing: "fixed" | "free" | "included" | "variable" | "unknown" | undefined): string {
+	switch (pricing) {
+		case "fixed":
+			return "按目录价格";
+		case "free":
+			return "免费";
+		case "included":
+			return "订阅内";
+		case "variable":
+		case "unknown":
+		default:
+			return "价格未知";
+	}
+}
+
+function costLabel(usage: RuntimeUsageSnapshot | undefined): string {
+	if (!usage) return "未知";
+	if (usage.pricing === "free") return "免费";
+	if (usage.pricing === "included") return "订阅内";
+	if (usage.pricing !== "fixed") return "未知（缺少定价数据）";
+	if (usage.costUsd === undefined) return "未知（缺少定价数据）";
+	const value = usage.costUsd;
+	return value > 0 && value < 0.01 ? `$${value.toFixed(6)}` : `$${value.toFixed(4)}`;
+}
+
+function goalStatusLabel(status: "active" | "paused" | "budget-limited" | "completed" | "dropped"): string {
+	switch (status) {
+		case "active":
+			return "进行中";
+		case "paused":
+			return "已暂停";
+		case "budget-limited":
+			return "用量受限";
+		case "completed":
+			return "已完成";
+		case "dropped":
+			return "已放弃";
+	}
+}
+
+function compactionStatusText(): string {
+	const compaction = state.runtime?.compaction;
+	if (!compaction) return "";
+	if (compaction.running) return "正在整理上下文…";
+	const result = compaction.result;
+	if (!result) return "";
+	if (result.ok) return `上次整理完成 · ${new Date(result.at).toLocaleTimeString()}`;
+	if (result.aborted) return "上次整理已中止";
+	if (result.skipped) return "上次整理被跳过";
+	return `上次整理失败：${result.message ?? "未知原因"}`;
+}
+
+/** Lightweight usage/context/goal strip; never reads trace bodies. */
+function renderRuntimeStrip(): string {
+	const runtime = state.runtime;
+	if (!runtime) return "";
+	const usage = runtime.usage;
+	const context = usage?.context;
+	const model = runtime.model;
+	const compaction = runtime.compaction;
+	const compactionBusy = compactPending || compaction?.running === true;
+	const compactDisabled = !canSend() || isRunning(state) || compactionBusy;
+	const compactTitle = !canSend()
+		? "只读窗口：整理上下文需要先接管控制"
+		: compaction?.running || compactPending
+			? "正在整理上下文；完成前不会重复执行"
+			: isRunning(state)
+				? runtime.retry
+					? "正在自动重试模型请求；完成后可整理"
+					: "回答仍在运行；先停止或等待完成再整理上下文"
+				: "按当前会话整理上下文；整理期间发送的消息会排队";
+	const failure = latestRecoveryEntry(state.transcript);
+	const goal = runtime.goal;
+	const goalBlocksControls = goal?.status === "active" || goal?.status === "budget-limited";
+	const goalHint = goal
+		? goalBlocksControls
+			? "目标进行中：计划模式、运行模式和预设切换暂不可用；暂停或放弃目标后恢复。"
+			: "目标已暂停：计划模式、运行模式和预设切换已恢复；继续会重新启动目标。"
+		: "";
+	const goalResumeTitle = isRunning(state)
+		? "回答正在运行；先停止或等待完成再继续目标"
+		: canSend()
+			? ""
+			: "只读窗口：继续目标需要先接管控制";
+	const goalActions = goal
+		? `<span class="goal-actions">
+			${
+				goalBlocksControls
+					? `<button type="button" data-goal-action="pause" ${canSend() && !goalActionPending ? "" : "disabled"}>${goalActionPending === "pause" ? "暂停中…" : "暂停"}</button>`
+					: `<button type="button" data-goal-action="resume" title="${esc(goalResumeTitle)}" ${canSend() && !goalActionPending && !isRunning(state) ? "" : "disabled"}>${goalActionPending === "resume" ? "继续中…" : "继续"}</button>`
+			}
+			<button type="button" data-goal-action="drop" ${canSend() && !goalActionPending ? "" : "disabled"}>${goalActionPending === "drop" ? "放弃中…" : "放弃"}</button>
+		</span>`
+		: "";
+	return `<section class="runtime-strip" aria-label="用量与上下文">
+		<div class="runtime-strip-row">
+			<span class="strip-item"><strong>模型</strong> ${esc(model ? shortModelName(state.models.find(item => item.key === modelSelectionKey(model)) ?? { label: model.id, provider: model.provider, id: model.id }) : "未知")} <span class="badge" title="费用状态">${esc(pricingLabel(usage?.pricing))}</span></span>
+			<span class="strip-item" title="按本地消息估算，与供应商账单或服务端统计可能不同"><strong>上下文</strong> ${context ? `${Math.round(context.percent)}%（约 ${formatTokenCount(context.tokens)} / ${formatTokenCount(context.contextWindow)}，估算）` : "未知"}</span>
+			<span class="strip-item"><strong>用量</strong> 输入 ${usage ? formatTokenCount(usage.inputTokens) : "未知"} · 输出 ${usage ? formatTokenCount(usage.outputTokens) : "未知"}${usage && usage.cacheReadTokens ? ` · 缓存读 ${formatTokenCount(usage.cacheReadTokens)}` : ""}</span>
+			<span class="strip-item"><strong>费用</strong> ${esc(costLabel(usage))}</span>
+			<span class="strip-item strip-compaction" role="status">${esc(compactionStatusText())}</span>
+			<button type="button" id="compact-context" title="${esc(compactTitle)}" ${compactDisabled ? "disabled" : ""}>${compactionBusy ? "正在整理…" : "整理上下文"}</button>
+			${failure?.recovery ? `<span class="badge strip-failure" title="工作台连接正常；这是模型请求状态">${failure.recovery.kind === "cancelled" ? "回答已停止" : "模型请求失败"} · ${esc(failureKindLabel(failure.recovery.kind))}</span>` : ""}
+		</div>
+		${
+			goal
+				? `<div class="runtime-goal" role="group" aria-label="持续目标">
+			<strong>持续目标</strong>
+			<span class="badge goal-status" data-status="${esc(goal.status)}">${esc(goalStatusLabel(goal.status))}</span>
+			<span class="goal-objective" title="${esc(goal.objective)}">${esc(goal.objective)}</span>
+			<span class="goal-usage">tokens ${goal.tokensUsed.toLocaleString()}${goal.tokenBudget === undefined ? "" : ` / ${goal.tokenBudget.toLocaleString()}`}</span>
+			${goalActions}
+			<span class="hint">${esc(goalHint)}</span>
+		</div>`
+				: ""
+		}
+	</section>`;
+}
+
 function shell(): string {
 	const runtime = state.runtime;
 	const running = isRunning(state);
+	const goalBlocksControls =
+		runtime?.goal?.status === "active" || runtime?.goal?.status === "budget-limited";
+	const planTitle = goalBlocksControls
+		? "持续目标进行中：计划模式已锁定；先在下方暂停或放弃目标"
+		: "";
+	const busyTitle = running
+		? runtime?.compaction?.running
+			? "正在整理上下文；完成或停止后可切换"
+			: runtime?.retry
+				? "正在自动重试模型请求；完成或停止后可切换"
+				: "回答仍在运行；先停止或等待完成"
+		: "";
 	const progress = projectProgress(state.project);
 	const sessions: WorkbenchState["sessions"] =
 		runtime && !state.sessions.some(item => sameSession(item.key, runtime.session))
@@ -3155,7 +3499,7 @@ function shell(): string {
 	<header class="topbar">
 		<button type="button" id="toggle-sidebar" aria-controls="session-sidebar" aria-expanded="${sidebarOpen}">会话</button>
 		<div class="brand">z9t<span class="tag">本地工作台</span></div>
-		<div class="status status-${state.status}">${replay ? "正在恢复消息" : state.status === "open" ? "已连接" : state.status === "connecting" ? "连接中" : "已断开"}</div>
+		<div class="status status-${state.status}" title="只表示浏览器与本机工作台之间的连接；模型请求状态见下方用量条和失败消息">工作台 · ${replay ? "正在恢复消息" : state.status === "open" ? "已连接" : state.status === "connecting" ? "连接中" : "已断开"}</div>
 		<button type="button" id="choose-workspace" class="workspace-trigger" aria-label="切换工作区" title="${esc(state.cwd ?? "切换工作区")}" aria-expanded="${activePanel === "workspaces"}" ${canSend() && !switchingSession ? "" : "disabled"}>${esc(state.cwd ? folderName(state.cwd) : "切换工作区")} <span aria-hidden="true">▾</span></button>
 		${state.projectRules ? `<button type="button" id="project-rules-badge" class="badge" data-panel="runtime" title="${esc(formatProjectRules(state.projectRules))}" aria-label="项目规则来源">规则 · ${esc(projectRulesStatusLabel(state.projectRules))}</button>` : ""}
 		${state.project ? `<button id="project-capsule" class="project-capsule ${activePanel === "project" ? "active" : ""}">项目 · 已完成 ${progress.done}/${progress.total} · 关注 ${progress.focused} · 等你 ${progress.waiting}</button>` : ""}
@@ -3163,7 +3507,7 @@ function shell(): string {
 		${control === false ? `<span class="badge readonly-badge">只读</span><button id="take-control">接管控制</button>` : ""}
 		${state.resourcesEnabled ? `<span class="badge trace-recording-badge" id="trace-recording-badge" title="请求轨迹正在记录到本机会话状态目录；可在设置或轨迹面板停止">记录中 · 请求轨迹</span>` : ""}
 		<div class="controls">
-			<label class="toggle"><input type="checkbox" id="plan-toggle" ${runtime?.plan ? "checked" : ""} ${runtime && canSend() && !switchingSession && runtime.goal?.status !== "active" ? "" : "disabled"}/> 计划模式</label>
+			<label class="toggle" title="${esc(planTitle)}"><input type="checkbox" id="plan-toggle" ${runtime?.plan ? "checked" : ""} ${runtime && canSend() && !switchingSession && !goalBlocksControls ? "" : "disabled"}/> 计划模式</label>
 			<select id="permissions" aria-label="授权方式" title="${runtime ? `当前：${approvalModeLabel(runtime.permissions)}` : "授权方式"}" ${runtime && canSend() && !running && !switchingSession ? "" : "disabled"}>
 				${(["manual", "auto", "full"] as const)
 					.map(
@@ -3178,7 +3522,7 @@ function shell(): string {
 	<div class="body">
 		<aside id="session-sidebar" class="sidebar${sidebarOpen ? " sidebar-open" : ""}" aria-label="会话">
 			<button type="button" id="close-sidebar">关闭会话栏</button>
-			<button id="new-session" class="primary" ${switchingSession || modelChangePending || !canSend() ? "disabled" : ""}>＋ 新会话</button>
+			<button id="new-session" class="primary" title="${esc(busyTitle)}" ${switchingSession || modelChangePending || running || !canSend() ? "disabled" : ""}>＋ 新会话</button>
 			<h2>会话</h2>
 			<div class="session-filters" aria-label="会话筛选">
 				<button type="button" id="show-recent-sessions" aria-pressed="${!showArchivedSessions}">未归档</button>
@@ -3239,6 +3583,7 @@ function shell(): string {
 				<button type="button" id="reply-jump" hidden></button>
 				<button type="button" id="running-jobs" hidden></button>
 			</div>
+			${renderRuntimeStrip()}
 			<form class="composer" id="composer">
 				${renderWorkbenchCommands()}
 				${renderSkills()}
@@ -4400,7 +4745,7 @@ function renderRuntimePanel(): string {
 			runtime?.codeMode === undefined
 				? ""
 				: `<label class="runtime-row">Code Mode
-			<select id="code-mode-select" ${canSend() && !isRunning(state) && !switchingSession && runtime.goal?.status !== "active" ? "" : "disabled"}>
+			<select id="code-mode-select" title="${runtime.goal?.status === "active" || runtime.goal?.status === "budget-limited" ? "持续目标进行中：先暂停或放弃目标" : ""}" ${canSend() && !isRunning(state) && !switchingSession && runtime.goal?.status !== "active" && runtime.goal?.status !== "budget-limited" ? "" : "disabled"}>
 				${Object.entries({ off: "关闭", on: "手动开启", auto: "自动使用" })
 					.map(
 						([mode, label]) =>
@@ -4426,14 +4771,14 @@ function renderRuntimePanel(): string {
 			${traceConsent ? renderTraceConsent() : ""}`;
 		})()}
 		<div class="runtime-row">计划模式：${runtime?.plan ? "开" : "关"} · 权限：${runtime ? esc(approvalModeLabel(runtime.permissions)) : "-"}（可在顶栏切换${runtime?.permissions === "full" ? "；完整授权仅本会话" : ""}）</div>
-		<div class="runtime-row">预设：<select id="preset-select" ${canSend() && !switchingSession && !presetSwitchBlocked() ? "" : "disabled"}>${state.presets
+		<div class="runtime-row">预设：<select id="preset-select" title="${esc(presetSwitchBlocked() ? (runtime?.compaction?.running ? "正在整理上下文；完成或停止后可切换" : runtime?.retry ? "正在自动重试模型请求；完成或停止后可切换" : pausedMessageCount() ? "还有已暂停消息：先「继续」或「丢弃」，再切换" : "当前会话忙，结束后可切换") : "切换会重启工作进程并载入新预设")}" ${canSend() && !switchingSession && !presetSwitchBlocked() ? "" : "disabled"}>${state.presets
 			.map(
 				item =>
 					`<option value="${esc(item.id)}" ${item.id === runtime?.scope.presetId ? "selected" : ""}>${esc(item.label || item.id)}</option>`,
 			)
 			.join(
 				"",
-			)}</select>（${presetSwitchBlocked() ? (pausedMessageCount() ? "还有已暂停消息：先「继续」或「丢弃」，再切换" : "当前会话忙，结束后可切换") : "选择后先预览能力，再确认切换"}）</div>
+			)}</select>（${presetSwitchBlocked() ? (pausedMessageCount() ? "还有已暂停消息：先「继续」或「丢弃」，再切换" : runtime?.compaction?.running ? "正在整理上下文，结束后可切换" : runtime?.retry ? "正在自动重试，结束后可切换" : "当前会话忙，结束后可切换") : "选择后先预览能力，再确认切换"}）</div>
 		${renderPresetPreview()}
 		${renderAuthorizationSection()}
 		${renderProjectRulesSection()}
@@ -4877,11 +5222,117 @@ function entryRangeLabel(entry: TranscriptEntry): string {
 	return `第 ${(start + 1).toLocaleString()}–${end.toLocaleString()} 字 / 共 ${total.toLocaleString()} 字`;
 }
 
+function recoveryKeyOf(entry: TranscriptEntry): string {
+	return entry.recovery?.key ?? entry.id;
+}
+
+function recoveryStorageKey(recoveryId: string): string {
+	return `${state.session?.presetId ?? ""}/${state.session?.sessionId ?? ""}:${recoveryId}`;
+}
+
+function renderRecoveryBlock(entry: TranscriptEntry): string {
+	const recovery = entry.recovery;
+	if (!recovery || latestRecoveryEntry(state.transcript)?.id !== entry.id) return "";
+	const recoveryId = recoveryKeyOf(entry);
+	const key = recoveryStorageKey(recoveryId);
+	if (dismissedRecoveryLocal.has(key) || state.runtime?.dismissedRecovery?.includes(recoveryId)) return "";
+	const prompt = promptForRecovery(state.transcript, entry.id);
+	const busy = retryPending === entry.id;
+	const unconfirmed = recovery.delivery === "unconfirmed";
+	const checked = recoveryChecked.has(key);
+	const goal = state.runtime?.goal;
+	const goalBlocks = goal?.status === "active" || goal?.status === "budget-limited";
+	const retryDisabled = !canSend() || isRunning(state) || busy || (unconfirmed && !checked);
+	const retryTitle = !canSend()
+		? "只读窗口：恢复操作需要先接管控制"
+		: isRunning(state)
+			? "回答仍在运行；先停止或等待完成"
+			: unconfirmed && !checked
+				? "请求可能未送达；请先查看最近消息再重试"
+				: recovery.unknown.length
+					? "有结果未知的操作；确认后才会重试"
+					: "";
+	const editDisabled = !canSend() || prompt === undefined || busy || (unconfirmed && !checked);
+	const editTitle = !canSend()
+		? "只读窗口：恢复操作需要先接管控制"
+		: unconfirmed && !checked
+			? "请求可能未送达；请先查看最近消息再编辑重发"
+			: prompt === undefined
+				? "找不到这条失败消息对应的原输入"
+				: busy
+					? "正在处理这条失败恢复"
+					: "";
+	const modelTitle = !canSend()
+		? "只读窗口：切换模型需要先接管控制"
+		: goalBlocks
+			? "持续目标进行中：先在下方暂停目标再切换模型"
+			: isRunning(state)
+				? "回答仍在运行；先停止或等待完成"
+				: canChangeModel()
+					? ""
+					: "当前会话忙，暂时不能切换模型";
+	const heading = recovery.kind === "cancelled" ? "回答已停止" : "模型请求失败";
+	const completed = recovery.completed.length
+		? `<div class="recovery-operations"><strong>已完成的操作</strong><ul>${recovery.completed
+				.map(
+					item =>
+						`<li>${esc(item.name)} · ${item.status === "failed" ? "失败" : "成功"}${item.summary ? `<span class="hint">${esc(item.summary)}</span>` : ""}</li>`,
+				)
+				.join("")}</ul></div>`
+		: "";
+	const unknown = recovery.unknown.length
+		? `<div class="recovery-operations recovery-unknown"><strong>结果未知的操作（重试可能再次执行）</strong><ul>${recovery.unknown
+				.map(item => `<li>${esc(item.name)}</li>`)
+				.join("")}</ul></div>`
+		: "";
+	const truncated = recovery.truncated
+		? '<p class="recovery-delivery">操作列表过长，这里只显示了一部分；重试前请核对完整会话记录。</p>'
+		: "";
+	const confirmation =
+		recoveryConfirm === entry.id
+			? `<div class="recovery-confirm" role="alert">
+				<p>${recovery.unknown.length
+					? `有 ${recovery.unknown.length} 个操作结果未知；确认重试可能会再次执行它们。`
+					: "确认重试这个失败回合？不会自动重放工具调用。"}</p>
+				<button type="button" class="primary" data-recovery-confirm="${esc(entry.id)}" ${retryDisabled ? "disabled" : ""}>确认重试</button>
+				<button type="button" data-recovery-cancel="${esc(entry.id)}">取消</button>
+			</div>`
+			: "";
+	return `<div class="entry-recovery" role="group" aria-label="失败恢复">
+		<p class="recovery-summary"><strong>${heading}</strong> · ${esc(failureKindLabel(recovery.kind))}</p>
+		<p class="recovery-next">${esc(failureNextSteps(recovery.kind))}</p>
+		${
+			unconfirmed
+				? `<p class="recovery-delivery">请求可能尚未送达模型。${checked ? "已查看最近消息；确认历史中没有这一轮后再重试。" : "建议先查看最近消息，确认没有已送达的回合。"}</p>`
+				: '<p class="recovery-delivery">请求已送达供应商；错误发生在响应阶段。</p>'
+		}
+		${completed}
+		${unknown}
+		${truncated}
+		<div class="recovery-actions">
+			<button type="button" data-recovery-model="${esc(entry.id)}" title="${esc(modelTitle)}" ${canChangeModel() ? "" : "disabled"}>切换模型</button>
+			<button type="button" data-recovery-connection="${esc(entry.id)}">检查连接</button>
+			<button type="button" data-recovery-copy="${esc(entry.id)}">复制诊断</button>
+			<button type="button" data-recovery-edit="${esc(entry.id)}" title="${esc(editTitle)}" ${editDisabled ? "disabled" : ""}>编辑并重发</button>
+			${unconfirmed && !checked ? `<button type="button" data-recovery-history="${esc(entry.id)}" ${canSend() ? "" : "disabled"}>查看最近消息</button>` : ""}
+			<button type="button" data-recovery-retry="${esc(entry.id)}" title="${esc(retryTitle)}" ${retryDisabled ? "disabled" : ""}>${busy ? "处理中…" : recovery.kind === "cancelled" ? "继续" : "重试 / 继续"}</button>
+			<button type="button" data-recovery-dismiss="${esc(entry.id)}" ${canSend() && !busy ? "" : "disabled"}>放弃</button>
+		</div>
+		${confirmation}
+	</div>`;
+}
+
+interface EntryRenderOptions {
+	/** Only the live transcript offers recovery actions; previews stay read-only. */
+	live?: boolean;
+}
+
 function renderEntry(
 	entry: TranscriptEntry,
 	focus?: TranscriptPage["focus"],
 	offerFragment = false,
 	session?: SessionKey,
+	options: EntryRenderOptions = {},
 ): string {
 	const focused = focus?.entryId === entry.id;
 	const liveFocus =
@@ -4933,9 +5384,10 @@ function renderEntry(
 		body = entry.streaming
 			? `<div class="entry-text markdown streaming">${renderStreamingMarkdown(entry.text)}</div>`
 			: `<div class="entry-text markdown">${renderMarkdown(entry.text)}</div>`;
+	const recovery = options.live ? renderRecoveryBlock(entry) : "";
 	return `<article data-entry-id="${esc(entry.id)}" tabindex="-1" class="entry role-${entry.role}${entry.error ? " is-error" : ""}${fragmentFocused ? " entry-focused" : ""}"${entry.truncated ? ' data-entry-truncated="true"' : ""}>
 		<div class="entry-head"><span class="role">${roleLabel(entry.role)}</span>${execution}${steering}${streaming}${truncated}<time>${new Date(entry.at || Date.now()).toLocaleTimeString()}</time>${attach}${fork}</div>
-		${body}${actions}
+		${body}${actions}${recovery}
 	</article>`;
 }
 
@@ -6087,6 +6539,7 @@ function presetSwitchBlocked(): boolean {
 				runtime.queuedMessages?.length ||
 				runtime.pausedMessages?.length ||
 				runtime.goal?.status === "active" ||
+				runtime.goal?.status === "budget-limited" ||
 				runtime.jobs.some(job => job.status === "running")))
 	);
 }
@@ -7599,6 +8052,61 @@ function bind(): void {
 	}
 	appRoot.querySelector("[data-resume-all-paused]")?.addEventListener("click", () => void resumeAllPaused());
 	appRoot.querySelector("[data-discard-all-paused]")?.addEventListener("click", () => void discardAllPaused());
+	appRoot.querySelector("#compact-context")?.addEventListener("click", () => void requestCompact());
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-goal-action]")) {
+		button.addEventListener("click", () => {
+			const action = button.dataset.goalAction;
+			if (action === "pause" || action === "resume" || action === "drop") void runGoalAction(action);
+		});
+	}
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-recovery-edit]")) {
+		button.addEventListener("click", () => {
+			const entryId = button.dataset.recoveryEdit;
+			if (entryId) adoptRecoveryPrompt(entryId);
+		});
+	}
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-recovery-retry]")) {
+		button.addEventListener("click", () => {
+			const entryId = button.dataset.recoveryRetry;
+			if (entryId) requestRecoveryRetry(entryId);
+		});
+	}
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-recovery-confirm]")) {
+		button.addEventListener("click", () => {
+			const entryId = button.dataset.recoveryConfirm;
+			if (entryId && !isRunning(state)) void sendRecoveryRetry(entryId);
+		});
+	}
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-recovery-cancel]")) {
+		button.addEventListener("click", () => {
+			recoveryConfirm = undefined;
+			render();
+		});
+	}
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-recovery-dismiss]")) {
+		button.addEventListener("click", () => {
+			const entryId = button.dataset.recoveryDismiss;
+			if (entryId) void dismissRecovery(entryId);
+		});
+	}
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-recovery-history]")) {
+		button.addEventListener("click", () => {
+			const entryId = button.dataset.recoveryHistory;
+			if (entryId) checkRecoveryHistory(entryId);
+		});
+	}
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-recovery-copy]")) {
+		button.addEventListener("click", () => {
+			const entryId = button.dataset.recoveryCopy;
+			if (entryId) copyRecoveryDiagnostic(entryId);
+		});
+	}
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-recovery-connection]")) {
+		button.addEventListener("click", () => checkRecoveryConnection());
+	}
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-recovery-model]")) {
+		button.addEventListener("click", () => openModelPicker("choose-model"));
+	}
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-decision]")) {
 		button.addEventListener("click", () => {
 			const requestId = button.dataset.request ?? "";

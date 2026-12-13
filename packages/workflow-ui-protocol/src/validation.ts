@@ -6,6 +6,7 @@ import {
 	MAX_APPROVAL_REVIEW_CHARS,
 	MAX_APPROVAL_TARGET_CHARS,
 	MAX_APPROVAL_TOOL_CHARS,
+	MAX_CHAT_MESSAGE_CHARS,
 	MAX_INTERACTION_DETAIL_CHARS,
 	MAX_INTERACTION_OPTION_CHARS,
 	MAX_INTERACTION_OPTIONS,
@@ -28,7 +29,7 @@ import { MAX_PERSONAL_MEMORY_CHARS, PERSONAL_MEMORY_KINDS } from "./personal-mem
 import { CHAT_SOULS } from "./chat-soul";
 
 const MAX_ID_CHARS = 200;
-const MAX_MESSAGE_CHARS = 100_000;
+const MAX_MESSAGE_CHARS = MAX_CHAT_MESSAGE_CHARS;
 const MAX_PROMPT_CHARS = 20_000;
 const MAX_TICKET_CHARS = 512;
 const MAX_WORKSPACE_PATH_CHARS = 4096;
@@ -614,12 +615,25 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 			requireString(input, "pauseId", "", MAX_ID_CHARS);
 			break;
 		case "chat.stop":
+		case "chat.retry":
+		case "chat.compact":
 		case "personal.read":
 		case "goal.read":
 		case "goal.pause":
+		case "goal.resume":
 		case "goal.drop":
 			requireTarget(input, "runtime");
 			break;
+		case "chat.recovery.dismiss": {
+			requireTarget(input, "runtime");
+			// The field was briefly called entryId; accept it for older browsers
+			// without bumping the protocol version, then normalize.
+			const legacyEntryId = (input as { entryId?: unknown }).entryId;
+			const recoveryId = input.recoveryId ?? legacyEntryId;
+			requireString({ recoveryId }, "recoveryId", "", MAX_ID_CHARS);
+			input.recoveryId = recoveryId;
+			break;
+		}
 		case "interaction.answer":
 			requireTarget(input, "runtime");
 			requireString(input, "requestId", "", MAX_ID_CHARS);
