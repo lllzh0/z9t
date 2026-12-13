@@ -1995,14 +1995,11 @@ button.primary {
 }
 
 /* The workbench chooses the layout from the measured viewport (main.ts).
-   Docked: both surfaces keep the composer in their own column.
+   Docked: the open panel/preview keeps the composer in its own column.
    Drawer: the overlay is modal; the background is inert and the backdrop
    only closes ordinary panels, never answers an approval. */
 .workbench[data-panel-layout="dock"] > .body {
 	margin-right: 404px;
-}
-.workbench[data-panel-layout="dock"][data-open-panels="2"] > .body {
-	margin-right: 808px;
 }
 .workbench[data-panel-layout="dock"] > .preview-overlay {
 	position: fixed;
@@ -2010,9 +2007,6 @@ button.primary {
 	width: 380px;
 	max-height: none;
 	z-index: 20;
-}
-.workbench[data-panel-layout="dock"][data-open-panels="2"] > .preview-overlay {
-	right: 404px;
 }
 .workbench[data-panel-layout="drawer"] > .drawer-backdrop {
 	display: block;

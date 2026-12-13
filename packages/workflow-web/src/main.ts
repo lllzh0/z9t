@@ -3008,7 +3008,7 @@ function preferredPanelLayout(): PanelLayout {
 	return choosePanelLayout({
 		narrow: !!narrowLayout?.matches,
 		viewportWidth: window.innerWidth || document.documentElement.clientWidth || 0,
-		openSurfaces: (activePanel ? 1 : 0) + (previewSession ? 1 : 0),
+		panelOpen: !!activePanel || !!previewSession,
 	});
 }
 
@@ -3067,9 +3067,9 @@ function closePanel(): void {
 	if (panelOpener) document.getElementById(panelOpener)?.focus({ preventScroll: true });
 }
 
-/** An explicit panel request replaces an open preview so the panel is visible. */
+/** An explicit panel request replaces an open or still-loading preview. */
 function closePreviewForPanel(): void {
-	if (!previewSession) return;
+	if (!previewSession && !previewCommand) return;
 	closePreview();
 }
 
@@ -3891,7 +3891,7 @@ function shell(): string {
 		.map(renderInteraction)
 		.join("");
 	return `
-<div class="workbench" data-panel-layout="${panelLayout}" data-open-panels="${(activePanel ? 1 : 0) + (previewSession ? 1 : 0)}" data-has-project="${state.project ? "1" : "0"}">
+<div class="workbench" data-panel-layout="${panelLayout}" data-has-project="${state.project ? "1" : "0"}">
 	<header class="topbar">
 		<button type="button" id="toggle-sidebar" aria-controls="session-sidebar" aria-expanded="${sidebarOpen}">会话</button>
 		<div class="brand">z9t<span class="tag">本地工作台</span></div>
@@ -8084,6 +8084,7 @@ function bind(): void {
 			selectedTask = button.dataset.taskView || undefined;
 			activePanel = "project";
 			render();
+			appRoot.querySelector<HTMLElement>("#close-panel")?.focus({ preventScroll: true });
 		});
 	}
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-attach-fragment]")) {

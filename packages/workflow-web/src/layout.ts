@@ -10,19 +10,18 @@ export const MIN_CHAT_WIDTH = 360;
 export interface PanelLayoutInput {
 	narrow: boolean;
 	viewportWidth: number;
-	/** Number of fixed surfaces open at once (panel and/or preview). */
-	openSurfaces: number;
+	/** A panel or preview is open; both never coexist. */
+	panelOpen: boolean;
 }
 
 /**
  * Choose side-by-side only when the chat keeps a practical width after the
- * sidebar and every open surface. A single breakpoint cannot cover the
+ * sidebar and the open surface. A single breakpoint cannot cover the
  * 768-1366 range where 855px is cramped but 1280px is fine.
  */
 export function choosePanelLayout(input: PanelLayoutInput): PanelLayout {
-	if (input.narrow || input.openSurfaces === 0) return input.narrow ? "drawer" : "dock";
-	const remaining =
-		input.viewportWidth - SIDEBAR_WIDTH - input.openSurfaces * (PANEL_WIDTH + PANEL_GUTTER);
+	if (input.narrow || !input.panelOpen) return input.narrow ? "drawer" : "dock";
+	const remaining = input.viewportWidth - SIDEBAR_WIDTH - (PANEL_WIDTH + PANEL_GUTTER);
 	return remaining >= MIN_CHAT_WIDTH ? "dock" : "drawer";
 }
 

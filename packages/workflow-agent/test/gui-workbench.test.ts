@@ -402,6 +402,33 @@ test("a panel requested over a preview closes the preview and owns the drawer", 
 	expect(gui.document.querySelector(".project-panel")).toBeNull();
 });
 
+test("a panel requested during a pending preview read stays the owning surface", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	const otherSession = { presetId: "fixture", sessionId: "preview-session" };
+	gui.emit("sessions", {
+		sessions: [
+			{ key: session, title: "当前会话", updatedAt: 1, active: true },
+			{ key: otherSession, title: "预览会话", updatedAt: 2, active: false },
+		],
+	});
+	gui.select('[data-session="preview-session"]').click();
+	const read = gui.commands.findLast(command => command.type === "sessions.read")!;
+	// The panel request wins before the preview read comes back.
+	gui.select("[data-panel=runtime]").click();
+	expect(gui.select<HTMLElement>(".project-panel").dataset.panelView).toBe("runtime");
+	gui.reply({
+		commandId: read.commandId,
+		ok: true,
+		data: { page: { v: 1, session: otherSession, cursor: null, entries: [] } },
+	});
+	await Bun.sleep(0);
+	expect(gui.document.querySelector(".preview-overlay")).toBeNull();
+	const panel = gui.select<HTMLElement & { inert: boolean }>(".project-panel");
+	expect(panel.dataset.panelView).toBe("runtime");
+	expect(panel.inert).toBe(false);
+});
+
 test("a task chip inside a preview closes it and shows the project panel", async () => {
 	const gui = await workbench();
 	gui.control(true);
