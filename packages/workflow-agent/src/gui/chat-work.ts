@@ -4,12 +4,16 @@ import type { RuntimeScope, SideChatWorkWire } from "@z9t/workflow-ui-protocol";
 import { atomicJson, digest, readJson, redact } from "../storage";
 
 export interface ChatWorkInput {
+	id: string;
 	scope: RuntimeScope;
 	channelId: string;
 	task: string;
 	original: string;
 	onStarted(): void;
 }
+
+/** Custom-message type persisted in the main session for each chat-window dispatch. */
+export const CHAT_WORK_MESSAGE_TYPE = "my-agent.chat-work";
 
 export interface ChatWorkOutcome {
 	status: "completed" | "failed" | "interrupted";
@@ -142,6 +146,7 @@ export class ChatWorkQueue {
 		if (sameChatScope(scope, this.#scope())) {
 			try {
 				outcome = await this.#run({
+					id: initial.id,
 					scope,
 					channelId: initial.channelId,
 					task,

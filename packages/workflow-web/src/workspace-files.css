@@ -119,3 +119,37 @@
 	font-size: 0.85rem;
 	overflow-wrap: anywhere;
 }
+.files-warning {
+	margin: 0.4rem 0;
+	padding: 0.35rem 0.5rem;
+	border: 1px solid var(--border);
+	border-inline-start: 3px solid var(--danger, #c33);
+	border-radius: 8px;
+	color: var(--danger, #c33);
+	font-size: 0.85rem;
+	overflow-wrap: anywhere;
+}
+.files-filter {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.4rem;
+}
+.files-filter label {
+	font-size: 0.8rem;
+	color: var(--muted);
+}
+.files-filter input {
+	flex: 1;
+	min-width: 8rem;
+	padding: 0.35rem 0.5rem;
+	border: 1px solid var(--border);
+	border-radius: 8px;
+	background: var(--panel-2);
+}
+.files-pages,
+.files-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.4rem;
+}

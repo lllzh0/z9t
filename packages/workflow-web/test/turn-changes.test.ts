@@ -66,3 +66,46 @@ test("file summaries escape paths and diffs, and only offer preview for a truste
 		"data-files-preview",
 	);
 });
+
+test("main tasks and chat dispatches keep separate change cards while steering stays in the running task", () => {
+	const entries: TranscriptEntry[] = [
+		{ id: "main", role: "user", text: "主任务", at: 1, execution: { kind: "main", label: "主任务" } },
+		result("1:result", { kind: "added", path: "/workspace/a.txt", relativePath: "a.txt" }),
+		{ id: "steer", role: "user", text: "中途引导", at: 2, steering: true },
+		result("2:result", { kind: "modified", path: "/workspace/a.txt", relativePath: "a.txt" }),
+		result("3:result", { kind: "modified", path: "/workspace/d.txt", relativePath: "d.txt" }),
+		{
+			id: "work-one",
+			role: "notice",
+			text: "来自聊天窗的后台派单 · #aaaaaaa1",
+			at: 3,
+			execution: { kind: "chat-work", label: "聊天窗派单 #aaaaaaa1" },
+		},
+		result("4:result", { kind: "added", path: "/workspace/b.txt", relativePath: "b.txt" }),
+		{
+			id: "work-two",
+			role: "notice",
+			text: "来自聊天窗的后台派单 · #bbbbbbb2",
+			at: 4,
+			execution: { kind: "chat-work", label: "聊天窗派单 #bbbbbbb2" },
+		},
+		result("5:result", { kind: "added", path: "/workspace/c.txt", relativePath: "c.txt" }),
+	];
+	const rendered = renderTranscript(entries, item => item.text, {
+		fileActions: true,
+		workspacePath: "/workspace",
+	});
+	expect(rendered).not.toContain("本轮文件变更");
+	const cards = rendered.match(/<summary>执行 [^<]+<\/summary>/g) ?? [];
+	expect(cards).toHaveLength(3);
+	expect(cards[0]).toContain("执行 1 · 主任务 · 文件变更 · 2 个");
+	expect(cards[1]).toContain("执行 2 · 聊天窗派单 #aaaaaaa1 · 文件变更 · 1 个");
+	expect(cards[2]).toContain("执行 3 · 聊天窗派单 #bbbbbbb2 · 文件变更 · 1 个");
+	for (const path of ["a.txt", "b.txt", "c.txt", "d.txt"])
+		expect(rendered.match(new RegExp(`<code>${path}</code>`, "g"))).toHaveLength(1);
+	expect(rendered.indexOf("主任务")).toBeLessThan(rendered.indexOf("中途引导"));
+	expect(rendered.indexOf("中途引导")).toBeLessThan(rendered.indexOf("执行 1"));
+	expect(rendered.indexOf("执行 1")).toBeLessThan(rendered.indexOf("聊天窗派单 #aaaaaaa1"));
+	expect(rendered.indexOf("执行 2")).toBeLessThan(rendered.indexOf("来自聊天窗的后台派单 · #bbbbbbb2"));
+	expect(rendered.indexOf("来自聊天窗的后台派单 · #bbbbbbb2")).toBeLessThan(rendered.indexOf("执行 3"));
+});

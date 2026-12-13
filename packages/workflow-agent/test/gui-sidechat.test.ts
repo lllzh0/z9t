@@ -213,6 +213,7 @@ test("chat can keep talking while dispatched work runs and its result stays in t
 	const started = Promise.withResolvers<void>();
 	const finish = Promise.withResolvers<{ status: "completed"; receipt: string }>();
 	const delivered = Promise.withResolvers<void>();
+	let runId: string | undefined;
 	const service = new SideChatService({
 		session,
 		scope: () => scope,
@@ -222,7 +223,8 @@ test("chat can keep talking while dispatched work runs and its result stays in t
 			assistantMessage: { role: "assistant" },
 			...(text === "帮我查构建" ? { task: "查构建" } : {}),
 		}),
-		runWork: async ({ task, original, onStarted }) => {
+		runWork: async ({ id, task, original, onStarted }) => {
+			runId = id;
 			expect([task, original]).toEqual(["查构建", "帮我查构建"]);
 			onStarted();
 			started.resolve();
@@ -238,6 +240,7 @@ test("chat can keep talking while dispatched work runs and its result stays in t
 		const first = await service.submit(scope, "personal", "帮我查构建");
 		expect(first.work?.status).toBe("queued");
 		await started.promise;
+		expect(runId).toBe(first.work!.id);
 		await expect(service.submit(scope, "personal", "说点别的")).resolves.toMatchObject({ replyText: "继续聊。" });
 		expect(await service.work(scope, "another")).toEqual([]);
 		finish.resolve({ status: "completed", receipt: "依赖下载失败" });

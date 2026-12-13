@@ -6,6 +6,7 @@ import type { JobSummary, SessionSummary, TranscriptEntry } from "@z9t/workflow-
 import type { Job } from "../processes/supervisor";
 import { CODE_RUN_TOOL, codeRunSteps } from "../code-mode/control";
 import type { CodeCall } from "../code-mode/runner";
+import { CHAT_WORK_MESSAGE_TYPE } from "./chat-work";
 import { redact } from "../storage";
 import { sessionDisplayTitle } from "../runtime/session-organization";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
@@ -44,6 +45,7 @@ interface ReadableMessage {
 	content?: unknown;
 	timestamp?: unknown;
 	synthetic?: unknown;
+	steering?: unknown;
 	stopReason?: unknown;
 	errorMessage?: unknown;
 	toolName?: unknown;
@@ -173,13 +175,30 @@ export function transcriptEntriesFromMessages(
 		const messageAt = at(message);
 		const base = `${index}`;
 		if (raw.role === "custom") {
+			// A chat-window dispatch is a distinct execution boundary. Keeping its
+			// id in the transcript lets file changes stay grouped per dispatch even
+			// after a history reload.
+			if (message.customType === CHAT_WORK_MESSAGE_TYPE) {
+				if (searchText) continue;
+				const details = message.details as { chatWork?: { id?: unknown } } | undefined;
+				const workId = typeof details?.chatWork?.id === "string" ? details.chatWork.id : "";
+				// UUIDv7 starts with a timestamp, so a leading prefix collides across
+				// dispatch batches. The trailing random segment identifies one record.
+				const short = workId ? workId.replaceAll("-", "").slice(-8) : base;
+				entries.push(
+					entry(`${base}:chat-work`, "notice", `来自聊天窗的后台派单 · #${short}`, messageAt, {
+						execution: { kind: "chat-work", label: `聊天窗派单 #${short}` },
+					}),
+				);
+				continue;
+			}
 			const text = operatorTitleText(raw);
 			if (text) {
 				const id = `${base}:skill`;
 				entries.push(
 					searchText
 						? { id, role: "user", text: String(redact(text)), at: messageAt }
-						: entry(id, "user", text, messageAt),
+						: entry(id, "user", text, messageAt, { execution: { kind: "main", label: "主任务" } }),
 				);
 				continue;
 			}
@@ -189,10 +208,19 @@ export function transcriptEntriesFromMessages(
 		if (message.role === "user") {
 			const text = textOfContent(message.content).trim();
 			if (!text) continue;
+			const steering = message.steering === true;
 			entries.push(
 				searchText
 					? { id: `${base}:user`, role: "user", text: String(redact(text)), at: messageAt }
-					: entry(`${base}:user`, message.synthetic === true ? "notice" : "user", text, messageAt),
+					: entry(`${base}:user`, message.synthetic === true ? "notice" : "user", text, messageAt, {
+							// Steering belongs to the running task; only a fresh main prompt
+							// opens a new change boundary.
+							...(steering
+								? { steering: true as const }
+								: message.synthetic === true
+									? {}
+									: { execution: { kind: "main" as const, label: "主任务" } }),
+						}),
 			);
 			continue;
 		}

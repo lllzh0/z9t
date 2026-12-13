@@ -136,6 +136,22 @@ test("covers every payload-free command type", () => {
 	expect(workspaceTypes).toHaveLength(6);
 });
 
+test("file commands accept bounded search and preview ranges but reject stray fields", () => {
+	expect(
+		parseGuiCommand(command({ type: "files.list", target: workspace, path: "docs", query: "报告", offset: 200 })),
+	).toMatchObject({ type: "files.list", path: "docs", query: "报告", offset: 200 });
+	expect(parseGuiCommand(command({ type: "files.preview", target: workspace, path: "docs/a.md", offset: 65_536 }))).toMatchObject(
+		{ type: "files.preview", path: "docs/a.md", offset: 65_536 },
+	);
+	expectProtocolError(() => parseGuiCommand(command({ type: "files.list", target: workspace, query: "x".repeat(201) })), "bad_field");
+	expectProtocolError(() => parseGuiCommand(command({ type: "files.preview", target: workspace, path: "a", offset: -1 })), "bad_field");
+	expectProtocolError(() => parseGuiCommand(command({ type: "files.preview", target: workspace, path: "a", offset: 1.5 })), "bad_field");
+	expectProtocolError(
+		() => parseGuiCommand(command({ type: "files.open", target: workspace, path: "a", offset: 1 } as never)),
+		"bad_field",
+	);
+});
+
 test("paused message resume and discard need a runtime scope and a bounded id", () => {
 	const resume = command({ type: "chat.paused.resume", target: runtime, pauseId: "pause-1" });
 	expect(parseGuiCommand(resume)).toMatchObject({

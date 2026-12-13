@@ -38,10 +38,47 @@ test("user text and images project without provider payloads", () => {
 		]),
 	);
 	expect(entries).toEqual([
-		{ id: "0:user", role: "user", text: "你好", at: 10 },
-		{ id: "1:user", role: "user", text: "看图\n[图片]", at: 11 },
+		{ id: "0:user", role: "user", text: "你好", at: 10, execution: { kind: "main", label: "主任务" } },
+		{ id: "1:user", role: "user", text: "看图\n[图片]", at: 11, execution: { kind: "main", label: "主任务" } },
 	]);
 	expect(JSON.stringify(entries)).not.toContain("BASE64");
+});
+
+test("chat-window dispatches expose stable execution boundaries and steering stays in the running task", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{ role: "user", content: "主任务", attribution: "user", timestamp: 1 },
+			{
+				role: "custom",
+				customType: "my-agent.chat-work",
+				display: true,
+				attribution: "user",
+				content: "来自聊天窗的后台任务",
+				details: { chatWork: { id: "01a26cae-aaaa-bbbb-cccc", channelId: "main" } },
+				timestamp: 2,
+			},
+			{ role: "user", content: "中途引导", steering: true, timestamp: 3 },
+			{
+				role: "custom",
+				customType: "my-agent.chat-work",
+				display: true,
+				attribution: "user",
+				content: "来自聊天窗的后台任务",
+				details: { chatWork: { id: "01a26cae-dddd", channelId: "main" } },
+				timestamp: 4,
+			},
+		]),
+	);
+	expect(entries[0]?.execution).toEqual({ kind: "main", label: "主任务" });
+	expect(entries[1]).toMatchObject({
+		role: "notice",
+		text: "来自聊天窗的后台派单 · #bbbbcccc",
+		execution: { kind: "chat-work", label: "聊天窗派单 #bbbbcccc" },
+	});
+	expect(entries[2]?.steering).toBe(true);
+	expect(entries[2]?.execution).toBeUndefined();
+	expect(entries[3]?.execution).toEqual({ kind: "chat-work", label: "聊天窗派单 #6caedddd" });
+	expect(entries[1]?.execution?.label).not.toBe(entries[3]?.execution?.label);
 });
 
 test("assistant text and tool calls pair with tool results", () => {

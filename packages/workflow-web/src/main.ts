@@ -112,7 +112,7 @@ import {
 	type StoredDraft,
 } from "./draft-ownership";
 import { ProjectScopedForm } from "./project-scoped-form";
-import { escapeHtml as esc, renderMarkdown } from "./markdown";
+import { escapeHtml as esc, renderMarkdown, renderStreamingMarkdown } from "./markdown";
 import { showFirstLogin } from "./first-login";
 import { ModelPicker, modelSelectionKey, shortModelName, thinkingLabel } from "./model-picker";
 import {
@@ -121,7 +121,7 @@ import {
 	renderWorkspaceSwitcher,
 	type WorkspaceSessionGroup,
 } from "./workspace-switcher";
-import { renderWorkspaceFiles, type WorkspaceFilesView } from "./workspace-files";
+import { renderWorkspaceFiles, type WorkspaceFilePreviewView, type WorkspaceFilesView } from "./workspace-files";
 import { parseWorkbenchSlash, slashSuggestions, WORKBENCH_COMMANDS, type WorkbenchCommand } from "./slash-commands";
 import { renderTranscript } from "./transcript-tools";
 
@@ -2217,12 +2217,13 @@ function renderLiveEntries(updates: TranscriptEntry[]): boolean {
 	if (!transcript || renderPending) return false;
 	if (!updates.length) return true;
 	const follow = atTranscriptEnd(transcript);
+	const top = transcript.scrollTop;
+	const anchor = follow ? undefined : captureTranscriptAnchor(transcript);
 	if (
 		updates.some(entry => entry.role === "tool" || entry.role === "user") ||
 		transcript.lastElementChild?.matches(".turn-changes")
 	) {
 		const position = toolReadingPosition(transcript);
-		const top = transcript.scrollTop;
 		const active = document.activeElement;
 		const focused = transcript.contains(active) ? active?.getAttribute("data-entry-id") : undefined;
 		const id = transcript.contains(active) ? active?.id : undefined;
@@ -2233,7 +2234,7 @@ function renderLiveEntries(updates: TranscriptEntry[]): boolean {
 			transcript
 				.querySelector<HTMLElement>(`[data-entry-id="${CSS.escape(focused)}"]`)
 				?.focus({ preventScroll: true });
-		if (!follow) transcript.scrollTop = top;
+		if (!follow && !restoreTranscriptAnchor(transcript, anchor)) transcript.scrollTop = top;
 	} else {
 		const changedIds = new Set(updates.map(entry => entry.id));
 		transcript.querySelector(":scope > .empty")?.remove();
@@ -2248,10 +2249,47 @@ function renderLiveEntries(updates: TranscriptEntry[]): boolean {
 				if (focused) transcript.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true });
 			} else transcript.insertAdjacentHTML("beforeend", renderEntry(displayed, undefined, false, state.session));
 		}
+		if (!follow && !restoreTranscriptAnchor(transcript, anchor)) transcript.scrollTop = top;
 	}
 	if (follow) transcript.scrollTop = transcript.scrollHeight;
 	updateNewMessages(!follow);
 	updateReplyStatus();
+	return true;
+}
+
+interface TranscriptScrollAnchor {
+	id: string;
+	/** Distance from the transcript's viewport top to the first visible entry. */
+	offset: number;
+}
+
+function captureTranscriptAnchor(transcript: HTMLElement): TranscriptScrollAnchor | undefined {
+	if (typeof transcript.getBoundingClientRect !== "function") return undefined;
+	const viewport = transcript.getBoundingClientRect();
+	if (!viewport.height) return undefined;
+	for (const element of transcript.querySelectorAll<HTMLElement>("[data-entry-id]")) {
+		if (typeof element.getBoundingClientRect !== "function") continue;
+		const rect = element.getBoundingClientRect();
+		if (rect.bottom < viewport.top) continue;
+		const id = element.dataset.entryId;
+		if (id) return { id, offset: rect.top - viewport.top };
+	}
+	return undefined;
+}
+
+/**
+ * Keep the entry a reader is looking at in place when a streaming block changes
+ * height above it. Browser scroll anchoring cannot help after an outerHTML
+ * replacement, and following the bottom here would discard an upward read.
+ */
+function restoreTranscriptAnchor(transcript: HTMLElement, anchor: TranscriptScrollAnchor | undefined): boolean {
+	if (!anchor || typeof transcript.getBoundingClientRect !== "function") return false;
+	const element = transcript.querySelector<HTMLElement>(`[data-entry-id="${CSS.escape(anchor.id)}"]`);
+	if (!element || typeof element.getBoundingClientRect !== "function") return false;
+	const viewport = transcript.getBoundingClientRect();
+	const rect = element.getBoundingClientRect();
+	const delta = rect.top - viewport.top - anchor.offset;
+	if (Number.isFinite(delta) && Math.abs(delta) > 0.5) transcript.scrollTop += delta;
 	return true;
 }
 
@@ -2410,6 +2448,7 @@ function render(): void {
 	const transcriptBefore = appRoot.querySelector<HTMLElement>(".transcript");
 	const wasAtBottom = transcriptBefore ? atTranscriptEnd(transcriptBefore) : true;
 	const scrollTop = transcriptBefore?.scrollTop ?? 0;
+	const transcriptAnchor = !wasAtBottom && transcriptBefore ? captureTranscriptAnchor(transcriptBefore) : undefined;
 	const focused = document.activeElement;
 	const focusedId = appRoot.contains(focused) ? focused?.id : undefined;
 	const focusedEntry = transcriptBefore?.contains(focused) ? focused?.getAttribute("data-entry-id") : undefined;
@@ -2469,7 +2508,7 @@ function render(): void {
 			pendingTranscriptRestore = undefined;
 			if (sameSession(restore.session, state.session))
 				transcriptAfter.scrollTop = restore.atBottom ? transcriptAfter.scrollHeight : restore.scrollTop;
-		}
+		} else if (!wasAtBottom) restoreTranscriptAnchor(transcriptAfter, transcriptAnchor);
 	}
 	const projectPanel = appRoot.querySelector(".project-panel");
 	if (projectPanel && panelTop !== undefined) projectPanel.scrollTop = panelTop;
@@ -2693,7 +2732,17 @@ async function readOrSaveSettings(values?: WorkbenchSettingsValues): Promise<voi
 	render();
 }
 
-async function fileAction(type: "files.list" | "files.preview" | "files.open", path?: string): Promise<void> {
+async function fileAction(
+	type: "files.list" | "files.preview" | "files.open",
+	path?: string,
+	options: {
+		query?: string;
+		offset?: number;
+		append?: boolean;
+		notifyFailure?: boolean;
+		staleOnFailure?: boolean;
+	} = {},
+): Promise<void> {
 	const projectId = state.projectId;
 	if (type === "files.open" && !canSend()) {
 		pushNotice("warning", "在编辑器中打开文件需要接管控制；只读窗口可以浏览和预览文件。");
@@ -2704,14 +2753,189 @@ async function fileAction(type: "files.list" | "files.preview" | "files.open", p
 	filesView = { ...filesView, loading: true, error: undefined, opened: false };
 	render();
 	const result = await awaitCommand(
-		manualCommand({ type, target: { kind: "workspace", projectId }, ...(path && { path }) }, "files-"),
+		manualCommand(
+			{
+				type,
+				target: { kind: "workspace", projectId },
+				...(path !== undefined && { path }),
+				...(type === "files.list" && options.query !== undefined && { query: options.query }),
+				...((type === "files.list" || type === "files.preview") && options.offset !== undefined && { offset: options.offset }),
+			},
+			"files-",
+		),
 	);
 	if (request !== fileRequest || projectId !== state.projectId) return;
 	filesView = { ...filesView, loading: false };
-	if (!result?.ok) filesView.error = result?.message ?? "未收到文件操作结果。";
-	else if (type === "files.list") filesView.listing = result.data?.listing as WorkspaceFilesView["listing"];
-	else if (type === "files.preview") filesView.preview = result.data?.preview as WorkspaceFilesView["preview"];
-	else filesView.opened = true;
+	if (!result?.ok) {
+		const message = result?.message ?? "未收到文件操作结果。";
+		filesView.error = message;
+		if (type === "files.preview" && options.staleOnFailure && filesView.preview)
+			filesView.preview = { ...filesView.preview, stale: true, staleReason: message };
+		if (options.notifyFailure) pushNotice("warning", message);
+		render();
+		return;
+	}
+	if (type === "files.list") {
+		const listing = result.data?.listing as WorkspaceFilesView["listing"];
+		if (listing) {
+			filesView.listing = listing;
+			filesView.searchDraft = listing.query ?? "";
+		}
+	} else if (type === "files.preview") {
+		const incoming = result.data?.preview as WorkspaceFilePreviewView | undefined;
+		if (incoming) {
+			const previous = filesView.preview;
+			const problem = options.append
+				? !previous
+					? "没有可继续读取的预览。"
+					: previous.path !== incoming.path
+						? "预览文件已变化，请刷新后重新读取。"
+						: previous.stale
+							? (previous.staleReason ?? "预览已失效。")
+							: incoming.content === undefined
+								? "没有可继续读取的文本。"
+								: previous.endOffset === undefined || incoming.offset !== previous.endOffset
+									? "文件位置已变化，请刷新后重新读取。"
+									: previous.modifiedAt === undefined ||
+										  incoming.modifiedAt === undefined ||
+										  previous.modifiedAt !== incoming.modifiedAt ||
+										  previous.size !== incoming.size
+										? "文件在预览后已变化，请刷新后重新读取。"
+										: undefined
+				: undefined;
+			if (problem) {
+				if (previous)
+					filesView.preview = { ...previous, stale: true, staleReason: `无法继续读取：${problem}` };
+				filesView.error = undefined;
+				if (options.notifyFailure) pushNotice("warning", `无法继续读取：${problem}`);
+				render();
+				return;
+			}
+			filesView.preview =
+				options.append && previous
+					? {
+							...incoming,
+							content: `${previous.content ?? ""}${incoming.content ?? ""}`,
+							offset: previous.offset,
+							loadedAt: Date.now(),
+						}
+					: { ...incoming, loadedAt: Date.now() };
+		}
+	} else filesView.opened = true;
+	render();
+}
+
+async function copyPathText(text: string): Promise<void> {
+	if (!text) return;
+	if (!navigator.clipboard) {
+		pushNotice("warning", `浏览器未提供剪贴板，请手动复制：${text}`);
+		return;
+	}
+	try {
+		await navigator.clipboard.writeText(text);
+		pushNotice("success", "已复制路径。");
+	} catch {
+		pushNotice("warning", `复制失败，请手动选择路径：${text}`);
+	}
+}
+
+/**
+ * Refresh the directory and the open preview together. A deleted or moved
+ * preview keeps its bytes but is explicitly marked stale; a rewritten file
+ * (including one recreated under the same name) replaces them.
+ */
+async function refreshFiles(): Promise<void> {
+	const projectId = state.projectId;
+	if (!projectId || !canRead() || switchingSession) return;
+	const listingPath = filesView.listing?.path ?? "";
+	const listingQuery = filesView.listing?.query;
+	const listingOffset = filesView.listing?.offset;
+	const previewPath = filesView.preview?.path;
+	const request = ++fileRequest;
+	filesView = { ...filesView, loading: true, error: undefined, opened: false };
+	render();
+	const target = { kind: "workspace" as const, projectId };
+	const listingCommand = manualCommand(
+		{
+			type: "files.list",
+			target,
+			...(listingPath && { path: listingPath }),
+			...(listingQuery !== undefined && { query: listingQuery }),
+			...(listingOffset !== undefined && listingOffset > 0 && { offset: listingOffset }),
+		},
+		"files-",
+	);
+	const previewCommand =
+		previewPath === undefined ? undefined : manualCommand({ type: "files.preview", target, path: previewPath }, "files-");
+	const [listingResult, previewResult] = await Promise.all([
+		awaitCommand(listingCommand),
+		previewCommand ? awaitCommand(previewCommand) : Promise.resolve(undefined),
+	]);
+	if (request !== fileRequest || projectId !== state.projectId) return;
+	filesView = { ...filesView, loading: false };
+	if (!listingResult?.ok) filesView.error = listingResult?.message ?? "未收到文件目录结果。";
+	else {
+		const listing = listingResult.data?.listing as WorkspaceFilesView["listing"];
+		if (listing) filesView.listing = listing;
+	}
+	if (previewPath !== undefined) {
+		if (previewResult?.ok) {
+			const incoming = previewResult.data?.preview as WorkspaceFilesView["preview"];
+			if (incoming) filesView.preview = { ...incoming, loadedAt: Date.now() };
+		} else if (filesView.preview) {
+			const message = previewResult?.message ?? "未收到文件预览结果。";
+			filesView.preview = { ...filesView.preview, stale: true, staleReason: message };
+			filesView.error ??= message;
+		}
+	}
+	render();
+}
+
+/**
+ * Open a typed relative path. Files preview directly; directories fall back to
+ * a listing. Either way the server applies the same workspace containment and
+ * kind checks as the browser.
+ */
+async function jumpToFile(raw: string, options: { notifyFailure?: boolean } = {}): Promise<void> {
+	let path = raw.trim().replaceAll("\\", "/");
+	while (path.startsWith("./")) path = path.slice(2);
+	if (!path) {
+		pushNotice("warning", "请输入工作区内的相对路径。");
+		return;
+	}
+	const projectId = state.projectId;
+	if (!projectId || !canRead() || switchingSession) return;
+	const request = ++fileRequest;
+	filesView = { ...filesView, loading: true, error: undefined, opened: false };
+	render();
+	const target = { kind: "workspace" as const, projectId };
+	const preview = await awaitCommand(
+		manualCommand({ type: "files.preview", target, path }, "files-"),
+	);
+	if (request !== fileRequest || projectId !== state.projectId) return;
+	if (preview?.ok && preview.data?.preview) {
+		filesView = {
+			...filesView,
+			loading: false,
+			preview: { ...(preview.data.preview as WorkspaceFilePreviewView), loadedAt: Date.now() },
+			error: undefined,
+		};
+		render();
+		return;
+	}
+	const listing = await awaitCommand(manualCommand({ type: "files.list", target, path }, "files-"));
+	if (request !== fileRequest || projectId !== state.projectId) return;
+	filesView = { ...filesView, loading: false };
+	if (listing?.ok && listing.data?.listing) {
+		filesView.listing = listing.data.listing as WorkspaceFilesView["listing"];
+		filesView.preview = undefined;
+		filesView.searchDraft = "";
+		filesView.error = undefined;
+	} else {
+		const message = preview?.message ?? listing?.message ?? "未找到此路径。";
+		filesView.error = message;
+		if (options.notifyFailure) pushNotice("warning", message);
+	}
 	render();
 }
 
@@ -3874,9 +4098,13 @@ function renderSideChatItem(item: SideChatItem): string {
 	if (item.role !== "work")
 		return `<div class="side-msg side-${item.role}${item.historyOnly ? " side-history-only" : ""}">${esc(item.text)}</div>`;
 	const { status, replyText } = item.work;
-	return `<div class="side-msg side-work"><strong>工作区 · ${sideWorkLabels[status]}</strong>${
-		replyText ? `<div>${esc(replyText)}</div>` : ""
-	}</div>`;
+	// Match the transcript label so a chat record and its main-session work card
+	// can be correlated; the title keeps the full id available.
+	const short = item.work.id.replaceAll("-", "").slice(-8);
+	return `<div class="side-msg side-work"><strong>工作区 · ${sideWorkLabels[status]}</strong>
+		<span class="side-work-id" title="派单 ${esc(item.work.id)}">派单 #${esc(short)}</span>${
+			replyText ? `<div>${esc(replyText)}</div>` : ""
+		}</div>`;
 }
 
 function renderSideChatPanel(): string {
@@ -4677,6 +4905,11 @@ function renderEntry(
 	const truncated = entry.truncated
 		? `<span class="badge">已截断</span>${range ? `<span class="entry-range">已显示 ${esc(range)}</span>` : ""}`
 		: "";
+	const streaming = entry.streaming ? `<span class="badge">生成中</span>` : "";
+	const steering = entry.steering ? `<span class="badge">引导</span>` : "";
+	const execution = entry.execution
+		? `<span class="entry-source" title="本次执行的来源">${esc(entry.execution.label)}</span>`
+		: "";
 	const expanded = session ? expandedEntries.get(entryKey(session, entry.id)) : undefined;
 	const shownEnd = (entry.shownOffset ?? 0) + (entry.shownLength ?? entry.text.length);
 	const hasMoreAfter = entry.truncated && (entry.totalLength === undefined || shownEnd < entry.totalLength);
@@ -4695,10 +4928,12 @@ function renderEntry(
 	const matched = !!highlight && highlight.start < highlight.end && highlight.start < entry.text.length;
 	const plain = `<pre class="entry-text">${matched ? highlighted(entry.text, highlight.start, Math.min(highlight.end, entry.text.length)) : esc(entry.text)}</pre>`;
 	let body = plain;
-	if (entry.role === "assistant" && !entry.streaming && !matched)
-		body = `<div class="entry-text markdown">${renderMarkdown(entry.text)}</div>`;
+	if (entry.role === "assistant" && !matched)
+		body = entry.streaming
+			? `<div class="entry-text markdown streaming">${renderStreamingMarkdown(entry.text)}</div>`
+			: `<div class="entry-text markdown">${renderMarkdown(entry.text)}</div>`;
 	return `<article data-entry-id="${esc(entry.id)}" tabindex="-1" class="entry role-${entry.role}${entry.error ? " is-error" : ""}${fragmentFocused ? " entry-focused" : ""}"${entry.truncated ? ' data-entry-truncated="true"' : ""}>
-		<div class="entry-head"><span class="role">${roleLabel(entry.role)}</span>${truncated}<time>${new Date(entry.at || Date.now()).toLocaleTimeString()}</time>${attach}${fork}</div>
+		<div class="entry-head"><span class="role">${roleLabel(entry.role)}</span>${execution}${steering}${streaming}${truncated}<time>${new Date(entry.at || Date.now()).toLocaleTimeString()}</time>${attach}${fork}</div>
 		${body}${actions}
 	</article>`;
 }
@@ -6540,6 +6775,53 @@ function bind(): void {
 		event.preventDefault();
 		if (settingsDraft) void readOrSaveSettings({ ...settingsDraft });
 	});
+	const filesSearch = appRoot.querySelector<HTMLInputElement>("#files-search");
+	const filesJump = appRoot.querySelector<HTMLInputElement>("#files-jump");
+	filesSearch?.addEventListener("input", () => {
+		filesView.searchDraft = filesSearch.value;
+	});
+	filesJump?.addEventListener("input", () => {
+		filesView.jumpDraft = filesJump.value;
+	});
+	for (const field of [filesSearch, filesJump]) {
+		field?.addEventListener("compositionstart", () => {
+			composing = true;
+		});
+		field?.addEventListener("compositionend", () => {
+			composing = false;
+			if (renderPending) {
+				renderPending = false;
+				render();
+			}
+		});
+		field?.addEventListener("keydown", event => {
+			// Enter that confirms an IME candidate belongs to the candidate window
+			// and must not submit the filename search or path jump form.
+			if (
+				event.key === "Enter" &&
+				(event.isComposing || composing || (event as KeyboardEvent & { keyCode?: number }).keyCode === 229)
+			)
+				event.preventDefault();
+		});
+	}
+	appRoot.querySelector("#files-search-form")?.addEventListener("submit", event => {
+		event.preventDefault();
+		if (composing) return;
+		const query = filesSearch?.value ?? "";
+		filesView.searchDraft = query;
+		void fileAction("files.list", filesView.listing?.path, { query });
+	});
+	appRoot.querySelector("#files-search-clear")?.addEventListener("click", () => {
+		filesView.searchDraft = "";
+		void fileAction("files.list", filesView.listing?.path, { query: "" });
+	});
+	appRoot.querySelector("#files-jump-form")?.addEventListener("submit", event => {
+		event.preventDefault();
+		if (composing) return;
+		const path = filesJump?.value ?? "";
+		filesView.jumpDraft = path;
+		void jumpToFile(path);
+	});
 	appRoot.querySelector("#reply-jump")?.addEventListener("click", jumpToReplyActivity);
 	appRoot.querySelector("#running-jobs")?.addEventListener("click", () => {
 		const job = runningJobs().at(-1);
@@ -7435,12 +7717,25 @@ appRoot.addEventListener("click", event => {
 				: undefined;
 		void switchWorkspace(data.workspaceOpen, session);
 	} else if (data.forkSource && previewSession) void forkSession(previewSession, data.forkSource);
-	else if (data.filesDir !== undefined) void fileAction("files.list", data.filesDir);
+	else if (data.filesDir !== undefined) void fileAction("files.list", data.filesDir, { query: "" });
 	else if (data.filesPreview !== undefined) {
-		void fileAction("files.preview", data.filesPreview);
+		if (data.filesLink !== undefined) void jumpToFile(data.filesPreview, { notifyFailure: true });
+		else void fileAction("files.preview", data.filesPreview);
 		if (activePanel !== "files") openWorkbenchPanel("files", target.id);
-	} else if (data.filesOpen !== undefined) void fileAction("files.open", data.filesOpen);
-	else if (target.id === "files-refresh") void fileAction("files.list", filesView.listing?.path);
+	} else if (data.previewMore !== undefined && data.previewOffset !== undefined)
+		void fileAction("files.preview", data.previewMore, {
+			offset: Number(data.previewOffset),
+			append: true,
+			notifyFailure: true,
+		});
+	else if (data.filesPage !== undefined)
+		void fileAction("files.list", filesView.listing?.path, {
+			offset: Number(data.filesPage),
+			...(filesView.listing?.query !== undefined && { query: filesView.listing.query }),
+		});
+	else if (data.copyPath !== undefined) void copyPathText(data.copyPath);
+	else if (data.filesOpen !== undefined) void fileAction("files.open", data.filesOpen);
+	else if (target.id === "files-refresh") void refreshFiles();
 });
 
 void connect();

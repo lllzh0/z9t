@@ -174,6 +174,14 @@ export interface TranscriptEntry {
 	streaming?: boolean;
 	/** Persisted message ID, present only for linkable history. */
 	sourceId?: string;
+	/**
+	 * Visible execution boundary. Present on the entry that starts a main task
+	 * or a chat-window dispatch so file changes are grouped by the work that
+	 * produced them instead of being merged into one trailing summary.
+	 */
+	execution?: { kind: "main" | "chat-work"; label: string };
+	/** A mid-turn steering message belongs to the current execution. */
+	steering?: true;
 	id: string;
 	role: "user" | "assistant" | "tool" | "notice" | "custom";
 	text: string;
@@ -751,8 +759,9 @@ export type GuiCommand = GuiCommandMeta &
 		| { type: "workspaces.sessions"; target: WorkspaceScope; path: string }
 		| { type: "settings.read"; target: WorkspaceScope }
 		| { type: "settings.save"; target: WorkspaceScope; revision: string; values: WorkbenchSettingsValues }
-		| { type: "files.list"; target: WorkspaceScope; path?: string }
-		| { type: "files.preview" | "files.open"; target: WorkspaceScope; path: string }
+		| { type: "files.list"; target: WorkspaceScope; path?: string; query?: string; offset?: number }
+		| { type: "files.preview"; target: WorkspaceScope; path: string; offset?: number }
+		| { type: "files.open"; target: WorkspaceScope; path: string }
 		| ({ type: "chat.submit"; target: RuntimeScope; text: string } & (
 				| { delivery?: undefined }
 				| { delivery: "steer"; steeringRunId: string }

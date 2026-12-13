@@ -149,10 +149,15 @@ export class GuiWorkerSupervisor implements GuiWorkerHandle {
 						data = { sessions: await workspaceSessions(home, await workspaceDirectory(command.path)) };
 						break;
 					case "files.list":
-						data = { listing: await listWorkspaceFiles(cwd, command.path) };
+						data = {
+							listing: await listWorkspaceFiles(cwd, command.path, {
+								...(command.query === undefined ? {} : { query: command.query }),
+								...(command.offset === undefined ? {} : { offset: command.offset }),
+							}),
+						};
 						break;
 					case "files.preview":
-						data = { preview: await previewWorkspaceFile(cwd, command.path) };
+						data = { preview: await previewWorkspaceFile(cwd, command.path, command.offset) };
 						break;
 					case "files.open":
 						if (this.#swapInFlight) throw new Error("正在切换工作区，请稍候。");
