@@ -197,7 +197,7 @@ test("preview reflects external rewrites, deletion and same-name recreation", as
 test("listing reflects a directory that was replaced under the same relative path", async () => {
 	await withWorkspace(async workspace => {
 		await Bun.write(path.join(workspace, "docs", "old.txt"), "old");
-		expect((await listWorkspaceFiles(workspace, "docs")).entries.map(entry => entry.name)).toEqual(["old.txt"]);
+		expect((await listWorkspaceFiles(workspace, "docs/")).entries.map(entry => entry.name)).toEqual(["old.txt"]);
 
 		await fs.rm(path.join(workspace, "docs"), { recursive: true });
 		await Bun.write(path.join(workspace, "docs", "new.txt"), "new");

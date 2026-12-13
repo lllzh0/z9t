@@ -87,12 +87,17 @@ function renderPreview(preview: WorkspaceFilePreviewView, disabled: string, open
 		!preview.stale && preview.content !== undefined && preview.truncated && preview.nextOffset !== undefined
 			? `<button type="button" data-preview-more="${esc(path)}" data-preview-offset="${preview.nextOffset}" ${disabled}>继续读取</button>`
 			: "";
+	const rangeHint = preview.stale
+		? "预览已失效，刷新后可重新读取。"
+		: preview.nextOffset !== undefined
+			? "可以继续读取后面的内容。"
+			: "";
 	return `<section class="files-preview" aria-label="只读文件预览">
 		<div class="files-preview-head"><div><h2 dir="auto">${esc(path)}</h2>${range}</div>
 			<button type="button" data-files-open="${esc(path)}" ${disabled || openDisabled} title="${openDisabled ? "在编辑器中打开文件需要接管控制" : "在编辑器中打开"}">在编辑器中打开</button></div>
 		${preview.stale ? `<p class="files-warning" role="status">${esc(preview.staleReason ?? "文件可能已被删除或移走。")} 下面保留上次读取的内容。</p>` : ""}
 		${unavailable}
-		${preview.content !== undefined && preview.truncated ? `<p class="files-note">预览一次最多读取 64 KiB。${preview.nextOffset !== undefined ? "可以继续读取后面的内容。" : ""}</p>` : ""}
+		${preview.content !== undefined && preview.truncated ? `<p class="files-note">预览一次最多读取 64 KiB。${rangeHint}</p>` : ""}
 		${more ? `<div class="files-actions">${more}</div>` : ""}
 	</section>`;
 }
@@ -123,7 +128,9 @@ export function renderWorkspaceFiles(
 	const rangeNote = listing
 		? listing.entries.length
 			? partial
-				? `${scope}有 ${(total ?? count).toLocaleString("zh-CN")} 个匹配项，显示第 ${(offset + 1).toLocaleString("zh-CN")}–${(offset + count).toLocaleString("zh-CN")} 个。`
+				? query
+					? `${scope}有 ${(total ?? count).toLocaleString("zh-CN")} 个匹配项，显示第 ${(offset + 1).toLocaleString("zh-CN")}–${(offset + count).toLocaleString("zh-CN")} 个。`
+					: `${scope}扫描到 ${(total ?? count).toLocaleString("zh-CN")} 个条目，显示第 ${(offset + 1).toLocaleString("zh-CN")}–${(offset + count).toLocaleString("zh-CN")} 个。`
 				: `显示第 ${(offset + 1).toLocaleString("zh-CN")}–${(offset + count).toLocaleString("zh-CN")} 个${total === undefined ? "" : `，共 ${total.toLocaleString("zh-CN")} 个`}${query ? "匹配项" : ""}。`
 			: ""
 		: "";
@@ -140,7 +147,9 @@ export function renderWorkspaceFiles(
 				? partial
 					? `<p class="empty">在已扫描的 ${(scanned ?? 0).toLocaleString("zh-CN")} 项中没有匹配的文件名；目录过大，结果可能不完整。</p>`
 					: '<p class="empty">没有匹配的文件名。</p>'
-				: '<p class="empty">此文件夹没有可浏览的文件。</p>'
+				: partial
+					? `<p class="empty">在已扫描的前 ${(scanned ?? 0).toLocaleString("zh-CN")} 项中没有可浏览的文件；目录过大，结果可能不完整。</p>`
+					: '<p class="empty">此文件夹没有可浏览的文件。</p>'
 			: "";
 	return `<section class="workspace-files" aria-label="工作区文件" aria-busy="${!!loading}">
 		<div class="files-toolbar">${breadcrumbs(listing?.path ?? "", disabled)}

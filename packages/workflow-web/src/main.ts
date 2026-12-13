@@ -2747,6 +2747,7 @@ async function refreshFiles(): Promise<void> {
 async function jumpToFile(raw: string, options: { notifyFailure?: boolean } = {}): Promise<void> {
 	let path = raw.trim().replaceAll("\\", "/");
 	while (path.startsWith("./")) path = path.slice(2);
+	while (path.length > 1 && path.endsWith("/")) path = path.slice(0, -1);
 	if (!path) {
 		pushNotice("warning", "请输入工作区内的相对路径。");
 		return;
@@ -6557,6 +6558,7 @@ appRoot.addEventListener("click", event => {
 			offset: Number(data.previewOffset),
 			append: true,
 			notifyFailure: true,
+			staleOnFailure: true,
 		});
 	else if (data.filesPage !== undefined)
 		void fileAction("files.list", filesView.listing?.path, {

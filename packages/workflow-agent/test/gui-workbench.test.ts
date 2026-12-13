@@ -2830,6 +2830,55 @@ test("preview continuation refuses bytes from a different file version", async (
 	expect(gui.document.querySelector("[data-preview-more]")).toBeNull();
 });
 
+test("a failed preview continuation marks the old page stale", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	gui.select("#open-panel-files").click();
+	const listing = gui.commands.findLast(command => command.type === "files.list")!;
+	gui.reply({
+		commandId: listing.commandId,
+		ok: true,
+		data: {
+			listing: {
+				path: "",
+				entries: [{ path: "foo.md", name: "foo.md", kind: "file" }],
+				truncated: false,
+				partial: false,
+				scanned: 1,
+				total: 1,
+				offset: 0,
+			},
+		},
+	});
+	await Bun.sleep(0);
+	gui.select('[data-files-preview="foo.md"]').click();
+	const first = gui.commands.findLast(command => command.type === "files.preview")!;
+	gui.reply({
+		commandId: first.commandId,
+		ok: true,
+		data: {
+			preview: {
+				path: "foo.md",
+				size: 130_000,
+				content: "第一页",
+				truncated: true,
+				offset: 0,
+				endOffset: 15,
+				nextOffset: 15,
+				modifiedAt: 1,
+			},
+		},
+	});
+	await Bun.sleep(0);
+	gui.select("[data-preview-more]").click();
+	const continuation = gui.commands.findLast(command => command.type === "files.preview")!;
+	gui.reply({ commandId: continuation.commandId, ok: false, message: "无法读取此工作区文件，请刷新后重试。" });
+	await Bun.sleep(0);
+	expect(gui.select(".files-preview").textContent).toContain("第一页");
+	expect(gui.select(".files-warning").textContent).toContain("无法读取此工作区文件");
+	expect(gui.document.querySelector("[data-preview-more]")).toBeNull();
+});
+
 test("file search, pagination and relative path jump keep workspace containment", async () => {
 	const gui = await workbench();
 	gui.control(true);
@@ -2938,14 +2987,14 @@ test("assistant Markdown file links preview relative paths, refuse escapes and c
 	const gui = await workbench();
 	gui.control(true);
 	gui.emit("interaction.settled", { requestId: "question" });
-		gui.emit("transcript.append", {
+	gui.emit("transcript.append", {
 		session,
 		entries: [
 			{
 				id: "report",
 				role: "assistant",
 				at: 1,
-				text: "[报告](./demo.md) [目录](./docs) [外部](../secret.md) [绝对](/etc/passwd)",
+				text: "[报告](./demo.md) [目录](./docs/) [外部](../secret.md) [绝对](/etc/passwd)",
 			},
 		],
 	});

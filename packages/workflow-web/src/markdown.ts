@@ -53,6 +53,7 @@ function localLinkTarget(href: string): { path?: string; refused?: string; copy?
 	if (targetPath.startsWith("~")) return { refused: "家目录路径不在工作区内", copy: decoded };
 	let path = targetPath;
 	while (path.startsWith("./")) path = path.slice(2);
+	while (path.length > 1 && path.endsWith("/")) path = path.slice(0, -1);
 	if (!path || path === ".") return undefined;
 	return { path, copy: path };
 }

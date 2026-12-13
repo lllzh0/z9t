@@ -83,6 +83,35 @@ test("a capped scan never claims the shown total is the whole directory", () => 
 	});
 	expect(empty).toContain("在已扫描的 2,000 项中没有匹配的文件名");
 	expect(empty).toContain("结果可能不完整");
+
+	const unfiltered = renderWorkspaceFiles({
+		listing: {
+			path: "",
+			entries: [{ path: "item-1", name: "item-1", kind: "file" }],
+			truncated: true,
+			partial: true,
+			scanned: 2_000,
+			total: 1,
+			offset: 0,
+			nextOffset: 200,
+		},
+	});
+	expect(unfiltered).toContain("扫描到 1 个条目");
+	expect(unfiltered).not.toContain("匹配项");
+	const unfilteredEmpty = renderWorkspaceFiles({
+		listing: {
+			path: "",
+			entries: [],
+			truncated: true,
+			partial: true,
+			scanned: 2_000,
+			total: 0,
+			offset: 0,
+		},
+	});
+	expect(unfilteredEmpty).toContain("在已扫描的前 2,000 项中没有可浏览的文件");
+	expect(unfilteredEmpty).toContain("结果可能不完整");
+	expect(unfilteredEmpty).not.toContain("此文件夹没有可浏览的文件");
 });
 
 test("the relative path jump form and preview continuation remain available", () => {
@@ -139,5 +168,7 @@ test("a stale preview keeps its bytes but says the file could no longer be read"
 	expect(html).toContain("上次的内容");
 	expect(html).toContain("下面保留上次读取的内容");
 	expect(html).toContain("无法读取此工作区文件");
+	expect(html).toContain("预览已失效，刷新后可重新读取");
+	expect(html).not.toContain("可以继续读取后面的内容");
 	expect(html).not.toContain("data-preview-more");
 });
