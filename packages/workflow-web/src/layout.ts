@@ -34,12 +34,12 @@ export interface BackdropState {
 }
 
 /**
- * A backdrop click closes an ordinary surface. Approval decisions never use
- * the backdrop, so this helper deliberately has no "answer" branch.
+ * A backdrop click closes the topmost ordinary surface. A preview renders
+ * above a panel, so it goes first. Approval decisions never use the backdrop.
  */
 export function backdropTarget(state: BackdropState): "panel" | "preview" | "sidebar" | "search" | "none" {
-	if (state.activePanel) return "panel";
 	if (state.previewSession) return "preview";
+	if (state.activePanel) return "panel";
 	if (state.sidebarOpen) return "sidebar";
 	if (state.searchOpen) return "search";
 	return "none";

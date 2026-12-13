@@ -332,6 +332,81 @@ test("an empty workspace explains the surfaces and starter actions only fill the
 	expect(gui.commands.some(command => command.type === "chat.submit")).toBe(false);
 });
 
+test("onboarding settings returns focus to its opener and read-only starters stay disabled", async () => {
+	const gui = await workbench(new Map(), {
+		...snapshot,
+		pending: [],
+		runtime: { ...snapshot.runtime!, status: "idle" },
+	});
+	gui.control(true);
+	gui.select("#onboarding-settings").click();
+	expect(gui.document.querySelector(".project-panel")).toBeTruthy();
+	gui.select("#close-panel").click();
+	expect(gui.focused.at(-1)).toBe("onboarding-settings");
+
+	gui.control(false);
+	const starter = gui.select<HTMLButtonElement>('[data-starter="coding"]');
+	expect(starter.disabled).toBe(true);
+	starter.click();
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("");
+});
+
+test("notice dismiss ids survive HTML parsing and remove the row", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	gui.emit("error", { code: "internal", message: "第一条错误" });
+	const notice = gui.select(".notices .notice");
+	const id = notice.querySelector("[data-dismiss-notice]")?.getAttribute("data-dismiss-notice") ?? "";
+	expect(id).not.toContain("\u0000");
+	expect(id).toMatch(/^[a-z0-9-]+$/i);
+	const parsed = parseHTML(`<button data-dismiss-notice="${id}"></button>`).document;
+	expect(parsed.querySelector("[data-dismiss-notice]")?.getAttribute("data-dismiss-notice")).toBe(id);
+	gui.select(`[data-dismiss-notice="${id}"]`).click();
+	expect(gui.document.querySelector(".notices .notice")).toBeNull();
+});
+
+test("five unresolved warnings stay visible instead of being trimmed", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	for (let index = 1; index <= 5; index++) gui.emit("notice", { level: "warning", message: `警告 ${index}` });
+	expect(gui.document.querySelectorAll(".notices > .notice")).toHaveLength(5);
+});
+
+test("a preview replaces an open panel, then the backdrop closes the topmost surface first", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	const otherSession = { presetId: "fixture", sessionId: "preview-session" };
+	gui.emit("sessions", {
+		sessions: [
+			{ key: session, title: "当前会话", updatedAt: 1, active: true },
+			{ key: otherSession, title: "预览会话", updatedAt: 2, active: false },
+		],
+	});
+	gui.select("[data-panel=project]").click();
+	expect(gui.document.querySelector(".project-panel")).toBeTruthy();
+	gui.select('[data-session="preview-session"]').click();
+	const read = gui.commands.findLast(command => command.type === "sessions.read")!;
+	gui.reply({
+		commandId: read.commandId,
+		ok: true,
+		data: { page: { v: 1, session: otherSession, cursor: null, entries: [] } },
+	});
+	await Bun.sleep(0);
+	expect(gui.document.querySelector(".preview-overlay")).toBeTruthy();
+	expect(gui.document.querySelector(".project-panel")).toBeNull();
+	// Opening a panel while a preview is up keeps the preview above it, and a
+	// backdrop dismisses that topmost preview before the panel underneath.
+	gui.select("[data-panel=project]").click();
+	expect(
+		[...gui.document.querySelectorAll(".project-panel, .preview-overlay")].map(element =>
+			element.classList.contains("preview-overlay") ? "preview" : "panel",
+		),
+	).toEqual(["panel", "preview"]);
+	gui.select<HTMLElement>(".drawer-backdrop").click();
+	expect(gui.document.querySelector(".preview-overlay")).toBeNull();
+	expect(gui.document.querySelector(".project-panel")).toBeTruthy();
+});
+
 test("a drawer backdrop closes ordinary panels, keeps the draft and never answers a decision", async () => {
 	const gui = await workbench();
 	gui.control(true);

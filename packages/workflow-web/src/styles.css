@@ -53,6 +53,8 @@ body {
 	flex-direction: column;
 	min-width: 0;
 	overflow-x: clip;
+	/** Updated from the measured topbar after every render. */
+	--topbar-height: 56px;
 }
 .loading,
 .fatal {
@@ -1025,7 +1027,13 @@ button.primary {
 	align-items: baseline;
 	color: var(--muted);
 }
-.notice-history li span:nth-child(2) {
+.notice-history-scope {
+	max-width: 9rem;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.notice-history-text {
 	flex: 1;
 	overflow-wrap: anywhere;
 }
@@ -1412,7 +1420,7 @@ button.primary {
 .project-panel {
 	position: fixed;
 	right: 16px;
-	top: 56px;
+	top: var(--topbar-height, 56px);
 	bottom: 16px;
 	width: 380px;
 	max-width: calc(100vw - 32px);
@@ -1993,7 +2001,7 @@ button.primary {
 }
 .workbench[data-panel-layout="dock"] > .preview-overlay {
 	position: fixed;
-	inset: 56px 16px 16px auto;
+	inset: var(--topbar-height, 56px) 16px 16px auto;
 	width: 380px;
 	max-height: none;
 	z-index: 20;
@@ -2015,10 +2023,13 @@ button.primary {
 	width: min(24rem, calc(100vw - 1.5rem));
 	max-width: none;
 	max-height: none;
-	z-index: 19;
 	box-shadow: 0 12px 40px rgb(0 0 0 / 35%);
 }
+.workbench[data-panel-layout="drawer"] > .project-panel {
+	z-index: 19;
+}
 .workbench[data-panel-layout="drawer"] > .preview-overlay {
+	z-index: 20;
 	overflow: auto;
 }
 @media (max-width: 48rem) {
@@ -2054,7 +2065,7 @@ button.primary {
 		background: var(--danger);
 	}
 	.status-text {
-		display: none;
+		display: inline;
 	}
 	.workspace-trigger {
 		max-width: 7.5rem;
@@ -2063,7 +2074,7 @@ button.primary {
 		display: none;
 	}
 	.toggle-label {
-		display: none;
+		display: inline;
 	}
 	.trace-recording-text {
 		display: none;
@@ -2072,7 +2083,7 @@ button.primary {
 		display: inline;
 	}
 	.top-tabs {
-		order: 10;
+		order: 9;
 		flex: 1 1 4rem;
 		min-width: 0;
 		flex-wrap: nowrap;
@@ -2081,7 +2092,7 @@ button.primary {
 		scrollbar-width: thin;
 	}
 	.demo-badge {
-		order: 8;
+		order: 7;
 	}
 	.top-tabs .panel-tab {
 		flex: 0 0 auto;
@@ -2091,6 +2102,7 @@ button.primary {
 		display: none;
 	}
 	.controls {
+		order: 8;
 		margin-left: 0;
 		gap: 0.35rem;
 	}

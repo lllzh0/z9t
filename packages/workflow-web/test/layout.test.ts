@@ -18,10 +18,13 @@ test("opening the preview plus the panel counts both surfaces", () => {
 	expect(choosePanelLayout({ narrow: true, viewportWidth: 390, openSurfaces: 1 })).toBe("drawer");
 });
 
-test("the backdrop closes only ordinary surfaces, never a decision", () => {
+test("the backdrop closes the topmost ordinary surface, never a decision", () => {
 	expect(backdropTarget({ activePanel: true, previewSession: true, sidebarOpen: true, searchOpen: true })).toBe(
-		"panel",
+		"preview",
 	);
+	expect(
+		backdropTarget({ activePanel: true, previewSession: false, sidebarOpen: true, searchOpen: true }),
+	).toBe("panel");
 	expect(
 		backdropTarget({ activePanel: false, previewSession: true, sidebarOpen: true, searchOpen: true }),
 	).toBe("preview");

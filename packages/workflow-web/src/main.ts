@@ -1120,7 +1120,9 @@ function handleResult(result: CommandResult): void {
 				fragmentSelection = undefined;
 				fragmentFeedback = undefined;
 				taskReadingPosition = returnToTask;
-				if (returnToTask) activePanel = undefined;
+				// A preview is the surface the user just asked for; it replaces an
+				// open project panel instead of hiding underneath it.
+				activePanel = undefined;
 				// Keep the search panel and query alive behind the preview so closing
 				// it returns to the same result list and reading position.
 			}
@@ -2552,6 +2554,7 @@ function liveTranscriptContent(): string {
 			approval: state.runtime.permissions,
 			demo: state.demo,
 			connected: canRead(),
+			canSend: canSend(),
 		});
 	return (
 		renderTranscript(
@@ -2878,6 +2881,12 @@ function render(): void {
 	const jobsTop = appRoot.querySelector(".sidebar")?.scrollTop;
 	syncPanelLayout();
 	appRoot.innerHTML = shell();
+	// Docked panels start below the real topbar, including wrapped rows at
+	// 1024-1100px where a hard-coded 56px would cover plan/permission controls.
+	const topbar = appRoot.querySelector<HTMLElement>(".topbar");
+	const workbench = appRoot.querySelector<HTMLElement>(".workbench");
+	if (topbar && workbench)
+		workbench.style.setProperty("--topbar-height", `${Math.ceil(topbar.getBoundingClientRect().height)}px`);
 	for (const transcript of appRoot.querySelectorAll<HTMLElement>(".transcript[data-scope]")) {
 		const position = toolPositions.get(transcript.dataset.scope);
 		if (position) restoreToolReadingPosition(transcript, position);
@@ -3009,10 +3018,10 @@ function syncPanelLayout(): void {
 
 function activeDrawer(): HTMLElement | undefined {
 	if (panelLayout !== "drawer") return;
-	const selector = activePanel
-		? ".project-panel"
-		: previewSession
-			? ".preview-overlay"
+	const selector = previewSession
+		? ".preview-overlay"
+		: activePanel
+			? ".project-panel"
 			: narrowLayout?.matches && sidebarOpen
 				? ".sidebar"
 				: "";
@@ -3812,6 +3821,22 @@ function renderNotice(item: Notice, currentScopeKey: string): string {
 	</div>`;
 }
 
+function noticeScopeLabel(item: Notice): string {
+	const session = item.scope.sessionId
+		? state.sessions.find(
+				entry =>
+					entry.key.sessionId === item.scope.sessionId && entry.key.presetId === item.scope.presetId,
+			)
+		: undefined;
+	const project = item.scope.projectId
+		? item.scope.projectId === state.projectId
+			? "当前项目"
+			: `项目 ${item.scope.projectId.slice(0, 8)}`
+		: "未记录项目";
+	const conversation = session?.title ?? item.scope.sessionId ?? "当前会话";
+	return `${project} · ${conversation}`;
+}
+
 function shell(): string {
 	const runtime = state.runtime;
 	const running = isRunning(state);
@@ -3829,24 +3854,23 @@ function shell(): string {
 		: "";
 	const progress = projectProgress(state.project);
 	const currentScopeKey = noticeScopeKey(noticeScope(state));
+	// Unresolved warnings are never trimmed: dedupe and transient statuses keep
+	// the ordinary list short, and dismissing one must not hide another.
 	const activeNotices = visibleNotices(state);
-	const notices = activeNotices
-		.slice(-4)
-		.map(item => renderNotice(item, currentScopeKey))
-		.join("");
+	const notices = activeNotices.map(item => renderNotice(item, currentScopeKey)).join("");
 	const history = noticeHistory(state);
 	const historyRows = history
-		.slice(0, 10)
 		.map(
 			item =>
-				`<li><span class="notice-history-level">${esc(noticeLevelLabel(item.level))}</span><span>${esc(item.message)}${item.count > 1 ? ` ×${item.count}` : ""}</span><time>${new Date(item.at).toLocaleTimeString()}</time></li>`,
+				`<li><span class="notice-history-level">${esc(noticeLevelLabel(item.level))}</span><span class="notice-history-scope">${esc(noticeScopeLabel(item))}</span><span class="notice-history-text">${esc(item.message)}${item.count > 1 ? ` ×${item.count}` : ""}</span><time>${new Date(item.at).toLocaleTimeString()}</time></li>`,
 		)
 		.join("");
+	const historyCount = history.length ? `通知历史 · ${history.length}` : "";
 	const noticeActions =
 		activeNotices.length > 0
-			? `<div class="notice-actions"><button type="button" id="clear-notices">清空通知</button>${history.length ? `<details class="notice-history" ${noticeHistoryOpen ? "open" : ""}><summary>通知历史 · ${history.length}</summary><ul>${historyRows}</ul></details>` : ""}</div>`
+			? `<div class="notice-actions"><button type="button" id="clear-notices">清空通知</button>${history.length ? `<details class="notice-history" ${noticeHistoryOpen ? "open" : ""}><summary>${historyCount}</summary><ul>${historyRows}</ul></details>` : ""}</div>`
 			: history.length
-				? `<details class="notice-history" ${noticeHistoryOpen ? "open" : ""}><summary>通知历史 · ${history.length}</summary><ul>${historyRows}</ul></details>`
+				? `<details class="notice-history" ${noticeHistoryOpen ? "open" : ""}><summary>${historyCount}</summary><ul>${historyRows}</ul></details>`
 				: "";
 	const sessions: WorkbenchState["sessions"] =
 		runtime && !state.sessions.some(item => sameSession(item.key, runtime.session))
@@ -3990,9 +4014,9 @@ function shell(): string {
 			? `<div class="project-error">项目文件错误：${esc(state.projectError.message)} <button id="retry-project" ${!canRead() || projectReader ? "disabled" : ""}>重新读取</button></div>`
 			: ""
 	}
-	${previewSession ? renderPreview() : ""}
 	${searchOpen && !searchSession && !narrowLayout?.matches ? renderSearch() : ""}
 	${activePanel ? renderPanel() : ""}
+	${previewSession ? renderPreview() : ""}
 </div>`;
 }
 
@@ -4809,7 +4833,7 @@ function renderProjectPanel(): string {
 		? `<p role="${projectFeedback.error ? "alert" : "status"}" class="task-meta">${esc(projectFeedback.text)}</p>`
 		: "";
 	return `<p class="project-summary">已完成 ${progress.done}/${progress.total} · 关注 ${progress.focused} · 等你处理 ${progress.waiting}</p>
-		${nextStep ? `<p class="panel-note project-next-step"><strong>下一步</strong> ${esc(nextStep)}</p>` : '<p class="panel-note">任务卡只是记录；“开始任务”会准备会话和草稿，不会自动发送。</p>'}
+		${nextStep ? `<p class="panel-note project-next-step"><strong>下一步</strong> ${esc(nextStep)}</p>` : '<p class="panel-note">任务卡只是记录；“开始任务”会创建或切换到关联会话并把焦点放到输入框，不会自动发送。</p>'}
 		<div class="project-actions">
 			<button id="create-task" ${projectWriteDisabled()}>＋ 新任务</button>
 			${selectedTask ? '<button id="all-tasks">全部任务</button>' : ""}
@@ -4823,7 +4847,7 @@ function renderProjectPanel(): string {
 				? taskList([selected])
 				: tasks.length
 					? renderTaskGroups(tasks)
-					: '<p class="empty">还没有项目任务。可以先记录需求；创建不会执行，“开始任务”只准备草稿。</p>'
+					: '<p class="empty">还没有项目任务。可以先记录需求；创建不会执行，“开始任务”会创建或切换关联会话，但不会自动发送。</p>'
 		}
 		${
 			showArchivedTasks && archived.length
@@ -4833,6 +4857,7 @@ function renderProjectPanel(): string {
 					${taskList(archived)}
 				</section>`
 				: ""
+		}`;
 		}`;
 }
 
@@ -7933,7 +7958,10 @@ function bind(): void {
 		appRoot.querySelector<HTMLElement>("#draft")?.focus({ preventScroll: true });
 	});
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-starter]")) {
-		button.addEventListener("click", () => fillComposer(button.dataset.starterText ?? ""));
+		button.addEventListener("click", () => {
+			if (!canSend()) return;
+			fillComposer(button.dataset.starterText ?? "");
+		});
 	}
 	appRoot.querySelector(".notice-history")?.addEventListener("toggle", event => {
 		noticeHistoryOpen = (event.currentTarget as HTMLDetailsElement).open;
@@ -9146,8 +9174,10 @@ appRoot.addEventListener("click", event => {
 			searchOpen,
 		});
 		if (close === "panel") closePanel();
-		else if (close === "preview") closePreview();
-		else if (close === "sidebar") closeSidebar();
+		else if (close === "preview") {
+			closePreview();
+			render();
+		} else if (close === "sidebar") closeSidebar();
 		else if (close === "search") closeSearch();
 		return;
 	}

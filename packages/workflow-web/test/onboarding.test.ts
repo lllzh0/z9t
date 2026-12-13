@@ -23,6 +23,9 @@ test("starter actions only fill the composer and never submit", () => {
 	const html = emptyWorkspaceOnboarding({ cwd: "/tmp", approval: "auto", connected: true });
 	expect(html).toContain('data-starter="coding"');
 	expect(html).toContain('data-starter="research"');
+	expect(html).toContain('id="starter-coding"');
+	expect(html).toContain('id="starter-research"');
+	expect(html).toContain('id="onboarding-settings"');
 	expect(html).toContain('type="button"');
 	expect(html).not.toContain('type="submit"');
 	expect(html).toContain("只会填入输入框");
@@ -31,6 +34,14 @@ test("starter actions only fill the composer and never submit", () => {
 	// The browser has no /agent; onboarding must not recommend terminal-only commands.
 	expect(html).not.toContain("/agent");
 	expect(html).not.toContain("--demo");
+});
+
+test("read-only onboarding disables starters instead of creating a doomed draft", () => {
+	const html = emptyWorkspaceOnboarding({ cwd: "/tmp", approval: "manual", connected: true, canSend: false });
+	expect(html).toContain('id="starter-coding" data-starter="coding"');
+	expect(html).toContain("disabled");
+	expect(html).toContain("当前窗口只读");
+	expect(html).not.toContain("只会填入输入框");
 });
 
 test("demo onboarding labels the simulated model instead of implying a paid one", () => {

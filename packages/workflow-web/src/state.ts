@@ -42,8 +42,10 @@ export interface NoticeScope {
 }
 
 export interface Notice {
-	/** Stable per scope/level/message so repeated identical failures fold into one row. */
+	/** Opaque DOM-safe id. Never contains NUL, which HTML parsing rewrites. */
 	id: string;
+	/** Internal dedupe key; may contain separators and is never emitted. */
+	key: string;
 	message: string;
 	level: "info" | "warning" | "error" | "success";
 	at: number;
@@ -126,6 +128,24 @@ export function noticeIsImportant(level: Notice["level"], message: string): bool
 	return /未确认|连接已断开|待审批|等待审批|待处理|未送达|停止未确认/u.test(message);
 }
 
+/** FNV-1a over UTF-16 code units; enough to keep emitted ids short and opaque. */
+function noticeHash(value: string): string {
+	let hash = 0x811c9dc5;
+	for (let index = 0; index < value.length; index++) {
+		hash ^= value.charCodeAt(index);
+		hash = Math.imul(hash, 0x01000193) >>> 0;
+	}
+	return hash.toString(36);
+}
+
+function noticeId(key: string, notices: readonly Notice[]): string {
+	const base = `notice-${noticeHash(key)}`;
+	if (!notices.some(item => item.key !== key && item.id === base)) return base;
+	let suffix = 2;
+	while (notices.some(item => item.id === `${base}-${suffix}`)) suffix++;
+	return `${base}-${suffix}`;
+}
+
 export function addNotice(
 	state: WorkbenchState,
 	level: Notice["level"],
@@ -133,16 +153,26 @@ export function addNotice(
 	now = Date.now(),
 	scope: NoticeScope = noticeScope(state),
 ): WorkbenchState {
-	const id = `${noticeScopeKey(scope)}\u0000${level}\u0000${message}`;
+	const key = `${noticeScopeKey(scope)}\u0000${level}\u0000${message}`;
 	const important = noticeIsImportant(level, message);
 	const expiresAt =
 		!important && (level === "success" || level === "info") ? now + TRANSIENT_NOTICE_MS : undefined;
-	const existing = state.notices.find(item => item.id === id);
+	const existing = state.notices.find(item => item.key === key);
 	const next: Notice = existing
 		? { ...existing, at: now, count: existing.count + 1, expiresAt, important, dismissed: false }
-		: { id, message, level, at: now, scope, count: 1, expiresAt, important };
+		: {
+				id: noticeId(key, state.notices),
+				key,
+				message,
+				level,
+				at: now,
+				scope,
+				count: 1,
+				expiresAt,
+				important,
+			};
 	// Expired status rows are dead weight; unresolved rows remain until resolved.
-	const kept = state.notices.filter(item => item.id !== id && !(item.expiresAt !== undefined && item.expiresAt <= now));
+	const kept = state.notices.filter(item => item.key !== key && !(item.expiresAt !== undefined && item.expiresAt <= now));
 	return { ...state, notices: [...kept, next].slice(-MAX_NOTICES) };
 }
 

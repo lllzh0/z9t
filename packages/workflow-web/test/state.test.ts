@@ -208,6 +208,14 @@ test("repeated identical notices collapse into one countable row", () => {
 	expect(visible[0]).toMatchObject({ message: "工作台没有 /bogus 命令。", count: 3 });
 });
 
+test("notice ids are opaque and never contain HTML-rewritten separators", () => {
+	const state = addNotice(open(), "error", "工作台没有 /bogus 命令。", 1_000);
+	const notice = visibleNotices(state, 1_100)[0]!;
+	expect(notice.id).toMatch(/^[a-z0-9-]+$/i);
+	expect(notice.id).not.toContain("\u0000");
+	expect(notice.id).not.toContain("\uFFFD");
+});
+
 test("success and info notices expire while ordinary errors need a dismiss", () => {
 	let state = addNotice(open(), "success", "会话已归档。", 1_000);
 	state = addNotice(state, "info", "已接管控制。", 1_000);
