@@ -22,7 +22,7 @@ import { guiWorkerEnvironment, GuiWorkerClient } from "../src/gui/worker-client"
 import { GuiWorkerSupervisor } from "../src/gui/worker-supervisor";
 import { chatGroupKey } from "../src/gui/chat-work";
 import { workspaceSessionRoot } from "../src/gui/history";
-import { removeSessionStateDirectory } from "../src/gui/worker";
+import { lateSourceEntries, removeSessionStateDirectory } from "../src/gui/worker";
 import { ProjectStore } from "../src/project/store";
 import { sessionStateDirectory } from "../src/runtime/session-state";
 import { fixture, HOST_TEST_TIMEOUT } from "./helpers";
@@ -2583,3 +2583,20 @@ test(
 	},
 	HOST_TEST_TIMEOUT,
 );
+
+test("a late source-id append cannot resurrect a removed stopped card", () => {
+	const projected: TranscriptEntry[] = [
+		{ id: "m3:result", role: "tool", text: "Interrupted by user", at: 1 },
+		{ id: "m3:stopped", role: "notice", text: "回答已停止", at: 1 },
+	];
+	// The next parallel interrupted result ran transcript.remove for m3:stopped
+	// before this message's persistence callback settled.
+	const completed: TranscriptEntry[] = [
+		{ id: "m3:result", role: "tool", text: "Interrupted by user", at: 1 },
+		{ id: "m4:stopped", role: "notice", text: "回答已停止", at: 2 },
+	];
+	const updated = lateSourceEntries(projected, "leaf-source", completed);
+	expect(updated.map(entry => entry.id)).toEqual(["m3:result"]);
+	expect(updated[0]?.sourceId).toBe("leaf-source");
+	expect(updated.some(entry => entry.id.endsWith(":stopped"))).toBe(false);
+});

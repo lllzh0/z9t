@@ -137,6 +137,27 @@ function pauseScopeKey(scope: RuntimeScope): string {
 	return `${scope.projectId}\u0000${scope.presetId}\u0000${scope.sessionId}`;
 }
 
+/** Adds the persisted source id to linkable entries, leaving notices/customs alone. */
+function sourcedEntries(entries: TranscriptEntry[], sourceId: string): TranscriptEntry[] {
+	return entries.map(entry =>
+		entry.role === "notice" || entry.role === "custom" ? entry : { ...entry, sourceId },
+	);
+}
+
+/**
+ * A deferred persistence callback must not resurrect an entry another message
+ * removed (e.g. an earlier stopped card replaced by a parallel interrupted
+ * result), nor an entry already dropped from the bounded live window.
+ */
+export function lateSourceEntries(
+	projected: readonly TranscriptEntry[],
+	sourceId: string,
+	completedEntries: readonly TranscriptEntry[],
+): TranscriptEntry[] {
+	const current = new Set(completedEntries.map(entry => entry.id));
+	return sourcedEntries([...projected], sourceId).filter(entry => current.has(entry.id));
+}
+
 function sameRuntimeScope(left: RuntimeScope, right: RuntimeScope): boolean {
 	return (
 		left.projectId === right.projectId &&
@@ -2043,10 +2064,6 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 	};
 	const remapEntries = (entries: TranscriptEntry[], key: string): TranscriptEntry[] =>
 		entries.map(entry => ({ ...entry, id: entry.id.replace(/^\d+:/, `${key}:`) }));
-	const sourcedEntries = (entries: TranscriptEntry[], sourceId: string): TranscriptEntry[] =>
-		entries.map(entry =>
-			entry.role === "notice" || entry.role === "custom" ? entry : { ...entry, sourceId },
-		);
 	/**
 	 * The persisted entry id is what lets the browser request a long message's
 	 * remaining text later. `message_end` listeners run before the queued
@@ -2232,7 +2249,8 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 							if (closing || workspace.generation !== generation) return;
 							const late = persistedSourceId(message);
 							if (!late) return;
-							const updated = sourcedEntries(projected, late);
+							const updated = lateSourceEntries(projected, late, completedEntries);
+							if (!updated.length) return;
 							completedEntries = completedEntries.map(
 								entry => updated.find(candidate => candidate.id === entry.id) ?? entry,
 							);
