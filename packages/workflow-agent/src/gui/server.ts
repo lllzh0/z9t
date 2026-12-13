@@ -278,6 +278,14 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 	const wsError = (socket: ServerWebSocket<SocketData>, code: string, message: string, commandId?: string): void => {
 		socket.send(JSON.stringify({ type: "error", code, message, commandId }));
 	};
+	/** Remove a dead socket without waiting for the close callback, including its lease. */
+	const dropSocket = (socket: ServerWebSocket<SocketData>): void => {
+		sockets.delete(socket);
+		if (controller === socket) {
+			controller = undefined;
+			controlToken = undefined;
+		}
+	};
 	const broadcast = (entry: StreamedEvent): void => {
 		const frame = JSON.stringify({ type: "event", event: entry.event });
 		for (const socket of sockets) {
@@ -285,7 +293,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 			try {
 				sendFrame(socket, frame);
 			} catch {
-				sockets.delete(socket);
+				dropSocket(socket);
 			}
 		}
 	};

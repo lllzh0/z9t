@@ -681,6 +681,10 @@ function receive(raw: unknown): void {
 		const projectChanged = next.projectId !== state.projectId;
 		const becameIdle = state.runtime?.status !== "idle" && next.runtime?.status === "idle";
 		const modelChanged = modelSelectionKey(next.runtime?.model) !== modelSelectionKey(state.runtime?.model);
+		if (accountConfirm && (modelChanged || next.modelAccess?.key !== state.modelAccess?.key)) {
+			accountConfirm = undefined;
+			accountFeedback = { text: "模型连接或预设已变化，退出确认已取消。", error: true };
+		}
 		const memoryContextChanged =
 			next.runtime?.scope.generation !== state.runtime?.scope.generation ||
 			next.projectId !== state.projectId ||
@@ -3250,6 +3254,10 @@ function configuredAlternatives(access: ModelAccessWire | undefined): ModelSumma
 }
 
 function openProviderLoginDialog(): void {
+	if (refreshPending) {
+		pushNotice("warning", "正在重新读取账号，请稍候再新增供应商。");
+		return;
+	}
 	if (accountConfirm) {
 		pushNotice("warning", "先取消退出供应商的确认，再新增供应商。");
 		return;
@@ -5488,11 +5496,16 @@ function renderModelAccountSection(): string {
 		access && !access.currentAvailable
 			? '<p class="task-meta">当前模型没有可用凭据；下一次请求会失败。请登录供应商或切换到其他已配置模型。</p>'
 			: "";
-	const signOutDisabled = !access?.canSignOut || !!confirm || !canSend();
+	const signOutDisabled = !access?.canSignOut || !!confirm || !canSend() || refreshPending;
 	const signOutLabel =
 		access && access.credentialCount > 1 ? `退出该供应商的全部 ${access.credentialCount} 个凭据…` : "退出当前供应商账号…";
 	const canAddProvider =
-		canSend() && !!sessionToken && !!controlToken && !confirm && (!access || access.mode === "native");
+		canSend() &&
+		!!sessionToken &&
+		!!controlToken &&
+		!confirm &&
+		!refreshPending &&
+		(!access || access.mode === "native");
 	const canRefreshAccounts =
 		canSend() && !!controlToken && !confirm && !refreshPending && (!access || access.mode === "native");
 	const reason = access?.signOutReason
@@ -8144,7 +8157,7 @@ function bind(): void {
 	appRoot.querySelector("#settings-refresh-accounts")?.addEventListener("click", () => void refreshModelAccounts());
 	appRoot.querySelector("#settings-logout-provider")?.addEventListener("click", () => {
 		const access = state.modelAccess;
-		if (!access?.canSignOut || !controlToken) return;
+		if (!access?.canSignOut || !controlToken || refreshPending) return;
 		const catalog = state.models.find(model => model.key === access.key);
 		accountConfirm = {
 			busy: false,

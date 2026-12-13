@@ -6,7 +6,8 @@ import { resolveApiKeyOnce, streamSimple, type AssistantMessageEvent } from "@oh
 import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { discoverAuthStorage } from "@oh-my-pi/pi-coding-agent/sdk";
+import { discoverAuthStorage, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { defaultConfig } from "../src/config/config";
 import { ProductModels } from "../src/models/controller";
 import { ModelLoginRequiredError } from "../src/models/login-required";
@@ -386,6 +387,41 @@ test("an empty optional credential for a no-auth local provider completes and be
 			expect(events.some(event => event.type === "text_delta" && event.delta === "ok")).toBe(true);
 			expect(events.at(-1)?.type).toBe("done");
 			expect(requests.some(request => request.includes("/responses"))).toBe(true);
+
+			// The real AgentSession preflight must accept the keyless marker; the
+			// direct stream call above would not catch a registry-level rejection.
+			const { session } = await createAgentSession({
+				cwd: home,
+				agentDir: productAgentDir(home),
+				authStorage,
+				modelRegistry: models.registry,
+				model: models.activeModel(),
+				getApiKey: models.getApiKey,
+				sessionManager: SessionManager.inMemory(),
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+				rules: [],
+				preloadedCustomToolPaths: [],
+				toolNames: [],
+			});
+			try {
+				const deltas: string[] = [];
+				session.subscribe(event => {
+					if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta")
+						deltas.push(event.assistantMessageEvent.delta);
+				});
+				await session.prompt("hello");
+				expect(deltas.join("")).toContain("ok");
+				expect(requests.filter(request => request.includes("/responses")).length).toBeGreaterThan(1);
+			} finally {
+				await session.dispose();
+			}
 		} finally {
 			await models.dispose();
 			authStorage.close();

@@ -373,7 +373,9 @@ export class ProductModels {
 		return native.registry.getAvailable("chat").filter(model => {
 			let allowed = managed.get(model.provider);
 			if (allowed === undefined) {
-				allowed = native.authStorage.keys.source(model.provider, { env: "none" }) !== undefined;
+				allowed =
+					native.authStorage.keys.source(model.provider, { env: "none" }) !== undefined ||
+					native.authStorage.keys.keyless(model.provider);
 				managed.set(model.provider, allowed);
 			}
 			return allowed;
@@ -438,6 +440,7 @@ export class ProductModels {
 		const { authStorage, registry } = this.#native!;
 		const resolve = registry.resolver(model);
 		return async context => {
+			if (authStorage.keys.keyless(model.provider)) return NO_AUTH_SENTINEL;
 			const credential = await resolve(context);
 			if (authStorage.keys.source(model.provider, { env: "none" }) !== undefined && credential !== undefined) {
 				// Empty-fallback local providers (Ollama) authenticate with an empty
@@ -558,16 +561,18 @@ export class ProductModels {
 		const sessionId = this.#state.sessionId;
 		const source = auth.keys.source(provider);
 		const stored = auth.keys.source(provider, { env: "none" });
+		const keyless = auth.keys.keyless(provider);
 		const identity = auth.oauth.identity(provider, sessionId);
 		const account =
 			[identity?.email, identity?.orgName].filter((value): value is string => !!value).join(" · ") ||
 			identity?.accountId ||
 			identity?.projectId;
-		const authSource = this.#authSourceOf(source?.kind);
+		const authSource = keyless ? "none" : this.#authSourceOf(source?.kind);
 		const broker = auth.sourceLabel?.startsWith("broker ") === true;
 		const storedRows = auth.credentials.list(getOAuthCredentialProvider(provider));
 		const accounts = [...new Set(storedRows.map(credentialAccountLabel))];
-		const removable = !!stored && (stored.kind === "oauth" || stored.kind === "api_key") && storedRows.length > 0;
+		const removable =
+			keyless || (!!stored && (stored.kind === "oauth" || stored.kind === "api_key") && storedRows.length > 0);
 		const canSignOut = !broker && removable;
 		let signOutReason: string | undefined;
 		if (broker) signOutReason = "登录凭据由认证代理管理；请在终端运行 z9t login 或对应代理命令退出。";
@@ -584,7 +589,7 @@ export class ProductModels {
 			...common,
 			mode: "native",
 			authSource,
-			authLabel: this.#sourceLabel(authSource, source?.kind === "env" ? source.envVar : undefined),
+			authLabel: keyless ? "本地无鉴权（无需 API key）" : this.#sourceLabel(authSource, source?.kind === "env" ? source.envVar : undefined),
 			...(account ? { account } : {}),
 			...(accounts.length ? { accounts } : {}),
 			credentialCount: storedRows.length,

@@ -174,7 +174,10 @@ export class KeyCascade implements KeysApi {
 		const login = authPolicyFor(provider)?.login;
 		if (login?.kind !== "api-key") return false;
 		const fallback = login.emptyFallback;
-		return fallback !== undefined && fallback !== "" && credential.key === fallback;
+		// An empty fallback is still a keyless marker: providers such as Ollama
+		// store the empty result explicitly so the provider stays selectable, and
+		// the transport must receive the no-auth sentinel rather than a bearer.
+		return fallback !== undefined && credential.key === fallback;
 	}
 
 	/** Stored credentials that carry real auth — keyless-fallback markers excluded. */

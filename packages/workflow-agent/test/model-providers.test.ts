@@ -142,6 +142,9 @@ test("login errors are redacted and bounded for both surfaces", () => {
 		expect(text).not.toContain("provider-secret-value-123456");
 		expect(text.length).toBeLessThanOrEqual(300);
 		expect(text).toContain("authorization failed");
+		expect(loginErrorMessage(new Error("task-list disk-usage risk-free pixai-vendor"))).toBe(
+			"task-list disk-usage risk-free pixai-vendor",
+		);
 	} finally {
 		if (previous === undefined) delete process.env.Z9T_TEST_API_KEY;
 		else process.env.Z9T_TEST_API_KEY = previous;
