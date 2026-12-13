@@ -2422,6 +2422,8 @@ async function runGoalAction(action: "pause" | "resume" | "drop"): Promise<void>
 			action === "pause" ? "目标已暂停；计划、模式和预设控件已恢复。" : action === "resume" ? "目标已继续。" : "目标已放弃。",
 		);
 	render();
+}
+
 function adoptPausedText(text: string): void {
 	fillComposer(text);
 }
@@ -3812,6 +3814,8 @@ function renderRuntimeStrip(): string {
 				: ""
 		}
 	</section>`;
+}
+
 function noticeLevelLabel(level: Notice["level"]): string {
 	return level === "error" ? "错误" : level === "warning" ? "注意" : level === "success" ? "完成" : "信息";
 }
@@ -4864,7 +4868,6 @@ function renderProjectPanel(): string {
 					${taskList(archived)}
 				</section>`
 				: ""
-		}`;
 		}`;
 }
 
