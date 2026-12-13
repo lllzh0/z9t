@@ -145,6 +145,11 @@ test("login errors are redacted and bounded for both surfaces", () => {
 		expect(loginErrorMessage(new Error("task-list disk-usage risk-free pixai-vendor"))).toBe(
 			"task-list disk-usage risk-free pixai-vendor",
 		);
+		expect(loginErrorMessage(new Error("key-sk-live-abc123"))).toBe("key-[REDACTED]");
+		expect(loginErrorMessage(new Error("api_key-sk-live-abc123"))).toBe("api_key-[REDACTED]");
+		expect(loginErrorMessage(new Error("(gsk_live_abc123) and [xai-abc123]"))).toBe(
+			"([REDACTED]) and [[REDACTED]]",
+		);
 	} finally {
 		if (previous === undefined) delete process.env.Z9T_TEST_API_KEY;
 		else process.env.Z9T_TEST_API_KEY = previous;

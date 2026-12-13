@@ -281,10 +281,20 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 	/** Remove a dead socket without waiting for the close callback, including its lease. */
 	const dropSocket = (socket: ServerWebSocket<SocketData>): void => {
 		sockets.delete(socket);
-		if (controller === socket) {
-			controller = undefined;
-			controlToken = undefined;
+		const wasController = controller === socket;
+		socket.data.control = false;
+		if (!wasController) return;
+		controller = undefined;
+		controlToken = undefined;
+		// Mirror close(): a vanished controller must not leave approvals actionable.
+		for (const requestId of pendingInteractions) {
+			try {
+				sessionWorker().cancelInteraction(requestId);
+			} catch {
+				// Already settled; cancellation is best effort.
+			}
 		}
+		pendingInteractions.clear();
 	};
 	const broadcast = (entry: StreamedEvent): void => {
 		const frame = JSON.stringify({ type: "event", event: entry.event });
@@ -605,20 +615,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 				});
 			},
 			close(socket) {
-				sockets.delete(socket);
-				if (controller !== socket) return;
-				controller = undefined;
-				controlToken = undefined;
-				// A window that held control is gone: pending approvals must not stay
-				// approvable, and a late click from another window must not land.
-				for (const requestId of pendingInteractions) {
-					try {
-						sessionWorker().cancelInteraction(requestId);
-					} catch {
-						// Already settled; cancellation is best effort.
-					}
-				}
-				pendingInteractions.clear();
+				dropSocket(socket);
 			},
 		},
 	});

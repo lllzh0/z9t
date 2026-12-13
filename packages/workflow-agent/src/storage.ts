@@ -32,7 +32,7 @@ export async function readJson(path: string): Promise<unknown | undefined> {
 
 export function redact(value: unknown): unknown {
 	if (typeof value === "string") {
-		let text = value.replace(/(?<![A-Za-z0-9_-])(?:Bearer\s+|sk-|gsk_|AIza|xai-)[\w.-]+/gi, "[REDACTED]");
+		let text = value.replace(/(?<![A-Za-z0-9])(?:Bearer\s+|sk-|gsk_|AIza|xai-)[\w.-]+/gi, "[REDACTED]");
 		for (const [name, secret] of Object.entries(process.env)) {
 			if (/KEY|TOKEN|PASSWORD|SECRET|CREDENTIAL/i.test(name) && secret && secret.length >= 5)
 				text = text.split(secret).join("[REDACTED]");

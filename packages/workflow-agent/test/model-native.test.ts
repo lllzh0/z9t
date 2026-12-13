@@ -433,6 +433,81 @@ test("an empty optional credential for a no-auth local provider completes and be
 	}
 });
 
+test("a configured provider apiKey wins over an empty keyless marker and is sent", async () => {
+	const home = await fs.mkdtemp(path.join(os.tmpdir(), "z9t-ollama-configured-"));
+	tempDirs.push(home);
+	const previousBase = process.env.OLLAMA_BASE_URL;
+	const requests: { path: string; authorization: string | null }[] = [];
+	const ollama = Bun.serve({
+		port: 0,
+		hostname: "127.0.0.1",
+		fetch(request) {
+			const url = new URL(request.url);
+			requests.push({ path: url.pathname, authorization: request.headers.get("authorization") });
+			if (url.pathname.endsWith("/models")) return Response.json({ data: [{ id: "llama3.2", object: "model" }] });
+			if (url.pathname.endsWith("/api/tags")) return Response.json({ models: [{ name: "llama3.2" }] });
+			if (url.pathname.endsWith("/api/show")) return Response.json({ model_info: { "general.context_length": 8192 } });
+			if (url.pathname.endsWith("/responses")) {
+				const events = [
+					{ type: "response.output_text.delta", delta: "ok" },
+					{
+						type: "response.completed",
+						response: {
+							status: "completed",
+							usage: {
+								input_tokens: 1,
+								output_tokens: 1,
+								total_tokens: 2,
+								input_tokens_details: { cached_tokens: 0 },
+							},
+						},
+					},
+				];
+				return new Response(`${events.map(event => `data: ${JSON.stringify(event)}`).join("\n\n")}\n\n`, {
+					headers: { "content-type": "text/event-stream" },
+				});
+			}
+			return new Response("not found", { status: 404 });
+		},
+	});
+	Bun.env.OLLAMA_BASE_URL = `http://127.0.0.1:${ollama.port}`;
+	try {
+		await loginModel(home, "ollama", { onAuth() {}, async onPrompt() { return ""; } });
+		const agentDir = productAgentDir(home);
+		await fs.writeFile(
+			path.join(agentDir, "models.yml"),
+			`providers:\n  ollama:\n    baseUrl: http://127.0.0.1:${ollama.port}/v1\n    apiKey: configured-ollama-key\n`,
+		);
+		const { models, authStorage } = await nativeOwner({
+			agentDir,
+			refreshDiscovery: true,
+			fetch: (input, init) => fetch(input, init),
+		});
+		try {
+			const access = models.access();
+			expect(access.authSource).toBe("config");
+			expect(access.authLabel).toContain("models.yml");
+			const events: AssistantMessageEvent[] = [];
+			for await (const event of streamSimple(
+				models.activeModel(),
+				{ systemPrompt: [], messages: [{ role: "user", content: "hello", timestamp: 0 }] },
+				{ apiKey: models.rootBinding().apiKey, fetch: (input, init) => fetch(input, init) },
+			))
+				events.push(event);
+			expect(events.at(-1)?.type).toBe("done");
+			const responseRequest = requests.find(request => request.path.endsWith("/responses"));
+			expect(responseRequest?.authorization).toBe("Bearer configured-ollama-key");
+		} finally {
+			await models.dispose();
+			authStorage.close();
+		}
+	} finally {
+		ollama.stop(true);
+		if (previousBase === undefined) delete process.env.OLLAMA_BASE_URL;
+		else process.env.OLLAMA_BASE_URL = previousBase;
+	}
+});
+
 test("a blank credential still fails for a provider that does not allow an empty paste", async () => {
 	const home = await fs.mkdtemp(path.join(os.tmpdir(), "z9t-empty-api-key-"));
 	tempDirs.push(home);

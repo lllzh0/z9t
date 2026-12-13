@@ -440,9 +440,10 @@ export class ProductModels {
 		const { authStorage, registry } = this.#native!;
 		const resolve = registry.resolver(model);
 		return async context => {
-			if (authStorage.keys.keyless(model.provider)) return NO_AUTH_SENTINEL;
+			const source = authStorage.keys.source(model.provider, { env: "none" });
+			if (authStorage.keys.keyless(model.provider) && source === undefined) return NO_AUTH_SENTINEL;
 			const credential = await resolve(context);
-			if (authStorage.keys.source(model.provider, { env: "none" }) !== undefined && credential !== undefined) {
+			if (source !== undefined && credential !== undefined) {
 				// Empty-fallback local providers (Ollama) authenticate with an empty
 				// paste. The transport must run without an Authorization header, so
 				// convert the empty credential into the shared no-auth sentinel
@@ -561,7 +562,7 @@ export class ProductModels {
 		const sessionId = this.#state.sessionId;
 		const source = auth.keys.source(provider);
 		const stored = auth.keys.source(provider, { env: "none" });
-		const keyless = auth.keys.keyless(provider);
+		const keyless = auth.keys.keyless(provider) && stored === undefined;
 		const identity = auth.oauth.identity(provider, sessionId);
 		const account =
 			[identity?.email, identity?.orgName].filter((value): value is string => !!value).join(" · ") ||
