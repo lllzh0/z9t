@@ -38,7 +38,6 @@ import type {
 	ModelLoginView,
 	ModelSelection,
 	ModelSummaryWire,
-	PausedMessage,
 	PersonalMemoryKind,
 	PersonalMemoryView,
 	PresetSwitchProgressWire,
@@ -81,6 +80,7 @@ import {
 	answerFor,
 	compactCommand,
 	discardPausedCommand,
+	draftPausedCommand,
 	dismissRecoveryCommand,
 	clearVisibleNotices,
 	dismissNotice,
@@ -527,6 +527,7 @@ let previewCommand:
 			id: string;
 			/** The project the read belongs to; a late result in another project is stale. */
 			projectId: string;
+			session: SessionKey;
 			direction?: "older" | "newer";
 			title?: string;
 			returnToTask?: TaskReadingPosition;
@@ -776,6 +777,14 @@ function receive(raw: unknown): void {
 			}
 		}
 		state = next;
+		if (changed && event.type === "session.deleted") {
+			if (!forgetLocalSessionCopies(event.target.projectId, event.payload.session))
+				pushNotice("warning", "会话已删除，但本标签页无法清理浏览器草稿。");
+		}
+		if (changed && event.type === "snapshot") {
+			for (const key of event.payload.workspace.deletedSessions ?? [])
+				forgetLocalSessionCopies(event.payload.workspace.projectId, key);
+		}
 		for (const taskId of externallyClosed) forgetTaskDraft(taskId);
 		if (
 			presetSwitchUnknown &&
@@ -1061,7 +1070,7 @@ function handleResult(result: CommandResult): void {
 	}
 	if (result.commandId.startsWith("memory-") || result.commandId.startsWith("personal-")) return;
 	if (result.commandId.startsWith("entry-")) return;
-	if (/^(?:workspaces|settings|files|fork|changes|file-ref)-/.test(result.commandId)) return;
+	if (/^(?:workspaces|settings|files|fork|changes)-/.test(result.commandId)) return;
 	if (result.commandId.startsWith("attachment-") || result.commandId.startsWith("research-")) return;
 	if (projectReader && result.commandId === projectReader) {
 		projectReader = undefined;
@@ -1274,7 +1283,8 @@ function resetDraftTarget(): void {
 	draftNeedsServer = false;
 	draftSavingText = undefined;
 	draftSavingKey = undefined;
-	compositionOwner = undefined;
+	// An IME can stay open across a temporary "no active session" snapshot.
+	// Only compositionend or explicit deletion may release its original key.
 	if (draftTimer) {
 		clearTimeout(draftTimer);
 		draftTimer = undefined;
@@ -1295,7 +1305,11 @@ function syncDraftFromServer(): void {
 	if (changedKey) {
 		mainSelection = undefined;
 		// Preserve the outgoing key's text before switching the draft target.
-		if (draftDirty && draftKey) cacheDraft(draftKey, draft);
+		if (draftTimer) {
+			clearTimeout(draftTimer);
+			draftTimer = undefined;
+		}
+		if (draftDirty && draftKey) cacheDraft(draftKey, draft, undefined, draftProjectId);
 		const unsaved = localDraft(key);
 		const stored = draftFor(state, key) ?? "";
 		const revision = state.ui?.revision ?? 0;
@@ -2203,28 +2217,17 @@ async function attachComposerImages(files: readonly File[]): Promise<void> {
 	render();
 }
 
-async function insertFileReferenceIntoDraft(relativePath: string): Promise<void> {
-	const projectId = state.projectId;
-	if (!projectId || !canSend()) {
-		pushNotice("warning", "插入文件引用需要接管控制。");
+function insertFileReferenceIntoDraft(relativePath: string): void {
+	if (!state.projectId || !canSend() || draftConflict || taskDraftChoicePending()) {
+		pushNotice("warning", "请先接管控制并处理草稿冲突，再插入文件引用。");
 		return;
 	}
-	let size: number | undefined;
-	const result = await awaitCommand(
-		manualCommand({ type: "files.preview", target: { kind: "workspace", projectId }, path: relativePath }, "file-ref-"),
-		15_000,
-	);
-	if (result?.ok) size = (result.data?.preview as { size?: number } | undefined)?.size;
-	if (projectId !== state.projectId) return;
 	draft = insertFileReference(draft, relativePath);
 	draftDirty = true;
 	scheduleDraftSave();
 	fileReferenceMode = false;
 	closePanel();
-	pushNotice(
-		"info",
-		`已插入文件引用 @${relativePath}${size === undefined ? "" : `（${formatAttachmentBytes(size)}）`}。只会发送这个相对路径，不会自动附带文件正文或其他文件。`,
-	);
+	pushNotice("info", `已插入文件引用 ${relativePath}。只会发送这个相对路径，不会自动附带文件正文或其他文件。`);
 	const textarea = appRoot.querySelector<HTMLTextAreaElement>("#draft");
 	textarea?.focus({ preventScroll: true });
 	textarea?.setSelectionRange(draft.length, draft.length);
@@ -2280,10 +2283,6 @@ function submitQuestionForm(form: HTMLFormElement): void {
 		return;
 	}
 	answer(requestId, { kind: "question", status: "answered", value });
-}
-
-function pausedMessage(id: string): PausedMessage | undefined {
-	return state.runtime?.pausedMessages?.find(item => item.id === id);
 }
 
 const draftPausedInFlight = new Set<string>();
@@ -2457,10 +2456,6 @@ async function runGoalAction(action: "pause" | "resume" | "drop"): Promise<void>
 	render();
 }
 
-function adoptPausedText(text: string): void {
-	fillComposer(text);
-}
-
 async function resumePaused(id: string): Promise<void> {
 	if (!canSend()) return;
 	const command = resumePausedCommand(state, id, context());
@@ -2482,36 +2477,43 @@ async function discardPaused(id: string): Promise<void> {
 	else if (!result.ok) pushNotice("warning", result.message ?? "丢弃失败；消息仍保持暂停。");
 }
 
-/** Discard server-side, then restore the exact text locally without sending. */
 async function draftPaused(id: string): Promise<void> {
-	if (!canSend() || draftPausedInFlight.has(id)) return;
+	if (!canSend() || draftPausedInFlight.has(id) || !draftKey || taskDraftChoicePending()) return;
 	if (draftConflict || draftConflictRead || draftNeedsServer) {
 		pushNotice("warning", "请先处理草稿冲突或等待服务器草稿核对完成，再转为草稿。");
 		return;
 	}
-	const item = pausedMessage(id);
-	const command = discardPausedCommand(state, id, context());
-	if (!item || !command) return;
-	// A second click must not append the same text twice. The server also
-	// reports "missing" for an already-discarded id; only "discarded" may be
-	// adopted into the composer.
+	const key = draftKey;
+	const projectId = state.projectId;
 	draftPausedInFlight.add(id);
 	try {
+		if ((draftDirty || draftSave) && !(await flushDraft())) {
+			pushNotice("warning", "当前草稿尚未保存，消息仍保持暂停。");
+			return;
+		}
+		if (!canSend() || draftKey !== key || draftDirty || draftConflict || projectId !== state.projectId) return;
+		const command = draftPausedCommand(state, id, context());
+		if (!command) return;
 		const result = await awaitCommand(command);
 		if (!result) {
-			pushNotice("warning", "转为草稿的结果未确认；请刷新后核对暂停列表，消息不会被自动发送。");
+			pushNotice("warning", "转为草稿的结果未确认，请重新连接后核对草稿和暂停列表。消息不会自动发送。");
 			return;
 		}
 		if (!result.ok) {
-			pushNotice("warning", result.message ?? "转为草稿失败；消息仍保持暂停。");
+			pushNotice("warning", result.message ?? "转为草稿失败，消息仍保持暂停。");
 			return;
 		}
-		if (result.data?.status !== "discarded") {
+		if (result.data?.status !== "drafted") {
 			pushNotice("warning", "这条消息已经处理过，未再次放回输入框。");
 			return;
 		}
-		adoptPausedText(item.text);
-		pushNotice("info", "已放回输入框，尚未发送。");
+		const ui = result.data.ui as WorkbenchState["ui"];
+		if (ui && acceptDraftUiRevision(projectId, state.projectId, ui.revision, state.ui?.revision ?? 0)) {
+			state = { ...state, ui };
+			if (draftDirty) noteServerDraftChange();
+			else syncDraftFromServer();
+		}
+		pushNotice("info", "已转为草稿，尚未发送。");
 	} finally {
 		draftPausedInFlight.delete(id);
 	}
@@ -4119,8 +4121,8 @@ function shell(): string {
 				<ul>${runtime.pausedMessages
 					.map(
 						item => `<li data-paused-id="${esc(item.id)}">
-					<div class="paused-content"><span class="paused-label">${item.queue === "steer" ? "引导未送达" : "排队等待上一轮结束"}</span><span class="paused-text">${esc(item.text)}</span></div>
-					<div class="paused-actions"><button type="button" data-resume-paused="${esc(item.id)}" ${canSend() ? "" : "disabled"}>继续</button><button type="button" data-draft-paused="${esc(item.id)}" ${canSend() && !draftConflict && !draftConflictRead && !draftNeedsServer ? "" : "disabled"}>转为草稿</button><button type="button" data-discard-paused="${esc(item.id)}" ${canSend() ? "" : "disabled"}>丢弃</button></div>
+					<div class="paused-content"><span class="paused-label">${item.queue === "steer" ? "引导未送达" : "排队等待上一轮结束"}</span><span class="paused-text">${esc(item.text)}</span>${item.imageCount ? `<span>含 ${item.imageCount} 张图片，继续会保留图片。文字草稿不支持图片。</span>` : ""}</div>
+					<div class="paused-actions"><button type="button" data-resume-paused="${esc(item.id)}" ${canSend() ? "" : "disabled"}>继续</button><button type="button" data-draft-paused="${esc(item.id)}" ${canSend() && !item.imageCount && !taskDraftChoicePending() && !draftConflict && !draftConflictRead && !draftNeedsServer ? "" : "disabled"}>转为草稿</button><button type="button" data-discard-paused="${esc(item.id)}" ${canSend() ? "" : "disabled"}>丢弃</button></div>
 				</li>`,
 					)
 					.join("")}</ul>
@@ -4246,15 +4248,19 @@ function renameSession(key: SessionKey): void {
 	input?.select();
 }
 
-/**
- * Drops this tab's cached copies of a permanently deleted session. The worker
- * removes server-side drafts/side chats; localStorage-style draft caches and
- * rendered side-chat views would otherwise survive until the page reloads.
- */
-function forgetLocalSessionCopies(key: SessionKey): void {
-	clearExpandedEntries(key);
+function forgetLocalSessionCopies(projectId: string, key: SessionKey): boolean {
 	const draftPrefix = "my-agent-draft:";
-	for (const storageKey of [...unsavedDrafts.keys()]) {
+	const keys = new Set(unsavedDrafts.keys());
+	let cleared = true;
+	try {
+		for (let index = 0; index < sessionStorage.length; index++) {
+			const name = sessionStorage.key(index);
+			if (name?.startsWith(draftPrefix)) keys.add(name);
+		}
+	} catch {
+		cleared = false;
+	}
+	for (const storageKey of keys) {
 		if (!storageKey.startsWith(draftPrefix)) continue;
 		let parsed: unknown;
 		try {
@@ -4263,20 +4269,25 @@ function forgetLocalSessionCopies(key: SessionKey): void {
 			continue;
 		}
 		if (
-			Array.isArray(parsed) &&
-			parsed[0] === state.projectId &&
-			parsed[1] === key.presetId &&
-			parsed[2] === key.sessionId
-		) {
-			unsavedDrafts.delete(storageKey);
-			try {
-				sessionStorage.removeItem(storageKey);
-			} catch {
-				// Browser storage may be blocked; the in-memory copy is gone.
-			}
+			!Array.isArray(parsed) ||
+			parsed[0] !== projectId ||
+			parsed[1] !== key.presetId ||
+			parsed[2] !== key.sessionId
+		)
+			continue;
+		unsavedDrafts.delete(storageKey);
+		try {
+			sessionStorage.removeItem(storageKey);
+		} catch {
+			cleared = false;
 		}
 	}
-	for (const sideKey of [...sideChats.keys()]) {
+	if (compositionOwner?.projectId === projectId && sameSession(compositionOwner.key, key)) {
+		compositionOwner = undefined;
+		composing = false;
+		renderPending = false;
+	}
+	for (const sideKey of sideChats.keys()) {
 		let parsed: unknown;
 		try {
 			parsed = JSON.parse(sideKey);
@@ -4286,27 +4297,42 @@ function forgetLocalSessionCopies(key: SessionKey): void {
 		if (
 			Array.isArray(parsed) &&
 			typeof parsed[0] === "string" &&
-			parsed[0] === JSON.stringify([state.projectId, key.presetId, key.sessionId])
+			parsed[0] === JSON.stringify([projectId, key.presetId, key.sessionId])
 		)
 			sideChats.delete(sideKey);
 	}
-	if (sideGroupsScope === JSON.stringify([state.projectId, key.presetId, key.sessionId])) {
+	if (sideGroupsScope === JSON.stringify([projectId, key.presetId, key.sessionId])) {
 		sideGroups = [];
 		sideGroupsScope = undefined;
 	}
-	if (draftKey && draftKey.presetId === key.presetId && draftKey.sessionId === key.sessionId) {
-		draft = "";
-		draftKey = undefined;
-		draftDirty = false;
-		draftStatus = "idle";
-		draftBase = "";
-		draftBaseRevision = 0;
-		draftConflict = undefined;
+	if (projectId !== state.projectId) return cleared;
+	clearExpandedEntries(key);
+	if (sameSession(previewCommand?.session, key)) previewCommand = undefined;
+	if (sameSession(previewSession, key)) closePreview();
+	if (
+		sameSession(searchSession, key) ||
+		searchResult?.hits.some(hit => sameSession(hit.session, key)) ||
+		(!searchSession && searchRequest)
+	) {
+		closeSearch();
+		searchResult = undefined;
 	}
+	for (const copies of [pendingTaskDrafts, taskDraftOffers, taskDraftBackups])
+		for (const [id, entry] of copies) if (sameSession(entry.key, key)) copies.delete(id);
+	if (sameSession(taskDraftChoice?.key, key)) taskDraftChoice = undefined;
+	if (state.ui)
+		state = { ...state, ui: { ...state.ui, drafts: state.ui.drafts.filter(entry => !sameSession(entry.key, key)) } };
+	if (sameSession(composerImagesSession, key)) composerImages = [];
+	if (sameSession(draftKey, key)) {
+		draftDirty = false;
+		resetDraftTarget();
+	}
+	return cleared;
 }
 
 async function organizeSession(key: SessionKey, action: SessionOrganizationAction): Promise<void> {
-	if (!canSend() || sessionOrganizationPending || switchingSession) return;
+	const projectId = state.projectId;
+	if (!projectId || !canSend() || sessionOrganizationPending || switchingSession) return;
 	if (action.kind === "delete" && pausedMessageCount()) {
 		pushNotice("warning", "当前会话还有已暂停的消息；请先继续或丢弃，再删除会话。");
 		return;
@@ -4327,10 +4353,9 @@ async function organizeSession(key: SessionKey, action: SessionOrganizationActio
 			sessionMenu = undefined;
 			sessionForm = undefined;
 			if (action.kind === "delete") {
-				forgetLocalSessionCopies(key);
-				if (sameSession(previewSession, key)) closePreview();
-				closeSearch();
-				pushNotice("success", "会话已删除；本机草稿、聊天窗记录和状态目录已清理。");
+				const cleared = forgetLocalSessionCopies(projectId, key);
+				if (!cleared) pushNotice("warning", "会话已删除，但本标签页无法清理浏览器草稿。");
+				else pushNotice("success", "会话已删除，本页草稿已清理。");
 			} else if (action.kind === "archive") {
 				pushNotice("success", action.archived ? "会话已归档。" : "会话已移出归档。");
 			}
@@ -7414,6 +7439,7 @@ function openPreview(
 		id: commandId,
 		projectId: state.projectId,
 		direction: options.direction,
+		session,
 		title: options.title,
 		returnToTask: options.returnToTask,
 	};
@@ -8903,6 +8929,13 @@ function bind(): void {
 	textarea?.addEventListener("select", rememberSelection);
 	textarea?.addEventListener("blur", rememberSelection);
 	textarea?.addEventListener("input", () => {
+		// Some browsers deliver one more input event to the replaced element.
+		if (!appRoot.contains(textarea)) return;
+		const owner = compositionOwner;
+		if (owner && compositionTarget(owner, { key: draftKey, projectId: state.projectId }) === "original") {
+			cacheDraft(owner.key, textarea.value, { text: owner.baseText, revision: owner.baseRevision }, owner.projectId);
+			return;
+		}
 		draft = textarea.value;
 		updateSkillCursor(textarea);
 		slashHelpOpen = false;
@@ -8983,6 +9016,7 @@ function bind(): void {
 			: undefined;
 	});
 	textarea?.addEventListener("compositionend", () => {
+		if (!appRoot.contains(textarea)) return;
 		const owner = compositionOwner;
 		const value = textarea.value;
 		compositionOwner = undefined;
@@ -9301,7 +9335,7 @@ appRoot.addEventListener("click", event => {
 		changesPanel = { ...changesPanel, preview: undefined, restore: undefined, error: undefined };
 		render();
 	} else if (target.id === "changes-refresh") void loadChanges();
-	else if (data.fileReference !== undefined) void insertFileReferenceIntoDraft(data.fileReference);
+	else if (data.fileReference !== undefined) insertFileReferenceIntoDraft(data.fileReference);
 	else if (data.researchMore !== undefined) void loadResearchList(Number(data.researchMore), true);
 	else if (data.researchSource !== undefined) void loadResearchSource(data.researchSource);
 	else if (data.researchContinue !== undefined) {

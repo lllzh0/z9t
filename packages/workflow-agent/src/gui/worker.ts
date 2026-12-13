@@ -17,6 +17,7 @@ import { prompt } from "@oh-my-pi/pi-utils";
 import chatWorkRequest from "../prompts/chat-work-request.md" with { type: "text" };
 import chatWorkDelivery from "../prompts/chat-work-delivery.md" with { type: "text" };
 import { buildSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
+import type { RestoredQueuedMessage } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { setSessionArchived, setSessionPinned } from "@oh-my-pi/pi-coding-agent/session/session-pins";
@@ -188,7 +189,7 @@ async function imageContentsFromWire(images: readonly ImageAttachmentWire[] | un
 	return contents;
 }
 
-interface PausedEntry extends PausedMessage {
+interface PausedEntry extends PausedMessage, RestoredQueuedMessage {
 	/**
 	 * Project/preset/session identity the message was paused in. Ids are only
 	 * resumable in that session; a stop that races a session switch must not make
@@ -730,6 +731,15 @@ class WorkerRuntime implements RuntimePort {
 				return { admitted: false, error: error instanceof Error ? error.message : String(error) };
 			}
 		}
+		return this.#submitContent(text, imageContents, steeringRunId);
+	}
+
+	/** A resumed message already has validated image blocks from the agent queue. */
+	async #submitContent(
+		text: string,
+		imageContents: ImageContent[],
+		steeringRunId?: string,
+	): Promise<{ admitted: boolean; error?: string }> {
 		const promptText = text.trim() ? text : imageContents.length ? "[图片]" : text;
 		const isSteerTargetCurrent =
 			steeringRunId === undefined ? undefined : () => steeringRunId === this.steeringRunId();
@@ -948,7 +958,13 @@ class WorkerRuntime implements RuntimePort {
 		const scopeKey = pauseScopeKey(this.scope());
 		return this.#paused
 			.filter(item => item.sessionKey === scopeKey)
-			.map(item => ({ id: item.id, text: item.text, queue: item.queue, pausedAt: item.pausedAt }));
+			.map(item => ({
+				id: item.id,
+				text: item.text,
+				queue: item.queue,
+				pausedAt: item.pausedAt,
+				...(item.images?.length ? { imageCount: item.images.length } : {}),
+			}));
 	}
 
 	/**
@@ -1029,13 +1045,12 @@ class WorkerRuntime implements RuntimePort {
 	#capturePausedMessages(scopeKey: string): void {
 		const captured = this.#host.session.clearQueue({ forInterrupt: true });
 		const pausedAt = Date.now();
-		const add = (text: string, queue: PausedMessage["queue"]): void => {
-			// Preserve the exact queued text; only whitespace-only messages are dropped.
-			if (!text.trim()) return;
-			this.#paused.push({ id: crypto.randomUUID(), text, queue, pausedAt, sessionKey: scopeKey });
+		const add = ({ text, images }: RestoredQueuedMessage, queue: PausedMessage["queue"]): void => {
+			if (!text.trim() && !images?.length) return;
+			this.#paused.push({ id: crypto.randomUUID(), text, images, queue, pausedAt, sessionKey: scopeKey });
 		};
-		for (const message of captured.steering) add(message.text, "steer");
-		for (const message of captured.followUp) add(message.text, "followUp");
+		for (const message of captured.steering) add(message, "steer");
+		for (const message of captured.followUp) add(message, "followUp");
 	}
 
 	#notify(level: "info" | "warning" | "error", message: string): void {
@@ -1043,7 +1058,7 @@ class WorkerRuntime implements RuntimePort {
 	}
 
 	/**
-	 * Resume sends the paused text as a normal new submission (never a mid-turn
+	 * Resume sends the paused message as a normal new submission (never a mid-turn
 	 * steer). The entry is removed before the first await so a repeated or
 	 * retried command cannot send the same text twice; a refused submission puts
 	 * the entry back unchanged. Only messages paused in the current session are
@@ -1056,16 +1071,19 @@ class WorkerRuntime implements RuntimePort {
 		const scopeKey = pauseScopeKey(this.scope());
 		const index = this.#paused.findIndex(item => item.id === id && item.sessionKey === scopeKey);
 		if (index < 0) return { status: "missing" };
-		const [entry] = this.#paused.splice(index, 1);
+		const entry = this.#paused[index]!;
+		if (entry.images?.length && !this.supportsImages())
+			return { status: "refused", error: "当前模型不支持图片输入，消息和图片仍保持暂停。请先切换支持图片的模型。" };
+		this.#paused.splice(index, 1);
 		this.#changed();
 		try {
-			const receipt = await this.submit(entry!.text);
+			const receipt = await this.#submitContent(entry.text, entry.images ?? []);
 			if (receipt.admitted) return { status: "resumed" };
-			this.#paused.splice(index, 0, entry!);
+			this.#paused.splice(index, 0, entry);
 			this.#changed();
 			return { status: "refused", error: receipt.error ?? "消息未被接纳；仍保持暂停。" };
 		} catch (error) {
-			this.#paused.splice(index, 0, entry!);
+			this.#paused.splice(index, 0, entry);
 			this.#changed();
 			return { status: "refused", error: error instanceof Error ? error.message : String(error) };
 		}
@@ -1242,6 +1260,7 @@ class WorkerRuntime implements RuntimePort {
 }
 
 class WorkerWorkspace implements WorkspacePort {
+	readonly deletedSessions: SessionKey[] = [];
 	readonly #host: Host;
 	readonly #channel: WorkerChannel;
 	readonly #projectId: string;
@@ -1538,6 +1557,11 @@ class WorkerWorkspace implements WorkspacePort {
 			// Companion cleanup only ever runs once the session file is gone. This
 			// keeps a failed unlink from destroying drafts/side chats/state/.bak
 			// while the session can still be opened.
+			// The file is gone even if companion cleanup fails or the issuing
+			// tab disconnects before it receives the command result.
+			this.deletedSessions.push(key);
+			if (this.deletedSessions.length > 128) this.deletedSessions.shift();
+			this.#channel.event(this.workspaceScope(), "session.deleted", { session: key });
 			const failures = await this.#cleanupDeletedSessionCopies(key, file);
 			this.#changed();
 			const all = [...(storageFailure ? [storageFailure] : []), ...failures];
@@ -2505,6 +2529,7 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 						...snapshot,
 						workspace: {
 							...snapshot.workspace,
+							...(workspace.deletedSessions.length ? { deletedSessions: [...workspace.deletedSessions] } : {}),
 							presets,
 							projectRules: projectRulesSnapshot(host.state),
 							...(resourceStateNotice ? { resourceNotice: resourceStateNotice } : {}),

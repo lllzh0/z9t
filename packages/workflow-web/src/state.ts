@@ -294,6 +294,9 @@ export function applyEvent(state: WorkbenchState, event: GuiEvent): WorkbenchSta
 	switch (event.type) {
 		case "snapshot":
 			return fromSnapshot(state, event.payload);
+		case "session.deleted":
+			if (state.projectId !== event.target.projectId) return next;
+			return { ...next, sessions: state.sessions.filter(entry => !sameSession(entry.key, event.payload.session)) };
 		case "sessions":
 			return { ...next, sessions: event.payload.sessions };
 		case "resources":
@@ -446,7 +449,24 @@ export function resumePausedCommand(
 	return { ...meta(context), type: "chat.paused.resume", target: scope, pauseId };
 }
 
-/** Remove one paused message without sending it (used by discard and to-draft). */
+export function draftPausedCommand(
+	state: WorkbenchState,
+	pauseId: string,
+	context: CommandContext,
+): GuiCommand | undefined {
+	const scope = runtimeScope(state);
+	const item = state.runtime?.pausedMessages?.find(entry => entry.id === pauseId);
+	if (!scope || !item || item.imageCount) return;
+	return {
+		...meta(context),
+		type: "chat.paused.draft",
+		target: scope,
+		pauseId,
+		expectedRevision: state.ui?.revision ?? 0,
+	};
+}
+
+/** Remove one paused message without sending it. */
 export function discardPausedCommand(
 	state: WorkbenchState,
 	pauseId: string,

@@ -87,15 +87,18 @@ test("pasted images can be removed and unsupported sizes stay out of the draft",
 
 test("a file reference inserts only the relative path, never implicit file content", () => {
 	const text = insertFileReference("看这个文件", "src/a & b.ts");
-	expect(text).toBe("看这个文件 @src/a & b.ts ");
-	expect(insertFileReference("", "README.md")).toBe("@README.md ");
+	expect(text).toBe('看这个文件 "src/a & b.ts" ');
+	expect(insertFileReference("", "README.md")).toBe('"README.md" ');
+	const unusual = insertFileReference("", '@dir/a "b" @secret\\c');
+	expect(unusual).not.toContain("@");
+	expect(JSON.parse(unusual)).toBe('@dir/a "b" @secret\\c');
 	// The command generated for that draft carries the path only; no file body
 	// or unrelated workspace entries are attached behind the user's back.
 	const command = submitCommand(stateWithRuntime(), text, {
 		controllerId: "controller-1",
 		commandId: "command-1",
 	});
-	expect(JSON.stringify(command)).toContain("@src/a & b.ts");
+	expect(JSON.stringify(command)).toContain("src/a & b.ts");
 	expect(JSON.stringify(command)).not.toContain("files");
 });
 

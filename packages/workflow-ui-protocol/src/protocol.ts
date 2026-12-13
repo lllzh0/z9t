@@ -477,6 +477,8 @@ export interface WorkspaceSnapshot {
 	projectId: string;
 	cwd: string;
 	sessions: SessionSummary[];
+	/** Recent confirmed deletions for tabs that missed the live event. */
+	deletedSessions?: SessionKey[];
 	presets: PresetSummary[];
 	resources: ResourceSummary[];
 	tracesEnabled: boolean;
@@ -514,6 +516,8 @@ export interface QueuedMessage {
  */
 export interface PausedMessage {
 	id: string;
+	/** Payloads stay in the worker and are reattached on resume. */
+	imageCount?: number;
 	text: string;
 	queue: "steer" | "followUp";
 	pausedAt: number;
@@ -1116,6 +1120,7 @@ export type GuiCommand = GuiCommandMeta &
 				| { delivery: "steer"; steeringRunId: string }
 		  ))
 		| { type: "chat.queue.remove"; target: RuntimeScope; queueId: string }
+		| { type: "chat.paused.draft"; target: RuntimeScope; pauseId: string; expectedRevision: number }
 		| { type: "chat.paused.resume"; target: RuntimeScope; pauseId: string }
 		| { type: "chat.paused.discard"; target: RuntimeScope; pauseId: string }
 		| { type: "chat.stop"; target: RuntimeScope }
@@ -1168,6 +1173,7 @@ export interface GuiEventEnvelope<T extends string = string, P = unknown> {
 
 export type GuiEvent =
 	| GuiEventEnvelope<"snapshot", GuiSnapshot>
+	| GuiEventEnvelope<"session.deleted", { session: SessionKey }>
 	| GuiEventEnvelope<"sessions", { sessions: SessionSummary[] }>
 	| GuiEventEnvelope<"resources", { resources: ResourceSummary[]; tracesEnabled: boolean; resourceNotice?: string }>
 	| GuiEventEnvelope<"transcript.replace", TranscriptPage>

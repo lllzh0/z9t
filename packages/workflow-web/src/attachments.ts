@@ -61,7 +61,10 @@ export function imageAttachmentWire(image: ComposerImage): ImageAttachmentWire {
 /** Only the path is inserted: the file body is never added implicitly. */
 export function insertFileReference(text: string, relativePath: string): string {
 	const base = text.replace(/[ \t]+$/u, "");
-	return `${base}${base ? " " : ""}@${relativePath} `;
+	// A bare @ anywhere after a word boundary can trigger the agent's file
+	// reader. Quote the whole path and escape even embedded @ signs losslessly.
+	const literal = JSON.stringify(relativePath).replaceAll("@", "\\u0040");
+	return `${base}${base ? " " : ""}${literal} `;
 }
 
 export async function readComposerImage(file: File): Promise<ComposerImage> {

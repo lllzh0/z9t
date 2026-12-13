@@ -183,6 +183,9 @@ test("recovery dismissal needs a runtime scope and a bounded recovery id", () =>
 });
 
 test("paused message resume and discard need a runtime scope and a bounded id", () => {
+	const draft = command({ type: "chat.paused.draft", target: runtime, pauseId: "pause-1", expectedRevision: 0 });
+	expect(parseGuiCommand(draft)).toMatchObject({ type: "chat.paused.draft", expectedRevision: 0 });
+	expectProtocolError(() => parseGuiCommand({ ...draft, expectedRevision: -1 }), "bad_field");
 	const resume = command({ type: "chat.paused.resume", target: runtime, pauseId: "pause-1" });
 	expect(parseGuiCommand(resume)).toMatchObject({
 		type: "chat.paused.resume",

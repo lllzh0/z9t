@@ -500,6 +500,31 @@ test("chat.submit reports explicit admission and keeps the refusal reason", asyn
 	expect(refused.message).toBe("会话忙");
 });
 
+test("to-draft retains a paused message on a stale revision and saves it exactly once before removal", async () => {
+	const { controller, calls } = fixture();
+	const transfer = (expectedRevision: number) =>
+		controller.execute(command({ type: "chat.paused.draft", target: scope, pauseId: "pause-2", expectedRevision }));
+	expect(await transfer(1)).toMatchObject({ ok: false, code: "conflict" });
+	expect(calls.discardedPaused).toEqual([]);
+	const pending = transfer(0);
+	const raced = await controller.execute(command({ type: "chat.paused.resume", target: scope, pauseId: "pause-2" }));
+	expect(raced.ok).toBe(false);
+	expect(await pending).toMatchObject({ ok: true, data: { status: "drafted" } });
+	expect(await transfer(0)).toMatchObject({ ok: true, data: { status: "missing" } });
+	expect(calls.uiSaves).toEqual([
+		{
+			expectedRevision: 0,
+			update: {
+				drafts: [
+					{ key: { presetId: scope.presetId, sessionId: scope.sessionId, channelId: "main" }, text: "引导 S" },
+				],
+			},
+		},
+	]);
+	expect(calls.discardedPaused).toEqual(["pause-2"]);
+	expect(calls.resumedPaused).toEqual([]);
+});
+
 test("paused messages are projected, resumed and discarded idempotently", async () => {
 	const { controller, calls } = fixture();
 	expect((await controller.snapshot()).runtime?.pausedMessages).toMatchObject([

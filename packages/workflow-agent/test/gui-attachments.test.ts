@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { expect, test } from "bun:test";
 import { GUI_PROTOCOL_VERSION, type GuiCommand, type SessionKey } from "@z9t/workflow-ui-protocol";
+import type { Config, ModelConfig } from "../src/config/config";
 import { GuiWorkerClient } from "../src/gui/worker-client";
 import { fixture, HOST_TEST_TIMEOUT } from "./helpers";
 
@@ -10,9 +11,23 @@ const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQU
 const BOMB_PNG = "iVBORw0KGgoAAAANSUhEUgAALuAAAC7gCAYAAABRRYzxAAAAC0lEQVR4nGNggAEAAAoAAX+AdF4AAAAASUVORK5CYII=";
 const BMP_AS_PNG = "Qk0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
-async function prepare(f: Awaited<ReturnType<typeof fixture>>, config = f.config) {
+async function prepare(f: { home: string; config: Config }, config = f.config) {
 	await fs.mkdir(f.home, { recursive: true });
 	await Bun.write(path.join(f.home, "config.json"), JSON.stringify(config));
+}
+
+function textOnlyModel(config: Config): ModelConfig {
+	return {
+		provider: "fixture-text",
+		id: "text-only",
+		name: "Text only",
+		api: "openai-completions",
+		baseUrl: config.model!.baseUrl,
+		contextWindow: 32_768,
+		maxTokens: 4_096,
+		input: ["text"],
+		apiKeyEnv: "PRODUCT_TEST_KEY",
+	};
 }
 
 function command(value: Record<string, unknown>): GuiCommand {
@@ -30,20 +45,7 @@ test(
 		const f = await fixture();
 		const keyBefore = process.env.PRODUCT_TEST_KEY;
 		process.env.PRODUCT_TEST_KEY = "local-fixture-key";
-		const config = {
-			...f.config,
-			model: {
-				provider: "fixture-text",
-				id: "text-only",
-				name: "Text only",
-				api: "openai-completions",
-				baseUrl: f.config.model!.baseUrl,
-				contextWindow: 32_768,
-				maxTokens: 4_096,
-				input: ["text"],
-				apiKeyEnv: "PRODUCT_TEST_KEY",
-			},
-		} as typeof f.config;
+		const config = { ...f.config, model: textOnlyModel(f.config) };
 		await prepare(f, config);
 		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
 		try {
@@ -219,6 +221,68 @@ test(
 			expect(wrongMagic.ok).toBe(false);
 			expect(wrongMagic.message).toContain("PNG、JPEG、GIF 或 WebP");
 			expect(f.requests).toHaveLength(0);
+		} finally {
+			await client.close();
+			if (keyBefore === undefined) delete process.env.PRODUCT_TEST_KEY;
+			else process.env.PRODUCT_TEST_KEY = keyBefore;
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
+	"resuming an interrupted follow-up delivers its image once without broadcasting the bytes while paused",
+	async () => {
+		const f = await fixture();
+		const keyBefore = process.env.PRODUCT_TEST_KEY;
+		process.env.PRODUCT_TEST_KEY = "local-fixture-key";
+		const textModel = textOnlyModel(f.config);
+		await prepare(f, { ...f.config, models: [textModel] });
+		f.respond(() =>
+			f.requests.length === 1
+				? { timedStream: [{ delayMs: 0, delta: { content: "正在处理" } }], finishDelayMs: 5_000 }
+				: { text: "已收到" },
+		);
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		try {
+			const { runtime: target } = await client.waitReady();
+			const execute = (value: Record<string, unknown>) => client.execute(command({ ...value, target }));
+			expect((await execute({ type: "chat.submit", text: "先处理一个任务" })).ok).toBe(true);
+			for (let n = 0; n < 500 && !f.requests.length; n++) await Bun.sleep(10);
+			expect(f.requests).toHaveLength(1);
+			const followUp = "请看排队的截图";
+			const queued = await execute({
+				type: "chat.submit",
+				text: followUp,
+				images: [{ mimeType: "image/png", data: PNG }],
+			});
+			expect(queued.ok, queued.message).toBe(true);
+			expect((await execute({ type: "chat.stop" })).ok).toBe(true);
+			const paused = (await client.snapshot()).runtime?.pausedMessages;
+			expect(paused).toHaveLength(1);
+			expect(paused![0]!.text).toBe(followUp);
+			expect(JSON.stringify(paused)).not.toContain(PNG);
+			expect(f.requests).toHaveLength(1);
+			const resume = () => execute({ type: "chat.paused.resume", pauseId: paused![0]!.id });
+			// A model switch must not silently turn the paused message into text-only input.
+			const select = ({ provider, id }: ModelConfig) => execute({ type: "model.select", model: { provider, id } });
+			const changed = await select(textModel);
+			expect(changed.ok, changed.message).toBe(true);
+			expect(await resume()).toMatchObject({ ok: false, code: "refused" });
+			expect((await client.snapshot()).runtime?.pausedMessages).toEqual(paused);
+			expect(f.requests).toHaveLength(1);
+			const restored = await select(f.config.model!);
+			expect(restored.ok, restored.message).toBe(true);
+			expect(await resume()).toMatchObject({ ok: true, data: { status: "resumed" } });
+			expect(await resume()).toMatchObject({ ok: true, data: { status: "missing" } });
+			for (let n = 0; n < 500 && f.requests.length < 2; n++) await Bun.sleep(10);
+			expect(f.requests).toHaveLength(2);
+			const content = f.requests[1]!.messages.findLast(message => message.role === "user")?.content;
+			expect(JSON.stringify(content)).toContain(followUp);
+			expect(JSON.stringify(content).match(/data:image\/(?:png|webp|jpeg);base64,/g) ?? []).toHaveLength(1);
+			expect(paused![0]).toMatchObject({ imageCount: 1 });
+			expect(paused![0]).not.toHaveProperty("images");
 		} finally {
 			await client.close();
 			if (keyBefore === undefined) delete process.env.PRODUCT_TEST_KEY;

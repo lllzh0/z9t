@@ -148,6 +148,10 @@ async function workbench(
 			return Promise.resolve(Response.json({ token: "fixture-token" }));
 		},
 		sessionStorage: {
+			get length() {
+				return storage.size;
+			},
+			key: (index: number) => [...storage.keys()][index] ?? null,
 			getItem: (key: string) => storage.get(key) ?? null,
 			setItem: (key: string, value: string) => storage.set(key, value),
 			removeItem: (key: string) => storage.delete(key),
@@ -561,6 +565,25 @@ const pausedSnapshot: GuiSnapshot = {
 	runtime: { ...snapshot.runtime!, status: "idle", pausedMessages },
 };
 
+const draftedUi = {
+	v: 1 as const,
+	revision: 1,
+	view: {},
+	updatedAt: 1,
+	drafts: [{ key: { ...session, channelId: "main" }, text: "引导 S", updatedAt: 1 }],
+};
+
+test("a paused image stays resumable but cannot silently become a text-only draft", async () => {
+	const gui = await workbench(new Map(), {
+		...pausedSnapshot,
+		runtime: { ...pausedSnapshot.runtime!, pausedMessages: [{ ...pausedMessages[0]!, imageCount: 2 }] },
+	});
+	gui.control(true);
+	expect(gui.select<HTMLButtonElement>("[data-draft-paused]").disabled).toBe(true);
+	expect(gui.select<HTMLButtonElement>("[data-resume-paused]").disabled).toBe(false);
+	expect(gui.select(".paused-queue").textContent).toContain("2 张图片");
+});
+
 test("stopped messages render a paused section with explicit continue, draft and discard actions", async () => {
 	const gui = await workbench(new Map(), pausedSnapshot);
 	gui.control(true);
@@ -582,9 +605,9 @@ test("stopped messages render a paused section with explicit continue, draft and
 	expect(gui.document.querySelector('[data-resume-paused="pause-1"]')).toBeNull();
 
 	gui.select('[data-draft-paused="pause-2"]').click();
-	const discard = gui.commands.at(-1)!;
-	expect(discard).toMatchObject({ type: "chat.paused.discard", target: scope, pauseId: "pause-2" });
-	gui.reply({ commandId: discard.commandId, ok: true, data: { status: "discarded" } });
+	const transfer = gui.commands.at(-1)!;
+	expect(transfer).toMatchObject({ type: "chat.paused.draft", target: scope, pauseId: "pause-2" });
+	gui.reply({ commandId: transfer.commandId, ok: true, data: { status: "drafted", ui: draftedUi } });
 	await Bun.sleep(0);
 	// To-draft puts the exact text back in the composer without submitting anything.
 	expect(gui.select<HTMLTextAreaElement>("#draft").value).toContain("引导 S");
@@ -641,9 +664,9 @@ test("double-clicking to-draft adopts the paused text at most once", async () =>
 	const button = gui.select<HTMLButtonElement>('[data-draft-paused="pause-2"]');
 	button.click();
 	button.click();
-	let discards = gui.commands.filter(command => command.type === "chat.paused.discard");
-	expect(discards).toHaveLength(1);
-	gui.reply({ commandId: discards[0]!.commandId, ok: true, data: { status: "discarded" } });
+	let transfers = gui.commands.filter(command => command.type === "chat.paused.draft");
+	expect(transfers).toHaveLength(1);
+	gui.reply({ commandId: transfers[0]!.commandId, ok: true, data: { status: "drafted", ui: draftedUi } });
 	await Bun.sleep(0);
 	const adopted = () => gui.select<HTMLTextAreaElement>("#draft").value.split("引导 S").length - 1;
 	expect(adopted()).toBe(1);
@@ -651,9 +674,9 @@ test("double-clicking to-draft adopts the paused text at most once", async () =>
 	// A stale second click may still reach the server, but a "missing" reply must
 	// not append the same text again.
 	gui.select<HTMLButtonElement>('[data-draft-paused="pause-2"]').click();
-	discards = gui.commands.filter(command => command.type === "chat.paused.discard");
-	expect(discards).toHaveLength(2);
-	gui.reply({ commandId: discards[1]!.commandId, ok: true, data: { status: "missing" } });
+	transfers = gui.commands.filter(command => command.type === "chat.paused.draft");
+	expect(transfers).toHaveLength(2);
+	gui.reply({ commandId: transfers[1]!.commandId, ok: true, data: { status: "missing" } });
 	await Bun.sleep(0);
 	expect(adopted()).toBe(1);
 	expect(gui.select(".notices").textContent).toContain("已经处理过");
@@ -5155,4 +5178,78 @@ test("the research panel pages to older sources and opens one beyond the first 5
 	gui.select('[data-research-source="S1"]').click();
 	const read = gui.commands.findLast(command => command.type === "research.read")!;
 	expect(read).toMatchObject({ sourceId: "S1", target: { kind: "workspace", projectId: "project" } });
+});
+
+test("IME input and trailing browser events after takeover only update the original session", async () => {
+	const storage = new Map<string, string>();
+	const gui = await workbench(storage);
+	gui.control(true);
+	const input = gui.select<HTMLTextAreaElement>("#draft");
+	gui.dispatch(input, "compositionstart");
+	input.value = "拼音";
+	gui.dispatch(input, "input");
+	gui.control(false);
+	const next = { ...session, sessionId: "session-b" };
+	gui.emit("snapshot", {
+		...snapshot,
+		cursor: 2,
+		runtime: { ...snapshot.runtime!, session: next, scope: { ...scope, ...next, generation: 2 } },
+	});
+	input.value = "拼音甲";
+	gui.dispatch(input, "input");
+	gui.dispatch(input, "compositionend");
+	gui.dispatch(input, "input");
+	gui.control(true);
+	expect([...storage.values()].map(value => JSON.parse(value).text)).toEqual(["拼音甲"]);
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("");
+	expect(gui.commands.filter(command => command.type === "ui.save")).toHaveLength(0);
+});
+
+test("deleting an inactive session clears unloaded channel drafts in this and other open tabs only for that project", async () => {
+	const other = { ...session, sessionId: "older" };
+	const initial = {
+		...snapshot,
+		runtime: { ...snapshot.runtime!, status: "idle" as const },
+		workspace: {
+			...snapshot.workspace,
+			sessions: [
+				{ key: session, title: "当前", updatedAt: 2, active: true },
+				{ key: other, title: "旧会话", updatedAt: 1, active: false },
+			],
+		},
+	};
+	const stored = (project: string, channel: string) =>
+		"my-agent-draft:" + JSON.stringify([project, other.presetId, other.sessionId, channel]);
+	const first = new Map([
+		[stored("project", "main"), "old"],
+		[stored("project", "side"), "side"],
+		[stored("another", "main"), "keep"],
+	]);
+	const second = new Map(first);
+	const gui = await workbench(first, initial);
+	const otherTab = await workbench(second, initial);
+	gui.control(true);
+	otherTab.control(false);
+	otherTab.select('[data-session="older"]').click();
+	const preview = otherTab.commands.findLast(c => c.type === "sessions.read")!;
+	gui.select('[data-manage-session="older"]').click();
+	gui.select('[data-session-action="delete"]').click();
+	gui.select('[data-session-action="confirm-delete"]').click();
+	expect(gui.commands.at(-1)?.type).toBe("sessions.organize");
+	// The issuer drops its connection before receiving the command result.
+	gui.disconnect();
+	otherTab.emit("session.deleted", { session: other });
+	otherTab.reply({
+		commandId: preview.commandId,
+		ok: true,
+		data: {
+			page: { session: other, entries: [{ id: "old", role: "user", at: 1, text: "DELETED_PREVIEW" }] },
+		},
+	});
+	expect(otherTab.document.body.textContent).not.toContain("DELETED_PREVIEW");
+	expect(otherTab.document.querySelector('[data-session="older"]')).toBeNull();
+	expect([...second.values()]).toEqual(["keep"]);
+	await gui.reconnect();
+	gui.emit("snapshot", { ...snapshot, cursor: 3, workspace: { ...snapshot.workspace, deletedSessions: [other] } });
+	expect([...first.values()]).toEqual(["keep"]);
 });

@@ -186,7 +186,7 @@ export interface GuiControllerDeps {
 	runtime(): RuntimePort | undefined;
 }
 
-export type CommandFailureCode = "lease_lost" | "stale_scope" | "unsupported" | "refused" | "internal";
+export type CommandFailureCode = "conflict" | "lease_lost" | "stale_scope" | "unsupported" | "refused" | "internal";
 
 class CommandFailure extends Error {
 	readonly code: CommandFailureCode;
@@ -211,6 +211,7 @@ function fail(code: CommandFailureCode, message: string, data?: Record<string, u
  */
 export class GuiController {
 	#deps: GuiControllerDeps;
+	readonly #pendingPaused = new Set<string>();
 
 	constructor(deps: GuiControllerDeps) {
 		this.#deps = deps;
@@ -329,6 +330,19 @@ export class GuiController {
 		}
 		const runtime = this.#deps.runtime() ?? fail("stale_scope", "当前没有已激活的运行会话");
 		this.#assertRuntimeScope(command.target, runtime.scope());
+		if (
+			command.type === "chat.paused.draft" ||
+			command.type === "chat.paused.resume" ||
+			command.type === "chat.paused.discard"
+		) {
+			if (this.#pendingPaused.has(command.pauseId)) fail("refused", "这条暂停消息正在处理，请稍后核对。");
+			this.#pendingPaused.add(command.pauseId);
+			try {
+				return await this.#dispatchRuntime(command, runtime);
+			} finally {
+				this.#pendingPaused.delete(command.pauseId);
+			}
+		}
 		return this.#dispatchRuntime(command, runtime);
 	}
 
@@ -481,6 +495,27 @@ export class GuiController {
 				if (!runtime.removeQueuedMessage) fail("unsupported", "当前运行不支持撤回排队消息");
 				if (!runtime.removeQueuedMessage(command.queueId)) fail("refused", "这条消息已开始发送或已撤回。");
 				return undefined;
+			case "chat.paused.draft": {
+				if (!runtime.pausedMessages || !runtime.discardPausedMessage) fail("unsupported", "当前运行不支持转为草稿");
+				const item = runtime.pausedMessages().find(entry => entry.id === command.pauseId);
+				if (!item) return { status: "missing" };
+				if (item.imageCount) fail("refused", "图片不能保存到文字草稿，请继续发送或丢弃。");
+				const { presetId, sessionId } = command.target;
+				const key = { presetId, sessionId, channelId: "main" };
+				const workspace = this.#deps.workspace;
+				const current = await workspace.ui();
+				if (current.revision !== command.expectedRevision) fail("conflict", "草稿已变化，请核对后重试。");
+				this.#assertRuntimeScope(command.target, runtime.scope());
+				const existing = current.drafts.find(
+					({ key: k }) => k.sessionId === sessionId && k.presetId === presetId && k.channelId === key.channelId,
+				)?.text;
+				const text = existing ? existing + "\n\n" + item.text : item.text;
+				// Publish the saved draft before removing the queued copy. Losing
+				// the browser reply now only requires a fresh snapshot.
+				const ui = await workspace.saveUi({ drafts: [{ key, text }] }, current.revision);
+				runtime.discardPausedMessage(item.id);
+				return { status: "drafted", ui };
+			}
 			case "chat.paused.resume": {
 				if (!runtime.resumePausedMessage) fail("unsupported", "当前运行不支持继续已暂停消息");
 				const receipt = await runtime.resumePausedMessage(command.pauseId);

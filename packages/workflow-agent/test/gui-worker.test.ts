@@ -27,6 +27,41 @@ import { ProjectStore } from "../src/project/store";
 import { ChangeJournal } from "../src/changes/journal";
 import { sessionStateDirectory } from "../src/runtime/session-state";
 import { fixture, HOST_TEST_TIMEOUT } from "./helpers";
+import { insertFileReference } from "../../workflow-web/src/attachments";
+
+test(
+	"workbench path references never inject the selected file or an unrelated prefix into the model request",
+	async () => {
+		const f = await fixture();
+		const restoreKey = await setFixtureKey();
+		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		try {
+			const { runtime: target } = await client.waitReady();
+			const files = ["报告", "报告 终稿.md", "plain.md", "with @private", "private"];
+			for (const file of files) await Bun.write(path.join(f.cwd, file), "PRIVATE_REFERENCE_BODY_" + file);
+			const text = files.slice(1, 4).reduce(insertFileReference, "核对路径");
+			const receipt = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "file-reference",
+				type: "chat.submit",
+				target,
+				text,
+			});
+			expect(receipt.ok, receipt.message).toBe(true);
+			for (let n = 0; n < 250 && !f.requests.length; n++) await Bun.sleep(20);
+			const wire = JSON.stringify(f.requests[0]?.messages);
+			expect(wire).toContain("报告 终稿.md");
+			expect(wire).not.toContain("PRIVATE_REFERENCE_BODY_");
+		} finally {
+			await client.close();
+			restoreKey();
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
 
 test("a replacement worker cannot inherit the launcher session from a different preset", () => {
 	const previous = process.env.MY_AGENT_GUI_RESUME;
@@ -194,6 +229,10 @@ test(
 		try {
 			const scope = await client.waitReady();
 			const original = { presetId: scope.runtime.presetId, sessionId: scope.runtime.sessionId };
+			const removals: SessionKey[] = [];
+			client.onEvent(event => {
+				if (event.type === "session.deleted") removals.push(event.payload.session);
+			});
 			const meta = () =>
 				({
 					v: GUI_PROTOCOL_VERSION,
@@ -239,6 +278,7 @@ test(
 			const refused = await organize({ kind: "delete", confirmed: true });
 			expect(refused.ok).toBe(false);
 			expect(refused.message).toContain("关联");
+			expect(removals).toEqual([]);
 			const read = await client.execute({ ...meta(), type: "sessions.read", session: original });
 			expect(read.ok, read.message).toBe(true);
 			const unlinked = await client.execute({
@@ -253,6 +293,8 @@ test(
 			expect(deleted.ok, deleted.message).toBe(true);
 			const afterDelete = await client.snapshot();
 			expect(afterDelete.runtime?.session).toEqual(current);
+			expect(removals).toEqual([original]);
+			expect(afterDelete.workspace.deletedSessions).toContainEqual(original);
 			expect(afterDelete.workspace.sessions.some(item => item.key.sessionId === original.sessionId)).toBe(false);
 			const missing = await client.execute({ ...meta(), type: "sessions.read", session: original });
 			expect(missing.ok).toBe(false);
@@ -838,18 +880,22 @@ test(
 			expect(f.requests.filter(request => latest(request) === followUp)).toHaveLength(1);
 			expect(f.requests).toHaveLength(3);
 
-			// Discarding the remaining steer sends nothing and empties the paused list.
+			// Even if the browser never receives the transfer reply, a fresh
+			// snapshot must contain the unsent draft and no paused duplicate.
 			const steerId = await pausedId(steer);
-			const discarded = await client.execute({
+			const before = await client.snapshot();
+			await client.execute({
 				v: GUI_PROTOCOL_VERSION,
 				commandId: Bun.randomUUIDv7(),
 				controllerId: "pause-test",
-				type: "chat.paused.discard",
+				type: "chat.paused.draft",
 				target,
+				expectedRevision: before.ui?.revision ?? 0,
 				pauseId: steerId!,
 			});
-			expect(discarded).toMatchObject({ ok: true, data: { status: "discarded" } });
-			expect((await client.snapshot()).runtime?.pausedMessages ?? []).toEqual([]);
+			const after = await client.snapshot();
+			expect(after.ui?.drafts.find(entry => entry.key.sessionId === target.sessionId)?.text).toBe(steer);
+			expect(after.runtime?.pausedMessages ?? []).toEqual([]);
 			await Bun.sleep(500);
 			expect(f.requests).toHaveLength(3);
 
