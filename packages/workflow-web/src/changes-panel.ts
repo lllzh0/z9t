@@ -22,7 +22,9 @@ const statusLabels = { restored: "已恢复", conflict: "冲突", pending: "未�
 
 function timeLabel(value: string): string {
 	const date = new Date(value);
-	if (Number.isNaN(date.getTime())) return value;
+	// Journal timestamps come from disk; a malformed value must never be
+	// interpolated as HTML. Render a placeholder instead.
+	if (Number.isNaN(date.getTime())) return "时间未知";
 	return new Intl.DateTimeFormat("zh-CN", {
 		month: "2-digit",
 		day: "2-digit",
@@ -56,14 +58,14 @@ function renderFile(
 			: "";
 	return `<li class="change-file" data-change-path="${esc(file.path)}">
 		<div class="change-file-head">${actionBadge(file.action)}<code dir="auto">${path}</code>
-			<span class="change-meta">${file.changes} 次记录 · ${timeLabel(file.lastAt)}</span>${controls}</div>
+			<span class="change-meta">${file.changes} 次记录 · ${esc(timeLabel(file.lastAt))}</span>${controls}</div>
 		${diff}
 	</li>`;
 }
 
 function renderTurn(turn: ChangesViewWire["turns"][number], readOnly: boolean, disabled: string): string {
 	return `<section class="change-turn" data-change-turn="${esc(turn.turn)}">
-		<header><h3>轮次 · ${timeLabel(turn.firstAt)} 至 ${timeLabel(turn.lastAt)}</h3>
+		<header><h3>轮次 · ${esc(timeLabel(turn.firstAt))} 至 ${esc(timeLabel(turn.lastAt))}</h3>
 			<p class="change-meta">${turn.files.length} 个文件 · ${turn.changes} 次记录 · 删除 ${turn.deleteCount}、覆盖 ${turn.overwriteCount}、重建 ${turn.recreateCount}</p>
 			<div class="change-actions">
 				<button type="button" data-changes-preview-turn="${esc(turn.turn)}" ${disabled}>预览整轮差异</button>
@@ -79,12 +81,12 @@ function renderPreview(preview: ChangesPreviewWire, readOnly: boolean, pending: 
 	const counts = `删除 ${preview.deleteCount}、覆盖 ${preview.overwriteCount}、重建 ${preview.recreateCount}`;
 	return `<section class="change-preview" aria-label="恢复预览">
 		<header><h3>恢复预览 · ${scope}</h3>
-			<p class="change-meta">${preview.files.length} 个文件 · ${counts} · ${timeLabel(preview.firstAt)} 至 ${timeLabel(preview.lastAt)}</p></header>
+			<p class="change-meta">${preview.files.length} 个文件 · ${counts} · ${esc(timeLabel(preview.firstAt))} 至 ${esc(timeLabel(preview.lastAt))}</p></header>
 		<p class="change-boundary">${esc(preview.boundary)}</p>
-		<p class="change-warning">确认后会实际修改工作区；若目标在本轮之后被改过，恢复会停止并报告冲突。</p>
+		<p class="change-warning">确认后会实际删除或覆盖工作区文件；若目标在本轮之后被改过，恢复会停止并报告冲突。</p>
 		<ul class="change-files">${preview.files.map(file => renderFile(file, { readOnly, preview: true })).join("")}</ul>
 		<div class="change-actions">
-			<button type="button" class="primary" data-changes-restore-turn="${esc(preview.turn)}" ${preview.path ? `data-changes-restore-path="${esc(preview.path)}"` : ""} ${readOnly ? 'disabled title="接管控制后才能恢复"' : pending ? "disabled" : ""}>确认恢复 ${preview.files.length} 个文件</button>
+			<button type="button" class="danger" data-changes-restore-turn="${esc(preview.turn)}" ${preview.path ? `data-changes-restore-path="${esc(preview.path)}"` : ""} ${readOnly ? 'disabled title="接管控制后才能恢复"' : pending ? "disabled" : ""}>确认恢复 ${preview.files.length} 个文件：删除 ${preview.deleteCount}、覆盖 ${preview.overwriteCount}、重建 ${preview.recreateCount}</button>
 			<button type="button" data-changes-preview-cancel="1" ${pending ? "disabled" : ""}>取消</button>
 		</div>
 	</section>`;

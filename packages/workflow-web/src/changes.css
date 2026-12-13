@@ -51,6 +51,12 @@
 	gap: 0.45rem;
 }
 
+.change-actions button.danger {
+	background: var(--danger);
+	border-color: var(--danger);
+	color: #fff;
+}
+
 .change-files {
 	display: grid;
 	gap: 0.45rem;
@@ -159,6 +165,7 @@
 	color: var(--muted);
 }
 
-.turn-change-unverified {
+.turn-change-unverified,
+.turn-change-unknown .turn-change-unverified {
 	color: var(--warn);
 }

@@ -384,7 +384,7 @@ export async function restoreFromCommand(
 			if (preview.files.length > shown.length)
 				lines.push(`……还有 ${preview.files.length - shown.length} 个文件，完整列表见预览。`);
 			const choice = await ctx.ui.select(
-				`确认恢复这些文件？\n共 ${preview.files.length} 个：删除 ${preview.deleteCount}、重建 ${preview.recreateCount}、覆盖 ${preview.overwriteCount}。\n${lines.join("\n")}\n\n确认后会实际修改工作区；写入中若某文件变化会停止并列出已恢复文件。`,
+				`确认恢复这些文件？\n共 ${preview.files.length} 个：删除 ${preview.deleteCount}、重建 ${preview.recreateCount}、覆盖 ${preview.overwriteCount}。\n${lines.join("\n")}\n\n确认后会实际删除或覆盖工作区文件；写入中若某文件变化会停止并列出已恢复文件。`,
 				["取消恢复", "确认恢复"],
 			);
 			if (choice !== "确认恢复") {

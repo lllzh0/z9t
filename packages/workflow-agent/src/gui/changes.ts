@@ -10,6 +10,7 @@ import type { Change, ChangeJournal } from "../changes/journal";
 import {
 	describeChangeFiles,
 	displayWorkspacePath,
+	restoreAction,
 	turnFilePreview,
 	type ChangeFilePlan,
 } from "../changes/undo";
@@ -79,7 +80,9 @@ export function changesView(
 			fileWire(
 				{
 					path: file.path,
-					action: file.created ? "delete" : file.deleted ? "recreate" : "overwrite",
+					// Same helper as the menu and preview: created (first.before)
+					// wins, deleted (last.after) means the file is absent now.
+					action: restoreAction(file.created, file.deleted),
 					changes: file.changes,
 					firstAt: file.firstAt,
 					lastAt: file.lastAt,

@@ -29,33 +29,54 @@ export function restoreAction(created: boolean, deleted: boolean): RestoreAction
 	return created ? "delete" : deleted ? "recreate" : "overwrite";
 }
 
+/**
+ * Action for one path's whole turn. The first change decides whether the path
+ * existed before the turn; the last change decides whether it exists when
+ * restore runs. Delete-then-recreate therefore resolves to "overwrite", which
+ * is exactly what restoreMany does: it writes the pre-turn text back.
+ */
+export function restoreActionForChanges(changes: readonly Change[]): RestoreAction {
+	const first = changes[0];
+	const last = changes.at(-1);
+	if (!first || !last) throw new Error("没有可恢复的修改记录");
+	return restoreAction(first.before === null, last.after === null);
+}
+
 /** Human-readable path inside the workspace; outside paths stay absolute. */
 export function displayWorkspacePath(cwd: string, target: string): string {
 	return contained(cwd, target) ? path.relative(cwd, target).split(path.sep).join("/") : target;
 }
 
 /**
- * Group journal entries by path. The first entry decides the restore action:
- * created files are deleted, otherwise the first pre-change text is written
- * back. Timestamps cover the whole path in the turn.
+ * Group journal entries by path. Created/deleted state comes from the turn's
+ * first and last entry for that path (first.before and last.after), so the
+ * preview agrees with the list and with restoreMany. Timestamps cover the
+ * whole path in the turn.
  */
 export function describeChangeFiles(changes: readonly Change[]): ChangeFilePlan[] {
 	const byPath = new Map<string, ChangeFilePlan>();
+	const firstByPath = new Map<string, Change>();
+	const lastByPath = new Map<string, Change>();
 	for (const change of changes) {
 		const existing = byPath.get(change.path);
 		if (existing) {
 			existing.changes++;
 			existing.lastAt = change.at;
-			continue;
+		} else {
+			byPath.set(change.path, {
+				path: change.path,
+				// Filled in below once the last entry for this path is known.
+				action: "overwrite",
+				changes: 1,
+				firstAt: change.at,
+				lastAt: change.at,
+			});
+			firstByPath.set(change.path, change);
 		}
-		byPath.set(change.path, {
-			path: change.path,
-			action: restoreAction(change.before === null, change.after === null),
-			changes: 1,
-			firstAt: change.at,
-			lastAt: change.at,
-		});
+		lastByPath.set(change.path, change);
 	}
+	for (const [target, plan] of byPath)
+		plan.action = restoreActionForChanges([firstByPath.get(target)!, lastByPath.get(target)!]);
 	return [...byPath.values()];
 }
 
@@ -82,6 +103,8 @@ export interface RestoreMenuChoice {
 	label: string;
 	turn: string;
 	path?: string;
+	/** Informational entry: this many more choices were hidden by the limit. */
+	hiddenCount?: number;
 }
 
 const restoreActionLabels: Record<RestoreAction, string> = {
@@ -92,7 +115,12 @@ const restoreActionLabels: Record<RestoreAction, string> = {
 
 function timeLabel(value: string): string {
 	const date = new Date(value);
-	if (Number.isNaN(date.getTime())) return value;
+	if (Number.isNaN(date.getTime())) {
+		// Journal timestamps are not user-facing text; never let a malformed value
+		// inject control sequences into the terminal menu.
+		const safe = value.replace(/[\p{Cc}\p{Cf}]/gu, "").trim();
+		return safe ? safe.slice(0, 40) : "时间未知";
+	}
 	return new Intl.DateTimeFormat("zh-CN", {
 		month: "2-digit",
 		day: "2-digit",
@@ -105,7 +133,8 @@ function timeLabel(value: string): string {
 /**
  * Terminal restore menu entries. Labels carry the path, action, write count and
  * turn time instead of raw journal IDs; the turn id stays in the value so a
- * stale label can never select a different change set.
+ * stale label can never select a different change set. When the limit hides
+ * entries, a final informational row says how many are not shown.
  */
 export function restoreMenuChoices(
 	turns: readonly PendingTurnChanges[],
@@ -128,14 +157,27 @@ export function restoreMenuChoices(
 				path: file.path,
 			});
 	}
-	return choices.slice(0, Math.max(0, limit));
+	const bounded = Math.max(0, limit);
+	if (bounded === 0) return [];
+	if (choices.length <= bounded) return choices;
+	// Reserve the last row for the indicator so the menu still has `limit` rows.
+	const visible = choices.slice(0, bounded - 1);
+	const hiddenCount = choices.length - visible.length;
+	return [
+		...visible,
+		{
+			label: `更多 · 已隐藏 ${hiddenCount} 项（先恢复较早记录后再打开本菜单）`,
+			turn: "",
+			hiddenCount,
+		},
+	];
 }
 
 /**
- * Describe what restoring a set of journal entries would do. A file created by
- * the turn is deleted, a file deleted by the turn is recreated, and every other
- * file is overwritten with its pre-change text. The first recorded change for a
- * path decides the action, so create-then-edit still restores to "not exist".
+ * Describe what restoring a set of journal entries would do. The action uses
+ * the first recorded state of a path (absent before the turn → delete) and its
+ * last recorded state (absent now → recreate), so create-then-edit still
+ * restores to "not exist" while delete-then-recreate is an overwrite.
  */
 export function describeRestore(changes: Change[]): RestorePreview {
 	const files = describeChangeFiles(changes).map(({ path, action, changes }) => ({ path, action, changes }));

@@ -884,7 +884,11 @@ export interface ChangeTurnWire {
 }
 
 export interface ChangesViewWire {
-	/** Digest over the pending journal IDs; restore must present the current revision. */
+	/**
+	 * Digest over all pending journal IDs, for staleness display only. Restore
+	 * expects the ChangesPreviewWire.revision for the selected turn/file, which
+	 * hashes only those pending IDs, not this list-wide value.
+	 */
 	revision: string;
 	turns: ChangeTurnWire[];
 	/** What this feature does and does not restore. */

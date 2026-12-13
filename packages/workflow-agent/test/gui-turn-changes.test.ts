@@ -36,6 +36,42 @@ test(
 	HOST_TEST_TIMEOUT,
 );
 
+test(
+	"a journal closed while a write finishes does not turn the successful write into an error",
+	async () => {
+		const f = await toolFixture();
+		try {
+			const journal = f.state.journal;
+			const original = journal.turnChanges.bind(journal);
+			let raced = false;
+			journal.turnChanges = turn => {
+				if (!raced) {
+					raced = true;
+					// close() marks the journal closed before its queue drains, exactly
+					// like a shutdown during the write. turnChanges then throws even
+					// though the change was already appended.
+					void journal.close();
+					return original(turn);
+				}
+				return original(turn);
+			};
+			const written = await f.run("write", { path: "race.txt", content: "done\n" });
+			expect(raced).toBe(true);
+			expect(written.isError).not.toBe(true);
+			expect(await Bun.file(`${f.cwd}/race.txt`).text()).toBe("done\n");
+			// The whole-turn projection falls back to this single recorded change.
+			expect(fileChange("write", written)).toMatchObject({
+				kind: "added",
+				relativePath: "race.txt",
+				turnOperations: 1,
+			});
+		} finally {
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
 test("file change projection suppresses failed claims and removes credentials from successful diffs", () => {
 	const details = {
 		fileChange: {

@@ -131,7 +131,14 @@ export function productTools(state: RunState, context: ToolSession, includeCodeM
 				// The journal entry only covers one call. Compare the first recorded
 				// state of this path in the turn with the latest so the browser can
 				// show the whole turn, including create-then-edit sequences.
-				const pathChanges = state.journal.turnChanges(change.turn).filter(item => item.path === change.path);
+				let pathChanges: Change[] = [change];
+				try {
+					pathChanges = state.journal.turnChanges(change.turn).filter(item => item.path === change.path);
+				} catch {
+					// A shutdown can close the journal while this write is finishing.
+					// The write itself already succeeded and was appended; fall back to
+					// the single change instead of turning the success into an error.
+				}
 				const first = pathChanges[0] ?? change;
 				const last = pathChanges.at(-1) ?? change;
 				const whole =

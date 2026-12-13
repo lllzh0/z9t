@@ -355,6 +355,13 @@ export function productExtension(
 				if (!selected || selected === "返回") return;
 				const target = choices.find(choice => choice.label === selected);
 				if (!target) return;
+				if (target.hiddenCount !== undefined) {
+					ctx.ui.notify(
+						`还有 ${target.hiddenCount} 项未显示；先恢复较早的整轮记录后再打开本菜单。`,
+						"info",
+					);
+					return;
+				}
 				const changes = state.journal
 					.turnChanges(target.turn)
 					.filter(change => target.path === undefined || change.path === target.path);

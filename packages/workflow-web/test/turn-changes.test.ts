@@ -117,6 +117,51 @@ test("command effects are labeled unknown and unverified file results are separa
 	expect(rendered).toContain("/workspace/broken.txt");
 });
 
+test("a lone failed write still warns that its result could not be verified", () => {
+	const entries = [
+		message("prompt", "user"),
+		{
+			id: "1:result",
+			role: "tool",
+			text: "write failed after partial edit",
+			at: 1,
+			error: true,
+			tool: { name: "write", status: "failed", path: "/workspace/broken.txt" },
+		} satisfies TranscriptEntry,
+	];
+	const rendered = renderTranscript(entries, item => item.text);
+	expect(rendered).toContain('class="turn-change-unknown"');
+	expect(rendered).toContain("未核实：1 项文件工具结果没有对应的修改记录");
+	expect(rendered).toContain("/workspace/broken.txt");
+	expect(rendered).toContain("请自行核对");
+	expect(rendered).not.toContain("本轮文件变更");
+});
+
+test("only successful commands claim an unknown file impact, including code_run", () => {
+	const failedBash: TranscriptEntry = {
+		id: "1:result",
+		role: "tool",
+		text: "command failed",
+		at: 1,
+		error: true,
+		tool: { name: "bash", status: "failed", job: { id: "job-1", command: "false", status: "failed" } },
+	};
+	const failedOnly = renderTranscript([message("prompt", "user"), failedBash], item => item.text);
+	expect(failedOnly).not.toContain("命令影响（范围未知）");
+	expect(failedOnly).not.toContain("条命令成功执行");
+
+	const codeRun: TranscriptEntry = {
+		id: "2:result",
+		role: "tool",
+		text: "script finished",
+		at: 1,
+		tool: { name: "code_run", status: "succeeded" },
+	};
+	const rendered = renderTranscript([message("prompt", "user"), codeRun], item => item.text);
+	expect(rendered).toContain("命令影响（范围未知）");
+	expect(rendered).toContain("本轮有 1 条命令成功执行");
+});
+
 test("running turns, failed results and pending calls cannot advertise a file change", () => {
 	const file = { kind: "modified", path: "/workspace/file.txt", relativePath: "file.txt" } as const;
 	const entries = [message("prompt", "user"), result("1:result", file)];

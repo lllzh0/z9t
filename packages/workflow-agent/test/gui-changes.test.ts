@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { transcriptEntriesFromMessages } from "../src/gui/projection";
 import { changesPreview, changesView, restoreChanges } from "../src/gui/changes";
+import { restoreMenuChoices } from "../src/changes/undo";
 import { HOST_TEST_TIMEOUT } from "./helpers";
 import { toolFixture } from "./tool-fixture";
 
@@ -175,6 +176,53 @@ test(
 			);
 			expect(rest).toMatchObject({ complete: true, restored: 1 });
 			expect(await Bun.file(path.join(cwd, "b.txt")).exists()).toBe(false);
+		} finally {
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
+	"delete then recreate in one turn is an overwrite in the list, menu and preview",
+	async () => {
+		const f = await toolFixture();
+		const cwd = await fs.realpath(f.cwd);
+		try {
+			const target = path.join(cwd, "churn.txt");
+			await Bun.write(target, "original\n");
+			const turn = "turn-delete-recreate";
+			// No product tool deletes files, so record the journal sequence directly:
+			// the file disappears and is recreated within one turn.
+			await f.state.journal.capture(turn, target, async () => {
+				await fs.unlink(target);
+			});
+			await f.state.journal.capture(turn, target, async () => {
+				await Bun.write(target, "recreated\n");
+			});
+
+			const view = changesView(f.state.journal, cwd);
+			expect(view.turns[0]?.files[0]).toMatchObject({
+				relativePath: "churn.txt",
+				action: "overwrite",
+				changes: 2,
+			});
+			expect(view.turns[0]).toMatchObject({ deleteCount: 0, overwriteCount: 1, recreateCount: 0 });
+			const preview = changesPreview(f.state.journal, turn, cwd);
+			expect(preview.files[0]).toMatchObject({ action: "overwrite", relativePath: "churn.txt" });
+			expect(preview).toMatchObject({ deleteCount: 0, overwriteCount: 1, recreateCount: 0 });
+			expect(restoreMenuChoices(f.state.journal.pendingTurns(), cwd)[0]?.label).toContain(
+				"整轮 · 1 个文件 · 删除 0、覆盖 1、重建 0",
+			);
+
+			const report = await restoreChanges(
+				f.state.journal,
+				{ turn, revision: preview.revision, confirmed: true },
+				cwd,
+				hooks(cwd),
+			);
+			expect(report).toMatchObject({ complete: true, restored: 1 });
+			expect(await Bun.file(target).text()).toBe("original\n");
 		} finally {
 			await f.close();
 		}
