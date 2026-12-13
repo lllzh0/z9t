@@ -29,6 +29,7 @@ export class ModelLoginPanel {
 	#lastView = "";
 	#pending: Promise<void> = Promise.resolve();
 	#finished = false;
+	#loginStarted = false;
 	#shouldPoll = true;
 	#query = "";
 	#selectedId?: string;
@@ -55,7 +56,7 @@ export class ModelLoginPanel {
 	}
 
 	dispose(): void {
-		if (this.#finished) return;
+		if (this.#finished && !this.#options.manage) return;
 		this.#finished = true;
 		clearTimeout(this.#timer);
 		window.removeEventListener("pagehide", this.#cancelOnLeave);
@@ -203,7 +204,7 @@ export class ModelLoginPanel {
 				if (response.status === 401) this.#finished = true;
 				return;
 			}
-			if (this.#options.manage && data.completed) {
+			if (this.#options.manage && this.#loginStarted && data.completed) {
 				this.#finished = true;
 				window.removeEventListener("pagehide", this.#cancelOnLeave);
 				this.#options.onCompleted?.();
@@ -225,6 +226,7 @@ export class ModelLoginPanel {
 
 	#request(body: ModelLoginRequest): void {
 		clearTimeout(this.#timer);
+		if (this.#options.manage && body.action === "start") this.#loginStarted = true;
 		const next = this.#pending.then(() => this.#update(body));
 		this.#pending = next;
 		void next.then(() => {

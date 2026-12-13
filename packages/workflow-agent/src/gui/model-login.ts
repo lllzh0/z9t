@@ -183,6 +183,13 @@ export class GuiModelLogin {
 					canRetry: false,
 				},
 			};
+		} else if (input.action === "cancel" && !flow) {
+			// A management dialog may close before its next poll consumes the
+			// one-shot `completed` marker. Dismissing the dialog consumes it so a
+			// later dialog cannot immediately close and claim a login happened.
+			if (this.#completedOwner === owner) this.#completedOwner = undefined;
+			if (this.#notice?.owner === owner) this.#notice = undefined;
+			return { status: 200, body: this.#view(owner, manage) };
 		} else if (input.action === "answer" || input.action === "cancel") {
 			if (!flow || flow.owner !== owner || flow.status !== "waiting" || flow.abort.signal.aborted)
 				return { status: 409, body: { error: "这个页面没有可操作的登录。" } };

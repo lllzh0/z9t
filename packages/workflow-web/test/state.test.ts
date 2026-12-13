@@ -471,7 +471,8 @@ test("a runtime model change refreshes the displayed auth source without touchin
 	expect(draftFor(state, mainDraftKey(session))).toBe("草稿");
 });
 
-test("project and ui events carry workspace records with their own revisions", () => {	const state = applyEvent(
+test("project and ui events carry workspace records with their own revisions", () => {
+	const state = applyEvent(
 		applyEvent(open(), event({ type: "project", seq: 5, payload: project })),
 		event({ type: "ui", seq: 6, payload: ui }),
 	);

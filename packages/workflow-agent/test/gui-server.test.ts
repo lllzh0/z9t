@@ -13,6 +13,7 @@ import type {
 	RuntimeScope,
 } from "@z9t/workflow-ui-protocol";
 import { startGuiServer, type GuiServer, type GuiWorkerHandle } from "../src/gui/server";
+import { GuiModelLogin } from "../src/gui/model-login";
 import type { WorkerScopeInfo } from "../src/gui/worker-protocol";
 import { applyEvent, initialState } from "../../workflow-web/src/state";
 
@@ -1227,6 +1228,45 @@ test("a running workbench adds a provider, logs out with confirmation and keeps 
 		client?.close();
 		await server.stop();
 	}
+});
+
+test("closing an add-provider dialog consumes a completed login before the next dialog opens", async () => {
+	const providers: ModelProviderWire[] = [
+		{
+			id: "fixture-a",
+			name: "Fixture 订阅",
+			group: "subscription",
+			description: "测试订阅",
+			credential: "测试账号",
+			enables: "测试模型",
+		},
+	];
+	const login = new GuiModelLogin(
+		{
+			providers,
+			async signIn(_provider, flow) {
+				flow.onStored?.();
+			},
+			async reloadProviders() {
+				return providers;
+			},
+			running: () => true,
+		},
+		async () => {},
+	);
+	await login.request("owner", { action: "start", provider: "fixture-a", manage: true });
+	await Bun.sleep(20);
+	// The dialog closes before polling the one-shot `completed` marker.
+	expect((await login.request("owner", { action: "cancel" })).status).toBe(200);
+	const next = await login.request("owner", { action: "read", manage: true });
+	expect(next.status).toBe(200);
+	expect((next.body as { completed?: boolean }).completed).toBeUndefined();
+
+	// A later real login still reports completion normally.
+	await login.request("owner", { action: "start", provider: "fixture-a", manage: true });
+	await Bun.sleep(20);
+	const completed = await login.request("owner", { action: "read", manage: true });
+	expect((completed.body as { completed?: boolean }).completed).toBe(true);
 });
 
 test("a reconnect and the explicit refresh action pick up external CLI credential changes", async () => {
