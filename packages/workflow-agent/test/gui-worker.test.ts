@@ -14,6 +14,8 @@ import {
 	type SessionOrganizationAction,
 	type SideChatReplyWire,
 	type SideChatWorkWire,
+	type TranscriptEntry,
+	type TranscriptEntryText,
 } from "@z9t/workflow-ui-protocol";
 import { guiWorkerEnvironment, GuiWorkerClient } from "../src/gui/worker-client";
 import { GuiWorkerSupervisor } from "../src/gui/worker-supervisor";
@@ -2166,6 +2168,96 @@ test(
 		} finally {
 			await client.close();
 			await restarted?.close();
+			if (keyBefore === undefined) delete process.env.PRODUCT_TEST_KEY;
+			else process.env.PRODUCT_TEST_KEY = keyBefore;
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
+	"a long live reply gains a persisted source id and can load its remainder",
+	async () => {
+		const f = await fixture();
+		const keyBefore = process.env.PRODUCT_TEST_KEY;
+		process.env.PRODUCT_TEST_KEY = "local-fixture-key";
+		await fs.mkdir(f.home, { recursive: true });
+		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+		const long = `LONG_LIVE_START ${Array.from(
+			{ length: 700 },
+			(_, index) => `${(index * 7919).toString(36)}-${(index * 104729).toString(36)}-${index}`,
+		).join(" ")} LONG_LIVE_END`;
+		f.respond(() => ({ text: long }));
+		const events: GuiEvent[] = [];
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		const off = client.onEvent(event => events.push(event));
+		try {
+			const scope = await client.waitReady();
+			const session: SessionKey = {
+				presetId: scope.runtime.presetId,
+				sessionId: scope.runtime.sessionId,
+			};
+			const submitted = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "long-live",
+				type: "chat.submit",
+				target: scope.runtime,
+				text: "LONG_LIVE_PROMPT",
+			});
+			expect(submitted.ok, submitted.message).toBe(true);
+			const appendEntries = () =>
+				events.flatMap(event => (event.type === "transcript.append" ? event.payload.entries : []));
+			const assistantEntries = () =>
+				appendEntries().filter(
+					(entry): entry is TranscriptEntry =>
+						entry.role === "assistant" && entry.text.startsWith("LONG_LIVE_START"),
+				);
+			let entry: TranscriptEntry | undefined;
+			for (let n = 0; n < 600; n++) {
+				entry = assistantEntries().find(candidate => candidate.sourceId !== undefined);
+				if (entry) break;
+				await Bun.sleep(10);
+			}
+			expect(entry, "the finalized assistant entry must gain its persisted source id").toBeDefined();
+			expect(entry!.truncated).toBe(true);
+			expect(entry!.totalLength).toBeGreaterThan(8_000);
+			expect(entry!.shownLength).toBeLessThan(entry!.totalLength!);
+			// The late source merge re-emits the same entry id instead of a new row.
+			const sameId = appendEntries().filter(candidate => candidate.id === entry!.id);
+			expect(sameId.some(candidate => candidate.sourceId === undefined)).toBe(true);
+			expect(sameId.some(candidate => candidate.sourceId === entry!.sourceId)).toBe(true);
+
+			const base = {
+				v: GUI_PROTOCOL_VERSION,
+				controllerId: "long-live",
+				target: scope.workspace,
+			} as const;
+			let offset = entry!.shownLength!;
+			let rest = "";
+			for (;;) {
+				const read = await client.execute({
+					...base,
+					commandId: Bun.randomUUIDv7(),
+					type: "sessions.entry",
+					session,
+					entryId: entry!.id,
+					sourceId: entry!.sourceId,
+					offset,
+				});
+				expect(read.ok, read.message).toBe(true);
+				const slice = (read.data as { entry: TranscriptEntryText }).entry;
+				expect(slice.offset).toBe(offset);
+				rest += slice.text;
+				if (slice.nextOffset === undefined) break;
+				offset = slice.nextOffset;
+			}
+			expect(rest).toContain("LONG_LIVE_END");
+			expect(entry!.text.length + rest.length).toBeGreaterThanOrEqual(entry!.totalLength!);
+		} finally {
+			off();
+			await client.close();
 			if (keyBefore === undefined) delete process.env.PRODUCT_TEST_KEY;
 			else process.env.PRODUCT_TEST_KEY = keyBefore;
 			await f.close();

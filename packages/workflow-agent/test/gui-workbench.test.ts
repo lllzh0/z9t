@@ -21,7 +21,14 @@ import {
 } from "linkedom";
 
 const session = { presetId: "fixture", sessionId: "session" };
-type TestKey = { key: string; ctrlKey?: boolean; metaKey?: boolean; isComposing?: boolean; repeat?: boolean };
+type TestKey = {
+	key: string;
+	ctrlKey?: boolean;
+	metaKey?: boolean;
+	isComposing?: boolean;
+	repeat?: boolean;
+	keyCode?: number;
+};
 const scope = { kind: "runtime", projectId: "project", generation: 1, ...session } as const;
 const job: JobSummary = { id: "job", command: "fixture job", status: "running", startedAt: 1 };
 const snapshot: GuiSnapshot = {
@@ -88,6 +95,15 @@ async function workbench(storage = new Map<string, string>(), initial: GuiSnapsh
 	// This lets the question card's "focus the input when it appears" behavior
 	// stay covered by a DOM-level regression test.
 	const focused: string[] = [];
+	const clipboard: string[] = [];
+	const blobs: Blob[] = [];
+	class FixtureURL extends URL {
+		static override createObjectURL(blob: Blob): `blob:${string}` {
+			blobs.push(blob);
+			return "blob:fixture";
+		}
+		static override revokeObjectURL(): void {}
+	}
 	const htmlPrototype = window.HTMLElement?.prototype as { focus?: (this: HTMLElement) => void } | undefined;
 	if (htmlPrototype)
 		htmlPrototype.focus = function (this: HTMLElement) {
@@ -111,8 +127,16 @@ async function workbench(storage = new Map<string, string>(), initial: GuiSnapsh
 			setItem: (key: string, value: string) => storage.set(key, value),
 			removeItem: (key: string) => storage.delete(key),
 		},
+		navigator: {
+			clipboard: {
+				writeText: async (text: string) => {
+					clipboard.push(text);
+				},
+			},
+		},
+		Blob,
 		crypto,
-		URL,
+		URL: FixtureURL,
 		CSS: { escape: (value: string) => value },
 		setTimeout: (callback: () => void, delay: number) => {
 			timers.set(callback, delay);
@@ -145,7 +169,10 @@ async function workbench(storage = new Map<string, string>(), initial: GuiSnapsh
 		answers,
 		resumes,
 		focused,
+		clipboard,
+		blobs,
 		document,
+		window,
 		emit,
 		select,
 		control: (control: boolean) => socket.receive({ type: "hello", control }),
@@ -177,6 +204,11 @@ async function workbench(storage = new Map<string, string>(), initial: GuiSnapsh
 		keydown: (element: HTMLElement, options: TestKey) => {
 			const event = Object.assign(new window.Event("keydown", { bubbles: true, cancelable: true }), options);
 			element.dispatchEvent(event);
+			return event;
+		},
+		windowKeydown: (options: TestKey) => {
+			const event = Object.assign(new window.Event("keydown", { bubbles: true, cancelable: true }), options);
+			window.dispatchEvent(event);
 			return event;
 		},
 	};
@@ -518,6 +550,311 @@ test("Ctrl or Cmd+F searches only the active session and locates saved matches",
 		match: { entryId: "e", query: "旧正文" },
 	});
 	expect(gui.commands.some(command => command.type === "sessions.activate")).toBe(false);
+});
+
+test("a clipped message loads its remainder, copies and exports the complete text", async () => {
+	const full = `${"a".repeat(8_000)}${"b".repeat(204)}`;
+	const entry: TranscriptEntry = {
+		id: "history:0:text:0",
+		role: "user",
+		text: `${"a".repeat(8_000)}\n…（已截断）`,
+		at: 1,
+		truncated: true,
+		totalLength: full.length,
+		shownOffset: 0,
+		shownLength: 8_000,
+		sourceId: "src-long",
+	};
+	const gui = await workbench(new Map(), { ...snapshot, transcript: [entry] });
+	gui.control(true);
+	expect(gui.select("[data-entry-truncated]")).toBeDefined();
+	expect(gui.select(".entry-range").textContent).toContain("8,000");
+	expect(gui.select(".entry-range").textContent).toContain("8,204");
+
+	const replySlice = async (offset: number) => {
+		const command = gui.commands.findLast(command => command.type === "sessions.entry")!;
+		expect(command).toMatchObject({
+			type: "sessions.entry",
+			session,
+			entryId: entry.id,
+			sourceId: "src-long",
+			offset,
+			target: { kind: "workspace", projectId: scope.projectId },
+		});
+		gui.reply({
+			commandId: command.commandId,
+			ok: true,
+			data: {
+				entry: {
+					v: 1,
+					session,
+					entryId: entry.id,
+					revision: "revision",
+					length: full.length,
+					offset,
+					text: full.slice(offset, offset + 8_000),
+					...(offset + 8_000 < full.length ? { nextOffset: offset + 8_000 } : {}),
+				},
+			},
+		});
+		await Bun.sleep(0);
+	};
+
+	// Copy full walks every slice and never copies the truncation marker.
+	gui.select<HTMLButtonElement>('[data-entry-action="copy"]').click();
+	await replySlice(0);
+	await replySlice(8_000);
+	expect(gui.clipboard).toEqual([full]);
+
+	// Export uses the same complete text; the downloaded Blob carries no marker.
+	gui.select<HTMLButtonElement>('[data-entry-action="export"]').click();
+	await replySlice(0);
+	await replySlice(8_000);
+	expect(gui.clipboard).toEqual([full]);
+	expect(gui.blobs).toHaveLength(1);
+	expect(await gui.blobs[0]!.text()).toBe(full);
+
+	// Loading the remainder replaces the clipped slice with the full message.
+	gui.select<HTMLButtonElement>('[data-entry-action="more"]').click();
+	await replySlice(8_000);
+	const article = gui.select<HTMLElement>('[data-entry-id="history:0:text:0"]');
+	expect(article.querySelector(".entry-text")?.textContent).toBe(full);
+	expect(article.hasAttribute("data-entry-truncated")).toBe(false);
+	expect(article.querySelector('[data-entry-action="more"]')).toBeNull();
+
+	// Copy/export stay available after the full text was loaded.
+	gui.select<HTMLButtonElement>('[data-entry-action="copy"]').click();
+	await replySlice(0);
+	await replySlice(8_000);
+	expect(gui.clipboard).toEqual([full, full]);
+
+	// Closing search drops the cached expansion and restores the clipped row.
+	gui.keydown(gui.select("#draft"), { key: "f", ctrlKey: true });
+	gui.select("#close-search").click();
+	const reverted = gui.select<HTMLElement>('[data-entry-id="history:0:text:0"]');
+	expect(reverted.hasAttribute("data-entry-truncated")).toBe(true);
+	expect(reverted.querySelector(".entry-text")?.textContent).toContain("已截断");
+});
+
+test("a failed load keeps the slice already on screen", async () => {
+	const shown = "m".repeat(3_000);
+	const entry: TranscriptEntry = {
+		id: "history:0:text:0",
+		role: "user",
+		text: shown,
+		at: 1,
+		truncated: true,
+		totalLength: 12_000,
+		shownOffset: 5_000,
+		shownLength: 3_000,
+		sourceId: "src-mid",
+	};
+	const gui = await workbench(new Map(), { ...snapshot, transcript: [entry] });
+	gui.control(true);
+	const article = () => gui.select<HTMLElement>('[data-entry-id="history:0:text:0"]');
+	expect(article().querySelector(".entry-text")?.textContent).toBe(shown);
+
+	// "Load from start" must not blank the row while the read is failing.
+	gui.select<HTMLButtonElement>('[data-entry-action="all"]').click();
+	const all = gui.commands.findLast(command => command.type === "sessions.entry")!;
+	gui.reply({ commandId: all.commandId, ok: false, code: "internal", message: "读取失败" });
+	await Bun.sleep(0);
+	expect(article().querySelector(".entry-text")?.textContent).toBe(shown);
+	expect(article().querySelector('[data-entry-action="all"]')).not.toBeNull();
+
+	// A failed continued load keeps the same slice too.
+	gui.select<HTMLButtonElement>('[data-entry-action="more"]').click();
+	const more = gui.commands.findLast(command => command.type === "sessions.entry")!;
+	gui.reply({ commandId: more.commandId, ok: false, code: "internal", message: "读取失败" });
+	await Bun.sleep(0);
+	expect(article().querySelector(".entry-text")?.textContent).toBe(shown);
+});
+
+test("current-session search navigates every occurrence, preserves the query and restores the reading position", async () => {
+	const longText = `${"x".repeat(8_000)}命中 末尾`;
+	const aText = "重复 命中 第一处，命中 第二处，命中 第三处";
+	const bText = "命中 只有一次";
+	const entries: TranscriptEntry[] = [
+		{
+			id: "history:0:text:0",
+			role: "assistant",
+			text: longText.slice(0, 8_000),
+			at: 1,
+			truncated: true,
+			totalLength: longText.length,
+			shownOffset: 0,
+			shownLength: 8_000,
+			sourceId: "src-long",
+		},
+		{ id: "history:1:text:0", role: "assistant", text: aText, at: 2, sourceId: "src-a" },
+		{ id: "history:2:user", role: "user", text: bText, at: 3, sourceId: "src-b" },
+	];
+	const gui = await workbench(new Map(), { ...snapshot, transcript: entries });
+	gui.control(true);
+	const draft = gui.select<HTMLTextAreaElement>("#draft");
+	draft.value = "尚未发送的草稿";
+	gui.dispatch(draft, "input");
+	const transcript = gui.select<HTMLElement & { scrollTop: number }>(".transcript");
+	Object.defineProperty(transcript, "scrollHeight", { value: 1_000, configurable: true });
+	Object.defineProperty(transcript, "clientHeight", { value: 100, configurable: true });
+	transcript.scrollTop = 321;
+
+	const hit = (
+		entryId: string,
+		role: "user" | "assistant",
+		text: string,
+		offset: number,
+		occurrence: number,
+		occurrences: number,
+		sourceId?: string,
+	) => {
+		const start = Math.max(0, offset - 55);
+		return {
+			session,
+			title: "fixture",
+			entryId,
+			role,
+			revision: "revision",
+			snippet: text.slice(start, offset + 2 + 90),
+			matchStart: offset - start,
+			matchEnd: offset - start + 2,
+			entryOffset: offset,
+			entryEnd: offset + 2,
+			occurrence,
+			occurrences,
+			...(sourceId ? { sourceId } : {}),
+		};
+	};
+	const aFirst = aText.indexOf("命中");
+	const aSecond = aText.indexOf("命中", aFirst + 1);
+	const aThird = aText.indexOf("命中", aSecond + 1);
+	const hits = [
+		hit("0:text:0", "assistant", longText, 8_001, 1, 1, "src-long"),
+		// A live `m#`/history row is found through its persisted source id even
+		// when the transient entry id differs from the searched history index.
+		hit("99:user", "user", bText, 0, 1, 1, "src-b"),
+		hit("1:text:0", "assistant", aText, aFirst, 1, 3, "src-a"),
+		hit("1:text:0", "assistant", aText, aSecond, 2, 3, "src-a"),
+		hit("1:text:0", "assistant", aText, aThird, 3, 3, "src-a"),
+	];
+	const searchCommands = () => gui.commands.filter(command => command.type === "sessions.search");
+	const previewPage = {
+		v: 1,
+		session,
+		cursor: null,
+		entries: [
+			{
+				id: "0:text:0",
+				role: "assistant",
+				text: longText.slice(7_501, 8_005),
+				at: 1,
+				truncated: true,
+				totalLength: longText.length,
+				shownOffset: 7_501,
+				shownLength: 504,
+				sourceId: "src-long",
+			},
+		],
+		focus: { entryId: "0:text:0", start: 499, end: 501 },
+	};
+
+	gui.keydown(draft, { key: "f", ctrlKey: true });
+	const input = gui.select<HTMLInputElement>("#conversation-search");
+	input.value = "命中";
+	gui.dispatch(input, "input");
+	gui.runTimer(250);
+	expect(searchCommands()).toHaveLength(1);
+	gui.reply({
+		commandId: searchCommands()[0]!.commandId,
+		ok: true,
+		data: { search: { hits, unreadable: 0, messageCount: 3, matchCount: 5 } },
+	});
+	await Bun.sleep(0);
+	expect(gui.select("#search-counts").textContent).toContain("3 条消息");
+	expect(gui.select("#search-counts").textContent).toContain("5 处");
+	expect(gui.select("#search-position").textContent).toContain("尚未定位");
+
+	// First hit lies beyond the clipped 8,000 characters: the preview centers it.
+	gui.select("#search-next").click();
+	const read = gui.commands.findLast(command => command.type === "sessions.read")!;
+	expect(read).toMatchObject({
+		type: "sessions.read",
+		session,
+		match: { entryId: "0:text:0", query: "命中", occurrence: 1 },
+	});
+	gui.reply({ commandId: read.commandId, ok: true, data: { page: previewPage } });
+	await Bun.sleep(0);
+	expect(gui.select(".preview-transcript mark").textContent).toBe("命中");
+	expect(gui.select("#search-position").textContent).toContain("第 1 处");
+	expect(gui.select<HTMLInputElement>("#conversation-search").value).toBe("命中");
+	// Escape closes the preview layer first and leaves the search panel open.
+	gui.windowKeydown({ key: "Escape" });
+	await Bun.sleep(0);
+	expect(gui.document.querySelector(".preview-transcript")).toBeNull();
+	expect(gui.select<HTMLInputElement>("#conversation-search").value).toBe("命中");
+
+	// Two live messages are highlighted in place, one occurrence at a time.
+	const readsBefore = () => gui.commands.filter(command => command.type === "sessions.read").length;
+	const readsAt = readsBefore();
+	const expectInPlace = (entryId: string, occurrence: number) => {
+		gui.select("#search-next").click();
+		const mark = gui.select<HTMLElement>(`.transcript [data-entry-id="${entryId}"] mark`);
+		expect(mark.textContent).toBe("命中");
+		expect(gui.select("#search-position").textContent).toContain(`第 ${occurrence + 1} 处`);
+	};
+	expectInPlace("history:2:user", 1);
+	expect(readsBefore()).toBe(readsAt);
+	expectInPlace("history:1:text:0", 2);
+	expectInPlace("history:1:text:0", 3);
+	expectInPlace("history:1:text:0", 4);
+	// The next occurrence wraps to the long message again.
+	gui.select("#search-next").click();
+	const reads = gui.commands.filter(command => command.type === "sessions.read");
+	expect(reads).toHaveLength(2);
+	expect(gui.select("#search-position").textContent).toContain("第 1 处");
+	gui.reply({ commandId: reads[1]!.commandId, ok: true, data: { page: previewPage } });
+	await Bun.sleep(0);
+	gui.windowKeydown({ key: "Escape" });
+	await Bun.sleep(0);
+
+	// Closing search restores the original scroll position and keeps the draft.
+	gui.select("#close-search").click();
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("尚未发送的草稿");
+	expect(gui.select<HTMLElement & { scrollTop: number }>(".transcript").scrollTop).toBe(321);
+
+	// Reopening keeps the query and searches again.
+	gui.select("#find-in-session").click();
+	expect(gui.select<HTMLInputElement>("#conversation-search").value).toBe("命中");
+	expect(gui.commands.filter(command => command.type === "sessions.search")).toHaveLength(2);
+});
+
+test("IME enter in the conversation search never starts the search or navigation", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	const draft = gui.select<HTMLTextAreaElement>("#draft");
+	gui.keydown(draft, { key: "f", ctrlKey: true });
+	const input = gui.select<HTMLInputElement>("#conversation-search");
+	const searches = () => gui.commands.filter(command => command.type === "sessions.search").length;
+	gui.dispatch(input, "compositionstart");
+	input.value = "长";
+	gui.dispatch(input, "input");
+	gui.keydown(input, { key: "Enter", isComposing: true });
+	gui.keydown(input, { key: "Enter", keyCode: 229 });
+	gui.keydown(input, { key: "Enter" });
+	expect(searches()).toBe(0);
+	gui.dispatch(input, "compositionend");
+	gui.runTimer(250);
+	expect(searches()).toBe(1);
+	// Candidate confirmation after composition end triggers search again only
+	// through the explicit guard-free Enter, not through another IME Enter.
+	gui.reply({
+		commandId: gui.commands.findLast(command => command.type === "sessions.search")!.commandId,
+		ok: true,
+		data: { search: { hits: [], unreadable: 0, messageCount: 0, matchCount: 0 } },
+	});
+	await Bun.sleep(0);
+	gui.keydown(input, { key: "Enter", isComposing: true });
+	expect(searches()).toBe(1);
 });
 
 test("a gap requests replay from the last applied event and waits for the missing frame", async () => {

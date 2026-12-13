@@ -188,6 +188,12 @@ export interface TranscriptEntry {
 		job?: Pick<JobSummary, "id" | "command" | "status" | "exitCode">;
 	};
 	truncated?: boolean;
+	/** Characters in the complete entry text when {@link text} is a clipped slice. */
+	totalLength?: number;
+	/** Character offset of {@link text} within the complete entry text. */
+	shownOffset?: number;
+	/** Characters of the complete entry text shown in {@link text} (marker excluded). */
+	shownLength?: number;
 	error?: boolean;
 	forkable?: true;
 }
@@ -201,10 +207,27 @@ export interface TranscriptPage {
 	focus?: { entryId: string; start: number; end: number; sourceId?: string };
 }
 
+/** One bounded slice of a single entry's complete text. */
+export interface TranscriptEntryText {
+	v: 1;
+	session: SessionKey;
+	entryId: string;
+	revision: string;
+	/** Total characters in the complete entry text. */
+	length: number;
+	/** Character offset of {@link text} within the complete entry text. */
+	offset: number;
+	text: string;
+	/** Offset of the next slice; absent when this slice reaches the end. */
+	nextOffset?: number;
+}
+
 export interface TranscriptMatch {
 	entryId?: string;
 	revision: string;
 	query: string;
+	/** 1-based occurrence of the query inside the entry; defaults to the first. */
+	occurrence?: number;
 }
 
 export interface SessionSearchHit {
@@ -216,12 +239,27 @@ export interface SessionSearchHit {
 	snippet: string;
 	matchStart: number;
 	matchEnd: number;
+	/** Absolute offset of the match in the complete entry text. */
+	entryOffset?: number;
+	entryEnd?: number;
+	/** Persisted message id of the matched entry, when the session is linkable. */
+	sourceId?: string;
+	/** 1-based occurrence inside the matched entry. */
+	occurrence?: number;
+	/** Total occurrences of the query inside the matched entry. */
+	occurrences?: number;
 }
 
 export interface SessionSearchPage {
 	hits: SessionSearchHit[];
 	cursor?: string;
 	unreadable: number;
+	/** Distinct messages with at least one match in the searched scope. */
+	messageCount?: number;
+	/** Total occurrences in the searched scope (may exceed `hits`). */
+	matchCount?: number;
+	/** True when the scan or the returned occurrences were capped. */
+	truncated?: boolean;
 }
 
 export interface InteractionOption {
@@ -678,6 +716,15 @@ export type GuiCommand = GuiCommandMeta &
 				cursor?: string;
 				match?: TranscriptMatch;
 				sourceId?: string;
+		  }
+		| {
+				type: "sessions.entry";
+				target: WorkspaceScope;
+				session: SessionKey;
+				entryId: string;
+				sourceId?: string;
+				/** Character offset of the requested slice; the server stays bounded. */
+				offset?: number;
 		  }
 		| { type: "sessions.search"; target: WorkspaceScope; query: string; cursor?: string; session?: SessionKey }
 		| { type: "sessions.new"; target: WorkspaceScope }

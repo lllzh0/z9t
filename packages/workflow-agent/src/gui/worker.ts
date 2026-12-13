@@ -95,6 +95,7 @@ import { GuiController, type RuntimePort, type WorkspacePort } from "./controlle
 import {
 	listSessions,
 	readTaskFragment,
+	readTranscriptEntry,
 	readTranscriptPage,
 	resolveSessionFile,
 	workspaceSessionAgentDir,
@@ -1302,6 +1303,16 @@ class WorkerWorkspace implements WorkspacePort {
 		return readTranscriptPage({ root: await this.#readableSessionRoot(key.presetId), key, cursor, match, sourceId });
 	}
 
+	async readEntry(key: SessionKey, entryId: string, sourceId?: string, offset?: number) {
+		return readTranscriptEntry({
+			root: await this.#readableSessionRoot(key.presetId),
+			key,
+			entryId,
+			sourceId,
+			offset,
+		});
+	}
+
 	async searchSessions(query: string, cursor?: string, session?: SessionKey) {
 		const activePreset = this.#presetId();
 		if (session) {
@@ -1851,21 +1862,46 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 	};
 	const remapEntries = (entries: TranscriptEntry[], key: string): TranscriptEntry[] =>
 		entries.map(entry => ({ ...entry, id: entry.id.replace(/^\d+:/, `${key}:`) }));
+	const sourcedEntries = (entries: TranscriptEntry[], sourceId: string): TranscriptEntry[] =>
+		entries.map(entry =>
+			entry.role === "notice" || entry.role === "custom" ? entry : { ...entry, sourceId },
+		);
+	/**
+	 * The persisted entry id is what lets the browser request a long message's
+	 * remaining text later. `message_end` listeners run before the queued
+	 * persistence commit, so read the leaf again after settling.
+	 */
+	const persistedSourceId = (message: AgentMessage): string | undefined => {
+		const leaf = host.session.sessionManager.getLeafEntry();
+		if (!leaf || leaf.type !== "message") return undefined;
+		if (leaf.message === message) return leaf.id;
+		const persisted = leaf.message as { role?: unknown; timestamp?: unknown; toolCallId?: unknown };
+		const live = message as { role?: unknown; timestamp?: unknown; toolCallId?: unknown };
+		if (persisted.role !== live.role || persisted.timestamp !== live.timestamp) return undefined;
+		if (live.role === "toolResult" && persisted.toolCallId !== live.toolCallId) return undefined;
+		return leaf.id;
+	};
 	let partial: { generation: number; key: string; entries: TranscriptEntry[] } | undefined;
 	let completedEntries: TranscriptEntry[] = [];
 	let transcriptGeneration = -1;
 	const ensureTranscript = () => {
 		if (transcriptGeneration === workspace.generation) return;
 		transcriptGeneration = workspace.generation;
-		const messages = host.session
-			.buildTranscriptSessionContext({ collapseCompactedHistory: true })
-			.messages.slice(-100);
-		completedEntries = transcriptEntriesFromMessages(messages)
-			.slice(-100)
-			.map(entry => ({
-				...entry,
-				id: `history:${entry.id}`,
-			}));
+		const sources = new Map<number, string>();
+		const all = host.session.buildTranscriptSessionContext({
+			collapseCompactedHistory: true,
+			onTranscriptSource: (index, id) => sources.set(index, id),
+		}).messages;
+		const offset = Math.max(0, all.length - 100);
+		const messages = all.slice(offset);
+		// onTranscriptSource reports indices into the complete message list; the
+		// live surface keeps only the last 100 but ids stay globally addressable.
+		const localSources = new Map<number, string>();
+		for (const [index, id] of sources) if (index >= offset) localSources.set(index - offset, id);
+		completedEntries = transcriptEntriesFromMessages(messages, false, localSources).map(entry => {
+			const [base, ...rest] = entry.id.split(":");
+			return { ...entry, id: `history:${Number(base) + offset}:${rest.join(":")}` };
+		});
 	};
 	const liveTranscript = (): TranscriptEntry[] => {
 		ensureTranscript();
@@ -1919,19 +1955,44 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 				flushDelta();
 				ensureTranscript();
 				const message = event.message;
+				const generation = workspace.generation;
 				if (message.role === "user") emitRuntime();
 				const key =
 					message.role === "assistant" && partial?.generation === workspace.generation
 						? partial.key
 						: messageKey(message);
 				if (message.role === "assistant") partial = undefined;
-				const entries = remapEntries(transcriptEntriesFromMessages([message]), key);
-				if (!entries.length) break;
+				const projected = remapEntries(transcriptEntriesFromMessages([message]), key);
+				if (!projected.length) break;
+				const sourceId = persistedSourceId(message);
+				const entries = sourceId ? sourcedEntries(projected, sourceId) : projected;
 				completedEntries = [...completedEntries, ...entries].slice(-100);
 				channel.event(workspace.scope(), "transcript.append", {
 					session: { presetId: presetId(), sessionId: host.state.sessionId },
 					entries,
 				});
+				if (!sourceId) {
+					// Persistence is queued behind the event fan-out; once it settles the
+					// leaf carries the stable id, which long-message reads need. Emitting
+					// the same entry ids merges the source id into the browser state.
+					void host.session
+						.settleInFlightMessagePersistence()
+						.then(() => {
+							if (closing || workspace.generation !== generation) return;
+							const late = persistedSourceId(message);
+							if (!late) return;
+							const updated = sourcedEntries(projected, late);
+							completedEntries = completedEntries.map(
+								entry => updated.find(candidate => candidate.id === entry.id) ?? entry,
+							);
+							if (partial && partial.key === key) partial = { ...partial, entries: updated };
+							channel.event(workspace.scope(), "transcript.append", {
+								session: { presetId: presetId(), sessionId: host.state.sessionId },
+								entries: updated,
+							});
+						})
+						.catch(() => undefined);
+				}
 				break;
 			}
 		}

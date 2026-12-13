@@ -4,7 +4,8 @@ import * as path from "node:path";
 import { expect, test } from "bun:test";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { Message } from "@oh-my-pi/pi-ai";
-import { listSessions, readTaskFragment, readTranscriptPage } from "../src/gui/history";
+import { listSessions, readTaskFragment, readTranscriptEntry, readTranscriptPage } from "../src/gui/history";
+import { MAX_ENTRY_CHARS, transcriptEntriesFromMessages, TRUNCATION_MARKER } from "../src/gui/projection";
 import { SessionSearch } from "../src/gui/search";
 
 interface SeededSession {
@@ -346,6 +347,255 @@ test("a fragment captures every text block in the saved assistant message", asyn
 			"第一段",
 			"第二段",
 		]);
+	} finally {
+		await cleanup(seeded);
+	}
+});
+
+test("the first transcript page stays bounded at 7,999, 8,000 and 8,001 characters", async () => {
+	const lengths = [7_999, 8_000, 8_001, 12_345];
+	const texts = lengths.map(length => "x".repeat(length));
+	const seeded = await seedSession(() =>
+		texts.flatMap((text, index) => [userMessage(text, index * 2 + 1), assistantMessage(text, index * 2 + 2)]),
+	);
+	try {
+		const root = { sessionDir: seeded.sessionDir, blobRoots: [] };
+		const key = { presetId: "default", sessionId: seeded.sessionId };
+		const page = await readTranscriptPage({ root, key, limit: 40 });
+		expect(page.entries).toHaveLength(8);
+		const marker = "\n…（已截断）";
+		const exactly = [page.entries[0]!, page.entries[2]!];
+		for (const entry of exactly) {
+			const slice = await readTranscriptEntry({
+				root,
+				key,
+				entryId: entry.id,
+				sourceId: entry.sourceId,
+			});
+			expect(slice.length).toBe(entry.text.length);
+			expect(slice.text).toHaveLength(entry.text.length);
+			expect(slice.nextOffset).toBeUndefined();
+		}
+		for (const [index, entry] of page.entries.entries()) {
+			const fullLength = lengths[Math.floor(index / 2)]!;
+			if (fullLength <= MAX_ENTRY_CHARS) {
+				expect(entry.truncated).toBeUndefined();
+				expect(entry.text).toHaveLength(fullLength);
+				continue;
+			}
+			// Initial payload is bounded even for very long messages.
+			expect(entry.truncated).toBe(true);
+			expect(entry.totalLength).toBe(fullLength);
+			expect(entry.shownOffset).toBe(0);
+			expect(entry.shownLength).toBe(MAX_ENTRY_CHARS);
+			expect(entry.text).toHaveLength(MAX_ENTRY_CHARS + marker.length);
+			const slices: string[] = [];
+			let offset = 0;
+			for (;;) {
+				const slice = await readTranscriptEntry({
+					root,
+					key,
+					entryId: entry.id,
+					sourceId: entry.sourceId,
+					offset,
+				});
+				expect(slice.length).toBe(fullLength);
+				expect(slice.offset).toBe(offset);
+				slices.push(slice.text);
+				if (slice.nextOffset === undefined) break;
+				expect(slice.nextOffset).toBe(offset + slice.text.length);
+				offset = slice.nextOffset;
+			}
+			const full = slices.join("");
+			expect(full).toHaveLength(fullLength);
+			expect(full).toBe(texts[Math.floor(index / 2)]);
+		}
+	} finally {
+		await cleanup(seeded);
+	}
+});
+
+test("search reports every occurrence and can focus one beyond 8,000 characters", async () => {
+	const report = `${"前文".repeat(4_001)} a.txt 中间 a.txt 结尾 a.txt`;
+	expect(report.indexOf("a.txt")).toBeGreaterThan(MAX_ENTRY_CHARS);
+	const other = userMessage("只有一处 a.txt", 3);
+	const seeded = await seedSession(() => [assistantMessage(report, 2), other]);
+	try {
+		const root = { sessionDir: seeded.sessionDir, blobRoots: [] };
+		const key = { presetId: "default", sessionId: seeded.sessionId };
+		const search = new SessionSearch();
+		const scoped = await search.search([{ root, presetId: "default" }], "a.txt", undefined, key);
+		expect(scoped.messageCount).toBe(2);
+		expect(scoped.matchCount).toBe(4);
+		expect(scoped.hits).toHaveLength(4);
+		// Later messages are listed first; occurrences inside one message keep text order.
+		expect(scoped.hits.map(hit => hit.occurrence)).toEqual([1, 1, 2, 3]);
+		expect(scoped.hits.map(hit => hit.occurrences)).toEqual([1, 3, 3, 3]);
+		const longHits = scoped.hits.filter(hit => hit.entryId?.includes(":text:0"));
+		expect(longHits).toHaveLength(3);
+		const first = report.indexOf("a.txt");
+		const second = report.indexOf("a.txt", first + 1);
+		const third = report.indexOf("a.txt", second + 1);
+		expect(first).toBeGreaterThan(MAX_ENTRY_CHARS);
+		expect(longHits.map(hit => hit.entryOffset)).toEqual([first, second, third]);
+
+		// Cross-session search keeps one preview per message but still counts occurrences.
+		const cross = await search.search([{ root, presetId: "default" }], "a.txt");
+		expect(cross.hits).toHaveLength(2);
+		expect(cross.messageCount).toBe(2);
+		expect(cross.matchCount).toBe(4);
+		expect(cross.hits.map(hit => hit.occurrences).sort()).toEqual([1, 3]);
+
+		// Each occurrence can be centered in a page, including the tail after 8,000.
+		for (const hit of longHits) {
+			const page = await readTranscriptPage({
+				root,
+				key,
+				match: {
+					entryId: hit.entryId!,
+					revision: hit.revision,
+					query: "a.txt",
+					occurrence: hit.occurrence,
+				},
+			});
+			const focused = page.entries.find(entry => entry.id === hit.entryId);
+			expect(focused).toBeDefined();
+			const focus = page.focus!;
+			expect(focused!.text.slice(focus.start, focus.end)).toBe("a.txt");
+			expect(focused!.truncated).toBe(true);
+			expect(focused!.shownLength).toBeLessThan(focused!.totalLength!);
+		}
+
+		// A fresh search after a reload still resolves the same full text by source id.
+		const refreshed = await new SessionSearch().search([{ root, presetId: "default" }], "a.txt", undefined, key);
+		const last = refreshed.hits.at(-1)!;
+		const freshPage = await readTranscriptPage({ root, key });
+		const freshEntry = freshPage.entries.find(entry => entry.id === last.entryId);
+		expect(freshEntry?.truncated).toBe(true);
+		const full = await readTranscriptEntry({
+			root,
+			key,
+			entryId: `history:${last.entryId!}`,
+			sourceId: freshEntry?.sourceId,
+		});
+		expect(full.length).toBe(report.length);
+		expect(full.text).toBe(report.slice(0, MAX_ENTRY_CHARS));
+		const tail = await readTranscriptEntry({
+			root,
+			key,
+			entryId: `history:${last.entryId!}`,
+			sourceId: freshEntry?.sourceId,
+			offset: last.entryOffset,
+		});
+		expect(tail.text.startsWith("a.txt")).toBe(true);
+
+		// A live row id without its source id (or with another message's source)
+		// must not resolve to a different entry.
+		await expect(
+			readTranscriptEntry({ root, key, entryId: `history:${last.entryId!}` }),
+		).rejects.toThrow("找不到完整消息");
+		await expect(
+			readTranscriptEntry({
+				root,
+				key,
+				entryId: `history:${last.entryId!}`,
+				sourceId: freshPage.entries.find(entry => entry.id !== last.entryId && entry.sourceId)!.sourceId!,
+			}),
+		).rejects.toThrow("找不到完整消息");
+	} finally {
+		await cleanup(seeded);
+	}
+});
+
+test("live projection and full-history slices agree after redaction at the clip boundary", async () => {
+	const secretBefore = "sk-live-secret-123456";
+	const secretAfter = "Bearer boundary-token-654321";
+	const raw = `${"a".repeat(7_900)} ${secretBefore} ${"b".repeat(100)} ${secretAfter} ${"c".repeat(400)}`;
+	expect(raw.indexOf(secretBefore)).toBeLessThan(MAX_ENTRY_CHARS);
+	expect(raw.indexOf(secretAfter)).toBeGreaterThan(MAX_ENTRY_CHARS);
+	const live = transcriptEntriesFromMessages([{ role: "user", content: raw, timestamp: 1 } as Message], false);
+	const entry = live[0]!;
+	expect(entry.truncated).toBe(true);
+	expect(entry.text).not.toContain(secretBefore);
+	expect(entry.text).not.toContain(secretAfter);
+	expect(entry.text).toContain("[REDACTED]");
+
+	const seeded = await seedSession(() => [userMessage(raw, 1)]);
+	try {
+		const root = { sessionDir: seeded.sessionDir, blobRoots: [] };
+		const key = { presetId: "default", sessionId: seeded.sessionId };
+		// The client expands by keeping the already displayed slice and appending
+		// server slices from the same redacted offset.
+		const shown = entry.text.endsWith(TRUNCATION_MARKER)
+			? entry.text.slice(0, -TRUNCATION_MARKER.length)
+			: entry.text;
+		let offset = entry.shownLength!;
+		let rest = "";
+		for (;;) {
+			const slice = await readTranscriptEntry({ root, key, entryId: entry.id, sourceId: entry.sourceId, offset });
+			rest += slice.text;
+			if (slice.nextOffset === undefined) break;
+			offset = slice.nextOffset;
+		}
+		const combined = shown + rest;
+		let fullOffset = 0;
+		let full = "";
+		for (;;) {
+			const slice = await readTranscriptEntry({
+				root,
+				key,
+				entryId: entry.id,
+				sourceId: entry.sourceId,
+				offset: fullOffset,
+			});
+			full += slice.text;
+			if (slice.nextOffset === undefined) break;
+			fullOffset = slice.nextOffset;
+		}
+		expect(combined).toBe(full);
+		expect(combined).toHaveLength(entry.totalLength!);
+		expect(combined).toContain("[REDACTED]");
+		expect(combined).not.toContain(secretBefore);
+		expect(combined).not.toContain(secretAfter);
+		// The initial screen is still a prefix of the same redacted text.
+		expect(full.startsWith(shown)).toBe(true);
+	} finally {
+		await cleanup(seeded);
+	}
+});
+
+test("slicing never splits a surrogate pair at the 8,000 boundary", async () => {
+	const raw = `${"a".repeat(7_999)}😀${"b".repeat(20)}`;
+	const seeded = await seedSession(() => [userMessage(raw, 1)]);
+	try {
+		const root = { sessionDir: seeded.sessionDir, blobRoots: [] };
+		const key = { presetId: "default", sessionId: seeded.sessionId };
+		const page = await readTranscriptPage({ root, key });
+		const entry = page.entries[0]!;
+		expect(entry.truncated).toBe(true);
+		expect(entry.shownLength).toBe(7_999);
+		expect(entry.text).not.toContain("😀");
+		expect(entry.text).not.toMatch(/[\uD800-\uDBFF]$/u);
+		expect(entry.text.endsWith(TRUNCATION_MARKER)).toBe(true);
+		const slices: string[] = [];
+		let offset = 0;
+		for (;;) {
+			const slice = await readTranscriptEntry({
+				root,
+				key,
+				entryId: entry.id,
+				sourceId: entry.sourceId,
+				offset,
+			});
+			slices.push(slice.text);
+			if (slice.nextOffset === undefined) break;
+			offset = slice.nextOffset;
+		}
+		const full = slices.join("");
+		expect(full).toBe(raw);
+		expect(Array.from(full).at(-21)).toBe("😀");
+		expect(slices[0]).toHaveLength(7_999);
+		expect(slices[1]!.startsWith("😀")).toBe(true);
 	} finally {
 		await cleanup(seeded);
 	}

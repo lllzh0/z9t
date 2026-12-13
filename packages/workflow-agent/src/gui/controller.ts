@@ -33,6 +33,7 @@ import type {
 	TraceCompareWire,
 	TraceDetailWire,
 	TraceSummaryWire,
+	TranscriptEntryText,
 	TranscriptPage,
 	UiStateUpdateWire,
 	WorkspaceScope,
@@ -52,6 +53,12 @@ export interface WorkspacePort {
 	activateSession(key: SessionKey): Promise<void>;
 	organizeSession(key: SessionKey, action: SessionOrganizationAction): Promise<void>;
 	readSession(key: SessionKey, cursor?: string, match?: TranscriptMatch, sourceId?: string): Promise<TranscriptPage>;
+	readEntry(
+		key: SessionKey,
+		entryId: string,
+		sourceId?: string,
+		offset?: number,
+	): Promise<TranscriptEntryText>;
 	searchSessions(query: string, cursor?: string, session?: SessionKey): Promise<SessionSearchPage>;
 	selectPreset(presetId: string): Promise<void>;
 	jobs(): JobSummary[];
@@ -266,6 +273,15 @@ export class GuiController {
 			case "sessions.read":
 				return {
 					page: await workspace.readSession(command.session, command.cursor, command.match, command.sourceId),
+				};
+			case "sessions.entry":
+				return {
+					entry: await workspace.readEntry(
+						command.session,
+						command.entryId,
+						command.sourceId,
+						command.offset,
+					),
 				};
 			case "sessions.search":
 				return { search: await workspace.searchSessions(command.query, command.cursor, command.session) };
