@@ -146,6 +146,24 @@ function noticeId(key: string, notices: readonly Notice[]): string {
 	return `${base}-${suffix}`;
 }
 
+function noticeMustKeep(item: Notice): boolean {
+	return !item.dismissed && (item.important === true || item.level === "warning" || item.level === "error");
+}
+
+/** Bound status noise, but never evict an unresolved warning behind it. */
+function capNotices(notices: Notice[]): Notice[] {
+	if (notices.length <= MAX_NOTICES) return notices;
+	const keep = new Set(notices.filter(noticeMustKeep));
+	let room = Math.max(0, MAX_NOTICES - keep.size);
+	for (let index = notices.length - 1; index >= 0 && room > 0; index--) {
+		const item = notices[index]!;
+		if (keep.has(item)) continue;
+		keep.add(item);
+		room--;
+	}
+	return notices.filter(item => keep.has(item));
+}
+
 export function addNotice(
 	state: WorkbenchState,
 	level: Notice["level"],
@@ -173,7 +191,7 @@ export function addNotice(
 			};
 	// Expired status rows are dead weight; unresolved rows remain until resolved.
 	const kept = state.notices.filter(item => item.key !== key && !(item.expiresAt !== undefined && item.expiresAt <= now));
-	return { ...state, notices: [...kept, next].slice(-MAX_NOTICES) };
+	return { ...state, notices: capNotices([...kept, next]) };
 }
 
 /** Notices for the active session, plus unresolved important ones from elsewhere. */

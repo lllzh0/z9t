@@ -944,6 +944,10 @@ button.primary {
 	display: flex;
 	flex-direction: column;
 	gap: 0.3rem;
+	max-height: min(35vh, 16rem);
+	overflow-y: auto;
+	overscroll-behavior: contain;
+	flex-shrink: 0;
 }
 .notice {
 	font-size: 0.8rem;
@@ -1004,6 +1008,10 @@ button.primary {
 	align-items: center;
 	gap: 0.5rem;
 	font-size: 0.75rem;
+	position: sticky;
+	bottom: 0;
+	background: var(--bg);
+	padding-block: 0.15rem;
 }
 .notice-actions > button {
 	padding: 0.1rem 0.45rem;
@@ -1985,9 +1993,6 @@ button.primary {
 	white-space: pre-wrap;
 	overflow-wrap: anywhere;
 }
-.preview-overlay:has(+ .project-panel) {
-	right: min(25rem, 43vw);
-}
 
 /* The workbench chooses the layout from the measured viewport (main.ts).
    Docked: both surfaces keep the composer in their own column.
@@ -2138,8 +2143,7 @@ button.primary {
 		background: rgb(0 0 0 / 38%);
 	}
 	.project-panel,
-	.preview-overlay,
-	.preview-overlay:has(+ .project-panel) {
+	.preview-overlay {
 		inset: 0.5rem;
 		width: auto;
 		max-width: none;

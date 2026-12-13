@@ -3067,8 +3067,15 @@ function closePanel(): void {
 	if (panelOpener) document.getElementById(panelOpener)?.focus({ preventScroll: true });
 }
 
+/** An explicit panel request replaces an open preview so the panel is visible. */
+function closePreviewForPanel(): void {
+	if (!previewSession) return;
+	closePreview();
+}
+
 function openWorkbenchPanel(panel: PanelId, opener?: string): void {
 	cancelTaskFragmentRead();
+	closePreviewForPanel();
 	if (opener) panelOpener = opener;
 	if (panel !== "runtime") presetPreview = undefined;
 	if (panel !== "files") fileReferenceMode = false;
@@ -6468,6 +6475,7 @@ async function readJobLog(id: string, opener = `job-log-${id}`): Promise<void> {
 	const previous = jobLog?.id === id ? jobLog : undefined;
 	const reading = { id, text: previous?.text, truncated: previous?.truncated, loading: true };
 	jobLog = reading;
+	closePreviewForPanel();
 	if (activePanel !== "jobs") panelOpener = opener;
 	activePanel = "jobs";
 	render();
@@ -8072,6 +8080,7 @@ function bind(): void {
 		button.addEventListener("click", () => {
 			navigationVersion++;
 			cancelTaskFragmentRead();
+			closePreviewForPanel();
 			selectedTask = button.dataset.taskView || undefined;
 			activePanel = "project";
 			render();
@@ -8160,6 +8169,7 @@ function bind(): void {
 	appRoot.querySelector("#close-panel")?.addEventListener("click", closePanel);
 	appRoot.querySelector("#project-capsule")?.addEventListener("click", () => {
 		cancelTaskFragmentRead();
+		closePreviewForPanel();
 		if (activePanel === "project") {
 			closePanel();
 			return;
@@ -9174,10 +9184,8 @@ appRoot.addEventListener("click", event => {
 			searchOpen,
 		});
 		if (close === "panel") closePanel();
-		else if (close === "preview") {
-			closePreview();
-			render();
-		} else if (close === "sidebar") closeSidebar();
+		else if (close === "preview") closeHistory();
+		else if (close === "sidebar") closeSidebar();
 		else if (close === "search") closeSearch();
 		return;
 	}

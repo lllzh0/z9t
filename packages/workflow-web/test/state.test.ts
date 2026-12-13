@@ -198,6 +198,16 @@ test("notices are bounded and error events surface as errors", () => {
 	expect(failed.notices.at(-1)).toMatchObject({ level: "error", message: "boom" });
 });
 
+test("unresolved warnings survive a flood of status notices", () => {
+	let state = addNotice(open(), "warning", "发送结果未确认，草稿已保留。", 1_000);
+	for (let index = 0; index < 60; index++) state = addNotice(state, "info", `状态 ${index}`, 1_000 + index);
+	expect(state.notices.some(item => item.message === "发送结果未确认，草稿已保留。")).toBe(true);
+	expect(state.notices).toHaveLength(50);
+	let warnings = open();
+	for (let index = 0; index < 60; index++) warnings = addNotice(warnings, "warning", `警告 ${index}`, 1_000 + index);
+	expect(warnings.notices).toHaveLength(60);
+});
+
 test("repeated identical notices collapse into one countable row", () => {
 	let state = open();
 	const now = 1_000;

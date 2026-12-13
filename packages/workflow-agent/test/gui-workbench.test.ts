@@ -372,7 +372,7 @@ test("five unresolved warnings stay visible instead of being trimmed", async () 
 	expect(gui.document.querySelectorAll(".notices > .notice")).toHaveLength(5);
 });
 
-test("a preview replaces an open panel, then the backdrop closes the topmost surface first", async () => {
+test("a panel requested over a preview closes the preview and owns the drawer", async () => {
 	const gui = await workbench();
 	gui.control(true);
 	const otherSession = { presetId: "fixture", sessionId: "preview-session" };
@@ -382,8 +382,6 @@ test("a preview replaces an open panel, then the backdrop closes the topmost sur
 			{ key: otherSession, title: "预览会话", updatedAt: 2, active: false },
 		],
 	});
-	gui.select("[data-panel=project]").click();
-	expect(gui.document.querySelector(".project-panel")).toBeTruthy();
 	gui.select('[data-session="preview-session"]').click();
 	const read = gui.commands.findLast(command => command.type === "sessions.read")!;
 	gui.reply({
@@ -393,18 +391,58 @@ test("a preview replaces an open panel, then the backdrop closes the topmost sur
 	});
 	await Bun.sleep(0);
 	expect(gui.document.querySelector(".preview-overlay")).toBeTruthy();
+
+	gui.select("[data-panel=runtime]").click();
+	expect(gui.document.querySelector(".preview-overlay")).toBeNull();
+	const panel = gui.select<HTMLElement & { inert: boolean }>(".project-panel");
+	expect(panel.dataset.panelView).toBe("runtime");
+	expect(panel.inert).toBe(false);
+	expect(gui.select<HTMLElement & { inert: boolean }>(".chat").inert).toBe(true);
+	gui.keydown(gui.select("#close-panel"), { key: "Escape" });
 	expect(gui.document.querySelector(".project-panel")).toBeNull();
-	// Opening a panel while a preview is up keeps the preview above it, and a
-	// backdrop dismisses that topmost preview before the panel underneath.
-	gui.select("[data-panel=project]").click();
-	expect(
-		[...gui.document.querySelectorAll(".project-panel, .preview-overlay")].map(element =>
-			element.classList.contains("preview-overlay") ? "preview" : "panel",
-		),
-	).toEqual(["panel", "preview"]);
+});
+
+test("a task chip inside a preview closes it and shows the project panel", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	gui.emit("snapshot", { ...snapshot, cursor: 2, pending: [], project: projectFixture });
+	gui.select("#project-capsule").click();
+	gui.select('[data-task-session="old-session"]').click();
+	const read = gui.commands.findLast(command => command.type === "sessions.read")!;
+	gui.reply({ commandId: read.commandId, ok: true, data: { page: { session: linkedSession, entries: [] } } });
+	await Bun.sleep(0);
+	expect(gui.document.querySelector(".preview-overlay")).toBeTruthy();
+
+	gui.select('[data-task-view="task-1"]').click();
+	expect(gui.document.querySelector(".preview-overlay")).toBeNull();
+	const panel = gui.select<HTMLElement & { inert: boolean }>(".project-panel");
+	expect(panel.dataset.panelView).toBe("project");
+	expect(panel.inert).toBe(false);
+	expect(panel.textContent).toContain("联调验收");
+});
+
+test("the backdrop closes a preview through the history path and restores its opener", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	const otherSession = { presetId: "fixture", sessionId: "preview-session" };
+	gui.emit("sessions", {
+		sessions: [
+			{ key: session, title: "当前会话", updatedAt: 1, active: true },
+			{ key: otherSession, title: "预览会话", updatedAt: 2, active: false },
+		],
+	});
+	const opener = gui.select<HTMLButtonElement>('[data-session="preview-session"]');
+	opener.click();
+	const read = gui.commands.findLast(command => command.type === "sessions.read")!;
+	gui.reply({
+		commandId: read.commandId,
+		ok: true,
+		data: { page: { v: 1, session: otherSession, cursor: null, entries: [] } },
+	});
+	await Bun.sleep(0);
 	gui.select<HTMLElement>(".drawer-backdrop").click();
 	expect(gui.document.querySelector(".preview-overlay")).toBeNull();
-	expect(gui.document.querySelector(".project-panel")).toBeTruthy();
+	expect(gui.focused.at(-1)).toBe(opener.id);
 });
 
 test("a drawer backdrop closes ordinary panels, keeps the draft and never answers a decision", async () => {
