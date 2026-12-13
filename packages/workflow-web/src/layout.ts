@@ -1,5 +1,5 @@
 /** Shared layout decisions for the browser workbench (kept DOM-free for tests). */
-export type PanelLayout = "dock" | "drawer";
+export type PanelLayout = "none" | "dock" | "drawer";
 
 export const PANEL_WIDTH = 380;
 export const PANEL_GUTTER = 24;
@@ -20,7 +20,8 @@ export interface PanelLayoutInput {
  * 768-1366 range where 855px is cramped but 1280px is fine.
  */
 export function choosePanelLayout(input: PanelLayoutInput): PanelLayout {
-	if (input.narrow || !input.panelOpen) return input.narrow ? "drawer" : "dock";
+	if (!input.panelOpen) return "none";
+	if (input.narrow) return "drawer";
 	const remaining = input.viewportWidth - SIDEBAR_WIDTH - (PANEL_WIDTH + PANEL_GUTTER);
 	return remaining >= MIN_CHAT_WIDTH ? "dock" : "drawer";
 }

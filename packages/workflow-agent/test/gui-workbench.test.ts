@@ -472,6 +472,16 @@ test("the backdrop closes a preview through the history path and restores its op
 	expect(gui.focused.at(-1)).toBe(opener.id);
 });
 
+test("no open surface reports no dock layout", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	expect(gui.select<HTMLElement>(".workbench").dataset.panelLayout).toBe("none");
+	gui.select("[data-panel=project]").click();
+	expect(gui.select<HTMLElement>(".workbench").dataset.panelLayout).toBe("drawer");
+	gui.select("#close-panel").click();
+	expect(gui.select<HTMLElement>(".workbench").dataset.panelLayout).toBe("none");
+});
+
 test("a drawer backdrop closes ordinary panels, keeps the draft and never answers a decision", async () => {
 	const gui = await workbench();
 	gui.control(true);

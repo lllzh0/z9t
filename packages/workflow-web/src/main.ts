@@ -316,7 +316,7 @@ let sidebarOpen = false;
 let panelOpener: string | undefined;
 let previewOpener: string | undefined;
 /** Ordinary panels dock beside the chat only while the chat keeps a usable width. */
-let panelLayout: PanelLayout = "drawer";
+let panelLayout: PanelLayout = "none";
 let noticeHistoryOpen = false;
 let sideChannelId = "main";
 let sideNewChannelOpen = false;
