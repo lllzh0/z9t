@@ -23,6 +23,7 @@ import type {
 	SessionSummary,
 	TranscriptEntry,
 	UiStateUpdateWire,
+	ImageAttachmentWire,
 	WorkspaceFolderWire,
 	WorkspaceUiStateWire,
 } from "@z9t/workflow-ui-protocol";
@@ -254,11 +255,19 @@ export function submitCommand(
 	text: string,
 	context: CommandContext,
 	delivery?: "steer",
+	images?: ImageAttachmentWire[],
 ): GuiCommand | undefined {
 	const scope = runtimeScope(state);
 	const slash = parseWorkbenchSlash(text);
-	if (!scope || !text.trim() || (slash && slash.name !== "team")) return undefined;
-	const command = { ...meta(context), type: "chat.submit" as const, target: scope, text };
+	const hasImages = images !== undefined && images.length > 0;
+	if (!scope || (!text.trim() && !hasImages) || (slash && slash.name !== "team")) return undefined;
+	const command = {
+		...meta(context),
+		type: "chat.submit" as const,
+		target: scope,
+		text: text.trim() ? text : "[图片]",
+		...(hasImages ? { images } : {}),
+	};
 	if (!delivery) return command;
 	const steeringRunId = state.runtime?.steeringRunId;
 	return steeringRunId ? { ...command, delivery, steeringRunId } : undefined;

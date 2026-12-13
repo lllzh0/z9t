@@ -52,6 +52,12 @@ export interface ModelSelection {
 }
 
 export const MAX_SESSION_TITLE_CHARS = 120;
+/** Attachment limits are duplicated by the worker so the browser cannot relax them. */
+export const IMAGE_ATTACHMENT_MIME_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"] as const;
+export const MAX_IMAGE_ATTACHMENTS = 4;
+export const MAX_IMAGE_ATTACHMENT_BYTES = 6 * 1024 * 1024;
+export const MAX_IMAGE_ATTACHMENT_TOTAL_BYTES = 8 * 1024 * 1024;
+export const MAX_IMAGE_ATTACHMENT_NAME_CHARS = 200;
 
 export type SessionOrganizationAction =
 	| { kind: "rename"; title: string }
@@ -238,6 +244,23 @@ export interface TranscriptFileChange {
 	turnOperations?: number;
 }
 
+/** A local image block attached to a history message; image bytes are served on demand. */
+export interface TranscriptImageWire {
+	/** Zero-based image block index inside the projected message content. */
+	imageIndex: number;
+	mimeType?: string;
+	/** False when the stored block has no payload; `missingReason` then explains why. */
+	available: boolean;
+	missingReason?: string;
+}
+
+export interface ImageAttachmentWire {
+	mimeType: string;
+	/** Base64 payload without a data: prefix. */
+	data: string;
+	name?: string;
+}
+
 export interface TranscriptEntry {
 	/** True only for a model reply that is still receiving text. */
 	streaming?: boolean;
@@ -275,6 +298,8 @@ export interface TranscriptEntry {
 	forkable?: true;
 	/** Present on failed/stopped replies; drives the in-place recovery actions. */
 	recovery?: TranscriptRecovery;
+	/** Persisted local images; never external URLs or inline base64 payloads. */
+	images?: TranscriptImageWire[];
 }
 
 export interface TranscriptPage {
@@ -743,6 +768,73 @@ export interface ModelSummaryWire {
 	id: string;
 	label: string;
 	configured: boolean;
+	/** True when the active catalog entry accepts image input. */
+	supportsImages?: boolean;
+}
+
+export type ResearchAcquisition = "search" | "fetched" | "local" | "legacy" | "mcp";
+
+export interface ResearchSourceCoverageWire {
+	acquisition: ResearchAcquisition;
+	fetchedBytes: number | null;
+	fetchTruncated: boolean | null;
+	extractedChars: number;
+	/** Null when unparsed PDF pages or an old record prevent an exact count. */
+	totalChars: number | null;
+	extractionTruncated: boolean | null;
+	totalPages?: number;
+	extractedPages?: number;
+	truncatedPages?: number[];
+}
+
+export interface ResearchSourceRangeWire {
+	offset: number;
+	end: number;
+	totalChars: number;
+	nextOffset?: number;
+	page?: number;
+	nextPage?: number;
+	truncated: boolean;
+}
+
+export interface ResearchReportReferenceWire {
+	at: string;
+	claims: { text: string; inference: boolean }[];
+}
+
+export interface ResearchSourceSummaryWire {
+	id: string;
+	title: string;
+	url?: string;
+	finalUrl?: string;
+	path?: string;
+	retrievedAt: string;
+	publishedAt?: string;
+	/** True only for a source whose body was actually acquired, not a search snippet. */
+	read: boolean;
+	coverage: ResearchSourceCoverageWire;
+	/** The excerpt currently shown in the source list. */
+	range: ResearchSourceRangeWire;
+	reportReferences: ResearchReportReferenceWire[];
+}
+
+export interface ResearchSourceListWire {
+	sources: ResearchSourceSummaryWire[];
+	/** Total sources in this session's store, including ones outside the recent limit. */
+	total: number;
+	limit: number;
+	truncated: boolean;
+}
+
+export interface ResearchSourceDetailWire extends ResearchSourceSummaryWire {
+	text: string;
+	range: ResearchSourceRangeWire;
+}
+
+export interface AttachmentImageWire {
+	mimeType: string;
+	dataUrl: string;
+	bytes: number;
 }
 
 export interface TraceTimingsWire {
@@ -960,6 +1052,22 @@ export type GuiCommand = GuiCommandMeta &
 		| { type: "sessions.organize"; target: WorkspaceScope; session: SessionKey; action: SessionOrganizationAction }
 		| { type: "resources.read"; target: WorkspaceScope }
 		| { type: "resources.revoke"; target: WorkspaceScope; kind: "tool" | "skill" | "mcp"; key: string }
+		| { type: "research.list"; target: WorkspaceScope }
+		| {
+				type: "research.read";
+				target: WorkspaceScope;
+				sourceId: string;
+				offset?: number;
+				limit?: number;
+				page?: number;
+		  }
+		| {
+				type: "attachments.read";
+				target: WorkspaceScope;
+				session: SessionKey;
+				sourceId: string;
+				imageIndex: number;
+		  }
 		| { type: "traces.list"; target: WorkspaceScope }
 		| { type: "traces.read"; target: WorkspaceScope; traceId: string }
 		| { type: "traces.compare"; target: WorkspaceScope; left: string; right: string }
@@ -993,7 +1101,7 @@ export type GuiCommand = GuiCommandMeta &
 				/** The browser shows the delete/overwrite/recreate preview before setting this. */
 				confirmed: true;
 		  }
-		| ({ type: "chat.submit"; target: RuntimeScope; text: string } & (
+		| ({ type: "chat.submit"; target: RuntimeScope; text: string; images?: ImageAttachmentWire[] } & (
 				| { delivery?: undefined }
 				| { delivery: "steer"; steeringRunId: string }
 		  ))

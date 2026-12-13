@@ -82,7 +82,10 @@ const DECODE_PROBE_EDGE_PX = 1;
  * a structural walk rejects payloads providers accept. Decoding is the ground
  * truth on both sides. Callers on hot paths must cache the verdict.
  */
-export async function imageDecodeFailureReason(image: ImageContent): Promise<string | null> {
+export async function imageDecodeFailureReason(
+	image: ImageContent,
+	options: { maxPixels?: number } = {},
+): Promise<string | null> {
 	if (!/^[A-Za-z0-9+/]*={0,2}$/.test(image.data)) return "invalid base64 image data";
 	const normalizedData = image.data.replace(/=+$/, "");
 	const bytes = Buffer.from(image.data, "base64");
@@ -95,8 +98,13 @@ export async function imageDecodeFailureReason(image: ImageContent): Promise<str
 	try {
 		// Decode in full (that is what catches a hole in the compressed stream),
 		// then terminate into a 1x1 raster's bytes instead of re-encoding at the
-		// source dimensions and base64-ing a result nobody reads.
-		await new Bun.Image(bytes).resize(DECODE_PROBE_EDGE_PX, DECODE_PROBE_EDGE_PX).png().bytes();
+		// source dimensions and base64-ing a result nobody reads. `maxPixels`
+		// rejects decompression bombs before the decoder allocates the raster.
+		const decoder =
+			options.maxPixels === undefined
+				? new Bun.Image(bytes)
+				: new Bun.Image(bytes, { maxPixels: options.maxPixels });
+		await decoder.resize(DECODE_PROBE_EDGE_PX, DECODE_PROBE_EDGE_PX).png().bytes();
 		return null;
 	} catch (error) {
 		return error instanceof Error ? error.message : String(error);

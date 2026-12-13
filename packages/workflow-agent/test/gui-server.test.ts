@@ -840,6 +840,35 @@ test("duplicate command ids execute once and replay the cached result", async ()
 	});
 });
 
+test("large attachment reads are re-executed instead of cached server-side", async () => {
+	await withServer(async (server, worker) => {
+		const session = (await (await redeem(server, originOf(server))).json()) as { token: string };
+		const client = await connect(`ws://127.0.0.1:${server.port}/ws`, ["gui.v1", session.token]);
+		const command: GuiCommand = {
+			v: 1,
+			commandId: "command-attachment",
+			controllerId: "controller-attachment",
+			type: "attachments.read",
+			target: { kind: "workspace", projectId: "project-1" },
+			session: { presetId: "legacy", sessionId: "session-1" },
+			sourceId: "message-1",
+			imageIndex: 0,
+		};
+		try {
+			await client.next(frame => frame.type === "hello");
+			client.socket.send(JSON.stringify({ type: "command", command }));
+			client.socket.send(JSON.stringify({ type: "command", command }));
+			const first = await client.next(frame => frame.type === "result");
+			const second = await client.next(frame => frame.type === "result");
+			expect((first.result as CommandResult).ok).toBe(true);
+			expect((second.result as CommandResult).ok).toBe(true);
+			expect(worker.commands).toHaveLength(2);
+		} finally {
+			client.close();
+		}
+	});
+});
+
 test("losing the control window cancels pending interactions", async () => {
 	await withServer(async (server, worker) => {
 		const session = (await (await redeem(server, originOf(server))).json()) as { token: string };

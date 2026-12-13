@@ -14,6 +14,10 @@ import type {
 	ModelSelection,
 	ModelSummaryWire,
 	PendingInteraction,
+	AttachmentImageWire,
+	ImageAttachmentWire,
+	ResearchSourceDetailWire,
+	ResearchSourceListWire,
 	ProjectApplyCommandWire,
 	ProjectMemoryCommand,
 	ProjectMemorySnapshot,
@@ -73,6 +77,12 @@ export interface WorkspacePort {
 	pending(): PendingInteraction[];
 	answer(requestId: string, scope: RuntimeScope, answer: GuiInteractionAnswer): Promise<void>;
 	revokeResource(kind: "tool" | "skill" | "mcp", key: string): Promise<ResourceSummary[]>;
+	research(): Promise<ResearchSourceListWire>;
+	researchRead(
+		id: string,
+		options?: { offset?: number; limit?: number; page?: number },
+	): Promise<ResearchSourceDetailWire>;
+	readAttachment(session: SessionKey, sourceId: string, imageIndex: number): Promise<{ image: AttachmentImageWire }>;
 	project(): Promise<ProjectSnapshotWire>;
 	applyProject(command: ProjectApplyCommandWire, expectedRevision: number): Promise<ProjectSnapshotWire>;
 	memory(): Promise<ProjectMemorySnapshot>;
@@ -102,6 +112,7 @@ export interface RuntimePort {
 	chatWorkRunning?(): boolean;
 	outcome?(): SessionOutcome | undefined;
 	model(): ModelSelection | undefined;
+	supportsImages?(): boolean;
 	thinkingLevels?(): string[];
 	plan(): boolean;
 	codeMode?(): CodeMode | undefined;
@@ -115,7 +126,11 @@ export interface RuntimePort {
 	retryState?(): RuntimeRetrySnapshot | undefined;
 	/** Error/stopped entries whose recovery actions were dismissed. */
 	dismissedRecovery?(): string[];
-	submit(text: string, steeringRunId?: string): Promise<{ admitted: boolean; error?: string }>;
+	submit(
+		text: string,
+		steeringRunId?: string,
+		images?: ImageAttachmentWire[],
+	): Promise<{ admitted: boolean; error?: string }>;
 	/** Retry/continue the last failed reply only after an explicit user action. */
 	retry?(): Promise<{ started: boolean }>;
 	/** Manually compact the session, refusing a duplicate while one runs. */
@@ -364,6 +379,18 @@ export class GuiController {
 				// Returning the updated list lets the sender keep the true state
 				// even when another event is delayed.
 				return { resources: await workspace.revokeResource(command.kind, command.key) };
+			case "research.list":
+				return { research: await workspace.research() };
+			case "research.read":
+				return {
+					source: await workspace.researchRead(command.sourceId, {
+						...(command.offset === undefined ? {} : { offset: command.offset }),
+						...(command.limit === undefined ? {} : { limit: command.limit }),
+						...(command.page === undefined ? {} : { page: command.page }),
+					}),
+				};
+			case "attachments.read":
+				return { attachment: await workspace.readAttachment(command.session, command.sourceId, command.imageIndex) };
 			case "jobs.list":
 				return { jobs: workspace.jobs() };
 			case "jobs.output": {
@@ -415,9 +442,12 @@ export class GuiController {
 	async #dispatchRuntime(command: GuiCommand, runtime: RuntimePort): Promise<Record<string, unknown> | undefined> {
 		switch (command.type) {
 			case "chat.submit": {
+				if (command.images?.length && runtime.supportsImages?.() !== true)
+					fail("unsupported", "当前模型不支持图片输入；图片未发送，仍保留在输入框。可移除图片或切换支持图片的模型。");
 				const receipt = await runtime.submit(
 					command.text,
 					command.delivery === "steer" ? command.steeringRunId : undefined,
+					command.images,
 				);
 				if (!receipt.admitted) fail("refused", receipt.error ?? "消息未被接纳；草稿已保留");
 				return { admitted: true };

@@ -172,3 +172,43 @@ test("a stale preview keeps its bytes but says the file could no longer be read"
 	expect(html).not.toContain("可以继续读取后面的内容");
 	expect(html).not.toContain("data-preview-more");
 });
+test("reference mode inserts only paths and an image preview never becomes a remote URL", () => {
+	const html = renderWorkspaceFiles(
+		{
+			listing: {
+				path: "",
+				entries: [
+					{ path: "docs", name: "docs", kind: "directory" },
+					{ path: "shot.png", name: "shot.png", kind: "file" },
+				],
+				truncated: false,
+			},
+			preview: {
+				path: "shot.png",
+				size: 3,
+				truncated: false,
+				image: { mimeType: "image/png", dataUrl: "data:image/png;base64,AAAA" },
+			},
+		},
+		{ referenceMode: true, referenceDisabled: false },
+	);
+	expect(html).toContain('data-file-reference="shot.png"');
+	expect(html).not.toContain('data-file-reference="docs"');
+	expect(html).toContain('<img src="data:image/png;base64,AAAA"');
+	expect(html).not.toContain("http://");
+	expect(html).not.toContain("https://");
+});
+
+test("an oversized image explains why no preview was rendered", () => {
+	const html = renderWorkspaceFiles({
+		listing: { path: "", entries: [{ path: "big.png", name: "big.png", kind: "file" }], truncated: false },
+		preview: {
+			path: "big.png",
+			size: 9 * 1024 * 1024,
+			truncated: true,
+			imageNote: "图片超过工作台可预览的 8 MiB 上限，未自动显示。",
+		},
+	});
+	expect(html).toContain("8 MiB");
+	expect(html).not.toContain("<img");
+});

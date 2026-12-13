@@ -31,7 +31,7 @@ test("user text and images project without provider payloads", () => {
 				role: "user",
 				content: [
 					{ type: "text", text: "看图" },
-					{ type: "image", data: "BASE64" },
+					{ type: "image", data: "BASE64", mimeType: "image/png" },
 				],
 				timestamp: 11,
 			},
@@ -39,7 +39,14 @@ test("user text and images project without provider payloads", () => {
 	);
 	expect(entries).toEqual([
 		{ id: "0:user", role: "user", text: "你好", at: 10, execution: { kind: "main", label: "主任务" } },
-		{ id: "1:user", role: "user", text: "看图\n[图片]", at: 11, execution: { kind: "main", label: "主任务" } },
+		{
+			id: "1:user",
+			role: "user",
+			text: "看图\n[图片]",
+			at: 11,
+			execution: { kind: "main", label: "主任务" },
+			images: [{ imageIndex: 0, mimeType: "image/png", available: true }],
+		},
 	]);
 	expect(JSON.stringify(entries)).not.toContain("BASE64");
 });
@@ -728,4 +735,25 @@ test("a started-then-interrupted structured result is unknown, not failed", () =
 		completed: [],
 		unknown: [{ name: "bash" }],
 	});
+});
+
+test("malformed image blocks do not shift the shared image index", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{
+				role: "user",
+				content: [
+					{ type: "image" },
+					{ type: "image", data: "" },
+					{ type: "image", data: "", mimeType: "image/png" },
+					{ type: "image", data: "AAA", mimeType: "image/png" },
+				],
+				timestamp: 3,
+			},
+		]),
+	);
+	expect(entries[0]?.images).toMatchObject([
+		{ imageIndex: 0, mimeType: "image/png", available: false },
+		{ imageIndex: 1, mimeType: "image/png", available: true },
+	]);
 });

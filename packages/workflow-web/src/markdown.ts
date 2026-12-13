@@ -64,8 +64,20 @@ const markdown = new Marked({
 		html({ text }) {
 			return escapeHtml(text);
 		},
-		image({ text }) {
-			return escapeHtml(text);
+		image({ href, text }) {
+			const alt = text || "图片";
+			const target = typeof href === "string" ? href : "";
+			// Never let a message make the browser fetch a remote image. Local
+			// workspace paths open through the controlled file panel instead.
+			const local = target.replace(/^\.\//u, "");
+			const isLocal =
+				local.length > 0 &&
+				!local.startsWith("/") &&
+				!local.startsWith("//") &&
+				!/^[a-z][a-z0-9+.-]*:/iu.test(local);
+			if (isLocal)
+				return `<span class="markdown-image-ref">图片：${escapeHtml(alt)} <button type="button" data-files-preview="${escapeHtml(local)}">在文件面板查看</button></span>`;
+			return `<span class="markdown-image-ref">图片：${escapeHtml(alt)}（外部图片不会自动加载）</span>`;
 		},
 		link({ href, tokens }) {
 			const label = this.parser.parseInline(tokens);

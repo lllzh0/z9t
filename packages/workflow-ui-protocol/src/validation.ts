@@ -13,6 +13,11 @@ import {
 	MAX_INTERACTION_TITLE_CHARS,
 	MAX_SESSION_TITLE_CHARS,
 	MAX_TASK_NEXT_STEP_CHARS,
+	MAX_IMAGE_ATTACHMENTS,
+	MAX_IMAGE_ATTACHMENT_BYTES,
+	MAX_IMAGE_ATTACHMENT_TOTAL_BYTES,
+	MAX_IMAGE_ATTACHMENT_NAME_CHARS,
+	IMAGE_ATTACHMENT_MIME_TYPES,
 	type ApprovalMode,
 	type ApprovalSummary,
 	type CodeMode,
@@ -390,6 +395,48 @@ function requireNoForbiddenKeys(value: unknown, path: string, depth = 0): void {
 }
 
 /**
+ * Validates image attachments before they reach the worker. The browser may
+ * downscale, but the server enforces the same closed mime list and byte caps;
+ * `data` is base64 without a data: prefix so URLs/credentials cannot pose as bytes.
+ */
+function parseImageAttachments(value: Record<string, unknown>, path: string): number {
+	const images = value.images;
+	if (images === undefined) return 0;
+	if (!Array.isArray(images)) fail("bad_field", `${path}.images`, "images 必须是数组");
+	if (!images.length) fail("bad_field", `${path}.images`, "images 不能为空数组");
+	if (images.length > MAX_IMAGE_ATTACHMENTS)
+		fail("bad_field", `${path}.images`, `每条消息最多 ${MAX_IMAGE_ATTACHMENTS} 张图片`);
+	let total = 0;
+	for (const [index, raw] of images.entries()) {
+		const itemPath = `${path}.images[${index}]`;
+		if (!isObject(raw)) fail("bad_field", itemPath, "图片附件必须是对象");
+		requireOnlyKeys(raw, ["mimeType", "data", "name"], itemPath);
+		requireEnum(raw, "mimeType", itemPath, IMAGE_ATTACHMENT_MIME_TYPES);
+		const data = raw.data;
+		if (typeof data !== "string" || data.length === 0) fail("bad_field", `${itemPath}.data`, "缺少图片数据");
+		const maxBase64 = Math.ceil((MAX_IMAGE_ATTACHMENT_BYTES * 4) / 3) + 4;
+		if (data.length > maxBase64) fail("bad_field", `${itemPath}.data`, "图片超过单张大小上限");
+		if (!/^[A-Za-z0-9+/]+={0,2}$/.test(data))
+			fail("bad_field", `${itemPath}.data`, "图片数据必须是 base64");
+		const bytes = Math.floor((data.length * 3) / 4) - (data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0);
+		if (bytes <= 0) fail("bad_field", `${itemPath}.data`, "图片数据为空");
+		total += bytes;
+		if (raw.name !== undefined) {
+			const name = raw.name;
+			if (
+				typeof name !== "string" ||
+				name.length > MAX_IMAGE_ATTACHMENT_NAME_CHARS ||
+				/[\u0000-\u001f\u007f]/.test(name)
+			)
+				fail("bad_field", `${itemPath}.name`, "图片名称无效");
+		}
+	}
+	if (total > MAX_IMAGE_ATTACHMENT_TOTAL_BYTES)
+		fail("bad_field", `${path}.images`, "图片总量超过每条消息上限");
+	return images.length;
+}
+
+/**
  * Parses one browser command. Throws {@link GuiProtocolError}; the server must
  * reject rather than repair, because a repaired command could approve a
  * different action than the one the browser displayed.
@@ -406,6 +453,7 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 	switch (type) {
 		case "sessions.list":
 		case "resources.read":
+		case "research.list":
 		case "traces.list":
 		case "project.read":
 		case "settings.read":
@@ -485,6 +533,39 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 			// Restoring without an explicit preview confirmation is never accepted,
 			// even if a caller constructs the command by hand.
 			if (input.confirmed !== true) fail("bad_field", "confirmed", "恢复文件需要先预览并确认");
+			break;
+		case "research.read":
+			requireTarget(input, "workspace");
+			requireOnlyKeys(
+				input,
+				["v", "type", "commandId", "controllerId", "target", "sourceId", "offset", "limit", "page"],
+				"",
+			);
+			requireString(input, "sourceId", "", MAX_ID_CHARS);
+			for (const key of ["offset", "limit", "page"] as const) {
+				const value = input[key];
+				if (value === undefined) continue;
+				if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1)
+					fail("bad_field", key, `${key} 必须是正整数`);
+				if (key === "limit" && value > 12_000) fail("bad_field", "limit", "limit 最大 12000");
+			}
+			break;
+		case "attachments.read":
+			requireTarget(input, "workspace");
+			requireOnlyKeys(
+				input,
+				["v", "type", "commandId", "controllerId", "target", "session", "sourceId", "imageIndex"],
+				"",
+			);
+			requireSession(input, "");
+			requireString(input, "sourceId", "", MAX_ID_CHARS);
+			if (
+				typeof input.imageIndex !== "number" ||
+				!Number.isSafeInteger(input.imageIndex) ||
+				input.imageIndex < 0 ||
+				input.imageIndex > 1_024
+			)
+				fail("bad_field", "imageIndex", "imageIndex 必须是非负整数");
 			break;
 		case "sessions.fork":
 			requireTarget(input, "workspace");
@@ -621,14 +702,17 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 			requireString(input, "presetId", "", MAX_ID_CHARS);
 			if (input.sessionId !== undefined) requireString(input, "sessionId", "", MAX_ID_CHARS);
 			break;
-		case "chat.submit":
+		case "chat.submit": {
 			requireTarget(input, "runtime");
-			requireString(input, "text", "", MAX_MESSAGE_CHARS);
+			const imageCount = parseImageAttachments(input, "");
+			if (imageCount) requireBoundedText(input, "text", "", MAX_MESSAGE_CHARS);
+			else requireString(input, "text", "", MAX_MESSAGE_CHARS);
 			if (input.delivery !== undefined) {
 				requireEnum(input, "delivery", "", ["steer"]);
 				requireString(input, "steeringRunId", "", MAX_ID_CHARS);
 			}
 			break;
+		}
 		case "chat.queue.remove":
 			requireTarget(input, "runtime");
 			requireString(input, "queueId", "", MAX_ID_CHARS);

@@ -9,6 +9,7 @@ import {
 	type RecoveryUnknownOperation,
 	type SessionSummary,
 	type TranscriptEntry,
+	type TranscriptImageWire,
 	type TranscriptRecovery,
 } from "@z9t/workflow-ui-protocol";
 import type { Job } from "../processes/supervisor";
@@ -17,6 +18,7 @@ import type { CodeCall } from "../code-mode/runner";
 import { CHAT_WORK_MESSAGE_TYPE } from "./chat-work";
 import { redact } from "../storage";
 import { sessionDisplayTitle } from "../runtime/session-organization";
+import { isStoredImageBlock } from "./image-blocks";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { classifyModelFailure } from "./failure-recovery";
 
@@ -70,6 +72,22 @@ function readable(message: AgentMessage): ReadableMessage {
 
 function at(message: ReadableMessage): number {
 	return typeof message.timestamp === "number" ? message.timestamp : 0;
+}
+
+/** Local image blocks only; provider URLs are never used as browser sources. */
+function imageRefsOfContent(content: unknown): TranscriptImageWire[] | undefined {
+	if (!Array.isArray(content)) return;
+	const images: TranscriptImageWire[] = [];
+	for (const block of content) {
+		if (!isStoredImageBlock(block)) continue;
+		images.push({
+			imageIndex: images.length,
+			mimeType: block.mimeType,
+			available: block.data.length > 0,
+			...(block.data.length === 0 ? { missingReason: "图片数据为空，可能已从会话记录中移除。" } : {}),
+		});
+	}
+	return images.length ? images : undefined;
 }
 
 function textOfContent(content: unknown): string {
@@ -452,20 +470,28 @@ export function transcriptEntriesFromMessages(
 			continue;
 		if (message.role === "user") {
 			const text = textOfContent(message.content).trim();
-			if (!text) continue;
+			const images = imageRefsOfContent(message.content);
+			if (!text && !images) continue;
 			const steering = message.steering === true;
 			entries.push(
 				searchText
 					? { id: `${base}:user`, role: "user", text: String(redact(text)), at: messageAt }
-					: entry(`${base}:user`, message.synthetic === true ? "notice" : "user", text, messageAt, {
-							// Steering belongs to the running task; only a fresh main prompt
-							// opens a new change boundary.
-							...(steering
-								? { steering: true as const }
-								: message.synthetic === true
-									? {}
-									: { execution: { kind: "main" as const, label: "主任务" } }),
-						}),
+					: entry(
+							`${base}:user`,
+							message.synthetic === true ? "notice" : "user",
+							text || "[图片]",
+							messageAt,
+							{
+								...(images ? { images } : {}),
+								// Steering belongs to the running task; only a fresh main prompt
+								// opens a new change boundary.
+								...(steering
+									? { steering: true as const }
+									: message.synthetic === true
+										? {}
+										: { execution: { kind: "main" as const, label: "主任务" } }),
+							},
+						),
 			);
 			continue;
 		}

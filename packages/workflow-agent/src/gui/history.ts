@@ -19,11 +19,21 @@ import {
 	loadSessionOrganization,
 	sessionAgentDirectory,
 } from "../runtime/session-organization";
+import {
+	BlobStore,
+	isBlobRef,
+	parseBlobRef,
+	resolveImageData,
+} from "@oh-my-pi/pi-coding-agent/session/blob-store";
+import { getBlobsDir } from "@oh-my-pi/pi-utils";
+import { isStoredImageBlock } from "./image-blocks";
 import { digest, readJson, record } from "../storage";
 import { MAX_ENTRY_CHARS, safeSliceEnd, safeSliceStart, sessionSummaries, transcriptEntriesFromMessages } from "./projection";
 
 export const DEFAULT_PAGE_SIZE = 40;
 export const MAX_PAGE_SIZE = 200;
+/** The workbench receives a base64 data URL; keep one frame well below the socket buffer. */
+const MAX_HISTORY_IMAGE_BYTES = 8 * 1024 * 1024;
 
 /**
  * Roots resolved by the launching preset. History reads stay read-only: they
@@ -268,6 +278,59 @@ async function readHistoryEntries(file: string, full: boolean) {
 		onTranscriptSource: (index, id) => sources.set(index, id),
 	});
 	return transcriptEntriesFromMessages(messages, full, sources);
+}
+
+/**
+ * Serves one persisted image block by its message id and image index. The
+ * browser never supplies a blob reference: the session file must contain the
+ * message and the block, so deleted sessions/projects and arbitrary blobs fail.
+ */
+export async function readSessionAttachment(
+	root: SessionRoot,
+	session: SessionKey,
+	sourceId: string,
+	imageIndex: number,
+): Promise<{ image: { mimeType: string; dataUrl: string; bytes: number } }> {
+	const file = await resolveSessionFile(root, session.sessionId);
+	const sources = new Map<number, string>();
+	let messages: Awaited<ReturnType<typeof loadSessionMessagesReadOnly>>;
+	try {
+		// Do not hydrate every image in the session: read the target blob only.
+		messages = await loadSessionMessagesReadOnly(file, {
+			hydrateImages: false,
+			collapseCompactedHistory: true,
+			onTranscriptSource: (index, id) => sources.set(index, id),
+		});
+	} catch {
+		throw new Error("图片文件缺失或会话已被删除，无法读取。");
+	}
+	const messageIndex = [...sources.entries()].find(([, id]) => id === sourceId)?.[0];
+	if (messageIndex === undefined) throw new Error("找不到这条消息；会话可能已变化或已删除。");
+	const content = (messages[messageIndex] as { content?: unknown } | undefined)?.content;
+	if (!Array.isArray(content)) throw new Error("这条消息没有可读取的图片。");
+	const images = content.filter(isStoredImageBlock);
+	const block = images[imageIndex];
+	if (!block) throw new Error("图片不存在或已从这条消息中移除。");
+	const rawMimeType = block.mimeType.toLowerCase();
+	if (!/^image\/(?:png|jpe?g|gif|webp)$/.test(rawMimeType))
+		throw new Error("此图片格式不能在工作台查看。");
+	const mimeType = rawMimeType === "image/jpg" ? "image/jpeg" : rawMimeType;
+	let data = block.data;
+	if (isBlobRef(data)) {
+		const blobs = new BlobStore(getBlobsDir());
+		const hash = parseBlobRef(data);
+		if (!hash) throw new Error("图片引用无效，无法读取。");
+		const storedBytes = blobs.sizeSync(hash);
+		if (storedBytes === null) throw new Error("图片文件缺失，无法读取。");
+		if (storedBytes > MAX_HISTORY_IMAGE_BYTES) throw new Error("图片超过工作台 8 MiB 的可查看上限。");
+		data = await resolveImageData(blobs, data);
+	}
+	if (isBlobRef(data)) throw new Error("图片文件缺失，无法读取。");
+	if (Math.floor((data.length * 3) / 4) > MAX_HISTORY_IMAGE_BYTES)
+		throw new Error("图片超过工作台 8 MiB 的可查看上限。");
+	const bytes = Buffer.from(data, "base64");
+	if (!bytes.length) throw new Error("图片内容为空。");
+	return { image: { mimeType, dataUrl: `data:${mimeType};base64,${data}`, bytes: bytes.length } };
 }
 
 export async function readSearchEntries(file: string, revision: string) {

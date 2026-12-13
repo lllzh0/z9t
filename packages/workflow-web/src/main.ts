@@ -23,6 +23,7 @@ import {
 } from "@z9t/workflow-ui-protocol";
 import type {
 	ApprovalSummary,
+	AttachmentImageWire,
 	ChangesPreviewWire,
 	ChangesRestoreWire,
 	ChangesViewWire,
@@ -46,6 +47,8 @@ import type {
 	ProjectMemoryMode,
 	ProjectMemorySnapshot,
 	ProjectTaskWire,
+	ResearchSourceDetailWire,
+	ResearchSourceListWire,
 	ResourceSummary,
 	RuntimeScope,
 	RuntimeUsageSnapshot,
@@ -140,7 +143,19 @@ import {
 } from "./workspace-switcher";
 import { renderWorkspaceFiles, type WorkspaceFilePreviewView, type WorkspaceFilesView } from "./workspace-files";
 import { renderChangesPanel, type ChangesPanelState } from "./changes-panel";
+import {
+	addComposerImage,
+	composerImagesSummary,
+	formatAttachmentBytes,
+	imageAttachmentWire,
+	insertFileReference,
+	readComposerImage,
+	removeComposerImage,
+	supportsImageInput,
+	type ComposerImage,
+} from "./attachments";
 import { parseWorkbenchSlash, slashSuggestions, WORKBENCH_COMMANDS, type WorkbenchCommand } from "./slash-commands";
+import { HistoryImageStore } from "./image-cache";
 import { renderTranscript } from "./transcript-tools";
 
 type PanelId =
@@ -152,7 +167,8 @@ type PanelId =
 	| "jobs"
 	| "workspaces"
 	| "files"
-	| "changes";
+	| "changes"
+	| "sources";
 
 interface TaskReadingPosition {
 	filter: string | undefined;
@@ -245,7 +261,13 @@ let slashHelpOpen = false;
 let slashHidden = false;
 let slashIndex = 0;
 let submitPending:
-	| { commandId: string; text: string; key: DraftKeyWire | undefined; projectId: string | undefined }
+	| {
+			commandId: string;
+			text: string;
+			key: DraftKeyWire | undefined;
+			projectId: string | undefined;
+			imageIds?: string[];
+	  }
 	| undefined;
 let modelChangePending = false;
 let workspaceDirectoryView: WorkspaceBrowseWire | undefined;
@@ -265,6 +287,15 @@ let fileRequest = 0;
 let changesPanel: ChangesPanelState = {};
 let changesRequest = 0;
 let changesPreviewRequest = 0;
+let fileReferenceMode = false;
+let composerImages: ComposerImage[] = [];
+let composerImagesSession: SessionKey | undefined;
+let researchList: ResearchSourceListWire | undefined;
+let researchDetail: ResearchSourceDetailWire | undefined;
+let researchLoading = false;
+let researchError: string | undefined;
+let researchRequest = 0;
+const historyImages = new HistoryImageStore(32 * 1024 * 1024);
 let unconfirmedSession: SessionKey | undefined;
 let readerCommand: string | undefined;
 let reconnectAttempts = 0;
@@ -637,6 +668,16 @@ function receive(raw: unknown): void {
 			changesRequest++;
 			changesPreviewRequest++;
 		}
+		if (memoryContextChanged) {
+			// Sources and image bytes belong to the active runtime session; a switch
+			// must never leave the previous session's records addressable in the page.
+			researchList = undefined;
+			researchDetail = undefined;
+			researchError = undefined;
+			researchRequest++;
+			researchLoading = false;
+			historyImages.clear();
+		}
 		if (next.projectId !== state.projectId) {
 			// The draft storage key embeds the project id; retain the outgoing
 			// project's unsaved text before state switches to the new workspace.
@@ -713,6 +754,7 @@ function receive(raw: unknown): void {
 			// is gone, so fetch the new scope explicitly instead of showing A's.
 			if (activePanel === "trace" && canSend()) void loadTraces();
 		}
+		if (memoryContextChanged && activePanel === "sources" && canRead()) void loadResearchList();
 		if (projectChanged) {
 			presetSwitchReview = undefined;
 			presetSwitchUnknown = undefined;
@@ -976,7 +1018,8 @@ function handleResult(result: CommandResult): void {
 	}
 	if (result.commandId.startsWith("memory-") || result.commandId.startsWith("personal-")) return;
 	if (result.commandId.startsWith("entry-")) return;
-	if (/^(?:workspaces|settings|files|fork|changes)-/.test(result.commandId)) return;
+	if (/^(?:workspaces|settings|files|fork|changes|file-ref)-/.test(result.commandId)) return;
+	if (result.commandId.startsWith("attachment-") || result.commandId.startsWith("research-")) return;
 	if (projectReader && result.commandId === projectReader) {
 		projectReader = undefined;
 		if (result.ok) {
@@ -1094,7 +1137,7 @@ function handleResult(result: CommandResult): void {
 	// generic notice after the scope was reset.
 	if (result.commandId.startsWith("traces-")) return;
 	if (submitPending && result.commandId === submitPending.commandId) {
-		const { text, key, projectId } = submitPending;
+		const { text, key, projectId, imageIds } = submitPending;
 		submitPending = undefined;
 		if (result.ok && key) void markTaskStarted(projectId, key);
 		if (!sameSession(key, draftKey)) {
@@ -1108,6 +1151,10 @@ function handleResult(result: CommandResult): void {
 				draft = "";
 				draftDirty = true;
 				void flushDraft();
+			}
+			if (imageIds?.length) {
+				const sent = new Set(imageIds);
+				composerImages = composerImages.filter(image => !sent.has(image.id));
 			}
 			unconfirmedSession = undefined;
 		} else {
@@ -2030,26 +2077,112 @@ function submit(delivery?: "steer"): void {
 		return;
 	}
 	const text = draft;
+	const images = composerImages;
 	const slash = parseWorkbenchSlash(text);
 	if (delivery && slash) {
 		pushNotice("warning", "引导仅接收普通文字。命令和技能请从原入口执行。");
 		return;
 	}
 	if (slash) {
+		if (images.length) {
+			pushNotice("warning", "命令消息不能附加图片；请先移除图片或改为普通文字。");
+			return;
+		}
 		runWorkbenchCommand(slash.name || "help", slash.args, true);
 		return;
 	}
 	if (submitPending || switchingSession || modelChangePending || state.runtime?.chatWorkRunning || !canSend()) return;
-	const command = submitCommand(state, text, context(), delivery);
+	const command = submitCommand(
+		state,
+		text,
+		context(),
+		delivery,
+		images.length ? images.map(imageAttachmentWire) : undefined,
+	);
 	if (!command) {
-		if (!text.trim()) pushNotice("warning", "草稿为空。");
+		if (!text.trim() && !images.length) pushNotice("warning", "草稿为空。");
 		else if (delivery) pushNotice("warning", "这一轮任务已结束或停止，草稿已保留。");
 		return;
 	}
 	if (send(command)) {
-		submitPending = { commandId: command.commandId, text, key: draftKey, projectId: state.projectId };
+		submitPending = {
+			commandId: command.commandId,
+			text,
+			key: draftKey,
+			projectId: state.projectId,
+			imageIds: images.map(image => image.id),
+		};
 		render();
 	}
+}
+
+/** Reads pasted/dropped/selected files; every rejection is visible instead of dropping silently. */
+async function attachComposerImages(files: readonly File[]): Promise<void> {
+	if (!files.length) return;
+	const session = state.session;
+	const projectId = state.projectId;
+	if (!canSend()) {
+		pushNotice("warning", "只读窗口不能添加图片；接管控制后重试。");
+		return;
+	}
+	if (!currentModelSupportsImages()) {
+		pushNotice(
+			"warning",
+			"当前模型不支持图片输入，图片未添加。可移除图片或切换到支持图片的模型后重试；文字仍可正常发送。",
+		);
+		return;
+	}
+	let next = composerImages;
+	const added: string[] = [];
+	for (const file of files) {
+		try {
+			const image = await readComposerImage(file);
+			const result = addComposerImage(next, image);
+			if (result.error) {
+				pushNotice("warning", result.error);
+				continue;
+			}
+			next = result.images;
+			added.push(image.name);
+		} catch (error) {
+			pushNotice("warning", error instanceof Error ? error.message : String(error));
+		}
+	}
+	if (!added.length) return;
+	if (projectId !== state.projectId || !sameSession(session, state.session)) {
+		pushNotice("warning", "会话已切换，这次添加的图片没有附加；请重新选择。");
+		return;
+	}
+	composerImages = next;
+	composerImagesSession = session;
+	render();
+}
+
+async function insertFileReferenceIntoDraft(relativePath: string): Promise<void> {
+	const projectId = state.projectId;
+	if (!projectId || !canSend()) {
+		pushNotice("warning", "插入文件引用需要接管控制。");
+		return;
+	}
+	let size: number | undefined;
+	const result = await awaitCommand(
+		manualCommand({ type: "files.preview", target: { kind: "workspace", projectId }, path: relativePath }, "file-ref-"),
+		15_000,
+	);
+	if (result?.ok) size = (result.data?.preview as { size?: number } | undefined)?.size;
+	if (projectId !== state.projectId) return;
+	draft = insertFileReference(draft, relativePath);
+	draftDirty = true;
+	scheduleDraftSave();
+	fileReferenceMode = false;
+	closePanel();
+	pushNotice(
+		"info",
+		`已插入文件引用 @${relativePath}${size === undefined ? "" : `（${formatAttachmentBytes(size)}）`}。只会发送这个相对路径，不会自动附带文件正文或其他文件。`,
+	);
+	const textarea = appRoot.querySelector<HTMLTextAreaElement>("#draft");
+	textarea?.focus({ preventScroll: true });
+	textarea?.setSelectionRange(draft.length, draft.length);
 }
 
 function answer(requestId: string, answer: GuiInteractionAnswer): void {
@@ -2670,6 +2803,11 @@ function render(): void {
 				denyReasonDrafts.delete(requestId);
 			}
 	}
+	// Image drafts belong to one session; switching or deleting the session must
+	// not make a pasted screenshot look like it is still attached elsewhere.
+	if (composerImages.length && (!state.session || !composerImagesSession || !sameSession(composerImagesSession, state.session)))
+		composerImages = [];
+	composerImagesSession = state.session;
 	// Rebuilding the shell while an IME composition is open would discard the
 	// candidate window; batch those updates until composition ends.
 	if (composing) {
@@ -2834,6 +2972,7 @@ function closePanel(): void {
 	cancelTaskFragmentRead();
 	if (activePanel === "jobs") jobLog = undefined;
 	if (activePanel === "runtime") presetPreview = undefined;
+	fileReferenceMode = false;
 	activePanel = undefined;
 	render();
 	if (panelOpener) document.getElementById(panelOpener)?.focus({ preventScroll: true });
@@ -2843,6 +2982,7 @@ function openWorkbenchPanel(panel: PanelId, opener?: string): void {
 	cancelTaskFragmentRead();
 	if (opener) panelOpener = opener;
 	if (panel !== "runtime") presetPreview = undefined;
+	if (panel !== "files") fileReferenceMode = false;
 	activePanel = panel;
 	if (panel === "jobs") jobLog = undefined;
 	if (panel === "trace" && !traceList.length) void loadTraces();
@@ -2850,6 +2990,7 @@ function openWorkbenchPanel(panel: PanelId, opener?: string): void {
 	if (panel === "runtime" && !settings) void readOrSaveSettings();
 	if (panel === "files" && !filesView.listing && !filesView.loading) void fileAction("files.list");
 	if (panel === "changes" && !changesPanel.view && !changesPanel.loading) void loadChanges();
+	if (panel === "sources" && !researchList && !researchLoading) void loadResearchList();
 	render();
 	appRoot.querySelector<HTMLElement>("#close-panel")?.focus({ preventScroll: true });
 }
@@ -3704,14 +3845,18 @@ function shell(): string {
 				${renderDraftConflict()}
 				${renderTaskDraftChoice()}
 				${control === false ? `<p class="readonly-explanation" role="note">当前页只读：输入框不可编辑，审批和回答也需先<button type="button" data-take-control>接管控制</button>。历史、搜索和文件预览仍可查看。</p>` : ""}
+				${renderComposerImages()}
 				<textarea id="draft" rows="2" aria-label="输入任务" aria-autocomplete="list" ${switchingSession || !state.session || draftConflict || taskDraftChoice || control === false ? "readonly" : ""}
 					aria-controls="${visibleWorkbenchCommands().length ? "slash-list" : "skill-list"}"
 					placeholder="${control === false ? "只读窗口；接管控制后可输入" : "输入任务，/ 命令，$ 技能，Shift+Enter 换行"}"></textarea>
+				<input id="image-attach" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden />
 				${running && canSend() ? `<p class="run-input-hint" id="run-input-hint" role="note">${esc(runInputHint({ stop: "Esc", steer: "Ctrl/⌘+Enter", queue: "Enter" }))}</p>` : ""}
 				<div class="composer-toolbar">
 					${renderModelControls()}
 					<div class="composer-actions">
 						<button type="button" id="open-commands" aria-expanded="${visibleWorkbenchCommands().length > 0}" ${canSend() && !draftConflict && !taskDraftChoicePending() ? "" : "disabled"}>命令</button>
+						<button type="button" id="open-file-reference" title="从工作区选择文件，只插入相对路径" ${canSend() && !draftConflict && !taskDraftChoicePending() ? "" : "disabled"}>插入文件引用</button>
+						<button type="button" id="add-image" title="${currentModelSupportsImages() ? "添加图片附件" : "当前模型不支持图片输入"}" ${canSend() && !switchingSession ? "" : "disabled"}>添加图片${composerImages.length ? `（${composerImages.length}）` : ""}</button>
 						<button type="button" id="open-history" ${state.session && canRead() && !previewCommand ? "" : "disabled"}>历史消息</button>
 						<button type="button" id="find-in-session" aria-keyshortcuts="Control+F Meta+F" ${state.session && canRead() ? "" : "disabled"}>查找本会话</button>
 						${runtime?.jobs.length ? `<button type="button" id="open-job-logs" data-panel="jobs" aria-expanded="${activePanel === "jobs"}">命令日志</button>` : ""}
@@ -4244,6 +4389,7 @@ function panelTabs(inPanel = false): string {
 		["sidechat", "聊天窗"],
 		["files", "文件"],
 		["changes", "变更"],
+		["sources", "研究来源"],
 		["runtime", "设置"],
 		["trace", "轨迹"],
 	];
@@ -4253,6 +4399,144 @@ function panelTabs(inPanel = false): string {
 				`<button id="${inPanel ? "panel-tab" : "open-panel"}-${id}" class="panel-tab ${activePanel === id ? "active" : ""}" data-panel="${id}" aria-expanded="${activePanel === id}">${label}</button>`,
 		)
 		.join("");
+}
+
+async function loadResearchList(): Promise<void> {
+	const projectId = state.projectId;
+	if (!projectId || !canRead()) return;
+	const request = ++researchRequest;
+	researchLoading = true;
+	researchError = undefined;
+	render();
+	const result = await awaitCommand(
+		manualCommand({ type: "research.list", target: { kind: "workspace", projectId } }, "research-"),
+		15_000,
+	);
+	if (request !== researchRequest || projectId !== state.projectId) return;
+	researchLoading = false;
+	if (result?.ok) researchList = result.data?.research as ResearchSourceListWire | undefined;
+	else researchError = result?.message ?? "未收到来源列表，请重试。";
+	render();
+}
+
+async function loadResearchSource(
+	id: string,
+	options: { offset?: number; limit?: number; page?: number } = {},
+): Promise<void> {
+	const projectId = state.projectId;
+	if (!projectId || !canRead() || !id) return;
+	const request = ++researchRequest;
+	researchLoading = true;
+	researchError = undefined;
+	render();
+	const result = await awaitCommand(
+		manualCommand(
+			{
+				type: "research.read",
+				target: { kind: "workspace", projectId },
+				sourceId: id,
+				limit: 12_000,
+				...options,
+			},
+			"research-",
+		),
+		15_000,
+	);
+	if (request !== researchRequest || projectId !== state.projectId) return;
+	researchLoading = false;
+	if (result?.ok) researchDetail = result.data?.source as ResearchSourceDetailWire | undefined;
+	else researchError = result?.message ?? "未收到来源详情，请重试。";
+	render();
+	appRoot.querySelector<HTMLElement>("#research-detail")?.scrollIntoView({ block: "nearest" });
+}
+
+function researchAcquisitionLabel(acquisition: ResearchSourceDetailWire["coverage"]["acquisition"]): string {
+	switch (acquisition) {
+		case "search":
+			return "搜索摘要";
+		case "fetched":
+			return "已抓取网页正文";
+		case "local":
+			return "本地资料正文";
+		case "mcp":
+			return "MCP 外部结果（真实性未独立验证）";
+		default:
+			return "旧记录（覆盖范围未知）";
+	}
+}
+
+function renderResearchPanel(): string {
+	const disabled = !canRead() || researchLoading ? "disabled" : "";
+	const feedback = researchError
+		? `<p role="alert" class="task-meta">${esc(researchError)}</p>`
+		: researchLoading
+			? '<p role="status" class="task-meta">正在读取本地来源记录…</p>'
+			: "";
+	const rows =
+		researchList?.sources
+			.map(source => {
+				const refs = source.reportReferences.reduce((sum, report) => sum + report.claims.length, 0);
+				const location = source.finalUrl ?? source.url ?? source.path;
+				const coverage =
+					source.coverage.totalChars === null
+						? `${source.coverage.extractedChars} 字符 / 总量未知`
+						: `${source.coverage.extractedChars} / ${source.coverage.totalChars} 字符`;
+				return `<li class="research-source">
+				<button type="button" data-research-source="${esc(source.id)}" aria-pressed="${researchDetail?.id === source.id}" ${disabled}>
+					<strong dir="auto">${esc(source.id)} · ${esc(source.title)}</strong>
+					<span class="task-meta">${esc(researchAcquisitionLabel(source.coverage.acquisition))} · ${source.read ? "已实际取得正文" : "仅搜索摘要，未取得正文"} · ${esc(coverage)}</span>
+					<span class="task-meta">显示 1–${source.range.end}${source.range.truncated ? " · 已截断" : " · 完整"}${refs ? ` · 报告引用 ${refs} 条结论` : ""}</span>
+					${location ? `<span class="task-meta" dir="auto">${esc(location.slice(0, 500))}</span>` : ""}
+				</button></li>`;
+			})
+			.join("") ?? "";
+	const list = researchList
+		? `<ul class="research-sources" aria-label="当前会话研究来源">${rows || '<li class="empty">当前会话尚无来源记录。</li>'}</ul>
+			${researchList.truncated ? `<p class="files-note">只显示最近 ${researchList.limit} 条来源；本会话共有 ${researchList.total} 条，更早的 ${researchList.total - researchList.limit} 条未列出，也不能从这里定位。</p>` : ""}`
+		: "";
+	const detail = researchDetail ? renderResearchDetail(researchDetail) : "";
+	return `<h2>研究来源 · 只读</h2>
+		<p class="task-meta">来源列表来自当前会话的本地记录。搜索摘要与已取得正文分开显示；报告引用只反映本次运行生成的报告。读取不会请求模型。</p>
+		<div class="project-actions"><button type="button" id="reload-research" ${disabled}>重新读取</button></div>
+		${feedback}${list}${detail}`;
+}
+
+function renderResearchDetail(detail: ResearchSourceDetailWire): string {
+	const location = detail.finalUrl ?? detail.url ?? detail.path;
+	const locationHtml =
+		location && /^https?:\/\//i.test(location)
+			? `<a href="${esc(location)}" target="_blank" rel="noopener noreferrer" dir="auto">${esc(location)}</a>`
+			: `<span dir="auto">${esc(location ?? "无外部地址（仅本地记录）")}</span>`;
+	const coverage = detail.coverage;
+	const pages =
+		coverage.totalPages === undefined
+			? ""
+			: `<p class="task-meta">PDF 页：已提取 ${coverage.extractedPages ?? "未知"} / 共 ${coverage.totalPages}${coverage.truncatedPages?.length ? `；截断页 ${esc(coverage.truncatedPages.join("、"))}` : ""}</p>`;
+	const references = detail.reportReferences.length
+		? `<section aria-label="报告引用"><h4>报告引用（本次运行）</h4><ul>${detail.reportReferences
+				.flatMap(report => report.claims)
+				.map(claim => `<li>${claim.inference ? "推断：" : ""}${esc(claim.text)}</li>`)
+				.join("")}</ul></section>`
+		: '<p class="task-meta">报告引用：暂无。当前运行还没有生成引用此来源的报告。</p>';
+	const next =
+		detail.range.nextOffset !== undefined
+			? `<button type="button" data-research-continue="${detail.range.nextOffset}" data-research-page="${detail.range.page ?? ""}" data-research-source-id="${esc(detail.id)}">继续读下一段（从第 ${detail.range.nextOffset} 字符）</button>`
+			: detail.range.nextPage !== undefined
+				? `<button type="button" data-research-continue="page" data-research-page="${detail.range.nextPage}" data-research-source-id="${esc(detail.id)}">读取第 ${detail.range.nextPage} 页</button>`
+				: detail.range.page === undefined && (detail.coverage.totalPages ?? 0) > 1
+					? `<button type="button" data-research-continue="page" data-research-page="1" data-research-source-id="${esc(detail.id)}">按页读取第 1 页</button>`
+					: "";
+	return `<section class="research-detail" id="research-detail" aria-label="来源详情">
+		<h3 dir="auto">来源 ${esc(detail.id)} · ${esc(detail.title)}</h3>
+		<p class="task-meta">定位原文：${locationHtml}</p>
+		<p class="task-meta">获取方式：${esc(researchAcquisitionLabel(coverage.acquisition))} · 读取状态：${detail.read ? "已实际取得正文" : "仅搜索摘要，不能当作已读证据"}</p>
+		<p class="task-meta">已提取 ${coverage.extractedChars} 字符；总量 ${coverage.totalChars === null ? "未知" : `${coverage.totalChars} 字符`}（${coverage.extractionTruncated === null ? "是否截断未知" : coverage.extractionTruncated ? "提取已截断" : "提取完整"}${coverage.fetchTruncated ? "；抓取阶段已截断" : ""}）</p>
+		${pages}
+		<p class="task-meta">当前显示第 ${detail.range.offset}–${detail.range.end} 字符 / 共 ${detail.range.totalChars} 字符${detail.range.page === undefined ? "" : ` · 第 ${detail.range.page} 页`}${detail.range.end < detail.range.totalChars ? " · 之后仍有内容" : detail.range.offset > 1 ? " · 续读范围，之前的字符未显示" : " · 当前范围完整"}</p>
+		${references}
+		<pre tabindex="0" aria-label="来源正文">${esc(detail.text)}</pre>
+		<div class="project-actions">${next}</div>
+	</section>`;
 }
 
 function renderPanel(): string {
@@ -4283,9 +4567,15 @@ function panelContent(): string {
 				workspaceFeedback,
 			);
 		case "files":
-			return renderWorkspaceFiles(filesView, { openDisabled: !canSend() });
+			return renderWorkspaceFiles(filesView, {
+				openDisabled: !canSend(),
+				referenceMode: fileReferenceMode,
+				referenceDisabled: !canSend(),
+			});
 		case "changes":
 			return renderChangesPanel(changesPanel, { readOnly: !canSend() });
+		case "sources":
+			return renderResearchPanel();
 		case "trace":
 			return renderTracePanel();
 		default:
@@ -4750,6 +5040,8 @@ function renderModelControls(): string {
 				${levels.map(level => `<option value="${esc(level)}" ${level === currentLevel ? "selected" : ""}>${esc(thinkingLabel(level))}</option>`).join("")}
 			</select>
 		</label>
+		${catalog && catalog.supportsImages === false ? '<span class="model-image-support" title="当前模型只接受文字；粘贴或选择图片会被拒绝并说明原因">不支持图片</span>' : ""}
+		${catalog?.supportsImages === true ? '<span class="model-image-support" title="当前模型支持图片输入">可附图</span>' : ""}
 		${modelChangePending ? '<span role="status" class="model-setting-status">正在更新…</span>' : ""}
 	</div>`;
 }
@@ -4827,6 +5119,32 @@ function renderAuthorizationSection(): string {
 				: `<p class="hint">工作进程尚未返回授权分层；请刷新后核对工具、临时授权和操作许可。</p>`
 		}
 	</section>`;
+}
+
+function currentModelSummary(): ModelSummaryWire | undefined {
+	const runtime = state.runtime;
+	if (!runtime) return undefined;
+	const key = modelSelectionKey(runtime.model);
+	return state.models.find(model => model.key === key);
+}
+
+function currentModelSupportsImages(): boolean {
+	return supportsImageInput(currentModelSummary());
+}
+
+function renderComposerImages(): string {
+	if (!composerImages.length) return "";
+	return `<div class="composer-attachments" role="group" aria-label="图片附件">
+		<p class="files-note">${esc(composerImagesSummary(composerImages))}</p>
+		<ul class="composer-image-list">${composerImages
+			.map(
+				image =>
+					`<li class="composer-image"><img src="${esc(image.previewUrl)}" alt="${esc(image.name)}" />
+					<div><span dir="auto">${esc(image.name)}</span><span class="task-meta"> · ${esc(formatAttachmentBytes(image.bytes))}</span></div>
+					<button type="button" data-remove-image="${esc(image.id)}" aria-label="移除图片 ${esc(image.name)}" ${canSend() && !submitPending ? "" : "disabled"}>移除</button></li>`,
+			)
+			.join("")}</ul>
+	</div>`;
 }
 
 function renderRuntimePanel(): string {
@@ -5444,6 +5762,90 @@ interface EntryRenderOptions {
 	live?: boolean;
 }
 
+function transcriptSession(): SessionKey | undefined {
+	return previewSession ?? state.session;
+}
+
+function historyImageKey(entry: TranscriptEntry, imageIndex: number): string | undefined {
+	const session = transcriptSession();
+	if (!session || !entry.sourceId) return;
+	return `${session.presetId}\n${session.sessionId}\n${entry.sourceId}\n${imageIndex}`;
+}
+
+function loadHistoryImage(
+	key: string,
+	session: SessionKey,
+	sourceId: string,
+	imageIndex: number,
+): void {
+	const projectId = state.projectId;
+	if (!projectId || !canRead()) return;
+	const token = historyImages.begin(key);
+	if (token === undefined) return;
+	// Paint the loading state synchronously; a click must not look inert while
+	// the session read is in flight.
+	render();
+	void awaitCommand(
+		manualCommand(
+			{
+				type: "attachments.read",
+				target: { kind: "workspace", projectId },
+				session,
+				sourceId,
+				imageIndex,
+			},
+			"attachment-",
+		),
+		15_000,
+	).then(result => {
+		// A session/project switch clears the store; a late result must not
+		// repopulate it or repaint an old transcript.
+		if (projectId !== state.projectId || !sameSession(transcriptSession(), session)) {
+			historyImages.abandon(key, token);
+			return;
+		}
+		if (!result?.ok) {
+			historyImages.fail(key, token, result?.message ?? "图片读取失败。");
+		} else {
+			const image = (result.data?.attachment as { image?: AttachmentImageWire } | undefined)?.image;
+			if (image) historyImages.complete(key, token, { dataUrl: image.dataUrl, bytes: image.bytes });
+			else historyImages.fail(key, token, "服务器没有返回图片内容。");
+		}
+		render();
+	});
+}
+
+function historyImageButton(entry: TranscriptEntry, imageIndex: number, label: string): string {
+	const session = transcriptSession();
+	const key = historyImageKey(entry, imageIndex);
+	if (!entry.sourceId || !session || !key) return "";
+	const number = imageIndex + 1;
+	const context = entry.role === "user" ? "你发送的图片" : "历史消息图片";
+	const text = `${label} ${number}`;
+	return `<button type="button" class="entry-image-load" aria-label="${esc(`${label}，${context}，第 ${number} 张`)}"
+		data-history-image="${esc(key)}"
+		data-history-image-source="${esc(entry.sourceId)}" data-history-image-index="${imageIndex}"
+		data-history-image-preset="${esc(session.presetId)}" data-history-image-session="${esc(session.sessionId)}"
+		${canRead() ? "" : "disabled"}>${esc(text)}</button>`;
+}
+
+function renderHistoryImage(entry: TranscriptEntry, image: NonNullable<TranscriptEntry["images"]>[number]): string {
+	const label = `附加图片 ${image.imageIndex + 1}`;
+	if (!image.available)
+		return `<figure class="entry-image"><p class="entry-image-note">${label}无法显示：${esc(image.missingReason ?? "图片内容缺失。")}</p></figure>`;
+	const key = historyImageKey(entry, image.imageIndex);
+	if (!entry.sourceId || !key)
+		return `<figure class="entry-image"><p class="entry-image-note">${label}：此消息没有可定位的历史编号；请从“历史消息”打开后查看原图。</p></figure>`;
+	const action = historyImages.action(key);
+	if (action.kind === "ready")
+		return `<figure class="entry-image"><img src="${esc(action.dataUrl)}" alt="${label}" loading="lazy" /><figcaption class="task-meta">${label}${action.bytes === undefined ? "" : ` · ${formatAttachmentBytes(action.bytes)}`}</figcaption></figure>`;
+	if (action.kind === "error")
+		return `<figure class="entry-image"><p class="entry-image-note">${label}无法读取：${esc(action.message)}</p>${historyImageButton(entry, image.imageIndex, "重试")}</figure>`;
+	if (action.kind === "loading")
+		return `<figure class="entry-image entry-image-loading"><p class="entry-image-note" role="status">${label}正在从本机会话读取…</p></figure>`;
+	return `<figure class="entry-image entry-image-available"><figcaption class="task-meta">${label} · 本地图片，点击后读取</figcaption>${historyImageButton(entry, image.imageIndex, "查看图片")}</figure>`;
+}
+
 function renderEntry(
 	entry: TranscriptEntry,
 	focus?: TranscriptPage["focus"],
@@ -5502,9 +5904,12 @@ function renderEntry(
 			? `<div class="entry-text markdown streaming">${renderStreamingMarkdown(entry.text)}</div>`
 			: `<div class="entry-text markdown">${renderMarkdown(entry.text)}</div>`;
 	const recovery = options.live ? renderRecoveryBlock(entry) : "";
+	const images = entry.images?.length
+		? `<div class="entry-images">${entry.images.map(image => renderHistoryImage(entry, image)).join("")}</div>`
+		: "";
 	return `<article data-entry-id="${esc(entry.id)}" tabindex="-1" class="entry role-${entry.role}${entry.error ? " is-error" : ""}${fragmentFocused ? " entry-focused" : ""}"${entry.truncated ? ' data-entry-truncated="true"' : ""}>
 		<div class="entry-head"><span class="role">${roleLabel(entry.role)}</span>${execution}${steering}${streaming}${truncated}<time>${new Date(entry.at || Date.now()).toLocaleTimeString()}</time>${attach}${fork}</div>
-		${body}${actions}${recovery}
+		${images}${body}${actions}${recovery}
 	</article>`;
 }
 
@@ -7605,6 +8010,7 @@ function bind(): void {
 		appRoot.querySelector<HTMLElement>("#close-panel")?.focus({ preventScroll: true });
 	});
 	appRoot.querySelector("#load-traces")?.addEventListener("click", () => void loadTraces());
+	appRoot.querySelector("#reload-research")?.addEventListener("click", () => void loadResearchList());
 	appRoot.querySelector("#compare-traces")?.addEventListener("click", () => void compareTraces());
 	for (const checkbox of appRoot.querySelectorAll<HTMLInputElement>("[data-compare]")) {
 		checkbox.addEventListener("change", () => {
@@ -8135,6 +8541,55 @@ function bind(): void {
 		event.preventDefault();
 		if (!composing) submit();
 	});
+	appRoot.querySelector("#add-image")?.addEventListener("click", () => {
+		if (!canSend()) return;
+		if (!currentModelSupportsImages()) {
+			pushNotice("warning", "当前模型不支持图片输入；请切换支持图片的模型后再添加。");
+			return;
+		}
+		appRoot.querySelector<HTMLInputElement>("#image-attach")?.click();
+	});
+	appRoot.querySelector<HTMLInputElement>("#image-attach")?.addEventListener("change", event => {
+		const input = event.target as HTMLInputElement;
+		const files = input.files ? [...input.files] : [];
+		input.value = "";
+		void attachComposerImages(files);
+	});
+	appRoot.querySelector("#composer")?.addEventListener("paste", event => {
+		const clipboard = (event as ClipboardEvent).clipboardData;
+		// Pass every pasted file: an unsupported or MIME-less file must produce a
+		// visible explanation instead of being filtered away silently.
+		const files = clipboard ? [...clipboard.files] : [];
+		if (!files.length) return;
+		// Keep non-empty clipboard text: only suppress the browser's placeholder
+		// insertion when there is no text to paste alongside the files.
+		if (!clipboard?.getData("text/plain").trim()) event.preventDefault();
+		void attachComposerImages(files);
+	});
+	const composer = appRoot.querySelector("#composer");
+	composer?.addEventListener("dragover", event => {
+		const drag = event as DragEvent;
+		if (drag.dataTransfer?.types.includes("Files")) event.preventDefault();
+	});
+	composer?.addEventListener("drop", event => {
+		const drag = event as DragEvent;
+		const files = drag.dataTransfer ? [...drag.dataTransfer.files] : [];
+		if (!files.length) return;
+		event.preventDefault();
+		void attachComposerImages(files);
+	});
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-remove-image]")) {
+		button.addEventListener("click", () => {
+			composerImages = removeComposerImage(composerImages, button.dataset.removeImage ?? "");
+			render();
+			appRoot.querySelector<HTMLButtonElement>("#add-image")?.focus({ preventScroll: true });
+		});
+	}
+	appRoot.querySelector("#open-file-reference")?.addEventListener("click", () => {
+		if (!canSend()) return;
+		fileReferenceMode = true;
+		openWorkbenchPanel("files", "open-file-reference");
+	});
 	appRoot.querySelector("#steer-current-task")?.addEventListener("click", () => submit("steer"));
 	appRoot.querySelector("#stop")?.addEventListener("click", () => {
 		if (!isRunning(state) || !canSend()) return;
@@ -8342,6 +8797,13 @@ appRoot.addEventListener("click", event => {
 				? { presetId: data.workspacePreset, sessionId: data.workspaceSession }
 				: undefined;
 		void switchWorkspace(data.workspaceOpen, session);
+	} else if (data.historyImage !== undefined) {
+		const sourceId = data.historyImageSource;
+		const presetId = data.historyImagePreset;
+		const sessionId = data.historyImageSession;
+		const imageIndex = Number(data.historyImageIndex);
+		if (sourceId && presetId && sessionId && Number.isSafeInteger(imageIndex))
+			loadHistoryImage(data.historyImage, { presetId, sessionId }, sourceId, imageIndex);
 	} else if (data.forkSource && previewSession) void forkSession(previewSession, data.forkSource);
 	else if (data.changesRestoreTurn !== undefined) {
 		event.preventDefault();
@@ -8356,6 +8818,17 @@ appRoot.addEventListener("click", event => {
 		changesPanel = { ...changesPanel, preview: undefined, restore: undefined, error: undefined };
 		render();
 	} else if (target.id === "changes-refresh") void loadChanges();
+	else if (data.fileReference !== undefined) void insertFileReferenceIntoDraft(data.fileReference);
+	else if (data.researchSource !== undefined) void loadResearchSource(data.researchSource);
+	else if (data.researchContinue !== undefined) {
+		const page = data.researchPage ? Number(data.researchPage) : undefined;
+		void loadResearchSource(
+			data.researchSourceId ?? researchDetail?.id ?? "",
+			data.researchContinue === "page"
+				? { page: Number(data.researchPage) }
+				: { offset: Number(data.researchContinue), ...(page === undefined ? {} : { page }) },
+		);
+	}
 	else if (data.filesDir !== undefined) void fileAction("files.list", data.filesDir, { query: "" });
 	else if (data.filesPreview !== undefined) {
 		if (data.filesLink !== undefined) void jumpToFile(data.filesPreview, { notifyFailure: true });

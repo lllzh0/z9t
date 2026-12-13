@@ -23,10 +23,12 @@ import {
 	type SourceSearchOptions,
 	type SourceSearchResult,
 	type ResearchStats,
+	type SourceReportReference,
 	type McpCaptureInput,
 	MCP_CAPTURE_LIMITS,
 	SOURCE_LIMITS,
 	SOURCE_READ_LIMIT,
+	SOURCE_RECENT_LIMIT,
 } from "./types";
 export * from "./types";
 export interface HttpResult {
@@ -209,6 +211,7 @@ export class Research {
 	#opening?: Promise<SourceStore>;
 	#closing?: Promise<void>;
 	#closed = false;
+	#reports: { at: string; claims: { text: string; sourceIds: string[]; inference: boolean }[] }[] = [];
 	constructor(
 		home: string,
 		config: { apiKeyEnv: string; maxResults: number },
@@ -283,6 +286,31 @@ export class Research {
 		const source = (await this.#ensureStore()).get(id);
 		if (!source) throw new Error(`来源 ${id} 不存在`);
 		return readWindow(source, options);
+	}
+	/**
+	 * User-facing read of a source that is already in the visible recent list.
+	 * It cannot address another session's record id and is not a model request.
+	 */
+	async inspectSource(id: string, options: SourceReadOptions = {}): Promise<SourceReadResult> {
+		if (!this.sources.some(source => source.id === id))
+			throw new Error(`来源 ${id} 不在当前会话最近的 ${SOURCE_RECENT_LIMIT} 条记录中`);
+		return this.readSource(id, options);
+	}
+	/** Report claims that cited a source; persisted in the session's source store. */
+	reportReferences(id: string): SourceReportReference[] {
+		const stored = this.#store?.reports();
+		const reports = (stored?.length ? stored : this.#reports) as {
+			at: string;
+			claims: { text: string; inference: boolean; sourceIds?: string[] }[];
+		}[];
+		return reports
+			.map(report => ({
+				at: report.at,
+				claims: report.claims
+					.filter(claim => claim.sourceIds?.includes(id) === true)
+					.map(claim => ({ text: claim.text.slice(0, 500), inference: claim.inference })),
+			}))
+			.filter(report => report.claims.length > 0);
 	}
 	async searchSource(id: string, query: string, options: SourceSearchOptions = {}): Promise<SourceSearchResult> {
 		checkAbort(options.signal);
@@ -592,6 +620,7 @@ export class Research {
 	report(claims: { text: string; sourceIds: string[]; inference?: boolean }[]): string {
 		if (this.#closed) throw new Error("资料存储已关闭");
 		const cited = new Map<string, SourceInfo>();
+		const records: { text: string; sourceIds: string[]; inference: boolean }[] = [];
 		const rows = claims.map(claim => {
 			if (!claim.text.trim() || (!claim.sourceIds.length && !claim.inference))
 				throw new Error("事实结论必须有已读取来源；推断需显式标记");
@@ -601,8 +630,17 @@ export class Research {
 				cited.set(source.id, source);
 				return source;
 			});
+			records.push({
+				text: claim.text.slice(0, 500),
+				sourceIds: [...new Set(claim.sourceIds)],
+				inference: claim.inference === true,
+			});
 			return `${claim.inference ? "**推断：** " : ""}${claim.text} ${sources.map(source => `[${source.id}](${(source.finalUrl ?? source.url ?? source.path ?? "").replace(/\)/g, "%29")})`).join(" ")}\n`;
 		});
+		const report = { at: new Date().toISOString(), claims: records };
+		this.#store?.recordReport(report);
+		this.#reports.push(report);
+		if (this.#reports.length > 10) this.#reports.shift();
 		return `# 研究报告\n\n${rows.join("\n")}\n## 来源记录\n\n${[...cited.values()]
 			.map(
 				source =>

@@ -17,6 +17,7 @@ import { parseSkillInvocation } from "@oh-my-pi/pi-coding-agent/extensibility/sk
 import { chooseApproval, type ApprovalChoice } from "./operation-preview";
 import { InkApproval, type ApprovalPhase } from "./ink-approval";
 import { InkDocument } from "./ink-document";
+import { sourceAcquisitionLabel } from "./research-source";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { ToolAccessApprover } from "../runtime/temporary-tools";
 import { chooseToolAccess } from "./tool-access";
@@ -328,8 +329,18 @@ export function productExtension(
 			} else if (choice === "研究来源")
 				await show(
 					ctx,
-					"搜索发现与已读来源",
-					state.research.sources.map(({ text, ...source }) => ({ ...source, excerpt: text.slice(0, 800) })),
+					"搜索发现与已读来源 · 仅本地查看，不请求模型",
+					state.research.sources.map(source => ({
+						id: source.id,
+						title: source.title,
+						location: source.finalUrl ?? source.url ?? source.path,
+						acquisition: sourceAcquisitionLabel(source),
+						read: source.read,
+						coverage: source.coverage,
+						range: source.range,
+						reportReferences: state.research.reportReferences(source.id),
+						excerpt: source.text,
+					})),
 				);
 			else if (choice === "后台任务") {
 				await show(ctx, "后台任务", state.jobs.list());

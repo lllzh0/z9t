@@ -1,0 +1,96 @@
+import {
+	IMAGE_ATTACHMENT_MIME_TYPES,
+	MAX_IMAGE_ATTACHMENTS,
+	MAX_IMAGE_ATTACHMENT_BYTES,
+	MAX_IMAGE_ATTACHMENT_TOTAL_BYTES,
+	type ImageAttachmentWire,
+	type ModelSummaryWire,
+} from "@z9t/workflow-ui-protocol";
+
+export interface ComposerImage {
+	id: string;
+	name: string;
+	mimeType: string;
+	/** Base64 without the data: prefix, exactly what the protocol accepts. */
+	data: string;
+	bytes: number;
+	/** Same bytes as a data URL for the local thumbnail; never sent to the model. */
+	previewUrl: string;
+}
+
+export function supportsImageInput(model: ModelSummaryWire | undefined): boolean {
+	return model?.supportsImages === true;
+}
+
+export function isSupportedImageMime(mimeType: string): boolean {
+	return (IMAGE_ATTACHMENT_MIME_TYPES as readonly string[]).includes(mimeType.toLowerCase());
+}
+
+export function formatAttachmentBytes(bytes: number): string {
+	if (bytes < 1024) return `${bytes} B`;
+	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+	return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+export function composerImageBytes(images: readonly ComposerImage[]): number {
+	return images.reduce((sum, image) => sum + image.bytes, 0);
+}
+
+/** Adds one image or returns the reason it must stay out of the draft. */
+export function addComposerImage(
+	images: readonly ComposerImage[],
+	image: ComposerImage,
+): { images: ComposerImage[]; error?: string } {
+	if (images.length >= MAX_IMAGE_ATTACHMENTS)
+		return { images: [...images], error: `每条消息最多 ${MAX_IMAGE_ATTACHMENTS} 张图片。` };
+	if (!isSupportedImageMime(image.mimeType)) return { images: [...images], error: "仅支持 PNG、JPEG、GIF、WebP 图片。" };
+	if (image.bytes > MAX_IMAGE_ATTACHMENT_BYTES) return { images: [...images], error: "这张图片超过单张 6 MiB 上限。" };
+	if (composerImageBytes(images) + image.bytes > MAX_IMAGE_ATTACHMENT_TOTAL_BYTES)
+		return { images: [...images], error: "图片总量超过每条消息 8 MiB 上限。" };
+	return { images: [...images, image] };
+}
+
+export function removeComposerImage(images: readonly ComposerImage[], id: string): ComposerImage[] {
+	return images.filter(image => image.id !== id);
+}
+
+export function imageAttachmentWire(image: ComposerImage): ImageAttachmentWire {
+	return { mimeType: image.mimeType, data: image.data, ...(image.name ? { name: image.name } : {}) };
+}
+
+/** Only the path is inserted: the file body is never added implicitly. */
+export function insertFileReference(text: string, relativePath: string): string {
+	const base = text.replace(/[ \t]+$/u, "");
+	return `${base}${base ? " " : ""}@${relativePath} `;
+}
+
+export async function readComposerImage(file: File): Promise<ComposerImage> {
+	const mimeType = file.type.toLowerCase();
+	if (!isSupportedImageMime(mimeType)) throw new Error("仅支持 PNG、JPEG、GIF、WebP 图片。");
+	if (file.size > MAX_IMAGE_ATTACHMENT_BYTES) throw new Error("图片超过单张 6 MiB 上限。");
+	let data: string;
+	try {
+		const bytes = new Uint8Array(await file.arrayBuffer());
+		let binary = "";
+		for (let offset = 0; offset < bytes.length; offset += 0x8000)
+			binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+		data = btoa(binary);
+	} catch {
+		throw new Error("读取图片失败，请重试。");
+	}
+	if (!data) throw new Error("无法读取这张图片的字节；图片未添加。");
+	return {
+		id: crypto.randomUUID(),
+		name: file.name || "粘贴的图片",
+		mimeType,
+		data,
+		bytes: file.size,
+		previewUrl: `data:${mimeType};base64,${data}`,
+	};
+}
+
+export function composerImagesSummary(images: readonly ComposerImage[]): string {
+	if (!images.length) return "未附加图片";
+	const bytes = composerImageBytes(images);
+	return `${images.length} 张图片 · ${formatAttachmentBytes(bytes)} · 仅随本条消息发送`;
+}

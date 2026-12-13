@@ -7,6 +7,8 @@ const { join } = path;
 import * as os from "node:os";
 const { tmpdir } = os;
 import { Research, assertPublicUrl } from "../src/research/research.ts";
+import { sourceChoiceDescription, sourceChoiceLabel, sourceDetail } from "../src/tui/research-source.ts";
+import { researchSourceDetail, researchSourceList } from "../src/gui/research.ts";
 
 test("fetch rejects private addresses and redirect to local service before second request", async () => {
 	await assert.rejects(assertPublicUrl("http://127.0.0.1/admin"), /私有|本机/);
@@ -136,6 +138,148 @@ test("PDF evidence preserves page number and empty-text PDF is not recorded as r
 		assert.equal(research.sources.length, 1);
 	} finally {
 		await research.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("source inspection exposes real ranges, continues without a model request and records report claims", async () => {
+	const home = await mkdtemp(join(tmpdir(), "agent-inspect-"));
+	const research = new Research(home, { apiKeyEnv: "UNSET_TEST_KEY", maxResults: 3 });
+	try {
+		const marker = "EVIDENCE_801";
+		const evidence = `${"前".repeat(800)}${marker}${"后".repeat(1004 - 800 - marker.length)}`;
+		assert.equal(evidence.length, 1004);
+		const path = join(home, "evidence.md");
+		await writeFile(path, evidence);
+		const source = await research.document(path);
+		// The palette lists the stored recent excerpt; it must say 1–800 of 1004
+		// rather than claiming an unrelated 6,000-character preview.
+		const listed = research.sources.find(item => item.id === source.id)!;
+		assert.equal(listed.range.offset, 1);
+		assert.equal(listed.range.end, 800);
+		assert.equal(listed.range.totalChars, 1004);
+		assert.equal(listed.range.nextOffset, 801);
+		assert.equal(listed.range.truncated, true);
+		const panel = sourceDetail(listed, []);
+		assert.ok(panel.includes("当前显示第 1–800 字符 / 共 1004 字符"));
+		assert.ok(panel.includes("继续读从第 801 字符开始"));
+		assert.ok(!panel.includes("6000"));
+
+		const next = await research.inspectSource(source.id, { offset: 801 });
+		assert.ok(next.text.includes("EVIDENCE_801"));
+		assert.equal(next.range.offset, 801);
+		assert.equal(next.range.end, 1004);
+		assert.equal(next.range.truncated, true);
+
+		const longPath = join(home, "long.md");
+		await writeFile(longPath, `${"a".repeat(6000)}KEY_6001${"b".repeat(100)}`);
+		const long = await research.document(longPath);
+		const fromStart = await research.inspectSource(long.id, { offset: 1, limit: 12_000 });
+		assert.ok(fromStart.text.includes("KEY_6001"));
+		const from801 = await research.inspectSource(long.id, { offset: 801, limit: 12_000 });
+		assert.ok(from801.text.includes("KEY_6001"));
+
+		const report = research.report([{ text: "结论引用了这条来源", sourceIds: [source.id] }]);
+		assert.ok(report.includes(`[${source.id}]`));
+		const references = research.reportReferences(source.id);
+		assert.equal(references.length, 1);
+		assert.equal(references[0]!.claims[0]!.text, "结论引用了这条来源");
+		const wired = researchSourceDetail(await research.readSource(source.id, { offset: 1 }), research);
+		assert.equal(wired.reportReferences[0]!.claims[0]!.text, "结论引用了这条来源");
+		assert.equal(wired.range.offset, 1);
+		assert.equal(wired.text, evidence);
+	} finally {
+		await research.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("source inspection lists only the recent 50 records and explains older ids as missing", async () => {
+	const home = await mkdtemp(join(tmpdir(), "agent-recent-"));
+	const research = new Research(home, { apiKeyEnv: "UNSET_TEST_KEY", maxResults: 3 });
+	try {
+		for (let index = 1; index <= 51; index++) {
+			const path = join(home, `source-${index}.md`);
+			await writeFile(path, `source ${index}`);
+			await research.document(path);
+		}
+		assert.equal(research.stats().sourceCount, 51);
+		assert.equal(research.sources.length, 50);
+		const ids = new Set(research.sources.map(source => source.id));
+		assert.equal(ids.has("S1"), false);
+		assert.equal(ids.has("S51"), true);
+		await assert.rejects(research.inspectSource("S1"), /50 条记录/);
+		const list = researchSourceList(research);
+		assert.equal(list.sources.length, 50);
+		assert.equal(list.total, 51);
+		assert.equal(list.limit, 50);
+		assert.equal(list.truncated, true);
+		assert.ok(list.sources[0]!.range.end <= 800);
+	} finally {
+		await research.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("TUI source panel reports the stored range and distinguishes a search snippet from read evidence", async () => {
+	const home = await mkdtemp(join(tmpdir(), "agent-tui-source-"));
+	const research = new Research(
+		home,
+		{ apiKeyEnv: "AGENT_TEST_SEARCH_2", maxResults: 3 },
+		async url =>
+			url.hostname === "api.tavily.com"
+				? {
+						status: 200,
+						headers: { "content-type": "application/json" },
+						body: Buffer.from(
+							JSON.stringify({
+								results: [{ title: "Candidate", url: "https://example.com/a", content: "摘要" }],
+							}),
+						),
+					}
+				: { status: 200, headers: { "content-type": "text/plain" }, body: Buffer.from("已读正文") },
+		async () => ["93.184.216.34"],
+	);
+	const previous = process.env.AGENT_TEST_SEARCH_2;
+	process.env.AGENT_TEST_SEARCH_2 = "test-key";
+	try {
+		const found = await research.search("query");
+		const detail = sourceDetail(found[0]!, []);
+		assert.ok(detail.includes("搜索摘要（未取得正文）"));
+		assert.ok(detail.includes("读取状态：仅搜索摘要"));
+		assert.ok(!detail.includes("6000"));
+		assert.ok(sourceChoiceLabel(found[0]!).startsWith(`${found[0]!.id} · `));
+		assert.ok(sourceChoiceDescription(found[0]!).includes("显示"));
+	} finally {
+		await research.close();
+		if (previous === undefined) delete process.env.AGENT_TEST_SEARCH_2;
+		else process.env.AGENT_TEST_SEARCH_2 = previous;
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("report references persist in the session source store across a restart", async () => {
+	const home = await mkdtemp(join(tmpdir(), "agent-report-store-"));
+	let research: Research | undefined;
+	let restored: Research | undefined;
+	try {
+		research = new Research(home, { apiKeyEnv: "UNSET_TEST_KEY", maxResults: 3 });
+		const path = join(home, "report-source.md");
+		await writeFile(path, "Report evidence");
+		const source = await research.document(path);
+		research.report([{ text: "持久化结论", sourceIds: [source.id] }]);
+		assert.equal(research.reportReferences(source.id)[0]?.claims[0]?.text, "持久化结论");
+		await research.close();
+		research = undefined;
+
+		restored = new Research(home, { apiKeyEnv: "UNSET_TEST_KEY", maxResults: 3 });
+		await restored.load();
+		const references = restored.reportReferences(source.id);
+		assert.equal(references.length, 1);
+		assert.equal(references[0]!.claims[0]!.text, "持久化结论");
+	} finally {
+		await research?.close();
+		await restored?.close();
 		await rm(home, { recursive: true, force: true });
 	}
 });

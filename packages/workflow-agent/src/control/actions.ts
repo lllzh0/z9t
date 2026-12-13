@@ -1,5 +1,6 @@
 import { type AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { RunState } from "../runtime/state";
 import { redact } from "../storage";
@@ -10,6 +11,8 @@ export type SubmissionSource = "user" | "gui" | "extension";
 export interface ProductSubmission {
 	text: string;
 	source: SubmissionSource;
+	/** Persisted image blocks; the browser sends base64 only after server checks. */
+	images?: ImageContent[];
 	isSteerTargetCurrent?: () => boolean;
 	onQueued?: (messages: readonly AgentMessage[]) => void;
 }
@@ -56,6 +59,7 @@ export class ProductActions {
 			const prompt = this.#session.prompt(input.text, {
 				userInitiated: input.source !== "extension",
 				throwOnDrop: true,
+				...(input.images?.length ? { images: input.images } : {}),
 				streamingBehavior: input.isSteerTargetCurrent ? "steer" : input.onQueued ? "followUp" : undefined,
 				isSteerTargetCurrent: input.isSteerTargetCurrent,
 				runCommands: input.isSteerTargetCurrent ? false : undefined,

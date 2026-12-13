@@ -24,6 +24,8 @@ export interface ModelChoice {
 	provider: string;
 	id: string;
 	configured: boolean;
+	/** Catalog capability; absent on old fixtures means text-only. */
+	supportsImages?: boolean;
 }
 export interface ModelSelection {
 	model: string;
@@ -333,13 +335,23 @@ export class ProductModels {
 
 	list(): readonly ModelChoice[] {
 		if (this.#mode !== "native") {
-			return this.#configs.map(config => ({
-				key: config.key ?? `${config.provider}/${config.id}`,
-				label: config.name ?? `${config.provider}/${config.id}`,
-				provider: config.provider,
-				id: config.id,
-				configured: !!(this.#demoKey ?? process.env[config.apiKeyEnv])?.trim(),
-			}));
+			return this.#configs.map(config => {
+				let supportsImages = false;
+				try {
+					supportsImages = modelMetadata(config).input.includes("image");
+				} catch {
+					// Listing stays available for a config whose capabilities cannot be resolved;
+					// sending an image is refused explicitly instead.
+				}
+				return {
+					key: config.key ?? `${config.provider}/${config.id}`,
+					label: config.name ?? `${config.provider}/${config.id}`,
+					provider: config.provider,
+					id: config.id,
+					configured: !!(this.#demoKey ?? process.env[config.apiKeyEnv])?.trim(),
+					supportsImages,
+				};
+			});
 		}
 		return this.#nativeChoices();
 	}
@@ -371,6 +383,7 @@ export class ProductModels {
 				provider: model.provider,
 				id: model.id,
 				configured: true,
+				supportsImages: model.input.includes("image"),
 			}))
 			.sort((a, b) => a.key.localeCompare(b.key));
 	}
@@ -403,6 +416,7 @@ export class ProductModels {
 			provider: model.provider,
 			id: model.id,
 			configured: true,
+			supportsImages: model.input.includes("image"),
 		};
 		const apiKey = this.#nativeResolver(model);
 		return {

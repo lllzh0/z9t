@@ -4822,3 +4822,35 @@ test("a read-only window can view changes but cannot restore them", async () => 
 	expect(gui.select<HTMLButtonElement>("[data-changes-restore-turn]").disabled).toBe(true);
 	expect(gui.commands.some(command => command.type === "changes.restore")).toBe(false);
 });
+
+test("a live-appended history image button requests exactly one attachment and paints loading", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	gui.emit("transcript.append", {
+		session,
+		entries: [
+			{
+				id: "live:user",
+				role: "user",
+				text: "截图如下",
+				at: 1,
+				sourceId: "message-image-1",
+				images: [{ imageIndex: 0, mimeType: "image/png", available: true }],
+			},
+		],
+	});
+	const button = gui.select<HTMLButtonElement>("[data-history-image]");
+	expect(button.getAttribute("aria-label")).toContain("第 1 张");
+	button.click();
+	const reads = gui.commands.filter(command => command.type === "attachments.read");
+	expect(reads).toHaveLength(1);
+	expect(reads[0]).toMatchObject({
+		target: { kind: "workspace", projectId: "project" },
+		session,
+		sourceId: "message-image-1",
+		imageIndex: 0,
+	});
+	// The click paints the loading state synchronously; the old button is gone.
+	expect(gui.document.querySelector("[data-history-image]")).toBeNull();
+	expect(gui.document.body.textContent).toContain("正在从本机会话读取");
+});

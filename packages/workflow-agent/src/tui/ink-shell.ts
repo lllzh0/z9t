@@ -4,6 +4,7 @@ import { cfgComposerShape, cfgStatusLinePreset } from "@oh-my-pi/pi-coding-agent
 import { matchesKey, Text, truncateToWidth, type Component } from "@oh-my-pi/pi-tui";
 import { theme } from "@oh-my-pi/pi-tui/theme";
 import { appKey, editorKey } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
+import { openPath } from "@oh-my-pi/pi-coding-agent/utils/open";
 import { isNativeRendering } from "@oh-my-pi/pi-tui/native/state";
 import { runInputHint } from "@z9t/workflow-ui-protocol";
 import type { RunState } from "../runtime/state";
@@ -15,6 +16,14 @@ import { InkLayout } from "./ink-layout";
 import { InkPicker, type InkChoice } from "./ink-picker";
 import { InkDocument } from "./ink-document";
 import { inkPickerHeight, showInkOverlay } from "./ink-overlay";
+import {
+	sourceChoiceDescription,
+	sourceChoiceLabel,
+	sourceDetail,
+	sourceListNotice,
+	sourceOpenTarget,
+} from "./research-source";
+import type { SourceReadResult } from "../research/types";
 
 /** Persistent while running: the same three effects the placeholder names. */
 class RunInputHintLine implements Component {
@@ -366,31 +375,104 @@ export class InkShell {
 				}
 				case "sources": {
 					const sources = this.state.research.sources;
+					const stats = this.state.research.stats();
 					if (!sources.length) {
 						await this.#document("研究来源", "当前会话尚无来源记录。");
 						break;
 					}
+					const notice = sourceListNotice(sources.length, stats.sourceCount);
 					const id = await this.#choose(
-						"研究来源",
+						notice ? `研究来源 · ${notice}` : "研究来源",
 						sources.map(source => ({
 							value: source.id,
-							label: source.title,
-							description: source.coverage.acquisition === "search" ? "搜索摘要" : "已取得内容 · 查看范围",
+							label: sourceChoiceLabel(source),
+							description: sourceChoiceDescription(source),
 						})),
 					);
 					const source = sources.find(item => item.id === id);
-					if (source)
+					if (!source) break;
+					let offset: number | undefined;
+					let page: number | undefined;
+					for (;;) {
+						let current = source as SourceReadResult;
+						if (offset !== undefined || page !== undefined) {
+							try {
+								current = await this.state.research.inspectSource(source.id, { offset, page });
+							} catch (error) {
+								await this.#document(
+									"研究来源读取失败",
+									error instanceof Error ? error.message : String(error),
+								);
+								break;
+							}
+						}
 						await this.#document(
-							source.title,
-							[
-								source.url ?? source.path ?? source.id,
-								`获取方式：${source.coverage.acquisition}`,
-								`已提取 ${source.coverage.extractedChars} 字符；总量 ${source.coverage.totalChars ?? "未知"}`,
-								`提取截断：${String(source.coverage.extractionTruncated)}；这里只预览前 6000 字符，不代表模型读完全文。`,
-								"",
-								source.text.slice(0, 6000),
-							].join("\n"),
+							`${current.id} · ${current.title}`,
+							sourceDetail(current, this.state.research.reportReferences(current.id)),
 						);
+						const range = current.range;
+						const next = await this.#choose("来源操作 · 不请求模型", [
+							...(range.page === undefined && (current.coverage.totalPages ?? 0) > 1
+								? [
+										{
+											value: "firstPage",
+											label: "按页读取第 1 页",
+											description: "PDF 分页读取本机记录",
+										},
+									]
+								: []),
+							...(range.nextOffset !== undefined
+								? [
+										{
+											value: "continue",
+											label: `继续读下一段（从第 ${range.nextOffset} 字符）`,
+											description: "读取本机已保存的来源正文",
+										},
+									]
+								: []),
+							...(range.nextPage !== undefined
+								? [
+										{
+											value: "page",
+											label: `读取第 ${range.nextPage} 页`,
+											description: "PDF 分页读取本机记录",
+										},
+									]
+								: []),
+							...(sourceOpenTarget(current)
+								? [
+										{
+											value: "open",
+											label: "打开原文",
+											description: "用系统浏览器或编辑器打开来源地址",
+										},
+									]
+								: []),
+							{ value: "done", label: "完成", description: "返回来源列表" },
+						]);
+						if (next === "continue" && range.nextOffset !== undefined) {
+							offset = range.nextOffset;
+							// A page read may also have a character continuation; keep
+							// the page so offsets stay relative to that page's text.
+							page = range.page;
+							continue;
+						}
+						if (next === "page" && range.nextPage !== undefined) {
+							page = range.nextPage;
+							offset = undefined;
+							continue;
+						}
+						if (next === "firstPage") {
+							page = 1;
+							offset = undefined;
+							continue;
+						}
+						if (next === "open") {
+							const location = sourceOpenTarget(current);
+							if (location) openPath(location);
+						}
+						break;
+					}
 					break;
 				}
 				case "execution":

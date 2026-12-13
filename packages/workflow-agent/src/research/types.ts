@@ -117,6 +117,12 @@ export interface SourceSearchResult extends SourceInfo {
 	complete: boolean;
 }
 
+/** Claims from one report that cite a source; kept for the current process. */
+export interface SourceReportReference {
+	at: string;
+	claims: { text: string; inference: boolean }[];
+}
+
 export interface ResearchStats {
 	sourceCount: number;
 	contentCount: number;

@@ -13,9 +13,17 @@ const MAX_SCANNED_ENTRIES = 2_000;
 /** A filename search may walk further before admitting the result is partial. */
 const MAX_SEARCH_SCANNED_ENTRIES = 20_000;
 const MAX_PREVIEW_BYTES = 64 * 1024;
+const MAX_IMAGE_PREVIEW_BYTES = 8 * 1024 * 1024;
 const MAX_RELATIVE_PATH = 4_096;
 /** Enough trailing bytes to finish a UTF-8 sequence that straddles the 64 KiB window. */
 const UTF8_LOOKAHEAD = 4;
+const IMAGE_MIME_TYPES: Record<string, string> = {
+	".png": "image/png",
+	".jpg": "image/jpeg",
+	".jpeg": "image/jpeg",
+	".gif": "image/gif",
+	".webp": "image/webp",
+};
 
 export interface WorkspaceFileListing {
 	path: string;
@@ -50,6 +58,10 @@ export interface WorkspaceFilePreview {
 	reason?: "binary" | "encoding";
 	/** Filesystem modification time, kept distinct from the transcript's turn diff. */
 	modifiedAt: number;
+	/** Controlled inline preview for supported raster images; never a remote URL. */
+	image?: { mimeType: string; dataUrl: string };
+	/** Why an image could not be shown, when the extension is supported but reading failed. */
+	imageNote?: string;
 }
 
 export interface WorkspaceFileListOptions {
@@ -193,11 +205,13 @@ export async function previewWorkspaceFile(
 ): Promise<WorkspaceFilePreview> {
 	if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("预览位置无效。");
 	const { target, info, relativePath: normalizedPath } = await resolveEntry(cwd, relativePath, "file");
+	const imageMimeType = IMAGE_MIME_TYPES[path.extname(target).toLowerCase()];
+	const readLimit = imageMimeType ? MAX_IMAGE_PREVIEW_BYTES : MAX_PREVIEW_BYTES;
 	const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
 	try {
 		const file = await fs.open(target, flags);
 		let bytesRead = 0;
-		const bytes = new Uint8Array(MAX_PREVIEW_BYTES + UTF8_LOOKAHEAD);
+		const bytes = new Uint8Array(readLimit + (imageMimeType ? 1 : UTF8_LOOKAHEAD));
 		let size: number;
 		let modifiedAt: number;
 		try {
@@ -214,9 +228,9 @@ export async function previewWorkspaceFile(
 				if (!count) break;
 				bytesRead += count;
 			}
-			const window = bytes.subarray(0, Math.min(bytesRead, MAX_PREVIEW_BYTES));
+			const window = bytes.subarray(0, Math.min(bytesRead, readLimit));
 			const remaining = Math.max(0, size - start);
-			const truncated = remaining > MAX_PREVIEW_BYTES;
+			const truncated = remaining > readLimit;
 			const result = {
 				path: normalizedPath,
 				size,
@@ -225,6 +239,17 @@ export async function previewWorkspaceFile(
 				endOffset: start,
 				modifiedAt,
 			};
+			if (imageMimeType) {
+				if (truncated || start !== 0)
+					return { ...result, imageNote: "图片超过工作台可预览的 8 MiB 上限，未自动显示。" };
+				return {
+					...result,
+					image: {
+						mimeType: imageMimeType,
+						dataUrl: `data:${imageMimeType};base64,${Buffer.from(window).toString("base64")}`,
+					},
+				};
+			}
 			if (window.includes(0)) return { ...result, reason: "binary" };
 			const safeEnd = truncated ? utf8SafeEnd(window, window.length) : window.length;
 			try {

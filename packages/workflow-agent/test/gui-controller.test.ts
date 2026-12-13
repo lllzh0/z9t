@@ -51,7 +51,15 @@ interface Calls {
 	changeRestores: { turn: string; path?: string; revision: string; confirmed: true }[];
 }
 
-function fixture(overrides: { allows?: boolean; goal?: boolean; withRuntime?: boolean; conflict?: boolean } = {}) {
+function fixture(
+	overrides: {
+		allows?: boolean;
+		goal?: boolean;
+		withRuntime?: boolean;
+		conflict?: boolean;
+		supportsImages?: boolean;
+	} = {},
+) {
 	const calls: Calls = {
 		refused: [],
 		activated: [],
@@ -131,6 +139,58 @@ function fixture(overrides: { allows?: boolean; goal?: boolean; withRuntime?: bo
 			calls.refused.push(`revoke:${kind}:${key}`);
 			return [];
 		},
+		research: async () => ({
+			sources: [
+				{
+					id: "S1",
+					title: "来源一",
+					retrievedAt: "2026-12-12T00:00:00.000Z",
+					read: true,
+					coverage: {
+						acquisition: "local",
+						fetchedBytes: 1004,
+						fetchTruncated: false,
+						extractedChars: 1004,
+						totalChars: 1004,
+						extractionTruncated: false,
+					},
+					range: { offset: 1, end: 800, totalChars: 1004, nextOffset: 801, truncated: true },
+					reportReferences: [],
+				},
+			],
+			total: 1,
+			limit: 50,
+			truncated: false,
+		}),
+		researchRead: async (id, options) => ({
+			id,
+			title: "来源一",
+			retrievedAt: "2026-12-12T00:00:00.000Z",
+			read: true,
+			coverage: {
+				acquisition: "local",
+				fetchedBytes: 1004,
+				fetchTruncated: false,
+				extractedChars: 1004,
+				totalChars: 1004,
+				extractionTruncated: false,
+			},
+			range: {
+				offset: options?.offset ?? 1,
+				end: 1004,
+				totalChars: 1004,
+				truncated: (options?.offset ?? 1) > 1,
+			},
+			reportReferences: [],
+			text: "证据正文",
+		}),
+		readAttachment: async (_session, _sourceId, _imageIndex) => ({
+			image: {
+				mimeType: "image/png",
+				dataUrl: `data:image/png;base64,AAAA`,
+				bytes: 3,
+			},
+		}),
 		project: async () => project,
 		applyProject: async (command, expectedRevision) => {
 			if (overrides.conflict) throw Object.assign(new Error("项目已被其他窗口修改"), { code: "conflict" });
@@ -217,6 +277,7 @@ function fixture(overrides: { allows?: boolean; goal?: boolean; withRuntime?: bo
 		scope: () => scope,
 		status: () => "idle",
 		model: () => ({ provider: "opencode-go", id: "deepseek-v4.1-flash" }),
+		supportsImages: () => overrides.supportsImages === true,
 		plan: () => false,
 		permissions: () => "manual",
 		goal: () => (overrides.goal ? { objective: "ship GUI", status: "active", tokensUsed: 1 } : undefined),
@@ -244,9 +305,9 @@ function fixture(overrides: { allows?: boolean; goal?: boolean; withRuntime?: bo
 		dismissRecovery: entryId => {
 			calls.dismissedRecovery.push(entryId);
 		},
-		submit: async text => {
+		submit: async (text, _steeringRunId, images) => {
 			if (text === "refused") return { admitted: false, error: "会话忙" };
-			calls.submitted.push(text);
+			calls.submitted.push(images?.length ? `${text} [images:${images.length}]` : text);
 			return { admitted: true };
 		},
 		pausedMessages: () => paused.map(item => ({ ...item })),
@@ -644,4 +705,76 @@ test("a controller restore forwards the preview revision and keeps per-file conf
 		code: "conflict",
 		data: { complete: false, conflict: 1, files: [{ status: "conflict" }] },
 	});
+});
+
+test("research list and detail are workspace reads with the real excerpt range", async () => {
+	const { controller } = fixture();
+	const listed = await controller.execute(command({ type: "research.list", target: workspaceScope }));
+	expect(listed.ok).toBe(true);
+	const list = listed.data?.research as {
+		sources: { id: string; range: { end: number; totalChars: number; truncated: boolean } }[];
+		total: number;
+		limit: number;
+	};
+	expect(list.total).toBe(1);
+	expect(list.limit).toBe(50);
+	expect(list.sources[0]).toMatchObject({ id: "S1", range: { end: 800, totalChars: 1004, truncated: true } });
+
+	const detail = await controller.execute(
+		command({ type: "research.read", target: workspaceScope, sourceId: "S1", offset: 801 }),
+	);
+	expect(detail.ok).toBe(true);
+	expect(detail.data?.source).toMatchObject({
+		id: "S1",
+		text: "证据正文",
+		range: { offset: 801, end: 1004 },
+	});
+});
+
+test("image attachments are refused explicitly for a text-only model and passed only when supported", async () => {
+	const image = { mimeType: "image/png", data: "AAAA", name: "shot.png" };
+	const refused = fixture({ supportsImages: false });
+	const rejected = await refused.controller.execute(
+		command({ type: "chat.submit", target: scope, text: "看图", images: [image] }),
+	);
+	expect(rejected.ok).toBe(false);
+	expect(rejected.code).toBe("unsupported");
+	expect(rejected.message).toContain("不支持图片输入");
+	expect(refused.calls.submitted).toEqual([]);
+
+	const accepted = fixture({ supportsImages: true });
+	const sent = await accepted.controller.execute(
+		command({ type: "chat.submit", target: scope, text: "看图", images: [image] }),
+	);
+	expect(sent.ok).toBe(true);
+	expect(accepted.calls.submitted).toEqual(["看图 [images:1]"]);
+});
+
+test("attachment reads are workspace-scoped and return the image only for this project", async () => {
+	const { controller } = fixture();
+	const result = await controller.execute(
+		command({
+			type: "attachments.read",
+			target: workspaceScope,
+			session: { presetId: "default", sessionId: "session-1" },
+			sourceId: "message-1",
+			imageIndex: 0,
+		}),
+	);
+	expect(result.ok).toBe(true);
+	expect(result.data?.attachment).toMatchObject({
+		image: { mimeType: "image/png", bytes: 3 },
+	});
+	expect(
+		await refusedCode(
+			controller,
+			command({
+				type: "attachments.read",
+				target: { kind: "workspace", projectId: "other-project" },
+				session: { presetId: "default", sessionId: "session-1" },
+				sourceId: "message-1",
+				imageIndex: 0,
+			}),
+		),
+	).toBe("stale_scope");
 });

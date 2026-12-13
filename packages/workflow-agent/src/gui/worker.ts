@@ -11,7 +11,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { codeMode, setCodeMode } from "../code-mode/control";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Message } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
+import { imageDecodeFailureReason } from "@oh-my-pi/pi-tui/chat/image-loading";
 import { prompt } from "@oh-my-pi/pi-utils";
 import chatWorkRequest from "../prompts/chat-work-request.md" with { type: "text" };
 import chatWorkDelivery from "../prompts/chat-work-delivery.md" with { type: "text" };
@@ -20,8 +21,18 @@ import { SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-co
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { setSessionArchived, setSessionPinned } from "@oh-my-pi/pi-coding-agent/session/session-pins";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { sanitizeText } from "@oh-my-pi/pi-utils";
-import { MAX_INTERACTION_DETAIL_CHARS, steeringAuthorizationNotice } from "@z9t/workflow-ui-protocol";
+import { parseImageMetadata, sanitizeText } from "@oh-my-pi/pi-utils";
+import {
+	IMAGE_ATTACHMENT_MIME_TYPES,
+	MAX_IMAGE_ATTACHMENTS,
+	MAX_IMAGE_ATTACHMENT_BYTES,
+	MAX_IMAGE_ATTACHMENT_TOTAL_BYTES,
+	MAX_INTERACTION_DETAIL_CHARS,
+	steeringAuthorizationNotice,
+	type ImageAttachmentWire,
+	type ResearchSourceDetailWire,
+	type ResearchSourceListWire,
+} from "@z9t/workflow-ui-protocol";
 import { getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { MODEL_LOGIN_REQUIRED_EXIT, ModelLoginRequiredError } from "../models/login-required";
 import type {
@@ -108,6 +119,7 @@ import {
 } from "./changes";
 import {
 	listSessions,
+	readSessionAttachment,
 	readTaskFragment,
 	readTranscriptEntry,
 	readTranscriptPage,
@@ -116,6 +128,7 @@ import {
 	workspaceSessionRoot,
 	type SessionRoot,
 } from "./history";
+import { researchSourceDetail, researchSourceList } from "./research";
 import { SessionSearch } from "./search";
 import { InteractionBroker, type InteractionRequest } from "./interaction-broker";
 import { jobSummaries, transcriptEntriesFromMessages } from "./projection";
@@ -129,6 +142,49 @@ import {
 } from "./worker-protocol";
 
 const chatWorkOrigin = new AsyncLocalStorage<string>();
+/** A compressed payload can decode into a huge raster; cap the decoded budget too. */
+const MAX_DECODED_IMAGE_PIXELS = 24_000_000;
+
+/**
+ * Re-checks browser image attachments inside the worker. The protocol parser
+ * already bounded them, but the model capability and decodability are only
+ * known here; rejecting before prompt admission keeps the draft intact.
+ */
+async function imageContentsFromWire(images: readonly ImageAttachmentWire[] | undefined): Promise<ImageContent[]> {
+	if (!images?.length) return [];
+	if (images.length > MAX_IMAGE_ATTACHMENTS)
+		throw new Error(`每条消息最多附加 ${MAX_IMAGE_ATTACHMENTS} 张图片`);
+	let total = 0;
+	const contents: ImageContent[] = [];
+	for (const [index, image] of images.entries()) {
+		if (!(IMAGE_ATTACHMENT_MIME_TYPES as readonly string[]).includes(image.mimeType))
+			throw new Error(`第 ${index + 1} 张图片格式不受支持`);
+		if (!/^[A-Za-z0-9+/]+={0,2}$/.test(image.data)) throw new Error(`第 ${index + 1} 张图片数据无效`);
+		const bytes = Buffer.from(image.data, "base64");
+		if (!bytes.length) throw new Error(`第 ${index + 1} 张图片为空`);
+		if (bytes.toString("base64").replace(/=+$/, "") !== image.data.replace(/=+$/, ""))
+			throw new Error(`第 ${index + 1} 张图片数据损坏`);
+		if (bytes.length > MAX_IMAGE_ATTACHMENT_BYTES) throw new Error(`第 ${index + 1} 张图片超过单张大小上限`);
+		const detected = parseImageMetadata(bytes.subarray(0, 64));
+		if (!detected)
+			throw new Error(`第 ${index + 1} 张图片不是可识别的 PNG、JPEG、GIF 或 WebP 文件`);
+		if (detected.mimeType !== image.mimeType.toLowerCase())
+			throw new Error(`第 ${index + 1} 张图片声明为 ${image.mimeType}，实际内容是 ${detected.mimeType}`);
+		total += bytes.length;
+		if (total > MAX_IMAGE_ATTACHMENT_TOTAL_BYTES) throw new Error("图片总量超过每条消息上限");
+		const content: ImageContent = { type: "image", data: image.data, mimeType: image.mimeType };
+		const failure = await imageDecodeFailureReason(content, { maxPixels: MAX_DECODED_IMAGE_PIXELS });
+		if (failure) {
+			if (/maxPixels/i.test(failure))
+				throw new Error(
+					`第 ${index + 1} 张图片解码后超过 ${MAX_DECODED_IMAGE_PIXELS / 10_000} 万像素上限`,
+				);
+			throw new Error(`第 ${index + 1} 张图片无法解码：${failure}`);
+		}
+		contents.push(content);
+	}
+	return contents;
+}
 
 interface PausedEntry extends PausedMessage {
 	/**
@@ -493,6 +549,10 @@ class WorkerRuntime implements RuntimePort {
 		return choice ? { provider: choice.provider, id: choice.id, key: choice.key, thinkingLevel } : undefined;
 	}
 
+	supportsImages(): boolean {
+		return this.#host.state.models?.activeModel()?.input.includes("image") === true;
+	}
+
 	thinkingLevels(): string[] {
 		return this.#host.session.getAvailableEffortSelectors();
 	}
@@ -653,12 +713,32 @@ class WorkerRuntime implements RuntimePort {
 		return { started: true };
 	}
 
-	async submit(text: string, steeringRunId?: string): Promise<{ admitted: boolean; error?: string }> {
+	async submit(
+		text: string,
+		steeringRunId?: string,
+		images?: ImageAttachmentWire[],
+	): Promise<{ admitted: boolean; error?: string }> {
+		let imageContents: ImageContent[] = [];
+		if (images?.length) {
+			if (!this.supportsImages())
+				return { admitted: false, error: "当前模型不支持图片输入；图片未发送，仍保留在输入框。" };
+			try {
+				imageContents = await imageContentsFromWire(images);
+			} catch (error) {
+				return { admitted: false, error: error instanceof Error ? error.message : String(error) };
+			}
+		}
+		const promptText = text.trim() ? text : imageContents.length ? "[图片]" : text;
 		const isSteerTargetCurrent =
 			steeringRunId === undefined ? undefined : () => steeringRunId === this.steeringRunId();
 		if (isSteerTargetCurrent && !isSteerTargetCurrent())
 			return { admitted: false, error: "这一轮任务已结束或停止，草稿已保留。" };
 		const teamCommand = /^\/team(?:\s+([\s\S]*))?$/u.exec(text.trim());
+		if (teamCommand && imageContents.length)
+			return {
+				admitted: false,
+				error: "协作命令不能附加图片；图片未发送，草稿已保留。请移除图片后重试。",
+			};
 		if (teamCommand && !isSteerTargetCurrent) {
 			try {
 				this.#host.state.sessions?.assertSubmissionAllowed();
@@ -672,7 +752,7 @@ class WorkerRuntime implements RuntimePort {
 		if (this.#chatWorkRunning) return { admitted: false, error: "正在处理聊天窗派来的任务；这个输入已保留。" };
 		if (this.#skillPreparation) return { admitted: false, error: "正在准备技能，请等本次操作完成。" };
 		const decision = classifyProductInput(
-			{ text, source: "interactive" },
+			{ text: promptText, source: "interactive" },
 			{
 				commands: new Set<string>(),
 				selectedSkills: this.#host.state.resources.skills.map(item => item.name),
@@ -683,6 +763,18 @@ class WorkerRuntime implements RuntimePort {
 		);
 		if (isSteerTargetCurrent && decision.kind !== "prompt")
 			return { admitted: false, error: "引导仅接收普通文字。命令和技能请从原入口执行。" };
+		// The skill and command branches never forward attachments. Reject before
+		// admission instead of dispatching a request without the image the user saw.
+		if (imageContents.length && decision.kind === "skill")
+			return {
+				admitted: false,
+				error: "技能消息不能附加图片；图片未发送，草稿已保留。请移除图片或改为普通文字后重试。",
+			};
+		if (imageContents.length && decision.kind !== "prompt")
+			return {
+				admitted: false,
+				error: "命令或菜单消息不能附加图片；图片未发送，草稿已保留。",
+			};
 		switch (decision.kind) {
 			case "handled":
 				return { admitted: false, error: decision.notice?.message ?? "该命令只在终端可用；输入已保留" };
@@ -744,6 +836,7 @@ class WorkerRuntime implements RuntimePort {
 				const receipt = await this.#actions.submit({
 					text: decision.text,
 					source: "gui",
+					...(imageContents.length ? { images: imageContents } : {}),
 					isSteerTargetCurrent,
 					onQueued: messages => {
 						const user = messages.findLast(message => message.role === "user");
@@ -1553,6 +1646,7 @@ class WorkerWorkspace implements WorkspacePort {
 				id: choice.id,
 				label: choice.label,
 				configured: choice.configured,
+				supportsImages: choice.supportsImages === true,
 			})) ?? []
 		);
 	}
@@ -1620,6 +1714,24 @@ class WorkerWorkspace implements WorkspacePort {
 		const broker = this.#interactions.broker;
 		if (!broker) return;
 		broker.cancel(requestId);
+	}
+
+	async research(): Promise<ResearchSourceListWire> {
+		return researchSourceList(this.#host.state.research);
+	}
+
+	async researchRead(
+		id: string,
+		options: { offset?: number; limit?: number; page?: number } = {},
+	): Promise<ResearchSourceDetailWire> {
+		const research = this.#host.state.research;
+		const source = await research.inspectSource(id, options);
+		return researchSourceDetail(source, research);
+	}
+
+	async readAttachment(session: SessionKey, sourceId: string, imageIndex: number) {
+		const root = await this.#readableSessionRoot(session.presetId);
+		return readSessionAttachment(root, session, sourceId, imageIndex);
 	}
 
 	async revokeResource(kind: "tool" | "skill" | "mcp", key: string): Promise<ResourceSummary[]> {

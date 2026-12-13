@@ -1958,3 +1958,101 @@ button.primary {
 .session-delete-scope li {
 	margin: 0.2rem 0;
 }
+
+/* Issue 35: local image drafts and history thumbnails never use remote URLs. */
+.composer-attachments {
+	border: 1px solid var(--border, #d0d7de);
+	border-radius: 8px;
+	padding: 8px;
+	margin: 0 0 8px;
+}
+.composer-image-list {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	list-style: none;
+	margin: 6px 0 0;
+	padding: 0;
+}
+.composer-image {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	border: 1px solid var(--border, #d0d7de);
+	border-radius: 6px;
+	padding: 4px 6px;
+	max-width: 100%;
+}
+.composer-image img {
+	width: 56px;
+	height: 56px;
+	object-fit: cover;
+	border-radius: 4px;
+	background: #f6f8fa;
+}
+.entry-images {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	margin: 4px 0 8px;
+}
+.entry-image {
+	margin: 0;
+	padding: 4px;
+	border: 1px solid var(--border, #d0d7de);
+	border-radius: 6px;
+	max-width: min(320px, 100%);
+}
+.entry-image img {
+	display: block;
+	max-width: 100%;
+	max-height: 240px;
+	border-radius: 4px;
+}
+.entry-image-note {
+	margin: 2px 4px;
+	font-size: 0.85em;
+	color: var(--muted, #57606a);
+}
+.model-image-support {
+	font-size: 0.8em;
+	color: var(--muted, #57606a);
+	white-space: nowrap;
+}
+.files-image img {
+	max-width: 100%;
+	max-height: 60vh;
+	border-radius: 6px;
+}
+.research-sources {
+	list-style: none;
+	padding: 0;
+	margin: 8px 0;
+}
+.research-source button {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	text-align: left;
+	width: 100%;
+	padding: 6px 8px;
+	border-radius: 6px;
+}
+.research-source button[aria-pressed="true"] {
+	outline: 2px solid var(--accent, #0969da);
+}
+.research-detail pre {
+	max-height: 40vh;
+	overflow: auto;
+	white-space: pre-wrap;
+	word-break: break-word;
+}
+
+.entry-image-available figcaption {
+	margin-bottom: 4px;
+}
+.entry-image-load {
+	align-self: flex-start;
+	padding: 4px 10px;
+	border-radius: 6px;
+}

@@ -101,6 +101,9 @@ function bearer(req: Request): string | undefined {
 	return header?.startsWith("Bearer ") ? header.slice(7).trim() : undefined;
 }
 
+/** Large binary/text payloads stay out of the result cache to bound server memory. */
+const UNCACHED_RESULT_COMMANDS = new Set(["attachments.read", "files.preview"]);
+
 const CONTENT_TYPES: Record<string, string> = {
 	".html": "text/html; charset=utf-8",
 	".js": "text/javascript; charset=utf-8",
@@ -507,10 +510,12 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 						inFlightCommands.set(cacheKey, pending);
 						try {
 							const result = await pending;
-							commandResults.set(cacheKey, result);
-							if (commandResults.size > 128) {
-								const oldest = commandResults.keys().next().value;
-								if (oldest !== undefined) commandResults.delete(oldest);
+							if (!UNCACHED_RESULT_COMMANDS.has(command.type)) {
+								commandResults.set(cacheKey, result);
+								if (commandResults.size > 128) {
+									const oldest = commandResults.keys().next().value;
+									if (oldest !== undefined) commandResults.delete(oldest);
+								}
 							}
 							socket.send(JSON.stringify({ type: "result", result }));
 						} finally {

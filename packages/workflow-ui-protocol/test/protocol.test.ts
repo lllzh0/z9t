@@ -947,3 +947,118 @@ test("the display target is bounded while detail can carry the full value", () =
 		),
 	).toMatchObject({ detail: exact });
 });
+
+test("research inspection commands are workspace reads with bounded ranges", () => {
+	expect(parseGuiCommand(command({ type: "research.list", target: workspace })).type).toBe("research.list");
+	const read = parseGuiCommand(
+		command({ type: "research.read", target: workspace, sourceId: "S51", offset: 801, limit: 12_000 }),
+	);
+	expect(read).toMatchObject({ sourceId: "S51", offset: 801, limit: 12_000 });
+	expectProtocolError(() => parseGuiCommand(command({ type: "research.read", target: workspace } as never)), "bad_field");
+	expectProtocolError(
+		() => parseGuiCommand(command({ type: "research.read", target: workspace, sourceId: "S1", limit: 12_001 })),
+		"bad_field",
+	);
+	expectProtocolError(
+		() => parseGuiCommand(command({ type: "research.read", target: runtime as never, sourceId: "S1" })),
+		"bad_target",
+	);
+});
+
+test("attachment reads need a session, source id and image index", () => {
+	const parsed = parseGuiCommand(
+		command({
+			type: "attachments.read",
+			target: workspace,
+			session: { presetId: "default", sessionId: "session-1" },
+			sourceId: "message-1",
+			imageIndex: 0,
+		}),
+	);
+	expect(parsed).toMatchObject({ type: "attachments.read", imageIndex: 0 });
+	expectProtocolError(
+		() =>
+			parseGuiCommand(
+				command({
+					type: "attachments.read",
+					target: workspace,
+					session: { presetId: "default", sessionId: "session-1" },
+					sourceId: "message-1",
+					imageIndex: -1,
+				}),
+			),
+		"bad_field",
+	);
+	expectProtocolError(
+		() =>
+			parseGuiCommand(
+				command({
+					type: "attachments.read",
+					target: workspace,
+					session: { presetId: "default", sessionId: "session-1" },
+					sourceId: "message-1",
+					imageIndex: 1.5,
+				}),
+			),
+		"bad_field",
+	);
+});
+
+test("image attachments are bounded, local base64 and may accompany empty text", () => {
+	const png = { mimeType: "image/png", data: "iVBORw0KGgo=", name: "shot.png" };
+	const parsed = parseGuiCommand(command({ type: "chat.submit", target: runtime, text: "", images: [png] }));
+	expect(parsed).toMatchObject({ text: "", images: [png] });
+	expectProtocolError(
+		() => parseGuiCommand(command({ type: "chat.submit", target: runtime, text: "", images: [] })),
+		"bad_field",
+	);
+	expectProtocolError(
+		() =>
+			parseGuiCommand(
+				command({
+					type: "chat.submit",
+					target: runtime,
+					text: "看",
+					images: [{ mimeType: "image/svg+xml", data: "AAAA" }],
+				}),
+			),
+		"bad_field",
+	);
+	expectProtocolError(
+		() =>
+			parseGuiCommand(
+				command({
+					type: "chat.submit",
+					target: runtime,
+					text: "看",
+					images: Array.from({ length: 5 }, () => png),
+				}),
+			),
+		"bad_field",
+	);
+	expectProtocolError(
+		() =>
+			parseGuiCommand(
+				command({
+					type: "chat.submit",
+					target: runtime,
+					text: "看",
+					images: [{ mimeType: "image/png", data: "not base64!" }],
+				}),
+			),
+		"bad_field",
+	);
+	// A remote URL or credential-shaped field cannot masquerade as local bytes.
+	expectProtocolError(
+		() =>
+			parseGuiCommand(
+				command({
+					type: "chat.submit",
+					target: runtime,
+					text: "看",
+					images: [{ mimeType: "image/png", data: "AAAA", token: "secret" } as never],
+				}),
+			),
+		"bad_field",
+	);
+});

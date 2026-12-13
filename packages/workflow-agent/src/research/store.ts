@@ -5,6 +5,7 @@ import { digest, readJson, record } from "../storage";
 import {
 	type Source,
 	type SourceBody,
+	type SourceReportReference,
 	type SourceInfo,
 	type StoredSource,
 	type ResearchStats,
@@ -80,6 +81,7 @@ export class SourceStore {
 				);
 				CREATE INDEX IF NOT EXISTS source_identity ON sources(identity, fingerprint);
 				CREATE TABLE IF NOT EXISTS mcp_results (id TEXT PRIMARY KEY, data TEXT NOT NULL, bytes INTEGER NOT NULL);
+				CREATE TABLE IF NOT EXISTS source_reports (sequence INTEGER PRIMARY KEY, at TEXT NOT NULL, claims TEXT NOT NULL);
 				CREATE TABLE IF NOT EXISTS source_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 				INSERT OR IGNORE INTO source_meta VALUES ('next_id', '1');
 				PRAGMA user_version = 1;
@@ -228,6 +230,28 @@ export class SourceStore {
 					},
 				};
 			});
+	}
+	/** Report claims survive a worker restart in the same session's source store. */
+	recordReport(report: SourceReportReference): void {
+		this.#db
+			.transaction(() => {
+				this.#db.run("INSERT INTO source_reports(at, claims) VALUES (?, ?)", [
+					report.at,
+					JSON.stringify(report.claims),
+				]);
+				this.#db.run(
+					"DELETE FROM source_reports WHERE sequence NOT IN (SELECT sequence FROM source_reports ORDER BY sequence DESC LIMIT 20)",
+				);
+			})
+			.immediate();
+	}
+	reports(): SourceReportReference[] {
+		return this.#db
+			.query<{ at: string; claims: string }, []>(
+				"SELECT at, claims FROM source_reports ORDER BY sequence DESC",
+			)
+			.all()
+			.map(row => ({ at: row.at, claims: JSON.parse(row.claims) as SourceReportReference["claims"] }));
 	}
 	stats(): ResearchStats {
 		const sourceCount = this.#db.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM sources").get()!.count;
