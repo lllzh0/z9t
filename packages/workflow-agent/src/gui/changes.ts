@@ -181,6 +181,7 @@ function restoreFailure(
 			...(path === undefined ? {} : { path }),
 			files,
 			restored,
+			unchanged: 0,
 			conflict,
 			pending,
 			complete: false,
@@ -256,8 +257,9 @@ export async function restoreChanges(
 		hooks.ensureIdle();
 		for (const path of groups.keys()) await hooks.validatePath(path);
 	};
+	let outcome: Awaited<ReturnType<ChangeJournal["restoreMany"]>>;
 	try {
-		await journal.restoreMany(
+		outcome = await journal.restoreMany(
 			selected.map(change => change.id),
 			{ prepare: validate, beforeWrite: hooks.ensureIdle },
 		);
@@ -288,18 +290,21 @@ export async function restoreChanges(
 		);
 		throw failure;
 	}
+	const unchanged = new Set(outcome.unchanged);
 	const files: ChangesRestoreWire["files"] = plans.map(plan => ({
 		path: plan.path,
 		relativePath: displayWorkspacePath(cwd, plan.path),
 		action: plan.action,
 		status: "restored",
+		...(unchanged.has(plan.path) ? { message: "无需恢复：已处于本轮开始时的状态" } : {}),
 	}));
 	return {
 		revision: revisionOf(journal.pendingIds()),
 		turn: input.turn,
 		...(input.path === undefined ? {} : { path: input.path }),
 		files,
-		restored: files.length,
+		restored: outcome.restored.length,
+		unchanged: outcome.unchanged.length,
 		conflict: 0,
 		pending: 0,
 		complete: true,

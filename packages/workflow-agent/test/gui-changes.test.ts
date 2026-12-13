@@ -231,6 +231,54 @@ test(
 );
 
 test(
+	"restoring a create-then-delete that is already absent reports no-op instead of failing unlink",
+	async () => {
+		const f = await toolFixture();
+		const cwd = await fs.realpath(f.cwd);
+		try {
+			const target = path.join(cwd, "ephemeral.txt");
+			const turn = "turn-create-delete";
+			await f.state.journal.capture(turn, target, async () => {
+				await Bun.write(target, "temporary\n");
+			});
+			await f.state.journal.capture(turn, target, async () => {
+				await fs.unlink(target);
+			});
+			expect(await Bun.file(target).exists()).toBe(false);
+
+			const view = changesView(f.state.journal, cwd);
+			expect(view.turns[0]?.files[0]).toMatchObject({ relativePath: "ephemeral.txt", action: "delete" });
+			const preview = changesPreview(f.state.journal, turn, cwd);
+			const report = await restoreChanges(
+				f.state.journal,
+				{ turn, revision: preview.revision, confirmed: true },
+				cwd,
+				hooks(cwd),
+			);
+			expect(report).toMatchObject({
+				complete: true,
+				restored: 0,
+				unchanged: 1,
+				conflict: 0,
+				pending: 0,
+				files: [
+					{
+						relativePath: "ephemeral.txt",
+						status: "restored",
+						message: expect.stringContaining("无需恢复"),
+					},
+				],
+			});
+			expect(await Bun.file(target).exists()).toBe(false);
+			expect(changesView(f.state.journal, cwd).turns).toHaveLength(0);
+		} finally {
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
 	"a failure after the first write reports restored, pending and never claims full success",
 	async () => {
 		const f = await toolFixture();

@@ -83,7 +83,7 @@ function renderPreview(preview: ChangesPreviewWire, readOnly: boolean, pending: 
 		<header><h3>恢复预览 · ${scope}</h3>
 			<p class="change-meta">${preview.files.length} 个文件 · ${counts} · ${esc(timeLabel(preview.firstAt))} 至 ${esc(timeLabel(preview.lastAt))}</p></header>
 		<p class="change-boundary">${esc(preview.boundary)}</p>
-		<p class="change-warning">确认后会实际删除或覆盖工作区文件；若目标在本轮之后被改过，恢复会停止并报告冲突。</p>
+		<p class="change-warning">确认后会实际删除、覆盖或重建工作区文件；若目标在本轮之后被改过，恢复会停止并报告冲突。</p>
 		<ul class="change-files">${preview.files.map(file => renderFile(file, { readOnly, preview: true })).join("")}</ul>
 		<div class="change-actions">
 			<button type="button" class="danger" data-changes-restore-turn="${esc(preview.turn)}" ${preview.path ? `data-changes-restore-path="${esc(preview.path)}"` : ""} ${readOnly ? 'disabled title="接管控制后才能恢复"' : pending ? "disabled" : ""}>确认恢复 ${preview.files.length} 个文件：删除 ${preview.deleteCount}、覆盖 ${preview.overwriteCount}、重建 ${preview.recreateCount}</button>
@@ -93,8 +93,9 @@ function renderPreview(preview: ChangesPreviewWire, readOnly: boolean, pending: 
 }
 
 function renderRestore(restore: ChangesRestoreWire): string {
+	const unchangedNote = restore.unchanged ? `，${restore.unchanged} 个无需恢复` : "";
 	const summary = restore.complete
-		? `已恢复 ${restore.restored} 个文件。`
+		? `已恢复 ${restore.restored} 个文件${unchangedNote}。`
 		: `部分完成：已恢复 ${restore.restored}、冲突 ${restore.conflict}、未处理 ${restore.pending}。`;
 	return `<section class="change-result" data-change-complete="${restore.complete}" role="status">
 		<h3>${summary}</h3>

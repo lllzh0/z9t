@@ -3248,7 +3248,9 @@ async function restoreChangeSelection(turn: string, path?: string): Promise<void
 	if (report) {
 		changesPanel.restore = report;
 		changesPanel.feedback = report.complete
-			? { text: `已恢复 ${report.restored} 个文件。` }
+			? {
+					text: `已恢复 ${report.restored} 个文件${report.unchanged ? `，${report.unchanged} 个无需恢复` : ""}。`,
+				}
 			: {
 					text: `部分完成：已恢复 ${report.restored}、冲突 ${report.conflict}、未处理 ${report.pending}。`,
 					error: true,

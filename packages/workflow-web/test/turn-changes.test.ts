@@ -137,7 +137,7 @@ test("a lone failed write still warns that its result could not be verified", ()
 	expect(rendered).not.toContain("本轮文件变更");
 });
 
-test("only successful commands claim an unknown file impact, including code_run", () => {
+test("terminal failed and timed-out commands keep an unknown-impact warning; code_run counts too", () => {
 	const failedBash: TranscriptEntry = {
 		id: "1:result",
 		role: "tool",
@@ -147,11 +147,24 @@ test("only successful commands claim an unknown file impact, including code_run"
 		tool: { name: "bash", status: "failed", job: { id: "job-1", command: "false", status: "failed" } },
 	};
 	const failedOnly = renderTranscript([message("prompt", "user"), failedBash], item => item.text);
-	expect(failedOnly).not.toContain("命令影响（范围未知）");
+	expect(failedOnly).toContain("命令影响（范围未知）");
+	expect(failedOnly).toContain("本轮有 1 条命令失败/超时，可能有未记录的影响");
 	expect(failedOnly).not.toContain("条命令成功执行");
+	expect(failedOnly).toContain('data-turn-command-failures="1"');
+
+	const timedOut: TranscriptEntry = {
+		id: "2:result",
+		role: "tool",
+		text: "command timed out",
+		at: 1,
+		error: true,
+		tool: { name: "bash", status: "failed", job: { id: "job-2", command: "sleep 999", status: "timed_out" } },
+	};
+	const timedOutOnly = renderTranscript([message("prompt", "user"), timedOut], item => item.text);
+	expect(timedOutOnly).toContain("本轮有 1 条命令失败/超时，可能有未记录的影响");
 
 	const codeRun: TranscriptEntry = {
-		id: "2:result",
+		id: "3:result",
 		role: "tool",
 		text: "script finished",
 		at: 1,
@@ -160,6 +173,7 @@ test("only successful commands claim an unknown file impact, including code_run"
 	const rendered = renderTranscript([message("prompt", "user"), codeRun], item => item.text);
 	expect(rendered).toContain("命令影响（范围未知）");
 	expect(rendered).toContain("本轮有 1 条命令成功执行");
+	expect(rendered).not.toContain("命令失败/超时");
 });
 
 test("running turns, failed results and pending calls cannot advertise a file change", () => {

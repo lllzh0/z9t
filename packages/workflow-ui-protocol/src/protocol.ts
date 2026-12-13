@@ -924,9 +924,11 @@ export interface ChangesRestoreWire {
 		message?: string;
 	}[];
 	restored: number;
+	/** Selected files already at their pre-turn state; no write was needed. */
+	unchanged: number;
 	conflict: number;
 	pending: number;
-	/** True only when every selected file was restored. */
+	/** True only when every selected file is now at its pre-turn state. */
 	complete: boolean;
 	boundary: string;
 }

@@ -2,7 +2,7 @@ import * as path from "node:path";
 import type { RunState } from "../runtime/state";
 import { contained } from "../policy/paths";
 import { changePreview } from "./preview";
-import type { Change, PendingTurnChanges } from "./journal";
+import type { Change, PendingTurnChanges, RestoreOutcome } from "./journal";
 
 export function latestFileTurn(state: Pick<RunState, "journal">): Change[] {
 	return state.journal.latestTurn();
@@ -113,13 +113,22 @@ const restoreActionLabels: Record<RestoreAction, string> = {
 	recreate: "重建",
 };
 
+/**
+ * Sanitize untrusted text for the terminal selector. Control and format
+ * characters can spoof lines or reorder the menu, so they are stripped; the
+ * remaining text is trimmed and bounded.
+ */
+function terminalSafe(value: string, limit: number): string {
+	const safe = value.replace(/[\p{Cc}\p{Cf}]/gu, "").trim();
+	return safe.length > limit ? `${safe.slice(0, limit)}…` : safe;
+}
+
 function timeLabel(value: string): string {
 	const date = new Date(value);
 	if (Number.isNaN(date.getTime())) {
 		// Journal timestamps are not user-facing text; never let a malformed value
 		// inject control sequences into the terminal menu.
-		const safe = value.replace(/[\p{Cc}\p{Cf}]/gu, "").trim();
-		return safe ? safe.slice(0, 40) : "时间未知";
+		return terminalSafe(value, 40) || "时间未知";
 	}
 	return new Intl.DateTimeFormat("zh-CN", {
 		month: "2-digit",
@@ -152,7 +161,7 @@ export function restoreMenuChoices(
 		});
 		for (const file of turn.files)
 			choices.push({
-				label: `轮次 ${index + 1}（${when}）· 文件 · ${displayWorkspacePath(cwd, file.path)} · ${restoreActionLabels[restoreAction(file.created, file.deleted)]} · ${file.changes} 次修改`,
+				label: `轮次 ${index + 1}（${when}）· 文件 · ${terminalSafe(displayWorkspacePath(cwd, file.path), 160)} · ${restoreActionLabels[restoreAction(file.created, file.deleted)]} · ${file.changes} 次修改`,
 				turn: turn.turn,
 				path: file.path,
 			});
@@ -194,7 +203,7 @@ export async function restoreFileChanges(
 	state: Pick<RunState, "cwd" | "policy" | "journal" | "jobs">,
 	changes: Change[],
 	ensureIdle: () => void,
-): Promise<void> {
+): Promise<RestoreOutcome> {
 	const request = {
 		tool: "file-restore",
 		kind: "write" as const,
@@ -219,5 +228,5 @@ export async function restoreFileChanges(
 	};
 	await validate();
 	await state.policy.authorize(request);
-	await state.journal.restoreMany(request.parameters.changes, { prepare: validate, beforeWrite });
+	return state.journal.restoreMany(request.parameters.changes, { prepare: validate, beforeWrite });
 }

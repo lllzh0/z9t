@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
-import type { ChangeFileWire, ChangesPreviewWire, ChangesViewWire } from "@z9t/workflow-ui-protocol";
+import type {
+	ChangeFileWire,
+	ChangesPreviewWire,
+	ChangesRestoreWire,
+	ChangesViewWire,
+} from "@z9t/workflow-ui-protocol";
 import { renderChangesPanel } from "../src/changes-panel";
 
 const invalidTime = '"><img src=x onerror=alert(1)>';
@@ -55,6 +60,31 @@ test("the restore confirmation is destructive and names deletion, overwrite and 
 	expect(rendered).toContain('class="danger"');
 	expect(rendered).toContain("确认恢复 2 个文件：删除 1、覆盖 1、重建 0");
 	expect(rendered).not.toContain('class="primary"');
-	expect(rendered).toContain("删除或覆盖");
+	expect(rendered).toContain("删除、覆盖或重建");
 	expect(rendered).not.toContain("<img");
+});
+
+test("restore results separate files that needed no change", () => {
+	const restore: ChangesRestoreWire = {
+		revision: "revision-1",
+		turn: "turn-1",
+		files: [
+			{
+				path: "/workspace/ephemeral.txt",
+				relativePath: "ephemeral.txt",
+				action: "delete",
+				status: "restored",
+				message: "无需恢复：已处于本轮开始时的状态",
+			},
+		],
+		restored: 0,
+		unchanged: 1,
+		conflict: 0,
+		pending: 0,
+		complete: true,
+		boundary: "只恢复直接写入。",
+	};
+	const rendered = renderChangesPanel({ restore });
+	expect(rendered).toContain("已恢复 0 个文件，1 个无需恢复。");
+	expect(rendered).toContain("无需恢复：已处于本轮开始时的状态");
 });

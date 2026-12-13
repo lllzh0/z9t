@@ -105,3 +105,29 @@ test("an invalid journal timestamp cannot inject terminal control sequences", ()
 	expect(choice?.label).not.toContain("\n");
 	expect(choice?.label).toContain("覆盖");
 });
+
+test("control and format characters in journal paths never reach the menu label", () => {
+	const unsafe: PendingTurnChanges[] = [
+		{
+			turn: "raw-turn-bad-path",
+			changes: 1,
+			firstAt: "2026-12-13T09:00:00.000Z",
+			lastAt: "2026-12-13T09:00:00.000Z",
+			files: [
+				{
+					path: "/work/evil\u001b[31m/\u202efile\n.txt",
+					changes: 1,
+					firstAt: "2026-12-13T09:00:00.000Z",
+					lastAt: "2026-12-13T09:00:00.000Z",
+					created: false,
+					deleted: false,
+				},
+			],
+		},
+	];
+	const label = restoreMenuChoices(unsafe, "/work")[1]?.label ?? "";
+	expect(label).toContain("evil[31m/file.txt");
+	expect(label).not.toContain("\u001b");
+	expect(label).not.toContain("\u202e");
+	expect(label).not.toContain("\n");
+});

@@ -18,6 +18,12 @@ export interface Change {
 	restored: boolean;
 }
 
+/** Outcome of a restore batch; unchanged paths already matched their pre-turn state. */
+export interface RestoreOutcome {
+	restored: string[];
+	unchanged: string[];
+}
+
 /** Receives a canonical absolute path. Throw to reject the current operation. */
 export type JournalPathValidator = (canonicalPath: string) => void | Promise<void>;
 
@@ -187,9 +193,9 @@ export class ChangeJournal {
 	async restoreMany(
 		ids: string[],
 		validation?: { prepare: () => Promise<void>; beforeWrite: () => void },
-	): Promise<void> {
+	): Promise<RestoreOutcome> {
 		const requested = [...ids];
-		await this.#enqueue(async () => {
+		return this.#enqueue(async () => {
 			const store = await this.#ready();
 			await validation?.prepare();
 			if (!requested.length || new Set(requested).size !== requested.length)
@@ -212,13 +218,23 @@ export class ChangeJournal {
 			}
 			await atomicJson(path.join(this.home, "restore-backup.json"), selected);
 			const restored: string[] = [];
+			const unchanged: string[] = [];
 			try {
 				for (const [target, changes] of groups) {
 					await validation?.prepare();
 					await this.#validatedPath(target, true);
 					const before = changes[0].before;
-					if ((await this.#text(target)) !== changes.at(-1)!.after)
+					const current = await this.#text(target);
+					if (current !== changes.at(-1)!.after)
 						throw new Error(`恢复冲突：预览后 ${target} 发生变化`);
+					if (current === before) {
+						// The path already matches its pre-turn state, e.g. a file that
+						// was created and then deleted in the same turn. Deleting an
+						// already absent file would fail for no reason.
+						unchanged.push(target);
+						store.markRestored(changes.map(change => change.id));
+						continue;
+					}
 					validation?.beforeWrite();
 					if (before === null) await fs.unlink(target);
 					else {
@@ -229,10 +245,18 @@ export class ChangeJournal {
 					store.markRestored(changes.map(change => change.id));
 				}
 			} catch (error) {
+				const progress =
+					[
+						restored.length ? `已恢复：${restored.join(", ")}` : "",
+						unchanged.length ? `无需恢复：${unchanged.join(", ")}` : "",
+					]
+						.filter(Boolean)
+						.join("；") || "已恢复：无";
 				throw new Error(
-					`${String(error)}；已恢复：${restored.join(", ") || "无"}；其他文件未继续处理，临时备份保留在 ${this.home}`,
+					`${String(error)}；${progress}；其他文件未继续处理，临时备份保留在 ${this.home}`,
 				);
 			}
+			return { restored, unchanged };
 		});
 	}
 }
