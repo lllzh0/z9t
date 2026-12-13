@@ -63,6 +63,9 @@ export interface WorkspaceFileListOptions {
 export function normalizeWorkspacePath(input: string): string {
 	let value = input.trim().replaceAll("\\", "/");
 	while (value.startsWith("./")) value = value.slice(2);
+	// A trailing slash names the same directory; keep an absolute leading slash
+	// so `/` and `//host` remain rejected below.
+	if (!value.startsWith("/")) while (value.endsWith("/")) value = value.slice(0, -1);
 	return value === "." ? "" : value;
 }
 

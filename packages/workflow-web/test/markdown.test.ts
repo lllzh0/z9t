@@ -3,11 +3,12 @@ import { renderMarkdown, renderStreamingMarkdown, splitStreamingMarkdown } from 
 
 test("relative Markdown links become controlled workspace previews with a copyable path", () => {
 	const html = renderMarkdown(
-		"[demo](./demo.md) [space](./my%20file.md) [cjk](<./我的 文件.md>) [heading](./demo.md#usage) [web](https://example.com)",
+		"[demo](./demo.md) [space](./my%20file.md) [cjk](<./我的 文件.md>) [heading](./demo.md#usage) [docs](docs/) [web](https://example.com)",
 	);
 	expect(html).toContain('data-files-preview="demo.md"');
 	expect(html).toContain('data-files-preview="my file.md"');
 	expect(html).toContain('data-files-preview="我的 文件.md"');
+	expect(html).toContain('data-files-preview="docs"');
 	expect(html).toContain('data-copy-path="demo.md"');
 	expect(html).toContain('data-files-link="1"');
 	expect(html).toContain('href="https://example.com/"');
