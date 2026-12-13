@@ -7,6 +7,7 @@ import {
 	approvalDurationLabel,
 	approvalModeLabel,
 	authorizationTransitionNotice,
+	formatApprovalTimeout,
 	formatAuthorizationLayers,
 	formatPresetCapabilities,
 	formatProjectRules,
@@ -1074,4 +1075,10 @@ test("image attachments are bounded, local base64 and may accompany empty text",
 			),
 		"bad_field",
 	);
+});
+
+test("approval timeouts keep sub-second precision and use whole units only when exact", () => {
+	expect(formatApprovalTimeout(1500)).toBe("1500 毫秒");
+	expect(formatApprovalTimeout(61000)).toBe("61 秒");
+	expect(formatApprovalTimeout(120000)).toBe("2 分钟");
 });

@@ -3,7 +3,7 @@ import { replaceTabs } from "@oh-my-pi/pi-tui";
 import { PREVIEW_LIMITS } from "@oh-my-pi/pi-tui/render/render-utils";
 import { truncateHead } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
-import { APPROVAL_KIND_LABELS, APPROVAL_RISK_LABELS } from "@z9t/workflow-ui-protocol";
+import { APPROVAL_KIND_LABELS, APPROVAL_RISK_LABELS, formatApprovalTimeout } from "@z9t/workflow-ui-protocol";
 import { boundPreview } from "../changes/preview";
 import type { Request, Approval } from "../policy/policy";
 import { redact } from "../storage";
@@ -50,12 +50,6 @@ function formatBytes(bytes: number): string {
 		return `${value < 10 ? value.toFixed(1) : value.toFixed(0)} KB`;
 	}
 	return `${(bytes / (1_024 * 1_024)).toFixed(1)} MB`;
-}
-
-export function formatApprovalTimeout(ms: number): string {
-	if (ms % 60_000 === 0) return `${ms / 60_000} 分钟`;
-	if (ms % 1_000 === 0) return `${ms / 1_000} 秒`;
-	return `${ms} 毫秒`;
 }
 
 export function formatPreviewText(text: string, lines = MAX_PREVIEW_LINES, maxBytes = PREVIEW_BYTES): string {

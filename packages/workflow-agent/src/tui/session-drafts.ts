@@ -19,16 +19,14 @@ interface Draft {
 
 type RestorableDraft = Omit<Draft, "cursor"> & { cursor?: { line: number; col: number } };
 
-/** Best-effort caret restore. The editor does not expose a direct setter, but a
- *  pure caret move through its native edit path is accepted and changes no text. */
-function moveCursor(editor: CustomEditor, cursor: { line: number; col: number }): void {
-	const text = editor.getText();
+/** Saved coordinates refer to the expanded draft, even when setDraft recreated chips. */
+function moveCursor(editor: CustomEditor, text: string, cursor: { line: number; col: number }): void {
 	const lines = text.split("\n");
 	const line = Math.max(0, Math.min(cursor.line, lines.length - 1));
 	const col = Math.max(0, Math.min(cursor.col, lines[line]!.length));
 	let offset = col;
 	for (let index = 0; index < line; index++) offset += lines[index]!.length + 1;
-	editor.applyHostEdit({ from: offset, to: offset, text: "", cursor: offset, len: text.length });
+	editor.moveToExpandedOffset(offset);
 }
 
 function snapshot(editor: CustomEditor): Draft {
@@ -39,7 +37,7 @@ function snapshot(editor: CustomEditor): Draft {
 		text: editor.getExpandedText(),
 		images: [...editor.pendingImages],
 		links: [...editor.pendingImageLinks],
-		cursor: editor.getCursor(),
+		cursor: editor.getExpandedCursor(),
 	};
 }
 
@@ -58,7 +56,7 @@ function apply(editor: CustomEditor, draft: RestorableDraft | undefined): void {
 	editor.setDraft(draft.text, draft.images);
 	editor.pendingImageLinks = [...draft.links];
 	editor.imageLinks = editor.pendingImageLinks;
-	if (draft.cursor) moveCursor(editor, draft.cursor);
+	if (draft.cursor) moveCursor(editor, draft.text, draft.cursor);
 }
 
 /** Process-local drafts follow the actual committed session, even when UI refresh throws. */

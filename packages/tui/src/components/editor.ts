@@ -2862,7 +2862,7 @@ export class Editor implements Component, Focusable {
 	 *  stored content. Single pass so replaced content is never rescanned (a pasted body that
 	 *  happens to contain another token's label must survive verbatim). Longer atom labels are
 	 *  tried first so `#1` never shadows `#10`. */
-	#expandPasteMarkers(text: string): string {
+	#expandPasteMarkers(text: string, visit?: (start: number, label: string, expansion: string) => void): string {
 		const sources: string[] = [];
 		for (const pasteId of this.#pastes.keys()) {
 			sources.push(`\\[Paste #${pasteId}(?:, (?:\\+\\d+ lines|\\d+ chars))?\\]`);
@@ -2871,10 +2871,11 @@ export class Editor implements Component, Focusable {
 		for (const label of labels) sources.push(RegExp.escape(label));
 		if (sources.length === 0) return text;
 		const markerRegex = new RegExp(sources.join("|"), "g");
-		return text.replace(markerRegex, match => {
+		return text.replace(markerRegex, (match, start: number) => {
 			const paste = /^\[Paste #(\d+)/.exec(match);
-			if (paste) return this.#pastes.get(Number(paste[1])) ?? match;
-			return this.#atoms.get(match) ?? match;
+			const expansion = (paste ? this.#pastes.get(Number(paste[1])) : this.#atoms.get(match)) ?? match;
+			visit?.(start, match, expansion);
+			return expansion;
 		});
 	}
 
@@ -2928,6 +2929,26 @@ export class Editor implements Component, Focusable {
 	 */
 	getExpandedText(): string {
 		return this.#expandPasteMarkers(this.#state.lines.join("\n"));
+	}
+
+	/** Position in getExpandedText(), for drafts that outlive the paste and atom tables. */
+	getExpandedCursor(): { line: number; col: number } {
+		const { lines, cursorLine, cursorCol } = this.#state;
+		if (!this.#pastes.size && !this.#atoms.size) return this.getCursor();
+		const prefix = lines.slice(0, cursorLine);
+		prefix.push(lines[cursorLine]!.slice(0, cursorCol));
+		const expanded = this.#expandPasteMarkers(prefix.join("\n")).split("\n");
+		return { line: expanded.length - 1, col: expanded.at(-1)!.length };
+	}
+
+	/** Translate an expanded UTF-16 offset back through any chips recreated on restore. */
+	moveToExpandedOffset(offset: number): void {
+		const text = this.getText();
+		this.#expandPasteMarkers(text, (start, label, expansion) => {
+			// Previous markers have already been converted to display coordinates.
+			if (offset > start) offset = start + label.length + Math.max(0, offset - start - expansion.length);
+		});
+		this.applyHostEdit({ from: offset, to: offset, text: "", cursor: offset, len: text.length });
 	}
 
 	getLines(): string[] {

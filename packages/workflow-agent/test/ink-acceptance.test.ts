@@ -1104,9 +1104,12 @@ for (const size of [
 			const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "help-document-")));
 			const home = path.join(root, "home");
 			const cwd = path.join(root, "workspace");
-			await fs.mkdir(cwd);
-			const git = Bun.spawn(["git", "init", "-q"], { cwd });
-			expect(await git.exited).toBe(0);
+			// An empty repository is enough for the read-only diff. No git process,
+			// user templates or inherited Git configuration are needed for setup.
+			const gitDir = path.join(cwd, ".git");
+			await fs.mkdir(path.join(gitDir, "objects"), { recursive: true });
+			await fs.mkdir(path.join(gitDir, "refs", "heads"), { recursive: true });
+			await fs.writeFile(path.join(gitDir, "HEAD"), "ref: refs/heads/main\n");
 			const ui = openTerminal(home, cwd, ["--demo"], size);
 			try {
 				await ui.ready();

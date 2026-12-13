@@ -1,5 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { listSessionsReadOnly } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { loadSessionMessagesReadOnly } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -293,7 +294,7 @@ export async function readSessionAttachment(
 ): Promise<{ image: { mimeType: string; dataUrl: string; bytes: number } }> {
 	const file = await resolveSessionFile(root, session.sessionId);
 	const sources = new Map<number, string>();
-	let messages: Awaited<ReturnType<typeof loadSessionMessagesReadOnly>>;
+	let messages: AgentMessage[];
 	try {
 		// Do not hydrate every image in the session: read the target blob only.
 		messages = await loadSessionMessagesReadOnly(file, {

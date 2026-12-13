@@ -121,15 +121,16 @@ test.skipIf(process.platform === "win32")(
 		}, 20000);
 		void replied.promise.catch(() => {});
 		try {
-			// Flood through the whole startup window: module loading, painting and
-			// the post-init wait. Input never pauses for 50 ms, so the gate reaches
-			// its 2 s budget and must keep the app alive.
-			const started = Date.now();
-			while (Date.now() - started < 6000) {
+			// Module loading time varies. Stop the flood only after the input
+			// gate itself reports that the post-init 2 s budget has elapsed.
+			const floodDeadline = Date.now() + 14000;
+			while (!output.includes("启动期间的输入仍在继续") && Date.now() < floodDeadline) {
 				child.terminal!.write("EARLY_FLOOD_LINE\r");
-				await Bun.sleep(20);
+				// Leave ample headroom for scheduler jitter within the 50 ms quiet window.
+				await Bun.sleep(5);
 			}
-			const recoveryDeadline = Date.now() + 8000;
+			expect(output).toContain("启动期间的输入仍在继续");
+			const recoveryDeadline = Date.now() + 4000;
 			while (!output.includes("输入已恢复") && Date.now() < recoveryDeadline) await Bun.sleep(20);
 			expect(output).toContain("输入已恢复");
 			expect(output).toContain("启动期间的输入已忽略");

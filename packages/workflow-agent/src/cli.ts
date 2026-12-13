@@ -6,7 +6,7 @@ import { sandboxCapabilities } from "./processes/sandbox-status";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { EXPLICIT_MODEL_LOGIN_HINT, loadConfig, saveConfig, recoverConfig } from "./config/config";
 import { productAuthDbPath, resolveProductCwd, resolveProductHome } from "./config/paths";
-import { openHost } from "./runtime/host";
+import { type Host, openHost } from "./runtime/host";
 import { redact, record } from "./storage";
 import { mcpRunsOnCurrentPlatform, parseMcpConfig } from "./mcp/config";
 import { productKeybindings, productResumeCommand } from "./tui/options";
@@ -16,7 +16,7 @@ import { initializeProductInput } from "./tui/startup-input";
 import { createSkillAutocompleteProvider } from "./tui/skill-input";
 import { InkShell } from "./tui/ink-shell";
 import { SessionDrafts } from "./tui/session-drafts";
-import { cleanupExpiredHandoffBundles } from "./tui/handoff-draft";
+import { cleanupExpiredHandoffBundles, type HandoffImport } from "./tui/handoff-draft";
 import { diagnosticReport, nativeCredentialStatus, saveDiagnosticReport } from "./diagnostics/report";
 import { classifyError, ModelRequestError } from "./diagnostics/errors";
 import type { ApprovalMode } from "./policy/policy";
@@ -226,7 +226,7 @@ async function run(): Promise<void> {
 					: undefined,
 		});
 	let signedIn = false;
-	let host: Awaited<ReturnType<typeof openHost>>;
+	let host: Host;
 	while (true) {
 		try {
 			host = await open();
@@ -298,7 +298,7 @@ async function run(): Promise<void> {
 		host.state.sessionDrafts = drafts;
 		let restoredDraft = false;
 		let handoffDiscarded = false;
-		let draftImport: Awaited<ReturnType<SessionDrafts["importHandoff"]>> | undefined;
+		let draftImport: HandoffImport | undefined;
 		let handoffTyped = false;
 		host.setResumeUI(target => {
 			mode.showStatus("正在切换会话，输入暂不可用；完成后恢复草稿。");

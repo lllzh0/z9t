@@ -4,6 +4,8 @@
 
 ### Added
 
+- Editors can save and restore the caret in expanded drafts, including multiline pastes and collapsed reference chips.
+
 - Added optional workspace frame decoration with docked input while preserving transcript scrollback and click targets.
 
 - Autocomplete providers can opt in to automatic suggestions for custom input prefixes; existing providers keep their default triggers.

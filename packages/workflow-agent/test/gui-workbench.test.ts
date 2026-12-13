@@ -1888,7 +1888,10 @@ test("a runtime generation switch during streaming drops the previous session's 
 	expect(gui.document.body.textContent).not.toContain("旧会话正文");
 });
 
-function choose(gui: Awaited<ReturnType<typeof workbench>>, value: string): void {
+function choose(
+	gui: { select<T>(selector: string): T; dispatch(element: HTMLElement, event: string): boolean },
+	value: string,
+): void {
 	// linkedom exposes select.value only through the selected option attribute.
 	const select = gui.select<HTMLSelectElement>("#preset-select");
 	for (const option of select.querySelectorAll("option")) {
@@ -1900,7 +1903,7 @@ function choose(gui: Awaited<ReturnType<typeof workbench>>, value: string): void
 
 /** Answers the latest pending group-history read; the composer is gated on it. */
 function replySideHistory(
-	gui: Awaited<ReturnType<typeof workbench>>,
+	gui: { commands: GuiCommand[]; reply(result: CommandResult): void },
 	data: Partial<{
 		channelId: string;
 		records: unknown[];

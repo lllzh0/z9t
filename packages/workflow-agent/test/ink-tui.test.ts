@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { TUI, visibleWidth } from "@oh-my-pi/pi-tui";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/sdk";
 import { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 import { changePreview } from "../src/changes/preview";
@@ -16,6 +16,9 @@ import { approvalHint, historyHeader, taskStatus } from "../src/tui/ink-shell";
 import { formatApprovalBody } from "../src/tui/operation-preview";
 import { productCommandCatalog, showProductData } from "../src/tui/commands";
 import { temporaryMcpMenu } from "../src/tui/resource-access";
+import { Research } from "../src/research/research";
+import type { RunState } from "../src/runtime/state";
+import { productExtension } from "../src/tui/extension";
 import { SessionDrafts } from "../src/tui/session-drafts";
 
 beforeAll(() => initTheme());
@@ -577,7 +580,7 @@ test("handoff bundles are unique, TTL-bound, report discarded keys and keep othe
 		expect(await Bun.file(first).exists()).toBe(false);
 		expect(await Bun.file(second).exists()).toBe(true);
 
-		let targetSession = "session-a";
+		const targetSession = "session-a";
 		const targetEditor = new CustomEditor(new TUI(new VirtualTerminal()));
 		const target = new SessionDrafts(
 			() => targetEditor,
@@ -866,5 +869,101 @@ test("approval keeps the file suffix after spaces wrap a long path beyond two li
 		else expect(text.replace(/\n +/g, "")).toContain(target);
 		expect(rows.every(row => visibleWidth(row) <= 60)).toBe(true);
 		expect(rows.length).toBeLessThanOrEqual(12);
+	}
+});
+
+test("typing after a restored multiline paste inserts at the original caret, not the first line", async () => {
+	const tui = new TUI(new VirtualTerminal());
+	const editor = new CustomEditor(tui);
+	let session = "a";
+	const drafts = new SessionDrafts(
+		() => editor,
+		() => session,
+		tui,
+	);
+	const paste = Array.from({ length: 15 }, (_, i) => `第${i + 1}行`).join("\n");
+	editor.handleInput(`\x1b[200~${paste}\x1b[201~`);
+	editor.handleInput("X");
+	editor.handleInput("\x1b[D");
+	await drafts.switch(async () => {
+		session = "b";
+	});
+	await drafts.switch(async () => {
+		session = "a";
+	});
+	editor.handleInput("Y");
+	expect(editor.getExpandedText()).toBe(`${paste}YX`);
+});
+
+test("a skill chip after a paste stays collapsed without shifting the restored insertion point", async () => {
+	const tui = new TUI(new VirtualTerminal());
+	const editor = new CustomEditor(tui);
+	editor.skillFilePath = name => (name === "review" ? "/review/SKILL.md" : undefined);
+	let session = "a";
+	const drafts = new SessionDrafts(
+		() => editor,
+		() => session,
+		tui,
+	);
+	const paste = "paste\n".repeat(14);
+	editor.handleInput(`\x1b[200~${paste}\x1b[201~`);
+	editor.setCollapsedText(`${editor.getText()} /skill:review X`);
+	editor.handleInput("\x1b[D");
+	await drafts.switch(async () => {
+		session = "b";
+	});
+	await drafts.switch(async () => {
+		session = "a";
+	});
+	editor.handleInput("Y");
+	expect(editor.getExpandedText()).toBe(`${paste} /skill:review YX`);
+	expect(editor.getText()).not.toContain("/skill:review");
+});
+
+test("the /agent menu lets classic users continue old evidence and return to the same source page", async () => {
+	const home = await fs.mkdtemp(path.join(os.tmpdir(), "classic-sources-"));
+	const research = new Research(home, { apiKeyEnv: "UNSET_TEST_KEY", maxResults: 3 });
+	try {
+		for (let index = 1; index <= 51; index++) {
+			const file = path.join(home, `source-${index}.md`);
+			await fs.writeFile(file, index === 1 ? `${"文".repeat(6000)}OLDEST_EVIDENCE` : `record ${index}`);
+			await research.document(file);
+		}
+		let open: ((args: string, ctx: ExtensionContext) => Promise<void>) | undefined;
+		const api = {
+			on() {},
+			registerCommand(name: string, command: { handler: typeof open }) {
+				if (name === "agent") open = command.handler;
+			},
+		} as unknown as ExtensionAPI;
+		await productExtension(
+			{ research } as RunState,
+			undefined,
+			async () => {},
+			() => undefined,
+		)(api);
+		if (!open) throw new Error("No /agent command");
+		const steps = ["研究来源", "更早来源", "S1 ·", "继续读", "完成", "较新来源"];
+		const pages: string[] = [];
+		const documents: string[] = [];
+		const ctx = {
+			ui: {
+				async select(_title: string, options: (string | { label: string })[]) {
+					const labels = options.map(item => (typeof item === "string" ? item : item.label));
+					if (labels[0]?.startsWith("S")) pages.push(labels[0].split(" ")[0]!);
+					const action = steps.shift();
+					if (action) return labels.find(label => label.startsWith(action));
+				},
+				async editor(_title: string, body: string) {
+					documents.push(body);
+				},
+			},
+		} as unknown as ExtensionContext;
+		await open("", ctx);
+		expect(documents.at(-1)).toContain("OLDEST_EVIDENCE");
+		expect(pages).toEqual(["S51", "S1", "S1", "S51"]);
+	} finally {
+		await research.close();
+		await fs.rm(home, { recursive: true, force: true });
 	}
 });

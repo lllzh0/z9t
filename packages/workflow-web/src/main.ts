@@ -4,6 +4,7 @@ import {
 	APPROVAL_RISK_LABELS,
 	approvalModeLabel,
 	CHAT_SOULS,
+	formatApprovalTimeout,
 	fullAccessConfirmation,
 	isChatSoul,
 	latestRecoveryEntry,
@@ -6466,12 +6467,6 @@ function renderFileApprovalBody(preview: FileApprovalPreview, id: string): strin
 				</details>`
 				: ""
 		}`;
-}
-
-function formatApprovalTimeout(ms: number): string {
-	if (ms % 60_000 === 0) return `${ms / 60_000} 分钟`;
-	if (ms % 1_000 === 0) return `${ms / 1_000} 秒`;
-	return `${ms} 毫秒`;
 }
 
 /**

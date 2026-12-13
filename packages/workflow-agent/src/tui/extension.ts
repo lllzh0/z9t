@@ -17,7 +17,8 @@ import { parseSkillInvocation } from "@oh-my-pi/pi-coding-agent/extensibility/sk
 import { chooseApproval, type ApprovalChoice } from "./operation-preview";
 import { InkApproval, type ApprovalPhase } from "./ink-approval";
 import { InkDocument } from "./ink-document";
-import { sourceAcquisitionLabel } from "./research-source";
+import { browseResearchSources } from "./research-source";
+import { redact } from "../storage";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { ToolAccessApprover } from "../runtime/temporary-tools";
 import { chooseToolAccess } from "./tool-access";
@@ -326,25 +327,26 @@ export function productExtension(
 				await showResourceDocument(ctx, "授权分层 · 只读", authorizationStatusText(state, getSession()));
 			} else if (choice === "项目规则来源") {
 				await showResourceDocument(ctx, "项目规则来源 · 只读", formatProjectRules(projectRulesSnapshot(state)));
-			} else if (choice === "研究来源")
-				await show(
-					ctx,
-					state.research.stats().sourceCount > state.research.sources.length
-						? `搜索发现与已读来源 · 最近 ${state.research.sources.length} 条；更早来源请用操作面板 → 研究来源`
-						: "搜索发现与已读来源 · 仅本地查看，不请求模型",
-					state.research.sources.map(source => ({
-						id: source.id,
-						title: source.title,
-						location: source.finalUrl ?? source.url ?? source.path,
-						acquisition: sourceAcquisitionLabel(source),
-						read: source.read,
-						coverage: source.coverage,
-						range: source.range,
-						reportReferences: state.research.reportReferences(source.id),
-						excerpt: source.text,
-					})),
+			} else if (choice === "研究来源") {
+				await browseResearchSources(
+					state.research,
+					async (title, choices, initialValue) => {
+						const items = choices.map(({ label, description }) => ({
+							label: sanitizeText(String(redact(label))).replace(/\s+/g, " "),
+							description,
+						}));
+						const selected = await ctx.ui.select(title, items, {
+							signal: ctx.signal,
+							initialIndex: Math.max(
+								0,
+								choices.findIndex(item => item.value === initialValue),
+							),
+						});
+						return choices[items.findIndex(item => item.label === selected)]?.value;
+					},
+					(title, body) => show(ctx, String(redact(title)), String(redact(body))),
 				);
-			else if (choice === "后台任务") {
+			} else if (choice === "后台任务") {
 				await show(ctx, "后台任务", state.jobs.list());
 				const id = await ctx.ui.select("停止任务", [
 					...state.jobs

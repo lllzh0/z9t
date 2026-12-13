@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { resolveApiKeyOnce, streamSimple, type AssistantMessageEvent } from "@oh-my-pi/pi-ai";
+import { resolveApiKeyOnce, streamSimple, type Model, type AssistantMessageEvent } from "@oh-my-pi/pi-ai";
 import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -251,8 +251,8 @@ test("logging out the active provider switches to a configured alternative inste
 			model: models.activeModel(),
 			configuredThinkingLevel: () => undefined,
 			subscribe: () => () => {},
-			async setModelTemporary(model: unknown) {
-				session.model = model as ReturnType<typeof models.activeModel>;
+			async setModelTemporary(model: Model) {
+				session.model = model;
 			},
 			hasActiveEphemeralTurns: false,
 			hasAdmittedSubmission: false,

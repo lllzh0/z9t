@@ -2212,7 +2212,7 @@ test(
 				readyTimeoutMs: HOST_TEST_TIMEOUT,
 				...(resumeSessionId ? { resumeSessionId } : {}),
 			});
-		let client = spawn();
+		const client = spawn();
 		let restarted: GuiWorkerClient | undefined;
 		try {
 			const scope = await client.waitReady();

@@ -6,7 +6,7 @@ import type {
 	ChangesViewWire,
 	RestoreFileStatusWire,
 } from "@z9t/workflow-ui-protocol";
-import type { Change, ChangeJournal } from "../changes/journal";
+import type { Change, ChangeJournal, RestoreOutcome } from "../changes/journal";
 import {
 	describeChangeFiles,
 	displayWorkspacePath,
@@ -257,7 +257,7 @@ export async function restoreChanges(
 		hooks.ensureIdle();
 		for (const path of groups.keys()) await hooks.validatePath(path);
 	};
-	let outcome: Awaited<ReturnType<ChangeJournal["restoreMany"]>>;
+	let outcome: RestoreOutcome;
 	try {
 		outcome = await journal.restoreMany(
 			selected.map(change => change.id),

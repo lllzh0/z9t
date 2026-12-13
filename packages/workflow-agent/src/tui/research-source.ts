@@ -1,4 +1,12 @@
-import type { Source, SourcePage, SourceReadResult, SourceReportReference } from "../research/types";
+import { openPath } from "@oh-my-pi/pi-coding-agent/utils/open";
+import type { Research } from "../research/research";
+import {
+	SOURCE_RECENT_LIMIT,
+	type Source,
+	type SourcePage,
+	type SourceReadResult,
+	type SourceReportReference,
+} from "../research/types";
 
 type InspectableSource = Source | SourceReadResult;
 
@@ -77,7 +85,7 @@ export function sourceRangeLines(range: InspectableSource["range"]): string[] {
 }
 
 function reportLines(references: readonly SourceReportReference[]): string[] {
-	if (!references.length) return ["报告引用：暂无（当前运行未生成引用此来源的报告）"];
+	if (!references.length) return ["报告引用：当前会话保留的近期报告中未找到引用"];
 	return [
 		`报告引用：${references.reduce((sum, report) => sum + report.claims.length, 0)} 条结论`,
 		...references.flatMap(report =>
@@ -112,8 +120,14 @@ export function sourceChoiceDescription(source: Source): string {
 	return `${sourceAcquisitionLabel(source)} · 显示 ${range.end}/${range.totalChars} 字符${truncated}`;
 }
 
+interface SourceChoice {
+	value: string;
+	label: string;
+	description: string;
+}
+
 /** Menu entries for one bounded source page, including older/newer page actions. */
-export function sourcePageChoices(page: SourcePage): { value: string; label: string; description: string }[] {
+export function sourcePageChoices(page: SourcePage): SourceChoice[] {
 	return [
 		...page.sources.map(source => ({
 			value: source.id,
@@ -133,4 +147,80 @@ export function sourcePageChoices(page: SourcePage): { value: string; label: str
 			? []
 			: [{ value: "newer", label: "较新来源（较大编号）", description: "返回上一页" }]),
 	];
+}
+
+type ChooseSource = (title: string, choices: SourceChoice[], initialValue?: string) => Promise<string | undefined>;
+type ShowSource = (title: string, body: string) => Promise<void>;
+
+function sourceActions(source: SourceReadResult): SourceChoice[] {
+	const { range, coverage } = source;
+	const choices: SourceChoice[] = [];
+	if (range.page === undefined && (coverage.totalPages ?? 0) > 1)
+		choices.push({ value: "firstPage", label: "按页读取第 1 页", description: "PDF 分页读取本机记录" });
+	if (range.nextOffset !== undefined)
+		choices.push({
+			value: "continue",
+			label: `继续读下一段（从第 ${range.nextOffset} 字符）`,
+			description: "读取本机已保存的来源正文",
+		});
+	if (range.nextPage !== undefined)
+		choices.push({ value: "page", label: `读取第 ${range.nextPage} 页`, description: "PDF 分页读取本机记录" });
+	if (sourceOpenTarget(source))
+		choices.push({ value: "open", label: "打开原文", description: "用系统浏览器或编辑器打开来源地址" });
+	choices.push({ value: "done", label: "完成", description: "返回来源列表" });
+	return choices;
+}
+
+async function inspectSource(
+	research: Research,
+	source: Source,
+	choose: ChooseSource,
+	show: ShowSource,
+): Promise<void> {
+	let current: SourceReadResult = source;
+	for (;;) {
+		await show(`${current.id} · ${current.title}`, sourceDetail(current, research.reportReferences(current.id)));
+		const next = await choose("来源操作 · 不请求模型", sourceActions(current));
+		if (next === "open") {
+			const location = sourceOpenTarget(current);
+			if (location) openPath(location);
+			return;
+		}
+		const range = current.range;
+		// Continuation offsets are relative to the current PDF page, if any.
+		if (next === "continue" && range.nextOffset !== undefined)
+			current = await research.inspectSource(source.id, { offset: range.nextOffset, page: range.page });
+		else if (next === "page" && range.nextPage !== undefined)
+			current = await research.inspectSource(source.id, { page: range.nextPage });
+		else if (next === "firstPage") current = await research.inspectSource(source.id, { page: 1 });
+		else return;
+	}
+}
+
+/** Both terminal entry points keep the current page and selection when closing a detail. */
+export async function browseResearchSources(research: Research, choose: ChooseSource, show: ShowSource): Promise<void> {
+	const limit = SOURCE_RECENT_LIMIT;
+	let page = await research.listSources(0, limit);
+	let selected: string | undefined;
+	while (page.sources.length) {
+		const id = await choose(
+			`研究来源 · 第 ${page.offset + 1}–${page.offset + page.sources.length} 条 / 共 ${page.total} 条`,
+			sourcePageChoices(page),
+			selected,
+		);
+		selected = undefined;
+		if (id === "older" && page.nextOffset !== undefined) page = await research.listSources(page.nextOffset, limit);
+		else if (id === "newer") page = await research.listSources(Math.max(0, page.offset - limit), limit);
+		else {
+			const source = page.sources.find(item => item.id === id);
+			if (!source) return;
+			selected = source.id;
+			try {
+				await inspectSource(research, source, choose, show);
+			} catch (error) {
+				await show("研究来源读取失败", error instanceof Error ? error.message : String(error));
+			}
+		}
+	}
+	await show("研究来源", "当前会话尚无来源记录。");
 }

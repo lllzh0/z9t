@@ -4,7 +4,6 @@ import { cfgComposerShape, cfgStatusLinePreset } from "@oh-my-pi/pi-coding-agent
 import { matchesKey, Text, truncateToWidth, type Component } from "@oh-my-pi/pi-tui";
 import { theme } from "@oh-my-pi/pi-tui/theme";
 import { appKey, editorKey } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
-import { openPath } from "@oh-my-pi/pi-coding-agent/utils/open";
 import { isNativeRendering } from "@oh-my-pi/pi-tui/native/state";
 import { runInputHint } from "@z9t/workflow-ui-protocol";
 import type { RunState } from "../runtime/state";
@@ -16,14 +15,7 @@ import { InkLayout } from "./ink-layout";
 import { InkPicker, type InkChoice } from "./ink-picker";
 import { InkDocument } from "./ink-document";
 import { inkPickerHeight, showInkOverlay } from "./ink-overlay";
-import {
-	sourceChoiceDescription,
-	sourceChoiceLabel,
-	sourceDetail,
-	sourceOpenTarget,
-	sourcePageChoices,
-} from "./research-source";
-import { SOURCE_RECENT_LIMIT, type SourceReadResult } from "../research/types";
+import { browseResearchSources } from "./research-source";
 
 /** Persistent while running: the same three effects the placeholder names. */
 class RunInputHintLine implements Component {
@@ -253,9 +245,9 @@ export class InkShell {
 		);
 	}
 
-	#choose(title: string, items: readonly InkChoice[]): Promise<string | undefined> {
+	#choose(title: string, items: readonly InkChoice[], initialValue?: string): Promise<string | undefined> {
 		return this.#overlay<string | undefined>(
-			done => new InkPicker(title, items, done, () => inkPickerHeight(this.mode.ui.terminal.rows)),
+			done => new InkPicker(title, items, done, () => inkPickerHeight(this.mode.ui.terminal.rows), { initialValue }),
 		);
 	}
 	async #document(title: string, body: string): Promise<void> {
@@ -373,117 +365,13 @@ export class InkShell {
 					);
 					break;
 				}
-				case "sources": {
-					const limit = SOURCE_RECENT_LIMIT;
-					let sourcePage = await this.state.research.listSources(0, limit);
-					if (!sourcePage.sources.length) {
-						await this.#document("研究来源", "当前会话尚无来源记录。");
-						break;
-					}
-					let source;
-					for (;;) {
-						const first = sourcePage.offset + 1;
-						const last = sourcePage.offset + sourcePage.sources.length;
-						const id = await this.#choose(
-							`研究来源 · 第 ${first}–${last} 条 / 共 ${sourcePage.total} 条`,
-							sourcePageChoices(sourcePage),
-						);
-						if (id === "older" && sourcePage.nextOffset !== undefined) {
-							sourcePage = await this.state.research.listSources(sourcePage.nextOffset, limit);
-							continue;
-						}
-						if (id === "newer") {
-							sourcePage = await this.state.research.listSources(Math.max(0, sourcePage.offset - limit), limit);
-							continue;
-						}
-						source = sourcePage.sources.find(item => item.id === id);
-						break;
-					}
-					if (!source) break;
-					let offset: number | undefined;
-					let page: number | undefined;
-					for (;;) {
-						let current = source as SourceReadResult;
-						if (offset !== undefined || page !== undefined) {
-							try {
-								current = await this.state.research.inspectSource(source.id, { offset, page });
-							} catch (error) {
-								await this.#document(
-									"研究来源读取失败",
-									error instanceof Error ? error.message : String(error),
-								);
-								break;
-							}
-						}
-						await this.#document(
-							`${current.id} · ${current.title}`,
-							sourceDetail(current, this.state.research.reportReferences(current.id)),
-						);
-						const range = current.range;
-						const next = await this.#choose("来源操作 · 不请求模型", [
-							...(range.page === undefined && (current.coverage.totalPages ?? 0) > 1
-								? [
-										{
-											value: "firstPage",
-											label: "按页读取第 1 页",
-											description: "PDF 分页读取本机记录",
-										},
-									]
-								: []),
-							...(range.nextOffset !== undefined
-								? [
-										{
-											value: "continue",
-											label: `继续读下一段（从第 ${range.nextOffset} 字符）`,
-											description: "读取本机已保存的来源正文",
-										},
-									]
-								: []),
-							...(range.nextPage !== undefined
-								? [
-										{
-											value: "page",
-											label: `读取第 ${range.nextPage} 页`,
-											description: "PDF 分页读取本机记录",
-										},
-									]
-								: []),
-							...(sourceOpenTarget(current)
-								? [
-										{
-											value: "open",
-											label: "打开原文",
-											description: "用系统浏览器或编辑器打开来源地址",
-										},
-									]
-								: []),
-							{ value: "done", label: "完成", description: "返回来源列表" },
-						]);
-						if (next === "continue" && range.nextOffset !== undefined) {
-							offset = range.nextOffset;
-							// A page read may also have a character continuation; keep
-							// the page so offsets stay relative to that page's text.
-							page = range.page;
-							continue;
-						}
-						if (next === "page" && range.nextPage !== undefined) {
-							page = range.nextPage;
-							offset = undefined;
-							continue;
-						}
-						if (next === "firstPage") {
-							page = 1;
-							offset = undefined;
-							continue;
-						}
-						if (next === "open") {
-							const location = sourceOpenTarget(current);
-							if (location) openPath(location);
-						}
-						break;
-					}
+				case "sources":
+					await browseResearchSources(
+						this.state.research,
+						(title, choices, initialValue) => this.#choose(title, choices, initialValue),
+						(title, body) => this.#document(title, body),
+					);
 					break;
-				}
 				case "execution":
 					this.mode.setToolsExpanded(!this.mode.toolOutputExpanded);
 					break;

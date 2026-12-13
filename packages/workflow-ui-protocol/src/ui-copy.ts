@@ -303,3 +303,9 @@ export function formatProjectRules(rules: ProjectRulesSnapshot): string {
 	);
 	return lines.join("\n");
 }
+
+export function formatApprovalTimeout(ms: number): string {
+	if (ms % 60_000 === 0) return `${ms / 60_000} 分钟`;
+	if (ms % 1_000 === 0) return `${ms / 1_000} 秒`;
+	return `${ms} 毫秒`;
+}

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import * as path from "node:path";
 import * as os from "node:os";
 import { CombinedAutocompleteProvider, Editor } from "@oh-my-pi/pi-tui";
+import type { Config } from "../src/config/config";
 import type { Resources } from "../src/runtime/resources";
 import { productCommandCatalog } from "../src/tui/commands";
 import { fixture, HOST_TEST_TIMEOUT } from "./helpers";
@@ -24,7 +25,7 @@ function messageText(content: unknown): string {
 }
 
 async function runSkillWorker(
-	f: Awaited<ReturnType<typeof fixture>>,
+	f: { home: string; cwd: string; config: Config },
 	scenario?: "restore" | "continue" | "interrupt-thinking" | "resume-continue" | "resume-continue-c",
 	resume?: string,
 ) {
