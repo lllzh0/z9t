@@ -163,8 +163,20 @@ test("terminal failed and timed-out commands keep an unknown-impact warning; cod
 	const timedOutOnly = renderTranscript([message("prompt", "user"), timedOut], item => item.text);
 	expect(timedOutOnly).toContain("本轮有 1 条命令失败/超时，可能有未记录的影响");
 
+	const cancelled: TranscriptEntry = {
+		id: "4:result",
+		role: "tool",
+		text: "command cancelled",
+		at: 1,
+		error: true,
+		tool: { name: "bash", status: "failed", job: { id: "job-3", command: "sleep 9", status: "cancelled" } },
+	};
+	const cancelledOnly = renderTranscript([message("prompt", "user"), cancelled], item => item.text);
+	expect(cancelledOnly).toContain("本轮有 1 条命令取消/中断，可能有未记录的影响");
+	expect(cancelledOnly).not.toContain("失败/超时");
+
 	const codeRun: TranscriptEntry = {
-		id: "3:result",
+		id: "5:result",
 		role: "tool",
 		text: "script finished",
 		at: 1,
@@ -174,6 +186,51 @@ test("terminal failed and timed-out commands keep an unknown-impact warning; cod
 	expect(rendered).toContain("命令影响（范围未知）");
 	expect(rendered).toContain("本轮有 1 条命令成功执行");
 	expect(rendered).not.toContain("命令失败/超时");
+});
+
+test("background bash uses live job status and stays visible when no live job exists", () => {
+	const background: TranscriptEntry = {
+		id: "1:result",
+		role: "tool",
+		text: "started in background",
+		at: 1,
+		tool: {
+			name: "bash",
+			status: "succeeded",
+			job: { id: "job-bg", command: "long-running &", status: "running" },
+		},
+	};
+	const noLive = renderTranscript([message("prompt", "user"), background], item => item.text);
+	expect(noLive).toContain("命令影响（范围未知）");
+	expect(noLive).toContain("本轮有 1 条命令仍在运行或状态未知，可能有未记录的影响");
+	expect(noLive).not.toContain("条命令成功执行");
+
+	const liveSucceeded = renderTranscript([message("prompt", "user"), background], item => item.text, {
+		jobs: [
+			{
+				id: "job-bg",
+				command: "long-running &",
+				status: "succeeded",
+				startedAt: 1,
+				exitCode: 0,
+			},
+		],
+	});
+	expect(liveSucceeded).toContain("本轮有 1 条命令成功执行");
+	expect(liveSucceeded).not.toContain("仍在运行或状态未知");
+
+	const liveFailed = renderTranscript([message("prompt", "user"), background], item => item.text, {
+		jobs: [
+			{
+				id: "job-bg",
+				command: "long-running &",
+				status: "failed",
+				startedAt: 1,
+				exitCode: 1,
+			},
+		],
+	});
+	expect(liveFailed).toContain("本轮有 1 条命令失败/超时，可能有未记录的影响");
 });
 
 test("running turns, failed results and pending calls cannot advertise a file change", () => {

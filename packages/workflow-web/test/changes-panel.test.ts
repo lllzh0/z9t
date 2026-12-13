@@ -73,8 +73,8 @@ test("restore results separate files that needed no change", () => {
 				path: "/workspace/ephemeral.txt",
 				relativePath: "ephemeral.txt",
 				action: "delete",
-				status: "restored",
-				message: "无需恢复：已处于本轮开始时的状态",
+				status: "unchanged",
+				message: "已处于本轮开始时的状态",
 			},
 		],
 		restored: 0,
@@ -86,5 +86,6 @@ test("restore results separate files that needed no change", () => {
 	};
 	const rendered = renderChangesPanel({ restore });
 	expect(rendered).toContain("已恢复 0 个文件，1 个无需恢复。");
-	expect(rendered).toContain("无需恢复：已处于本轮开始时的状态");
+	expect(rendered).toContain("无需恢复 · 已处于本轮开始时的状态");
+	expect(rendered).not.toContain("已恢复 · 无需恢复");
 });

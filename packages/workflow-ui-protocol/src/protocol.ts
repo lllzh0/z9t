@@ -910,7 +910,7 @@ export interface ChangesPreviewWire {
 	boundary: string;
 }
 
-export type RestoreFileStatusWire = "restored" | "conflict" | "pending";
+export type RestoreFileStatusWire = "restored" | "unchanged" | "conflict" | "pending";
 
 export interface ChangesRestoreWire {
 	revision: string;

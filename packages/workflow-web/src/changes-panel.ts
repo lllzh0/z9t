@@ -18,7 +18,7 @@ export interface ChangesPanelState {
 }
 
 const actionLabels = { delete: "删除", overwrite: "覆盖", recreate: "重建" } as const;
-const statusLabels = { restored: "已恢复", conflict: "冲突", pending: "未处理" } as const;
+const statusLabels = { restored: "已恢复", unchanged: "无需恢复", conflict: "冲突", pending: "未处理" } as const;
 
 function timeLabel(value: string): string {
 	const date = new Date(value);

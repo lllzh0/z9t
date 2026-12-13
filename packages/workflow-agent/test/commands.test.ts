@@ -79,6 +79,56 @@ test("restore preview separates files that will be deleted, recreated or overwri
 });
 
 test(
+	"the undo preview and selector strip control characters from file names",
+	async () => {
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "undo-unsafe-path-")));
+		const cwd = path.join(root, "work");
+		await fs.mkdir(cwd);
+		const weird = path.join(cwd, "evil\u001b[31m-\u202efile\n.txt");
+		const journal = new ChangeJournal(path.join(root, "state"), cwd);
+		const policy = new Policy(cwd, { readRoots: [], writeRoots: [], allowNetwork: false });
+		policy.setApprover(async () => "once");
+		let previewText = "";
+		let selectorTitle = "";
+		const ctx = {
+			hasUI: true,
+			mode: "tui",
+			ui: {
+				editor: async (_title: string, text: string) => {
+					previewText = text;
+					return "";
+				},
+				select: async (title: string) => {
+					selectorTitle = title;
+					return "取消恢复";
+				},
+				notify: () => {},
+			},
+		} as unknown as ExtensionContext;
+		try {
+			await journal.capture("turn-unsafe", weird, () => Bun.write(weird, "agent"));
+			await restoreFromCommand(
+				{ cwd, policy, journal, jobs: { hasActiveJobs: false } } as RunState,
+				ctx,
+				{} as ExtensionAPI,
+				journal.latestTurn(),
+				() => {},
+			);
+			expect(previewText).toContain("evil[31m-file.txt");
+			expect(previewText).not.toContain("\u001b");
+			expect(previewText).not.toContain("\u202e");
+			expect(selectorTitle).toContain("evil[31m-file.txt");
+			expect(selectorTitle).not.toContain("\u001b");
+			expect(selectorTitle).not.toContain("\u202e");
+		} finally {
+			await journal.close();
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
 	"a confirmed undo restores once and a stale selection cannot restore twice",
 	async () => {
 		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "undo-once-")));

@@ -121,6 +121,10 @@
 	color: var(--ok);
 }
 
+.change-status[data-status="unchanged"] {
+	color: var(--muted);
+}
+
 .change-status[data-status="conflict"] {
 	color: var(--danger);
 }

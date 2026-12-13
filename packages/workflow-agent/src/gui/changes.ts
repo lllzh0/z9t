@@ -291,13 +291,22 @@ export async function restoreChanges(
 		throw failure;
 	}
 	const unchanged = new Set(outcome.unchanged);
-	const files: ChangesRestoreWire["files"] = plans.map(plan => ({
-		path: plan.path,
-		relativePath: displayWorkspacePath(cwd, plan.path),
-		action: plan.action,
-		status: "restored",
-		...(unchanged.has(plan.path) ? { message: "无需恢复：已处于本轮开始时的状态" } : {}),
-	}));
+	const files: ChangesRestoreWire["files"] = plans.map(plan =>
+		unchanged.has(plan.path)
+			? {
+					path: plan.path,
+					relativePath: displayWorkspacePath(cwd, plan.path),
+					action: plan.action,
+					status: "unchanged",
+					message: "已处于本轮开始时的状态",
+				}
+			: {
+					path: plan.path,
+					relativePath: displayWorkspacePath(cwd, plan.path),
+					action: plan.action,
+					status: "restored",
+				},
+	);
 	return {
 		revision: revisionOf(journal.pendingIds()),
 		turn: input.turn,

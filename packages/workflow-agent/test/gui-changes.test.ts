@@ -264,8 +264,8 @@ test(
 				files: [
 					{
 						relativePath: "ephemeral.txt",
-						status: "restored",
-						message: expect.stringContaining("无需恢复"),
+						status: "unchanged",
+						message: "已处于本轮开始时的状态",
 					},
 				],
 			});

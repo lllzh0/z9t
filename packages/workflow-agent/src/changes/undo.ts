@@ -81,7 +81,10 @@ export function describeChangeFiles(changes: readonly Change[]): ChangeFilePlan[
 }
 
 /** Start-of-turn to final recorded state for one file. */
-export function turnFilePreview(changes: readonly Change[]): {
+export function turnFilePreview(
+	changes: readonly Change[],
+	displayPath?: string,
+): {
 	diff: string;
 	truncated: boolean;
 	beforeBytes: number;
@@ -90,7 +93,7 @@ export function turnFilePreview(changes: readonly Change[]): {
 	const first = changes[0];
 	const last = changes.at(-1);
 	if (!first || !last) throw new Error("没有可预览的修改记录");
-	const preview = changePreview(first.path, first.before, last.after ?? "", false);
+	const preview = changePreview(displayPath ?? first.path, first.before, last.after ?? "", false);
 	return {
 		diff: preview.diff,
 		truncated: preview.previewTruncated === true,
@@ -118,7 +121,7 @@ const restoreActionLabels: Record<RestoreAction, string> = {
  * characters can spoof lines or reorder the menu, so they are stripped; the
  * remaining text is trimmed and bounded.
  */
-function terminalSafe(value: string, limit: number): string {
+export function terminalSafe(value: string, limit: number): string {
 	const safe = value.replace(/[\p{Cc}\p{Cf}]/gu, "").trim();
 	return safe.length > limit ? `${safe.slice(0, limit)}…` : safe;
 }
