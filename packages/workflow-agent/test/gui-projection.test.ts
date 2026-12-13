@@ -672,3 +672,60 @@ test("same-millisecond failures with different text keep distinct recovery keys"
 	expect(keys[0]).not.toBe(keys[1]);
 	expect(keys[0]).toBeTruthy();
 });
+
+test("an image-only first prompt is a recovery state, not a missing prompt", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{ role: "user", content: [{ type: "image", data: "BASE64" }], timestamp: 1 },
+			{ role: "assistant", content: [], stopReason: "error", errorMessage: "401 Unauthorized", timestamp: 2 },
+		]),
+	);
+	expect(entries.at(-1)?.recovery).toMatchObject({
+		prompt: "",
+		promptHasImages: true,
+	});
+	expect(entries.at(-1)?.recovery?.prompt).not.toContain("[图片]");
+});
+
+test("an image-only mid-session prompt does not fall back to the earlier text turn", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{ role: "user", content: "EARLIER_TEXT_TURN", timestamp: 1 },
+			{ role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop", timestamp: 2 },
+			{ role: "user", content: [{ type: "image", data: "BASE64" }], timestamp: 3 },
+			{ role: "assistant", content: [], stopReason: "error", errorMessage: "timeout", timestamp: 4 },
+		]),
+	);
+	expect(entries.at(-1)?.recovery).toMatchObject({
+		prompt: "",
+		promptHasImages: true,
+	});
+});
+
+test("a started-then-interrupted structured result is unknown, not failed", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{ role: "user", content: "INTERRUPTED_STARTED", timestamp: 1 },
+			{
+				role: "assistant",
+				content: [{ type: "toolCall", id: "call-started", name: "bash", arguments: { command: "sleep 5" } }],
+				stopReason: "toolUse",
+				timestamp: 2,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "call-started",
+				toolName: "bash",
+				content: [{ type: "text", text: "Skipped due to an interrupt; inspect before retrying." }],
+				details: { __interrupted: true, source: "interrupt_skipped", execution: "started" },
+				isError: true,
+				timestamp: 3,
+			},
+			{ role: "assistant", content: [], stopReason: "aborted", errorMessage: "Interrupted by user", timestamp: 4 },
+		]),
+	);
+	expect(entries.at(-1)?.recovery).toMatchObject({
+		completed: [],
+		unknown: [{ name: "bash" }],
+	});
+});

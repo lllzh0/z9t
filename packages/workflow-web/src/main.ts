@@ -2105,8 +2105,14 @@ function adoptRecoveryPrompt(entryId: string): void {
 	if (entry.recovery.delivery === "unconfirmed" && !recoveryChecked.has(recoveryStorageKey(recoveryKeyOf(entry))))
 		return;
 	const prompt = promptForRecovery(state.transcript, entryId);
-	if (!prompt) {
+	if (prompt === undefined) {
 		pushNotice("warning", "找不到这条失败消息对应的原输入，未填充草稿。");
+		return;
+	}
+	if (prompt === "" && entry.recovery.promptHasImages) {
+		pushNotice("warning", "原输入只有图片；图片无法在输入框恢复。请重新附上图片后再发送。");
+		render();
+		appRoot.querySelector<HTMLTextAreaElement>("#draft")?.focus({ preventScroll: true });
 		return;
 	}
 	if (draft.trim() && draft.trim() !== prompt.trim()) {
@@ -5245,12 +5251,12 @@ function renderRecoveryBlock(entry: TranscriptEntry): string {
 				: recovery.unknown.length
 					? "有结果未知的操作；确认后才会重试"
 					: "";
-	const editDisabled = !canSend() || !prompt || busy || (unconfirmed && !checked);
+	const editDisabled = !canSend() || prompt === undefined || busy || (unconfirmed && !checked);
 	const editTitle = !canSend()
 		? "只读窗口：恢复操作需要先接管控制"
 		: unconfirmed && !checked
 			? "请求可能未送达；请先查看最近消息再编辑重发"
-			: !prompt
+			: prompt === undefined
 				? "找不到这条失败消息对应的原输入"
 				: busy
 					? "正在处理这条失败恢复"

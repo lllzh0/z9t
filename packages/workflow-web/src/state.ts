@@ -162,6 +162,14 @@ export function applyEvent(state: WorkbenchState, event: GuiEvent): WorkbenchSta
 				),
 			};
 		}
+		case "transcript.remove": {
+			if (state.session && !sameSession(state.session, event.payload.session)) return next;
+			const removed = new Set(event.payload.entryIds);
+			return {
+				...next,
+				transcript: state.transcript.filter(entry => !removed.has(entry.id)),
+			};
+		}
 		case "transcript.delta": {
 			if (state.session && !sameSession(state.session, event.payload.session)) return next;
 			return {

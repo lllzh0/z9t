@@ -945,6 +945,7 @@ export type GuiEvent =
 	| GuiEventEnvelope<"transcript.replace", TranscriptPage>
 	| GuiEventEnvelope<"transcript.delta", { session: SessionKey; entries: TranscriptEntry[] }>
 	| GuiEventEnvelope<"transcript.append", { session: SessionKey; entries: TranscriptEntry[] }>
+	| GuiEventEnvelope<"transcript.remove", { session: SessionKey; entryIds: string[] }>
 	| GuiEventEnvelope<"runtime", RuntimeSnapshot>
 	| GuiEventEnvelope<"jobs", { jobs: JobSummary[] }>
 	| GuiEventEnvelope<"interaction", PendingInteraction>

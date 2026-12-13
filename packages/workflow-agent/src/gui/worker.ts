@@ -2191,9 +2191,11 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 				if (message.role === "assistant") partial = undefined;
 				const projected = projectMessage(message, key);
 				if (!projected.length) break;
+				let removedStopped: string[] = [];
 				if (projected.some(entry => entry.id.endsWith(":stopped"))) {
 					// Parallel interrupted results each end with their own message:
-					// keep one stopped card for the current turn.
+					// keep one stopped card for the current turn. The browser already
+					// rendered the earlier card, so it must be told to remove it.
 					let lastUser = -1;
 					for (let index = completedEntries.length - 1; index >= 0; index--) {
 						if (completedEntries[index]?.role === "user") {
@@ -2201,12 +2203,20 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 							break;
 						}
 					}
+					removedStopped = completedEntries
+						.filter((entry, index) => index > lastUser && entry.id.endsWith(":stopped"))
+						.map(entry => entry.id);
 					completedEntries = completedEntries.filter(
 						(entry, index) => index <= lastUser || !entry.id.endsWith(":stopped"),
 					);
 				}
 				const sourceId = persistedSourceId(message);
 				const entries = sourceId ? sourcedEntries(projected, sourceId) : projected;
+				if (removedStopped.length)
+					channel.event(workspace.scope(), "transcript.remove", {
+						session: { presetId: presetId(), sessionId: host.state.sessionId },
+						entryIds: removedStopped,
+					});
 				completedEntries = [...completedEntries, ...entries].slice(-100);
 				channel.event(workspace.scope(), "transcript.append", {
 					session: { presetId: presetId(), sessionId: host.state.sessionId },

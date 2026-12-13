@@ -180,8 +180,14 @@ function unknownToolOutcome(message: ReadableMessage, text: string): boolean {
 	if (/^Interrupted by user\.?$/i.test(text)) return true;
 	if (/\boutcome is unknown\b/i.test(text)) return true;
 	if (/\bmay still be running\b/i.test(text)) return true;
-	const details = message.details as { outcome?: unknown; pendingToolCall?: unknown } | undefined;
-	return details?.outcome === "unknown" || details?.pendingToolCall === true;
+	const details = message.details as
+		| { outcome?: unknown; pendingToolCall?: unknown; __interrupted?: unknown; execution?: unknown }
+		| undefined;
+	return (
+		details?.outcome === "unknown" ||
+		details?.pendingToolCall === true ||
+		(details?.__interrupted === true && details.execution === "started")
+	);
 }
 
 /**
@@ -252,7 +258,9 @@ function promptTextOf(message: ReadableMessage): { text: string; hasImages: bool
 		text = parts.join("\n");
 	}
 	text = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, "").trim();
-	if (!text) return undefined;
+	// An image-only prompt still has a recovery state: the image cannot be
+	// restored, but the browser must not fall back to the "[图片]" transcript.
+	if (!text && !hasImages) return undefined;
 	return { text, hasImages };
 }
 

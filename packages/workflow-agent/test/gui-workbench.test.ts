@@ -4516,3 +4516,64 @@ test("an image prompt is flagged instead of claiming the full input was restored
 	expect(notices).toContain("包含图片");
 	expect(notices).not.toContain("可编辑文字已放回");
 });
+
+test("an image-only prompt never restores the transcript placeholder or claims success", async () => {
+	const failed: TranscriptEntry = {
+		id: "1:error",
+		role: "notice",
+		text: "401 Unauthorized",
+		at: 2,
+		error: true,
+		recovery: {
+			kind: "credential",
+			delivery: "confirmed",
+			retryable: true,
+			completed: [],
+			unknown: [],
+			prompt: "",
+			promptHasImages: true,
+			key: "image-only-key",
+		},
+	};
+	const gui = await workbench(new Map(), {
+		...snapshot,
+		runtime: { ...snapshot.runtime!, status: "idle" as const },
+		transcript: [{ id: "0:user", role: "user" as const, text: "[图片]", at: 1 }, failed],
+	});
+	gui.control(true);
+	gui.select<HTMLButtonElement>('[data-recovery-edit="1:error"]').click();
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("");
+	const notices = gui.document.querySelector(".notices")?.textContent ?? "";
+	expect(notices).toContain("只有图片");
+	expect(notices).toContain("重新附上图片");
+	expect(notices).not.toContain("可编辑文字已放回");
+});
+
+test("the live client removes an earlier stopped card when a parallel result replaces it", async () => {
+	const stopped = (id: string, key: string): TranscriptEntry => ({
+		id,
+		role: "notice",
+		text: "回答已停止",
+		at: 10,
+		recovery: {
+			kind: "cancelled",
+			delivery: "confirmed",
+			retryable: true,
+			completed: [],
+			unknown: [{ name: "bash" }],
+			key,
+		},
+	});
+	const gui = await workbench(new Map(), {
+		...snapshot,
+		runtime: { ...snapshot.runtime!, status: "idle" as const },
+		transcript: [],
+	});
+	gui.control(true);
+	gui.emit("transcript.append", { session, entries: [stopped("m3:stopped", "stop-1")] });
+	expect(gui.document.querySelectorAll(".entry-recovery")).toHaveLength(1);
+	gui.emit("transcript.remove", { session, entryIds: ["m3:stopped"] });
+	gui.emit("transcript.append", { session, entries: [stopped("m4:stopped", "stop-2")] });
+	expect(gui.document.querySelectorAll(".entry-recovery")).toHaveLength(1);
+	expect(gui.document.querySelector(".entry-recovery")?.textContent).toContain("回答已停止");
+});

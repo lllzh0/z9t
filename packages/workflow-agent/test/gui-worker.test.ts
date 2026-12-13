@@ -2516,6 +2516,14 @@ test(
 		]);
 		f.reviewReply("allow");
 		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		const liveEntries = new Map<string, TranscriptEntry>();
+		const off = client.onEvent(event => {
+			if (event.type === "transcript.append") {
+				for (const entry of event.payload.entries) liveEntries.set(entry.id, entry);
+			} else if (event.type === "transcript.remove") {
+				for (const id of event.payload.entryIds) liveEntries.delete(id);
+			}
+		});
 		try {
 			const { runtime: target } = await client.waitReady();
 			await client.execute({
@@ -2563,7 +2571,11 @@ test(
 				await Bun.sleep(20);
 			}
 			expect(stopped).toHaveLength(1);
+			// The live event stream (not just a later snapshot) must also contain
+			// exactly one stopped card after two interrupted results.
+			expect([...liveEntries.values()].filter(entry => entry.id.endsWith(":stopped"))).toHaveLength(1);
 		} finally {
+			off();
 			await client.close();
 			restoreKey();
 			await f.close();
