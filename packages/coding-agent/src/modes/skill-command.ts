@@ -33,6 +33,8 @@ type SkillPromptOptions = {
 
 interface InvokeSkillCommandOptions {
 	propagateErrors?: boolean;
+	/** Preflight dropped this skill before it could start or enter a queue. */
+	onDispatchDropped?: () => void;
 	queueOnly?: boolean;
 	images?: ImageContent[];
 	imageLinks?: (string | undefined)[];
@@ -108,7 +110,8 @@ export async function invokeSkillCommandFromText(
 				{ imageLinks: options?.imageLinks },
 			);
 		}
-		await ctx.session.promptCustomMessage(built.message, promptOptions);
+		const dispatched = await ctx.session.promptCustomMessage(built.message, promptOptions);
+		if (dispatched === false) options?.onDispatchDropped?.();
 		return true;
 	} catch (err) {
 		if (optimistic) ctx.clearOptimisticSkillMessage();

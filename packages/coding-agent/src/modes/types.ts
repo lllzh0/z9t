@@ -54,7 +54,20 @@ import type { OAuthManualInputManager } from "./oauth-manual-input";
 import type { Theme } from "@oh-my-pi/pi-tui/theme";
 import type { TodoItem, TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 
+export interface SkillRecovery {
+	text: string;
+	images?: ImageContent[];
+	imageLinks?: (string | undefined)[];
+	reject: () => boolean;
+}
+
+export interface CompactionQueueOptions {
+	preserveDraft?: boolean;
+	skillRecovery?: SkillRecovery;
+}
+
 export type CompactionQueuedMessage = {
+	skillRecovery?: SkillRecovery;
 	text: string;
 	mode: "steer" | "followUp";
 	images?: ImageContent[];
@@ -342,7 +355,7 @@ export interface InteractiveModeContext {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean },
+		options?: CompactionQueueOptions,
 	): void;
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
 	flushPendingBashComponents(): void;

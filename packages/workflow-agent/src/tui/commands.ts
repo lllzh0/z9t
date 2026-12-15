@@ -8,7 +8,7 @@ import { prompt } from "@oh-my-pi/pi-utils";
 import type { RunState } from "../runtime/state";
 import { parseProductCommand } from "../control/input";
 import type { Change } from "../changes/journal";
-import { latestFileTurn, describeRestore, restoreFileChanges, terminalSafe, turnFilePreview } from "../changes/undo";
+import { latestFileTurn, describeRestore, fullPathLabel, restoreFileChanges, turnFilePreview } from "../changes/undo";
 import { redact } from "../storage";
 import undoneMessage from "../prompts/files-undone.md" with { type: "text" };
 import { mcpMenu } from "./mcp-menu";
@@ -339,7 +339,7 @@ export async function restoreFromCommand(
 	const grouped = new Map<string, Change[]>();
 	for (const change of pending) grouped.set(change.path, [...(grouped.get(change.path) ?? []), change]);
 	const diffs = [...grouped.values()].map(changes => {
-		const displayPath = terminalSafe(changes[0]!.path, 160);
+		const displayPath = fullPathLabel(changes[0]!.path);
 		return { path: displayPath, ...turnFilePreview(changes, displayPath) };
 	});
 	const actionLabel = (action: "delete" | "overwrite" | "recreate"): string =>
@@ -368,7 +368,7 @@ export async function restoreFromCommand(
 							overwriteCount: preview.overwriteCount,
 							recreateCount: preview.recreateCount,
 							files: preview.files.map(file => ({
-								path: terminalSafe(file.path, 160),
+								path: fullPathLabel(file.path),
 								action: actionLabel(file.action),
 								changes: file.changes,
 							})),
@@ -386,7 +386,7 @@ export async function restoreFromCommand(
 			// every path on hosts whose editor cannot render the preview. Keep the
 			// title short enough for the selector; the preview has the full list.
 			const shown = preview.files.slice(0, 8);
-			const lines = shown.map(file => `${actionLabel(file.action)}：${terminalSafe(file.path, 160)}`);
+			const lines = shown.map(file => `${actionLabel(file.action)}：${fullPathLabel(file.path)}`);
 			if (preview.files.length > shown.length)
 				lines.push(`……还有 ${preview.files.length - shown.length} 个文件，完整列表见预览。`);
 			const choice = await ctx.ui.select(

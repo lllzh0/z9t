@@ -4,10 +4,11 @@ import * as path from "node:path";
 import * as os from "node:os";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/sdk";
 import { ChangeJournal } from "../src/changes/journal";
-import { describeRestore } from "../src/changes/undo";
+import { describeRestore, resolveRestoreMenuChoice, restoreMenuChoices } from "../src/changes/undo";
 import { Policy } from "../src/policy/policy";
 import type { RunState } from "../src/runtime/state";
 import { restoreFromCommand } from "../src/tui/commands";
+import { productExtension } from "../src/tui/extension";
 import { fixture, HOST_TEST_TIMEOUT } from "./helpers";
 
 for (const partial of [false, true])
@@ -394,6 +395,315 @@ test("undo confirmation caps long path lists and keeps the full preview", async 
 	expect(confirmationText).toContain("写入中若某文件变化会停止并列出已恢复文件");
 	expect(confirmationText).not.toContain("整批都不会写入");
 });
+
+test(
+	"the second long-prefix file previews, confirms and restores itself without touching the first",
+	async () => {
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "undo-same-prefix-")));
+		const cwd = path.join(root, "work");
+		const longDir = path.join(cwd, "d".repeat(90), "e".repeat(90));
+		const first = path.join(longDir, "one.txt");
+		const second = path.join(longDir, "two.txt");
+		await Bun.write(first, "first original");
+		await Bun.write(second, "second original");
+		const journal = new ChangeJournal(path.join(root, "state"), cwd);
+		const policy = new Policy(cwd, { readRoots: [], writeRoots: [], allowNetwork: false });
+		policy.setApprover(async () => "once");
+		let phase: "preview-cancel" | "confirm-cancel" | "confirm" = "preview-cancel";
+		let previewText = "";
+		let confirmationText = "";
+		const notifications: string[] = [];
+		const messages: string[] = [];
+		const api = {
+			sendMessage(message: { content: unknown }) {
+				if (typeof message.content === "string") messages.push(message.content);
+			},
+		} as ExtensionAPI;
+		const ctx = {
+			hasUI: true,
+			mode: "tui",
+			ui: {
+				editor: async (_title: string, text?: string) => {
+					previewText = text ?? "";
+					return phase === "preview-cancel" ? undefined : "";
+				},
+				select: async (title: string) => {
+					confirmationText = title;
+					return phase === "confirm-cancel" ? "取消恢复" : "确认恢复";
+				},
+				notify: (message: string) => notifications.push(message),
+			},
+		} as unknown as ExtensionContext;
+		const state = { cwd, policy, journal, jobs: { hasActiveJobs: false } } as RunState;
+		try {
+			await journal.capture("turn-prefix", first, () => Bun.write(first, "first agent edit"));
+			await journal.capture("turn-prefix", second, () => Bun.write(second, "second agent edit"));
+			const choices = restoreMenuChoices(journal.pendingTurns(), cwd);
+			const rows = choices.filter(choice => choice.path !== undefined);
+			expect(rows.map(choice => choice.label)).toEqual([
+				expect.stringContaining("one.txt"),
+				expect.stringContaining("two.txt"),
+			]);
+			expect(rows[0]!.label).not.toBe(rows[1]!.label);
+			const target = resolveRestoreMenuChoice(choices, rows[1]!.label);
+			expect(target?.path).toBe(second);
+			expect(target?.path).not.toBe(first);
+			expect((await journal.stats()).pending).toBe(2);
+			const relativeSecond = path.relative(cwd, second).split(path.sep).join("/");
+			expect(relativeSecond.length).toBeGreaterThan(160);
+
+			// Esc at the preview must not write anything.
+			await restoreFromCommand(
+				state,
+				ctx,
+				api,
+				journal.turnChanges(target!.turn).filter(change => change.path === target!.path),
+				() => {},
+			);
+			expect(notifications.at(-1)).toContain("已取消恢复");
+			expect(await Bun.file(first).text()).toBe("first agent edit");
+			expect(await Bun.file(second).text()).toBe("second agent edit");
+			expect((await journal.stats()).pending).toBe(2);
+
+			// Declining the second confirmation also leaves both files untouched.
+			phase = "confirm-cancel";
+			await restoreFromCommand(
+				state,
+				ctx,
+				api,
+				journal.turnChanges(target!.turn).filter(change => change.path === target!.path),
+				() => {},
+			);
+			expect(notifications.at(-1)).toContain("已取消恢复");
+			expect(await Bun.file(first).text()).toBe("first agent edit");
+			expect(await Bun.file(second).text()).toBe("second agent edit");
+
+			// The preview and confirmation show the complete second path, not the
+			// shared 160-character prefix.
+			phase = "confirm";
+			previewText = "";
+			await restoreFromCommand(
+				state,
+				ctx,
+				api,
+				journal.turnChanges(target!.turn).filter(change => change.path === target!.path),
+				() => {},
+			);
+			expect(previewText).toContain(relativeSecond);
+			expect(confirmationText).toContain(relativeSecond);
+			expect(await Bun.file(second).text()).toBe("second original");
+			expect(await Bun.file(first).text()).toBe("first agent edit");
+			expect(journal.list().find(change => change.path === second)?.restored).toBe(true);
+			expect(journal.list().find(change => change.path === first)?.restored).toBe(false);
+			expect((await journal.stats()).pending).toBe(1);
+		} finally {
+			await journal.close();
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
+	"the same path pending in two turns stays resolvable and restores each turn separately",
+	async () => {
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "undo-cross-turn-")));
+		const cwd = path.join(root, "work");
+		const target = path.join(cwd, "a.txt");
+		await Bun.write(target, "user original");
+		const journal = new ChangeJournal(path.join(root, "state"), cwd);
+		const policy = new Policy(cwd, { readRoots: [], writeRoots: [], allowNetwork: false });
+		policy.setApprover(async () => "once");
+		const notifications: string[] = [];
+		const ctx = {
+			hasUI: true,
+			mode: "tui",
+			ui: {
+				editor: async () => "",
+				select: async () => "确认恢复",
+				notify: (message: string) => notifications.push(message),
+			},
+		} as unknown as ExtensionContext;
+		const state = { cwd, policy, journal, jobs: { hasActiveJobs: false } } as RunState;
+		const api = {
+			sendMessage() {},
+		} as unknown as ExtensionAPI;
+		try {
+			await journal.capture("turn-early", target, () => Bun.write(target, "first agent edit"));
+			await journal.capture("turn-late", target, () => Bun.write(target, "second agent edit"));
+			const turns = journal.pendingTurns();
+			expect(turns).toHaveLength(2);
+			const choices = restoreMenuChoices(turns, cwd);
+			const rows = choices.filter(choice => choice.path === target);
+			expect(rows).toHaveLength(2);
+			expect(rows.every(choice => choice.conflict !== true)).toBe(true);
+			expect(rows.map(choice => choice.label)).toEqual([
+				expect.stringContaining("轮次 1"),
+				expect.stringContaining("轮次 2"),
+			]);
+			const early = rows.find(choice => choice.turn === "turn-early")!;
+			const late = rows.find(choice => choice.turn === "turn-late")!;
+			expect(resolveRestoreMenuChoice(choices, early.label)).toMatchObject({
+				turn: "turn-early",
+				path: target,
+			});
+			expect(resolveRestoreMenuChoice(choices, late.label)).toMatchObject({
+				turn: "turn-late",
+				path: target,
+			});
+			const changeIn = (turn: string) => journal.turnChanges(turn).find(change => change.path === target)!;
+			const earlyChange = changeIn("turn-early");
+			const lateChange = changeIn("turn-late");
+
+			// Restore the newer turn first. The older turn is a separate choice and
+			// must remain pending and unmodified by this restore.
+			await restoreFromCommand(state, ctx, api, journal.turnChanges(late.turn), () => {});
+			expect(await Bun.file(target).text()).toBe("first agent edit");
+			expect(journal.get(lateChange.id)?.restored).toBe(true);
+			expect(journal.get(earlyChange.id)?.restored).toBe(false);
+			expect((await journal.stats()).pending).toBe(1);
+
+			// The earlier turn now matches its recorded after-state and can be
+			// restored by its own menu entry.
+			await restoreFromCommand(state, ctx, api, journal.turnChanges(early.turn), () => {});
+			expect(await Bun.file(target).text()).toBe("user original");
+			expect(journal.get(earlyChange.id)?.restored).toBe(true);
+			expect((await journal.stats()).pending).toBe(0);
+		} finally {
+			await journal.close();
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
+	"the restore menu pages and searches past 60 entries, cancels safely and resets after restore",
+	async () => {
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "undo-menu-page-")));
+		const cwd = path.join(root, "work");
+		const files = Array.from({ length: 65 }, (_, index) =>
+			path.join(cwd, `file-${String(index).padStart(2, "0")}.txt`),
+		);
+		const first = files[0]!;
+		const last = files.at(-1)!;
+		await Bun.write(first, "first original");
+		await Bun.write(last, "last original");
+		const journal = new ChangeJournal(path.join(root, "state"), cwd);
+		const policy = new Policy(cwd, { readRoots: [], writeRoots: [], allowNetwork: false });
+		policy.setApprover(async () => "once");
+		const notifications: string[] = [];
+		const selectLog: { title: string; options: string[]; initialIndex?: number }[] = [];
+		const selectReplies: (string | undefined)[] = [
+			"文件修改与恢复",
+			"下一页",
+			"搜索文件或路径…",
+			"__last__",
+			"文件修改与恢复",
+			undefined,
+			"文件修改与恢复",
+			"__last__",
+			"确认恢复",
+			"文件修改与恢复",
+			undefined,
+		];
+		let lastLabel = "";
+		let inputQuery = "";
+		let editorReply: string | undefined;
+		const ctx = {
+			hasUI: true,
+			mode: "tui",
+			isIdle: () => true,
+			hasPendingMessages: () => false,
+			ui: {
+				async select(title: string, options: string[], settings?: { initialIndex?: number }) {
+					selectLog.push({ title, options, initialIndex: settings?.initialIndex });
+					const next = selectReplies.shift();
+					return next === "__last__" ? lastLabel : next;
+				},
+				async input() {
+					return inputQuery;
+				},
+				async editor() {
+					return editorReply;
+				},
+				notify(message: string) {
+					notifications.push(message);
+				},
+			},
+		} as unknown as ExtensionContext;
+		const state = { cwd, policy, journal, jobs: { hasActiveJobs: false } } as RunState;
+		let open: ((args: string, ctx: ExtensionContext) => Promise<void>) | undefined;
+		const api = {
+			on() {},
+			registerCommand(name: string, command: { handler: typeof open }) {
+				if (name === "agent") open = command.handler;
+			},
+			sendMessage() {},
+		} as unknown as ExtensionAPI;
+		try {
+			for (const file of files) await journal.capture("turn-large", file, () => Bun.write(file, "agent edit"));
+			const menuChoices = restoreMenuChoices(journal.pendingTurns(), cwd, Number.MAX_SAFE_INTEGER);
+			expect(menuChoices).toHaveLength(66);
+			const lastChoice = menuChoices.find(choice => choice.path === last)!;
+			lastLabel = lastChoice.label;
+			expect(lastChoice.label).not.toBe(menuChoices.find(choice => choice.path === first)!.label);
+			inputQuery = "file-6";
+			await productExtension(state, undefined, async () => {}, () => undefined)(api);
+			if (!open) throw new Error("No /agent command");
+
+			await open("", ctx);
+			// Page 2 starts at file-19 (the turn row is entry 0).
+			expect(selectLog[1]?.title).toContain("第 1/4 页");
+			expect(selectLog[1]?.options.join("\n")).not.toContain("更多 · 已隐藏");
+			expect(selectLog[2]?.title).toContain("第 2/4 页");
+			expect(selectLog[2]?.options[0]).toContain("file-19.txt");
+			expect(selectLog[2]?.options.slice(-4)).toEqual(["上一页", "下一页", "搜索文件或路径…", "返回"]);
+			expect(selectLog[3]?.title).toContain("搜索“file-6”");
+			expect(selectLog[3]?.options[4]).toBe(lastLabel);
+			expect(selectLog[3]?.options.slice(5)).toEqual(["搜索文件或路径…", "返回"]);
+			expect(notifications.at(-1)).toContain("已取消恢复");
+			expect(await Bun.file(first).text()).toBe("agent edit");
+			expect(await Bun.file(last).text()).toBe("agent edit");
+			expect((await journal.stats()).pending).toBe(65);
+
+			// Reopening keeps the search view on the previously located entry.
+			await open("", ctx);
+			expect(selectLog[5]?.title).toContain("搜索“file-6”");
+			expect(selectLog[5]?.initialIndex).toBe(4);
+			expect(selectLog[5]?.options[4]).toBe(lastLabel);
+			expect(await Bun.file(first).text()).toBe("agent edit");
+			expect(await Bun.file(last).text()).toBe("agent edit");
+			expect((await journal.stats()).pending).toBe(65);
+
+			// Confirming the previously searched entry restores only that file.
+			editorReply = "";
+			await open("", ctx);
+			expect(selectLog[7]?.title).toContain("搜索“file-6”");
+			expect(selectLog[7]?.initialIndex).toBe(4);
+			expect(selectLog[7]?.options[4]).toBe(lastLabel);
+			expect(selectLog[8]?.options).toEqual(["取消恢复", "确认恢复"]);
+			expect(await Bun.file(last).text()).toBe("last original");
+			expect(await Bun.file(first).text()).toBe("agent edit");
+			expect((await journal.stats()).pending).toBe(64);
+
+			// A completed restore clears the remembered search/page instead of
+			// reopening on an empty "共 0 项" page.
+			await open("", ctx);
+			expect(selectLog[10]?.title).not.toContain("搜索“file-6”");
+			expect(selectLog[10]?.title).toContain("第 1/4 页");
+			expect(selectLog[10]?.options[0]).toContain("整轮");
+			expect(selectLog[10]?.options.join("\n")).not.toContain("更多 · 已隐藏");
+			expect(await Bun.file(first).text()).toBe("agent edit");
+			expect(await Bun.file(last).text()).toBe("last original");
+			expect((await journal.stats()).pending).toBe(64);
+		} finally {
+			await journal.close();
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
 
 test("unknown journal ids are absent rather than pending", async () => {
 	const notifications: string[] = [];

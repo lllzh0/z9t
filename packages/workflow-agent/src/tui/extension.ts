@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import type { ExtensionFactory, ExtensionContext } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { replaceTabs, Text } from "@oh-my-pi/pi-tui";
 import type { RunState } from "../runtime/state";
 import type { Approver } from "../policy/policy";
@@ -8,7 +9,15 @@ import { resourcesFromCommand } from "./resources";
 import { traceFromCommand } from "./trace";
 import { mcpMenu } from "./mcp-menu";
 import { handleProductCommand, restoreFromCommand, showProductData, toggleProductPlan } from "./commands";
-import { restoreMenuChoices } from "../changes/undo";
+import {
+	filterRestoreMenuChoices,
+	paginateRestoreMenuChoices,
+	resolveRestoreMenuChoice,
+	RESTORE_MENU_PAGE_SIZE,
+	restoreMenuChoices,
+	type RestoreMenuChoice,
+	terminalSafe,
+} from "../changes/undo";
 import { authorizationStatusText, selectPermissions, updateProductStatus } from "./permissions";
 import { registerProductGuards } from "../control/extension";
 import { assertSurfaceAccepting, classifyProductInput } from "../control/input";
@@ -55,8 +64,81 @@ export function productExtension(
 		});
 		const show = showProductData;
 		let approvalContext: ExtensionContext;
+		/**
+		 * A skill's review task moves only after the native dispatcher admits
+		 * the skill message. The input handler returns `/skill:` text before that
+		 * dispatch runs, so keep the prepared task pending until the matching
+		 * custom message actually starts; a failed dispatch never reaches it.
+		 */
+		const pendingSkillTasks: {
+			name: string;
+			args: string;
+			userTask?: string;
+			releaseOnce?: () => void;
+		}[] = [];
+		const releasePendingSkillTasks = () => {
+			for (const pending of pendingSkillTasks.splice(0)) pending.releaseOnce?.();
+		};
+		const queuePendingSkillTask = (task: (typeof pendingSkillTasks)[number]) => {
+			// The input handler returns before the native dispatch admits a skill.
+			// A repeated identical invocation supersedes the earlier pending entry:
+			// the earlier dispatch either never started or will be matched by the
+			// newer row, so release its one-shot grant instead of matching FIFO.
+			const duplicate = pendingSkillTasks.findIndex(
+				pending => pending.name === task.name && pending.args === task.args,
+			);
+			if (duplicate >= 0) {
+				const [old] = pendingSkillTasks.splice(duplicate, 1);
+				old?.releaseOnce?.();
+			}
+			pendingSkillTasks.push(task);
+			return () => {
+				// A late rejection must never revoke a newer, identical invocation.
+				const index = pendingSkillTasks.indexOf(task);
+				if (index < 0) return false;
+				pendingSkillTasks.splice(index, 1);
+				task.releaseOnce?.();
+				return true;
+			};
+		};
+		const acceptPendingSkillTask = (name: string, args: string) => {
+			const index = pendingSkillTasks.findIndex(pending => pending.name === name && pending.args === args);
+			if (index < 0) return;
+			const [pending] = pendingSkillTasks.splice(index, 1);
+			if (pending?.userTask) state.policy.setUserTask(pending.userTask);
+		};
+		api.on("message_start", event => {
+			if (!pendingSkillTasks.length) return;
+			const message = event.message as {
+				role?: unknown;
+				synthetic?: unknown;
+				customType?: unknown;
+				attribution?: unknown;
+				details?: unknown;
+			};
+			if (message.role === "user" && message.synthetic !== true) {
+				// A different prompt won; the pending skill dispatch was not
+				// admitted, so drop its single-use grant and keep the old task.
+				releasePendingSkillTasks();
+				return;
+			}
+			if (
+				message.role !== "custom" ||
+				message.customType !== SKILL_PROMPT_MESSAGE_TYPE ||
+				message.attribution !== "user"
+			)
+				return;
+			const details = message.details as { name?: unknown; args?: unknown } | undefined;
+			if (typeof details?.name !== "string") return;
+			acceptPendingSkillTask(details.name, typeof details.args === "string" ? details.args : "");
+		});
+		// Pending tasks belong to the session that queued them; a switch, reset or
+		// shutdown can no longer deliver their dispatch.
+		api.on("session_switch", () => releasePendingSkillTasks());
+		api.on("session_shutdown", () => releasePendingSkillTasks());
 		api.on("session_start", (_event, ctx) => {
 			approvalContext = ctx;
+			releasePendingSkillTasks();
 			state.access?.setApprover(
 				approveResource ??
 					(async request => {
@@ -229,7 +311,7 @@ export function productExtension(
 				case "command":
 					return handleProductCommand(decision.text, state, ctx, api, getSession);
 				case "skill": {
-					if (decision.userTask) state.policy.setUserTask(decision.userTask);
+					let releaseOnce: (() => void) | undefined;
 					if (decision.mode === "temporary") {
 						const access = state.skillAccess;
 						if (!access) {
@@ -237,25 +319,40 @@ export function productExtension(
 							return { handled: true, restoreText: event.text };
 						}
 						try {
-							await access.prepare(
+							const prepared = await access.prepareInvocation(
 								decision.skill.name,
 								decision.skill.args,
 								"用户手动调用已登记技能",
 								ctx.signal,
 							);
+							releaseOnce = prepared.releaseOnce;
 							await getSession()?.setSkills(access.effectiveSkills());
 						} catch (error) {
+							releaseOnce?.();
 							notifySurface(state, ctx, {
 								message: replaceTabs(sanitizeText(error instanceof Error ? error.message : String(error))),
 								level: "error",
 							});
 							// The skill was not accepted: keep the original invocation so the
-							// user can fix the name or permission and resend.
+							// user can fix the name or permission and resend. The review basis
+							// (policy.userTask) and existing grants stay untouched.
 							return { handled: true, restoreText: event.text };
 						}
 					}
+					// The input handler only returns `/skill:` text; the native dispatcher
+					// admits it afterwards. Apply the task on the matching skill
+					// message_start, and release a one-shot grant if it never arrives.
+					const onSkillDispatchFailure = queuePendingSkillTask({
+						name: decision.skill.name,
+						args: decision.skill.args,
+						...(decision.userTask ? { userTask: decision.userTask } : {}),
+						...(releaseOnce ? { releaseOnce } : {}),
+					});
 					// Let the native skill dispatcher retain file loading, images and queued delivery.
-					return { text: `/skill:${decision.skill.name}${decision.skill.args ? ` ${decision.skill.args}` : ""}` };
+					return {
+						text: `/skill:${decision.skill.name}${decision.skill.args ? ` ${decision.skill.args}` : ""}`,
+						...(event.source === "interactive" ? { onSkillDispatchFailure } : {}),
+					};
 				}
 			}
 		});
@@ -265,6 +362,118 @@ export function productExtension(
 				toggleProductPlan(state, ctx, getSession());
 			},
 		});
+		// Remember the last restore-menu page and search across cancellations and
+		// reopenings, so returning to the menu lands near the same target.
+		const restoreMenuView = { page: 0, query: "" };
+		let lastRestoreTarget: Pick<RestoreMenuChoice, "turn" | "path"> | undefined;
+		async function restoreMenuFromCommand(ctx: ExtensionContext): Promise<void> {
+			const turns = state.journal.pendingTurns();
+			if (!turns.length) {
+				ctx.ui.notify("没有尚未恢复的文件工具修改。", "info");
+				return;
+			}
+			// Never hand the selector the bounded preview list: paging and search
+			// below traverse every turn and file, including entries past 60.
+			const allChoices = restoreMenuChoices(turns, state.cwd, Number.MAX_SAFE_INTEGER);
+			let target: RestoreMenuChoice | undefined;
+			while (!target) {
+				const matching = filterRestoreMenuChoices(allChoices, restoreMenuView.query);
+				// Turn numbers, labels and page offsets can all change between visits.
+				const previous = lastRestoreTarget;
+				const index = previous
+					? matching.findIndex(choice => choice.turn === previous.turn && choice.path === previous.path)
+					: -1;
+				const page = paginateRestoreMenuChoices(
+					matching,
+					index < 0 ? restoreMenuView.page : Math.floor(index / RESTORE_MENU_PAGE_SIZE),
+				);
+				restoreMenuView.page = page.page;
+				const navigation: string[] = [];
+				if (page.page > 0) navigation.push("上一页");
+				if (page.page < page.pageCount - 1) navigation.push("下一页");
+				navigation.push("搜索文件或路径…", "返回");
+				const queryLabel = restoreMenuView.query
+					? ` · 搜索“${terminalSafe(restoreMenuView.query, 40)}”`
+					: "";
+				const range =
+					page.start < page.end
+						? `第 ${page.start + 1}-${page.end} 项 / 共 ${matching.length} 项`
+						: `共 ${matching.length} 项`;
+				const selected = await ctx.ui.select(
+					`文件修改与恢复（先选文件或整轮，下一步预览并确认）${queryLabel} · ${range} · 第 ${page.page + 1}/${page.pageCount} 页`,
+					[...page.choices.map(choice => choice.label), ...navigation],
+					{ signal: ctx.signal, initialIndex: Math.max(0, index - page.start) },
+				);
+				if (!selected || selected === "返回") return;
+				if (selected === "上一页") {
+					lastRestoreTarget = undefined;
+					restoreMenuView.page = Math.max(0, page.page - 1);
+					continue;
+				}
+				if (selected === "下一页") {
+					lastRestoreTarget = undefined;
+					restoreMenuView.page = page.page + 1;
+					continue;
+				}
+				if (selected === "搜索文件或路径…") {
+					const input = await ctx.ui.input(
+						"搜索文件名或路径片段（留空显示全部；Esc 保持当前列表）",
+						restoreMenuView.query || "例如：report.md 或 src/",
+						{ signal: ctx.signal },
+					);
+					if (input === undefined) continue;
+					lastRestoreTarget = undefined;
+					restoreMenuView.query = input.trim();
+					restoreMenuView.page = 0;
+					continue;
+				}
+				const resolved = resolveRestoreMenuChoice(allChoices, selected);
+				if (!resolved) {
+					ctx.ui.notify("这个选项已失效或对应多个文件，未修改任何文件；请重新打开菜单。", "error");
+					return;
+				}
+				if (resolved.conflict) {
+					ctx.ui.notify(
+						"显示名冲突，无法确定要恢复哪个文件；未修改任何文件。请先恢复整轮记录，或缩短文件名后重试。",
+						"error",
+					);
+					return;
+				}
+				lastRestoreTarget = { turn: resolved.turn, path: resolved.path };
+				target = resolved;
+			}
+			const changes = state.journal
+				.turnChanges(target.turn)
+				.filter(change => target?.path === undefined || change.path === target.path);
+			const pendingIds = new Set(
+				changes
+					.filter(change => state.journal.get(change.id)?.restored === false)
+					.map(change => change.id),
+			);
+			await restoreFromCommand(
+				state,
+				ctx,
+				api,
+				changes,
+				() => {
+					if (
+						!ctx.isIdle() ||
+						ctx.hasPendingMessages() ||
+						getSession()?.hasPostPromptWork ||
+						getSession()?.isCompacting
+					)
+						throw new Error("会话仍在运行；先按 Esc 停止并等待完成。");
+				},
+			);
+			// A completed restore may remove the only match for the saved search.
+			// Reset the remembered view after an actual restore; a cancel or an
+			// error leaves it intact so reopening resumes at the same spot.
+			if ([...pendingIds].some(id => state.journal.get(id)?.restored === true)) {
+				restoreMenuView.page = 0;
+				lastRestoreTarget = undefined;
+				restoreMenuView.query = "";
+			}
+		}
 		async function openAgentMenu(ctx: ExtensionContext): Promise<void> {
 			approvalContext = ctx;
 			const choice = await ctx.ui.select("z9t", [
@@ -357,44 +566,7 @@ export function productExtension(
 				]);
 				if (id && id !== "返回") await state.jobs.stop(id);
 			} else if (choice === "文件修改与恢复") {
-				const turns = state.journal.pendingTurns();
-				if (!turns.length) {
-					ctx.ui.notify("没有尚未恢复的文件工具修改。", "info");
-					return;
-				}
-				const choices = restoreMenuChoices(turns, state.cwd);
-				const selected = await ctx.ui.select(
-					"文件修改与恢复（先选文件或整轮，下一步预览并确认）",
-					[...choices.map(choice => choice.label), "返回"],
-				);
-				if (!selected || selected === "返回") return;
-				const target = choices.find(choice => choice.label === selected);
-				if (!target) return;
-				if (target.hiddenCount !== undefined) {
-					ctx.ui.notify(
-						`还有 ${target.hiddenCount} 项未显示；先恢复较早的整轮记录后再打开本菜单。`,
-						"info",
-					);
-					return;
-				}
-				const changes = state.journal
-					.turnChanges(target.turn)
-					.filter(change => target.path === undefined || change.path === target.path);
-				await restoreFromCommand(
-					state,
-					ctx,
-					api,
-					changes,
-					() => {
-						if (
-							!ctx.isIdle() ||
-							ctx.hasPendingMessages() ||
-							getSession()?.hasPostPromptWork ||
-							getSession()?.isCompacting
-						)
-							throw new Error("会话仍在运行；先按 Esc 停止并等待完成。");
-					},
-				);
+				await restoreMenuFromCommand(ctx);
 			} else if (choice === "本轮步骤与项目任务")
 				await handleProductCommand("/todo", state, ctx, api, getSession);
 			else if (choice === "配置位置与迁移范围")

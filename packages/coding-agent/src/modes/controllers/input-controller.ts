@@ -37,7 +37,7 @@ import { createModelMentionSource } from "@oh-my-pi/pi-tui/prompt/model-mention-
 import { createModelBrowserSource } from "../model-browser-source";
 import { parseQueueShorthand, splitQueuedMessages } from "@oh-my-pi/pi-tui/prompt/queue-input";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
-import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
+import type { InteractiveModeContext, SkillRecovery, SubmittedUserInput } from "../../modes/types";
 import manualContinuePrompt from "../../prompts/system/manual-continue.md" with { type: "text" };
 import { AgentRegistry } from "../../registry/agent-registry";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
@@ -973,7 +973,12 @@ export class InputController {
 		images?: ImageContent[],
 		imageLinks?: (string | undefined)[],
 		continueAction = false,
-	): Promise<{ text: string; images?: ImageContent[]; imageLinks?: (string | undefined)[] } | undefined> {
+	): Promise<{
+		text: string;
+		images?: ImageContent[];
+		imageLinks?: (string | undefined)[];
+		skillRecovery?: SkillRecovery;
+	} | undefined> {
 		const submittedImages = images;
 		const submittedLinks = imageLinks;
 		const result = await this.ctx.session.extensionRunner?.emitInput(text, images, "interactive", {
@@ -987,6 +992,9 @@ export class InputController {
 			}
 			return undefined;
 		}
+		const skillRecovery = result?.onSkillDispatchFailure
+			? { text, images, imageLinks, reject: result.onSkillDispatchFailure }
+			: undefined;
 		if (result?.text !== undefined) text = result.text.trim();
 		if (result?.images !== undefined) {
 			images = result.images;
@@ -996,7 +1004,7 @@ export class InputController {
 			this.#dropSubmittedPending(submittedImages, submittedLinks);
 			return undefined;
 		}
-		return { text, images, imageLinks };
+		return { text, images, imageLinks, skillRecovery };
 	}
 
 	/**
@@ -1072,6 +1080,7 @@ export class InputController {
 				this.ctx.editor.pendingImageLinks.length > 0 ? [...this.ctx.editor.pendingImageLinks] : undefined;
 			let hasInputImages = (inputImages?.length ?? 0) > 0;
 			const submittedImages = inputImages;
+			let skillRecovery: SkillRecovery | undefined;
 
 			if (runner?.hasHandlers("input")) {
 				const input = await this.#runInputHandlers(
@@ -1085,7 +1094,7 @@ export class InputController {
 					// submitted attachments belong back in the editor.
 					return;
 				}
-				({ text, images: inputImages, imageLinks: inputImageLinks } = input);
+				({ text, images: inputImages, imageLinks: inputImageLinks, skillRecovery } = input);
 				hasInputImages = (inputImages?.length ?? 0) > 0;
 			}
 			const submittedMode = parseSlashCommand(text)?.name;
@@ -1192,7 +1201,7 @@ export class InputController {
 			// free-text Enter semantics below); Ctrl+Enter routes through `handleFollowUp`.
 			// During compaction, queue immediately so bash/python/loop-mode branches do
 			// not consume the skill before the compaction-resume path re-parses it.
-			if (text && isKnownSkillCommand(this.ctx, text)) {
+			if (text && (skillRecovery || isKnownSkillCommand(this.ctx, text))) {
 				// Capture here too: this branch's own early returns below would
 				// otherwise skip the non-skill capture further down.
 				if (this.ctx.loopModeEnabled) {
@@ -1200,10 +1209,13 @@ export class InputController {
 				}
 				if (this.ctx.session.isCompacting) {
 					const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-					this.ctx.queueCompactionMessage(text, "steer", images);
+					if (skillRecovery) {
+						this.#dropSubmittedPending(skillRecovery.images, skillRecovery.imageLinks);
+						this.ctx.queueCompactionMessage(text, "steer", images, { preserveDraft: true, skillRecovery });
+					} else this.ctx.queueCompactionMessage(text, "steer", images);
 					return;
 				}
-				if (await this.#invokeSkillCommand(text, "steer", inputImages, inputImageLinks)) {
+				if (await this.#invokeSkillCommand(text, "steer", inputImages, inputImageLinks, false, skillRecovery)) {
 					// The dispatch above ran the turn inline without resolving the input
 					// callback, so nothing re-enters `getUserInput` to arm the next
 					// iteration. Arm it here, now that the turn has settled.
@@ -1711,7 +1723,8 @@ export class InputController {
 		if (compaction.length === 0) return undefined;
 		const last = compaction[compaction.length - 1];
 		this.ctx.compactionQueuedMessages = compaction.slice(0, -1);
-		return { text: last.text, images: last.images };
+		last.skillRecovery?.reject();
+		return { text: last.skillRecovery?.text ?? last.text, images: last.images };
 	}
 
 	/**
@@ -1727,11 +1740,18 @@ export class InputController {
 		images?: ImageContent[],
 		imageLinks?: (string | undefined)[],
 		preserveDraft = false,
+		recovery?: SkillRecovery,
 	): Promise<boolean> {
-		if (!isKnownSkillCommand(this.ctx, text)) return false;
+		if (!recovery && !isKnownSkillCommand(this.ctx, text)) return false;
 		const draftImages = images && images.length > 0 ? [...images] : undefined;
 		const draftImageLinks = draftImages && imageLinks && imageLinks.length > 0 ? [...imageLinks] : undefined;
 		const restoreDraft = () => {
+			if (recovery) {
+				if (recovery.reject()) {
+					restoreDetachedDraft(this.ctx.editor, recovery.text, recovery.images, recovery.imageLinks);
+				}
+				return;
+			}
 			if (preserveDraft) {
 				restoreDetachedDraft(this.ctx.editor, text, draftImages, draftImageLinks);
 			} else {
@@ -1748,7 +1768,12 @@ export class InputController {
 			}
 		};
 
-		if (preserveDraft) this.ctx.editor.addToHistory(text);
+		if (recovery) {
+			// Enter detached the text before the input hooks. Remove only the
+			// submitted attachments, leaving newer drafts alone during approval.
+			if (!preserveDraft) this.#dropSubmittedPending(recovery.images, recovery.imageLinks);
+			this.ctx.editor.addToHistory(recovery.text);
+		} else if (preserveDraft) this.ctx.editor.addToHistory(text);
 		else this.ctx.editor.clearDraft(text);
 		try {
 			const dispatched = await invokeSkillCommandFromText(this.ctx, text, streamingBehavior, {
@@ -1756,9 +1781,11 @@ export class InputController {
 				imageLinks: draftImageLinks,
 				optimistic: true,
 				propagateErrors: true,
+				onDispatchDropped: recovery ? restoreDraft : undefined,
 			});
 			if (!dispatched) restoreDraft();
-			return dispatched;
+			// A prepared skill that disappeared must never fall through as raw text.
+			return dispatched || !!recovery;
 		} catch (error) {
 			restoreDraft();
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -1955,11 +1982,12 @@ export class InputController {
 		// same draft, and later typing belongs to the next submission.
 		this.ctx.editor.clearDraft();
 
+		let skillRecovery: SkillRecovery | undefined;
 		if (this.ctx.session.extensionRunner?.hasHandlers("input")) {
 			try {
 				const input = await this.#runInputHandlers(text, images, imageLinks);
 				if (!input) return;
-				({ text, images, imageLinks } = input);
+				({ text, images, imageLinks, skillRecovery } = input);
 			} catch (error) {
 				restoreDetachedDraft(this.ctx.editor, text, images, imageLinks);
 				this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -1973,7 +2001,7 @@ export class InputController {
 		// `promptCustomMessage`. The compaction-resume path re-parses the
 		// queued text into a user-attributed skill invocation before delivery.
 		if (this.ctx.session.isCompacting) {
-			this.ctx.queueCompactionMessage(text, "followUp", images, { preserveDraft: true });
+			this.ctx.queueCompactionMessage(text, "followUp", images, { preserveDraft: true, ...(skillRecovery && { skillRecovery }) });
 			return;
 		}
 
@@ -2002,7 +2030,7 @@ export class InputController {
 		// Skill commands invoke through the custom-message path regardless of
 		// which keybinding submitted them. Enter routes them as `steer`;
 		// Ctrl+Enter (this handler) routes them as `followUp`.
-		if (text && (await this.#invokeSkillCommand(text, "followUp", images, imageLinks, true))) {
+		if (text && (await this.#invokeSkillCommand(text, "followUp", images, imageLinks, true, skillRecovery))) {
 			return;
 		}
 
@@ -2051,7 +2079,11 @@ export class InputController {
 		// "Alt+Up to edit" hint for them (ui-helpers `updatePendingMessagesDisplay`).
 		// Drain them here too so the restore recovers every message the hint
 		// advertises; otherwise a skill/text queued during compaction is stranded.
-		const compactionQueued = this.ctx.compactionQueuedMessages;
+		const compactionQueued = this.ctx.compactionQueuedMessages.map(entry => {
+			if (!entry.skillRecovery) return entry;
+			entry.skillRecovery.reject();
+			return { ...entry, text: entry.skillRecovery.text };
+		});
 		this.ctx.compactionQueuedMessages = [];
 		const allQueued = [
 			...steering,

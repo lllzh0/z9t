@@ -62,10 +62,12 @@ import { imageAttachmentSource } from "@oh-my-pi/pi-tui/prompt/image-source";
 import { theme } from "@oh-my-pi/pi-tui/theme";
 import type {
 	CompactionQueuedMessage,
+	CompactionQueueOptions,
 	InteractiveModeContext,
 	RenderSessionContextOptions,
 	ShowStatusOptions,
 } from "../../modes/types";
+import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
 import { extractVisibleAssistantText } from "../rpc/rpc-live";
 import { LAUNCH_COMPLETION_MESSAGE_TYPE } from "../../session/launch-completion";
 import {
@@ -1201,8 +1203,9 @@ export class UiHelpers {
 		const followUpMessages = [...queuedMessages.followUp];
 		if (!this.ctx.focusedAgentId) {
 			for (const entry of this.ctx.compactionQueuedMessages as CompactionQueuedMessage[]) {
-				if (entry.mode === "steer") steeringMessages.push(entry.text);
-				else followUpMessages.push(entry.text);
+				const text = entry.skillRecovery?.text ?? entry.text;
+				if (entry.mode === "steer") steeringMessages.push(text);
+				else followUpMessages.push(text);
 			}
 		}
 
@@ -1223,11 +1226,17 @@ export class UiHelpers {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean },
+		options?: CompactionQueueOptions,
 	): void {
 		const queuedImages = images && images.length > 0 ? images : undefined;
-		this.ctx.compactionQueuedMessages.push({ text, mode, images: queuedImages } as CompactionQueuedMessage);
-		if (options?.preserveDraft) this.ctx.editor.addToHistory(text);
+		const skillRecovery = options?.skillRecovery;
+		this.ctx.compactionQueuedMessages.push({
+			text,
+			mode,
+			images: queuedImages,
+			...(skillRecovery && { skillRecovery }),
+		});
+		if (options?.preserveDraft) this.ctx.editor.addToHistory(skillRecovery?.text ?? text);
 		else this.ctx.editor.clearDraft(text);
 		this.ctx.updatePendingMessagesDisplay();
 		this.ctx.showStatus(
@@ -1276,6 +1285,7 @@ export class UiHelpers {
 		) {
 			return;
 		}
+		if (message.skillRecovery) throw new Error("技能已不可用，未发送内部命令。");
 		if (this.ctx.isKnownSlashCommand(message.text)) {
 			// No `streamingBehavior`: this prompt never queues (a busy session rejects it).
 			const forwarded = await this.ctx.session.prompt(message.text);
@@ -1319,9 +1329,24 @@ export class UiHelpers {
 			return;
 		}
 
-		const queuedMessages = [...(this.ctx.compactionQueuedMessages as CompactionQueuedMessage[])];
-		this.ctx.compactionQueuedMessages = [] as CompactionQueuedMessage[];
+		const restoreSkill = (entry: CompactionQueuedMessage): boolean => {
+			const recovery = entry.skillRecovery;
+			if (!recovery) return false;
+			if (recovery.reject())
+				restoreDetachedDraft(this.ctx.editor, recovery.text, recovery.images, recovery.imageLinks);
+			return true;
+		};
+		// A prepared dollar skill is never ordinary chat, even if the command
+		// disappears while the provider is compacting the conversation.
+		const queuedMessages = this.ctx.compactionQueuedMessages.filter(entry => {
+			if (!entry.skillRecovery || isKnownSkillCommand(this.ctx, entry.text)) return true;
+			restoreSkill(entry);
+			this.ctx.showStatus("技能已不可用，未发送。请检查输入框中的原始请求。");
+			return false;
+		});
+		this.ctx.compactionQueuedMessages = [];
 		this.ctx.updatePendingMessagesDisplay();
+		if (!queuedMessages.length) return;
 		// On failure the batch goes back to the compaction queue, so the messages this flush pushed
 		// onto the session queues must leave them. Only those: what other sources queue (an
 		// extension's message, input sent through other paths), before, during or after the flush,
@@ -1340,6 +1365,7 @@ export class UiHelpers {
 		let firstQueued: readonly AgentMessage[] = [];
 		let firstFailed = false;
 		let firstLeftOut = false;
+		let firstSkillPending = false;
 
 		const reportFailure = (count: number, error: unknown) => {
 			this.ctx.updatePendingMessagesDisplay();
@@ -1356,7 +1382,15 @@ export class UiHelpers {
 			restored = true;
 			firstLeftOut = firstAdmitted !== undefined && !firstFailed;
 			this.ctx.session.dropQueuedMessages(firstLeftOut ? deliveredByFlush : [...deliveredByFlush, ...firstQueued]);
-			const batch = firstLeftOut ? queuedMessages.filter(message => message !== firstPrompt) : queuedMessages;
+			const batch = queuedMessages.filter(message => {
+				if (message === firstPrompt) {
+					if (firstLeftOut) return false;
+					// Keep the grant alive while the first dispatch can still be
+					// admitted. Its own callback handles late failure or rejection.
+					if (firstSkillPending) return true;
+				}
+				return !restoreSkill(message);
+			});
 			// Older input precedes anything queued while delivery awaited. A dropped first skill
 			// may already be back there; merge by identity so it is restored only once.
 			const batchMessages = new Set(batch);
@@ -1427,14 +1461,25 @@ export class UiHelpers {
 				for (let i = 0; i < current.length; i++) if (preCommands.includes(current[i])) at = i + 1;
 				this.ctx.compactionQueuedMessages = [...current.slice(0, at), first, ...current.slice(at)];
 			};
+			const restoreLateSkill = () => {
+				if (!restored || !restoreSkill(first)) return false;
+				this.ctx.compactionQueuedMessages = this.ctx.compactionQueuedMessages.filter(entry => entry !== first);
+				this.ctx.updatePendingMessagesDisplay();
+				return true;
+			};
 			const onFirstFailed = (error: unknown) => {
+				firstSkillPending = false;
 				firstFailed = true;
+				if (restoreLateSkill()) {
+					reportFailure(1, error);
+					return;
+				}
 				if (!firstLeftOut) {
 					restoreQueue(error);
 					return;
 				}
 				// A restore left the admitted first prompt out of the batch, but it failed after all.
-				putFirstBack();
+				if (!restoreSkill(first)) putFirstBack();
 				reportFailure(1, error);
 			};
 			// A skill prompt the session dropped before sending it (usage preflight, cost cap, an
@@ -1443,8 +1488,9 @@ export class UiHelpers {
 			// the batch, or puts it back if one already left it out.
 			const onFirstDropped = () => {
 				firstAdmitted = undefined;
+				if (restoreLateSkill()) return;
 				if (restored && !firstLeftOut) return;
-				putFirstBack();
+				if (!restoreSkill(first)) putFirstBack();
 				this.ctx.updatePendingMessagesDisplay();
 			};
 
@@ -1454,8 +1500,10 @@ export class UiHelpers {
 			// are rebuilt as user-attributed custom messages so queued `/skill:` text
 			// is not sent as a literal prompt after compaction.
 			let promptPromise: Promise<unknown>;
-			if (isKnownSkillCommand(this.ctx, first.text)) {
+			if (first.skillRecovery || isKnownSkillCommand(this.ctx, first.text)) {
 				const built = await buildSkillCommandPrompt(this.ctx, first.text, first.mode, first.images);
+				if (!built && first.skillRecovery) throw new Error("技能已不可用，未发送内部命令。");
+				firstSkillPending = !!first.skillRecovery;
 				promptPromise = built
 					? this.ctx.session
 							.promptCustomMessage(built.message, {
@@ -1464,6 +1512,7 @@ export class UiHelpers {
 								onPromptAdmitted: onFirstAdmitted,
 							})
 							.then(sent => {
+								firstSkillPending = false;
 								if (sent === false) onFirstDropped();
 							}, onFirstFailed)
 					: Promise.resolve();

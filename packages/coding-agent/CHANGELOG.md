@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Preserve the session cost estimate through context compaction and restore the original skill draft when dispatch fails.
 - Clear placeholder tool results for calls that never ran when pruning a failed response, keeping results from tools that did run ([#7932](https://github.com/can1357/oh-my-pi/issues/7932)).
 
 - Let `/retry` resume the current request after its failed response was removed from history ([dafe7eebfc](https://github.com/can1357/oh-my-pi/commit/dafe7eebfc2af04661f5edf4c86f19e61429c9df)).

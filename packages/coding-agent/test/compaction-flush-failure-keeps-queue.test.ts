@@ -507,6 +507,52 @@ describe("flushCompactionQueue failure", () => {
 		await running.catch(() => {});
 	});
 
+	it("keeps a prepared skill authorized until its pending dispatch settles after a later delivery fails", async () => {
+		const { live, running } = await startStreamingSession();
+		const skillPath = tempDir.join("ship.md");
+		await Bun.write(skillPath, "---\nname: ship\n---\nShip it.\n");
+		const skills = new Map<string, Skill>([
+			[
+				"skill:ship",
+				{ name: "ship", description: "", filePath: skillPath, baseDir: tempDir.path(), source: "test" },
+			],
+		]);
+		const sent = Promise.withResolvers<boolean>();
+		const pending = vi.spyOn(live, "promptCustomMessage").mockImplementation(async (_message, options) => {
+			await sent.promise;
+			options?.onPromptAdmitted?.();
+			return true;
+		});
+		vi.spyOn(live, "steer").mockRejectedValue(new Error("second failed"));
+		let rejected = false;
+		const typed: CompactionQueuedMessage[] = [
+			{
+				text: "/skill:ship now",
+				mode: "steer",
+				skillRecovery: {
+					text: "$ship now",
+					reject: () => {
+						rejected = true;
+						return false;
+					},
+				},
+			},
+			{ text: "typed second", mode: "steer" },
+		];
+		const ctx = flushContext(live, typed, () => {}, skills);
+		try {
+			await new UiHelpers(ctx).flushCompactionQueue();
+			sent.resolve(true);
+			await pending.mock.results[0]?.value;
+			expect(rejected).toBe(false);
+			expect(ctx.compactionQueuedMessages).toEqual([typed[1]]);
+		} finally {
+			sent.resolve(true);
+			await live.abort();
+			await running.catch(() => {});
+		}
+	});
+
 	it("removes a late-started first turn from the restored batch instead of replaying it", async () => {
 		const { live, running } = await startStreamingSession();
 		const release = Promise.withResolvers<void>();

@@ -1985,6 +1985,7 @@ export class ExtensionRunner {
 		const ctx = this.createContext();
 		let currentText = text;
 		let currentImages = images;
+		let onSkillDispatchFailure: InputEventResult["onSkillDispatchFailure"];
 
 		for (const ext of this.extensions) {
 			for (const handler of ext.handlers.get("input") ?? []) {
@@ -2003,14 +2004,20 @@ export class ExtensionRunner {
 					extensionHandlerTimeoutMs,
 					this.inputFailurePolicy === "handled" ? () => ({ handled: true }) : undefined,
 				)) as InputEventResult | undefined;
+				if (result?.handled || (result?.text !== undefined && result.text !== currentText)) {
+					onSkillDispatchFailure?.();
+					onSkillDispatchFailure = undefined;
+				}
 				if (result?.handled) return result;
 				if (result?.text !== undefined) currentText = result.text;
+				if (result?.onSkillDispatchFailure) onSkillDispatchFailure = result.onSkillDispatchFailure;
 				if (result?.images !== undefined) currentImages = result.images;
 			}
 		}
 		const transformed: InputEventResult = {};
 		if (currentText !== text) transformed.text = currentText;
 		if (currentImages !== images) transformed.images = currentImages;
+		if (onSkillDispatchFailure) transformed.onSkillDispatchFailure = onSkillDispatchFailure;
 		return transformed;
 	}
 

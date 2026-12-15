@@ -1492,6 +1492,12 @@ export interface InputEventResult {
 	 * sent to the model.
 	 */
 	restoreText?: string;
+	/**
+	 * Interactive skill transforms can release a prepared invocation if native
+	 * dispatch fails. Return false when it was already consumed or superseded
+	 * and the original draft must no longer be restored.
+	 */
+	onSkillDispatchFailure?: () => boolean;
 }
 
 /** Result from user_bash event handler */
