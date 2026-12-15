@@ -2337,6 +2337,19 @@ button.primary {
 	border-radius: 4px;
 	background: #f6f8fa;
 }
+.composer-image-placeholder {
+	display: grid;
+	place-items: center;
+	width: 56px;
+	height: 56px;
+	border-radius: 4px;
+	background: #f6f8fa;
+	color: var(--muted, #57606a);
+	font-size: 11px;
+}
+.composer-image.is-loading {
+	border-style: dashed;
+}
 .entry-images {
 	display: flex;
 	flex-wrap: wrap;

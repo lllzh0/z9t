@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 import type { ModelSummaryWire } from "@z9t/workflow-ui-protocol";
 import {
 	addComposerImage,
+	composerAttachmentsSummary,
+	composerImageAddError,
 	composerImagesSummary,
 	composerImageBytes,
 	formatAttachmentBytes,
@@ -83,6 +85,30 @@ test("pasted images can be removed and unsupported sizes stay out of the draft",
 	);
 	expect(many.error).toContain("最多 4 张");
 	expect(many.images).toHaveLength(4);
+});
+
+test("image capacity is reserved for reads still in progress", () => {
+	const ready = image({ id: "ready", bytes: 1024 });
+	const pending = { bytes: 2048 };
+	const png = { type: "image/png", size: 512 };
+	expect(composerImageAddError([ready, pending], png)).toBeUndefined();
+	expect(
+		composerImageAddError([ready, pending, { bytes: 1 }, { bytes: 1 }], { type: "image/png", size: 68 }),
+	).toContain("最多 4 张");
+	expect(
+		composerImageAddError([{ bytes: 8 * 1024 * 1024 - 10 }, pending], png),
+	).toContain("总量超过");
+	expect(composerImageAddError([], { type: "image/bmp", size: 10 })).toContain("仅支持");
+	expect(composerImageAddError([], { type: "image/png", size: 7 * 1024 * 1024 })).toContain("单张 6 MiB");
+});
+
+test("the composer summary distinguishes finished images from reads in progress", () => {
+	expect(composerAttachmentsSummary({ ready: 0, pending: 0, bytes: 0 })).toBe("未附加图片");
+	expect(composerAttachmentsSummary({ ready: 2, pending: 0, bytes: 1024 })).toContain("2 张图片");
+	expect(composerAttachmentsSummary({ ready: 2, pending: 0, bytes: 1024 })).not.toContain("读取");
+	const loading = composerAttachmentsSummary({ ready: 1, pending: 2, bytes: 2048 });
+	expect(loading).toContain("3 张图片");
+	expect(loading).toContain("2 张仍在读取");
 });
 
 test("a file reference inserts only the relative path, never implicit file content", () => {

@@ -1,4 +1,4 @@
-import type { ModelFailureKind, TranscriptEntry, TranscriptRecovery } from "@z9t/workflow-ui-protocol";
+import type { ModelFailureKind, RetryPlanWire, TranscriptEntry, TranscriptRecovery } from "@z9t/workflow-ui-protocol";
 
 const KIND_LABELS: Readonly<Record<ModelFailureKind, string>> = {
 	credential: "凭据失效或被拒绝",
@@ -43,6 +43,123 @@ export function promptForRecovery(entries: readonly TranscriptEntry[], entryId: 
 
 export function recoveryNeedsConfirmation(recovery: TranscriptRecovery): boolean {
 	return recovery.unknown.length > 0;
+}
+
+export interface RecoveryReplayOperation {
+	callId: string;
+	name: string;
+	target?: string;
+	lastResult: string;
+	risk: string;
+}
+
+export interface RecoveryReplayPlan {
+	callIds: string[];
+	operations: RecoveryReplayOperation[];
+}
+
+/** Duplicate-side-effect warning for the user-visible replay plan. */
+function replayRisk(name: string): string {
+	if (/^(?:write|edit|write_report|file-restore)$/i.test(name)) return "可能重复写入或覆盖同一文件";
+	if (/^(?:bash|execute|python|shell)$/i.test(name)) return "可能重复执行命令并产生新的副作用";
+	if (/^(?:browser|fetch|web|network|http)/i.test(name)) return "可能重复发起外部请求";
+	if (/^(?:read|list|glob|grep|search|find)/i.test(name)) return "只重复读取；通常不会改变文件";
+	return "可能再次产生不可撤销的副作用";
+}
+
+/**
+ * Whether asking the runtime for a replay plan is worthwhile. Any failed or
+ * unknown operation makes the query useful; the runtime's plan is the final
+ * authority, so the browser does not try to decide batch membership here.
+ */
+export function recoveryCanRequestReplay(recovery: TranscriptRecovery | undefined): boolean {
+	if (!recovery) return false;
+	return !!recovery.truncated || recovery.unknown.length > 0 || recovery.completed.some(item => item.status === "failed");
+}
+
+/**
+ * Build the confirmation from the exact calls the runtime said it would
+ * replay. The runtime's plan — not the whole user turn — decides the batch, so
+ * a failure after several failed tool batches lists only the trailing one.
+ * Older runtimes may omit details. Fall back to the transcript in that case;
+ * a call it does not describe still gets a generic, confirmable row. The
+ * runtime re-checks the ids again before stripping anything.
+ */
+export function recoveryReplayPlan(
+	recovery: TranscriptRecovery | undefined,
+	calls: Readonly<RetryPlanWire["calls"]>,
+): RecoveryReplayPlan | undefined {
+	if (calls.length === 0) return;
+	const completed = new Map<string, RecoveryReplayOperationSource>();
+	for (const item of recovery?.completed ?? []) {
+		if (item.callId)
+			completed.set(item.callId, {
+				name: item.name,
+				failed: item.status === "failed",
+				...(item.target ? { target: item.target } : {}),
+				...(item.summary !== undefined ? { summary: item.summary } : {}),
+			});
+	}
+	for (const item of recovery?.unknown ?? []) {
+		if (!item.callId || completed.has(item.callId)) continue;
+		completed.set(item.callId, {
+			name: item.name,
+			failed: false,
+			...(item.target ? { target: item.target } : {}),
+		});
+	}
+	const operations: RecoveryReplayOperation[] = calls.map(call => {
+		const item = completed.get(call.callId);
+		const name = call.name || item?.name || "tool";
+		const target = call.target ?? item?.target;
+		return {
+			callId: call.callId,
+			name,
+			...(target ? { target } : {}),
+			lastResult:
+				call.lastResult ??
+				item?.summary ??
+				(item?.failed ? "失败（未记录摘要）" : "上次结果未在恢复摘要中显示"),
+			risk: replayRisk(name),
+		};
+	});
+	return { callIds: operations.map(item => item.callId), operations };
+}
+
+interface RecoveryReplayOperationSource {
+	name: string;
+	failed: boolean;
+	target?: string;
+	summary?: string;
+}
+
+export interface RecoveryRetryReceipt {
+	mode?: "continue" | "replay";
+	calls?: readonly { callId?: string; name: string }[];
+}
+
+/**
+ * Browser notice for a retry response. The runtime decides the actual mode;
+ * an older runtime that returns no receipt must not be described as "no
+ * replay", because the browser cannot know.
+ */
+export function recoveryRetryNotice(receipt: RecoveryRetryReceipt | undefined): {
+	level: "info" | "warning";
+	message: string;
+} {
+	if (receipt?.mode === "replay") {
+		const names = (receipt.calls ?? []).map(call => call.name).filter(Boolean).slice(0, 6);
+		return {
+			level: "warning",
+			message: `运行端已按确认进入重新执行：${receipt.calls?.length ?? 0} 个工具操作${names.length ? `（${names.join("、")}）` : ""}。工具结果以会话记录为准。`,
+		};
+	}
+	if (receipt?.mode === "continue")
+		return { level: "info", message: "已继续上一轮；原有工具结果已保留，没有重新执行工具。" };
+	return {
+		level: "info",
+		message: "已请求继续上一轮；运行端没有返回执行回执，无法确认是否重放工具，请以最近消息为准。",
+	};
 }
 
 export function recoveryDiagnostic(

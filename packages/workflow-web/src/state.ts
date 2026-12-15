@@ -483,15 +483,37 @@ export function stopCommand(state: WorkbenchState, context: CommandContext): Gui
 	return { ...meta(context), type: "chat.stop", target: scope };
 }
 
-/** Retry/continue the last failed or stopped turn; only sent after an explicit click. */
+/**
+ * Retry/continue the last failed or stopped turn; only sent after an explicit
+ * click. `replayCallIds` is present only after the user separately confirmed
+ * the exact tool calls shown in the replay plan.
+ */
 export function retryCommand(
 	state: WorkbenchState,
 	context: CommandContext,
 	recoveryId?: string,
+	replayCallIds?: readonly string[],
 ): GuiCommand | undefined {
 	const scope = runtimeScope(state);
 	if (!scope) return undefined;
-	return { ...meta(context), type: "chat.retry", target: scope, recoveryId };
+	return {
+		...meta(context),
+		type: "chat.retry",
+		target: scope,
+		recoveryId,
+		...(replayCallIds?.length ? { replay: { callIds: [...replayCallIds] } } : {}),
+	};
+}
+
+/** Ask the runtime for the exact tool batch it would replay for this failure. */
+export function retryPlanCommand(
+	state: WorkbenchState,
+	context: CommandContext,
+	recoveryId: string,
+): GuiCommand | undefined {
+	const scope = runtimeScope(state);
+	if (!scope || !recoveryId) return undefined;
+	return { ...meta(context), type: "chat.retry.plan", target: scope, recoveryId };
 }
 
 /** Manually compact the active session through the existing session API. */
@@ -718,7 +740,13 @@ export function projectProgress(project: ProjectSnapshotWire | undefined): Proje
 		done: active.filter(task => task.stage === "done").length,
 		focused: active.filter(task => task.focused && task.stage !== "done").length,
 		waiting: waiting.length,
-		waitingKinds: [...new Set(waiting.flatMap(task => (task.waiting ? [task.waiting.kind] : [])))],
+		waitingKinds: [
+			...new Set(
+				waiting.flatMap(task =>
+					task.waiting && task.waiting.kind !== "dependency" ? [task.waiting.kind] : [],
+				),
+			),
+		],
 	};
 }
 

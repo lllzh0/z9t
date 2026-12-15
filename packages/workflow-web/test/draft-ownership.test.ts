@@ -4,6 +4,7 @@ import {
 	compositionTarget,
 	decideDraftTakeover,
 	draftKeyForSession,
+	mainDraftEditAccess,
 	parseStoredDraft,
 	sameDraftKey,
 	serializeStoredDraft,
@@ -173,4 +174,36 @@ test("a late composition is blocked when the owner draft changed on the server",
 	if (result.kind !== "conflict") throw new Error("expected conflict");
 	expect(result.local.text).toBe("late IME text");
 	expect(result.serverText).toBe("another window changed it");
+});
+
+test("all main draft editors share control, switching and conflict gates", () => {
+	expect(mainDraftEditAccess({ canSend: true })).toEqual({ allowed: true, readonly: false });
+	expect(mainDraftEditAccess({ canSend: false })).toMatchObject({
+		allowed: false,
+		readonly: true,
+		reason: "readonly",
+	});
+	expect(mainDraftEditAccess({ canSend: true, switchingSession: true })).toMatchObject({
+		allowed: false,
+		readonly: true,
+		reason: "switching",
+	});
+	expect(mainDraftEditAccess({ canSend: true, draftConflict: true })).toMatchObject({
+		allowed: false,
+		readonly: true,
+		reason: "conflict",
+	});
+	expect(mainDraftEditAccess({ canSend: true, draftConflictRead: true })).toMatchObject({
+		allowed: false,
+		reason: "conflict",
+	});
+	expect(mainDraftEditAccess({ canSend: true, draftNeedsServer: true })).toMatchObject({
+		allowed: false,
+		reason: "conflict",
+	});
+	expect(mainDraftEditAccess({ canSend: true, taskDraftChoicePending: true })).toMatchObject({
+		allowed: false,
+		readonly: true,
+		reason: "task-choice",
+	});
 });

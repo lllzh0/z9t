@@ -7,6 +7,7 @@ import {
 	formatApprovalTimeout,
 	fullAccessConfirmation,
 	isChatSoul,
+	LEGACY_ACCEPTANCE_NOTE,
 	latestRecoveryEntry,
 	MAX_APPROVAL_REASON_CHARS,
 	MAX_PERSONAL_MEMORY_CHARS,
@@ -53,6 +54,7 @@ import type {
 	ResearchSourceDetailWire,
 	ResearchSourceListWire,
 	ResourceSummary,
+	RetryPlanWire,
 	RuntimeScope,
 	RuntimeUsageSnapshot,
 	SessionKey,
@@ -105,6 +107,7 @@ import {
 	removeQueuedCommand,
 	resumePausedCommand,
 	retryCommand,
+	retryPlanCommand,
 	runtimePending,
 	sameSession,
 	selectModelCommand,
@@ -124,22 +127,33 @@ import {
 	failureKindLabel,
 	failureNextSteps,
 	promptForRecovery,
+	recoveryCanRequestReplay,
 	recoveryDiagnostic,
 	recoveryNeedsConfirmation,
 	recoveryPromptTruncated,
+	recoveryReplayPlan,
+	recoveryRetryNotice,
 } from "./failure-recovery";
-import { sessionBadge, skillOptions, tasksForSession } from "./navigation";
+import {
+	searchEnterAction,
+	searchHitIndex,
+	sessionBadge,
+	skillOptions,
+	tasksForSession,
+} from "./navigation";
 import {
 	acceptDraftUiRevision,
 	compositionTarget,
 	decideDraftTakeover,
 	draftKeyForSession,
+	mainDraftEditAccess,
 	parseStoredDraft,
 	sameDraftKey,
 	serializeStoredDraft,
 	syncDraftWithServer,
 	type CompositionOwner,
 	type DraftCheckpoint,
+	type MainDraftEditDecision,
 	type StoredDraft,
 } from "./draft-ownership";
 import { ProjectScopedForm } from "./project-scoped-form";
@@ -157,21 +171,27 @@ import {
 import { renderWorkspaceFiles, type WorkspaceFilePreviewView, type WorkspaceFilesView } from "./workspace-files";
 import { renderChangesPanel, type ChangesPanelState } from "./changes-panel";
 import {
-	addComposerImage,
-	composerImagesSummary,
+	composerAttachmentsSummary,
+	composerImageAddError,
 	formatAttachmentBytes,
 	imageAttachmentWire,
 	insertFileReference,
 	readComposerImage,
-	removeComposerImage,
 	supportsImageInput,
 	type ComposerImage,
 } from "./attachments";
+import {
+	COMPOSER_DRAFT_LIMIT_NOTE,
+	ComposerAttachmentDraftStore,
+	composerDraftKey,
+	type ComposerAttachment,
+} from "./composer-attachment-drafts";
 import { parseWorkbenchSlash, slashSuggestions, WORKBENCH_COMMANDS, type WorkbenchCommand } from "./slash-commands";
 import { HistoryImageStore } from "./image-cache";
 import { emptyWorkspaceOnboarding, projectNextStep, sideChatExplanation } from "./onboarding";
 import { backdropTarget, choosePanelLayout, type PanelLayout } from "./layout";
 import { renderTranscript } from "./transcript-tools";
+import { taskDraftChoiceLabels, type TaskDraftVersion } from "./task-draft";
 
 type PanelId =
 	| "project"
@@ -284,6 +304,8 @@ let submitPending:
 			key: DraftKeyWire | undefined;
 			projectId: string | undefined;
 			imageIds?: string[];
+			/** Only an explicit task start may move this task to active. */
+			taskId?: string;
 	  }
 	| undefined;
 let modelChangePending = false;
@@ -320,8 +342,58 @@ let changesPanel: ChangesPanelState = {};
 let changesRequest = 0;
 let changesPreviewRequest = 0;
 let fileReferenceMode = false;
-let composerImages: ComposerImage[] = [];
-let composerImagesSession: SessionKey | undefined;
+let composerAttachments: ComposerAttachment[] = [];
+let composerAttachmentsDraftKey: string | undefined;
+const composerAttachmentDrafts = new ComposerAttachmentDraftStore();
+function currentComposerAttachmentKey(): string | undefined {
+	return composerDraftKey(state.projectId, state.session);
+}
+function saveCurrentComposerAttachments(): void {
+	if (composerAttachmentsDraftKey) composerAttachmentDrafts.setKey(composerAttachmentsDraftKey, composerAttachments);
+}
+function setComposerAttachments(attachments: ComposerAttachment[]): void {
+	composerAttachments = attachments;
+	saveCurrentComposerAttachments();
+}
+function syncComposerAttachments(): void {
+	const nextKey = currentComposerAttachmentKey();
+	if (nextKey === composerAttachmentsDraftKey) return;
+	composerAttachmentsDraftKey = nextKey;
+	composerAttachments = nextKey ? composerAttachmentDrafts.getKey(nextKey) : [];
+}
+function removeComposerAttachment(attachment: ComposerAttachment): boolean {
+	const key = composerDraftKey(attachment.projectId, attachment.session);
+	if (!key) return false;
+	let removed = false;
+	if (key === currentComposerAttachmentKey()) {
+		const next = composerAttachments.filter(item => item.id !== attachment.id);
+		if (next.length !== composerAttachments.length) {
+			removed = true;
+			if (composerAttachmentsDraftKey === key) setComposerAttachments(next);
+			else {
+				composerAttachments = next;
+				composerAttachmentDrafts.removeAttachment(key, attachment);
+			}
+		}
+	}
+	return composerAttachmentDrafts.removeAttachment(key, attachment) || removed;
+}
+function clearSentComposerAttachments(projectId: string, session: SessionKey, imageIds: readonly string[]): void {
+	const key = composerDraftKey(projectId, session);
+	if (!key || !imageIds.length) return;
+	if (key === currentComposerAttachmentKey() && key === composerAttachmentsDraftKey) {
+		const sent = new Set(imageIds);
+		setComposerAttachments(composerAttachments.filter(attachment => !sent.has(attachment.id)));
+		return;
+	}
+	composerAttachmentDrafts.removeIds(key, imageIds);
+}
+function readyComposerImages(): ComposerImage[] {
+	return composerAttachments.flatMap(attachment => (attachment.image ? [attachment.image] : []));
+}
+function pendingComposerImages(): number {
+	return composerAttachments.reduce((count, attachment) => count + (attachment.image ? 0 : 1), 0);
+}
 let researchList: ResearchSourceListWire | undefined;
 let researchDetail: ResearchSourceDetailWire | undefined;
 let researchLoading = false;
@@ -409,6 +481,8 @@ let previewPage: TranscriptPage | undefined;
 let previewTitle: string | undefined;
 let navigationVersion = 0;
 let switchingSession = false;
+/** Draft target of the in-flight switch; only that recipient may apply a queued task brief. */
+let sessionSwitchTargetKey: DraftKeyWire | undefined;
 /** Pre-switch summary; non-empty `risks` requires the explicit confirm step. */
 let presetSwitchReview:
 	| {
@@ -444,22 +518,48 @@ interface PreparedTaskDraft {
 	taskId: string;
 	key: DraftKeyWire;
 	text: string;
-	/** An explicit restore may replace the visible draft; the other version stays offered. */
-	force?: boolean;
+	version: TaskDraftVersion;
 }
 const pendingTaskDrafts = new Map<string, PreparedTaskDraft>();
-const taskDraftOffers = new Map<string, PreparedTaskDraft>();
-const taskDraftBackups = new Map<string, PreparedTaskDraft>();
+/** Per-task page copies. Extra versions hold unrelated server edits without displacing either original. */
+const taskDraftCopies = new Map<string, Map<TaskDraftVersion, PreparedTaskDraft>>();
+/** Explicit intent to start one task with the prepared brief in one draft key. */
+interface TaskStartIntent {
+	projectId: string;
+	taskId: string;
+	key: DraftKeyWire;
+	/** The task-brief heading that must still be in the submitted text. */
+	briefMarker: string;
+}
+let taskStartIntent: TaskStartIntent | undefined;
+/** Stage writes already in flight so duplicate receipts cannot activate twice. */
+const taskStageWrites = new Set<string>();
+/** Which copy is currently in the editor for this task/session. */
+let taskDraftVisible:
+	| { projectId: string; taskId: string; key: DraftKeyWire; version: TaskDraftVersion }
+	| undefined;
 let taskDraftChoice:
 	| {
 			projectId: string;
 			taskId: string;
 			key: DraftKeyWire;
+			/** The copy the switch button will load. */
 			prepared: string;
+			preparedVersion: TaskDraftVersion;
+			preparedBase: string;
+			preparedRevision: number;
+			/** The copy currently in the editor. */
 			existing: string;
+			existingVersion: TaskDraftVersion;
 			/** The server text this existing draft started from. */
 			existingBase: string;
 			existingRevision: number;
+			preparedTitle: string;
+			existingTitle: string;
+			preparedAction: string;
+			existingAction: string;
+			/** Which copy auto-saves and which is only in this page. */
+			note: string;
 	  }
 	| undefined;
 const taskForms = new ProjectScopedForm<TaskForm>();
@@ -484,13 +584,15 @@ let searchError: string | undefined;
 let searchLoading = false;
 let searchVersion = 0;
 let searchTimer: Timer | undefined;
-let searchRequest: { id: string; more: boolean } | undefined;
+let searchRequest: { id: string; more: boolean; query: string } | undefined;
+/** Query whose hits are loaded into searchResult; used to reuse navigation. */
+let searchResultQuery: string | undefined;
 /** Zero-based index among loaded hits; -1 means the query has not been located yet. */
 let searchIndex = -1;
 /** Live-transcript reading position that closing search should restore. */
 let searchOrigin: TranscriptScrollOrigin | undefined;
 let pendingTranscriptRestore: TranscriptScrollOrigin | undefined;
-let searchMoreJump = false;
+let searchMoreJump: "keyboard" | "button" | undefined;
 /** Highlight angle for an in-place hit in the live transcript. */
 let liveSearchFocus: { entryId: string; start: number; end: number } | undefined;
 interface TranscriptScrollOrigin {
@@ -549,6 +651,10 @@ let fragmentFeedback: { text: string; error?: boolean } | undefined;
 let compactPending = false;
 let retryPending: string | undefined;
 let recoveryConfirm: string | undefined;
+/** Recovery whose runtime-supplied replay plan is open. */
+let recoveryReplay: { recoveryId: string; calls: { callId: string; name: string }[] } | undefined;
+/** Recovery currently asking the runtime for its exact replay plan. */
+let recoveryReplayPending: string | undefined;
 let goalActionPending: "pause" | "resume" | "drop" | undefined;
 /** Failures whose history was checked before resending. */
 const recoveryChecked = new Set<string>();
@@ -572,7 +678,7 @@ function fatal(message: string): void {
 	appRoot.innerHTML = `<div class="fatal"><h1>无法打开工作台</h1><p>${esc(message)}</p><p class="hint">确认 <code>bun run z9t --gui</code> 正在运行，并刷新此页面。</p></div>`;
 }
 
-let replay: { through: number; timer: ReturnType<typeof setTimeout> } | undefined;
+let replay: { through: number; timer: Timer } | undefined;
 
 function finishReplay(): void {
 	if (!replay) return;
@@ -655,6 +761,7 @@ async function connect(): Promise<void> {
 		if (submitPending?.key)
 			unconfirmedSubmits.set(draftStorageKey(submitPending.key, submitPending.projectId), submitPending.commandId);
 		submitPending = undefined;
+		taskStartIntent = undefined;
 		previewCommand = undefined;
 		searchRequest = undefined;
 		presetSwitchChecking = false;
@@ -736,6 +843,8 @@ function receive(raw: unknown): void {
 			if (draftDirty && draftKey) cacheDraft(draftKey, draft);
 			projectFeedback = undefined;
 			if (state.projectId) {
+				// Attachment drafts are keyed by projectId and stay in the bounded
+				// in-memory store, so returning to the project restores them.
 				closePreview();
 				closeSearch();
 				activePanel = undefined;
@@ -759,9 +868,10 @@ function receive(raw: unknown): void {
 			memoryDraft = "";
 			memoryEditingId = undefined;
 			pendingTaskDrafts.clear();
-			taskDraftOffers.clear();
-			taskDraftBackups.clear();
+			taskDraftCopies.clear();
 			taskDraftChoice = undefined;
+			taskDraftVisible = undefined;
+			taskStartIntent = undefined;
 			showArchivedTasks = false;
 		}
 		if (memoryContextChanged) {
@@ -772,8 +882,7 @@ function receive(raw: unknown): void {
 			if (next.runtime?.scope.presetId !== state.runtime?.scope.presetId && personalDrafts.soul)
 				delete personalDrafts.soul;
 		}
-		// A cancel/archive written by another window invalidates any brief that
-		// was queued or offered here; the task no longer needs it.
+		// Closing a task cancels pending starts, while page copies survive a restore.
 		const externallyClosed: string[] = [];
 		if ((event.type === "project" || event.type === "snapshot") && state.project && next.project) {
 			const previous = new Map(state.project.tasks.map(task => [task.id, task]));
@@ -795,7 +904,18 @@ function receive(raw: unknown): void {
 			for (const key of event.payload.workspace.deletedSessions ?? [])
 				forgetLocalSessionCopies(event.payload.workspace.projectId, key);
 		}
-		for (const taskId of externallyClosed) forgetTaskDraft(taskId);
+		for (const taskId of externallyClosed) cancelPendingTaskDraft(taskId);
+		if (taskStartIntent) {
+			const bound = next.project?.tasks.find(task => task.id === taskStartIntent?.taskId);
+			if (
+				next.projectId !== taskStartIntent.projectId ||
+				!bound ||
+				bound.stage !== "queued" ||
+				bound.cancelled ||
+				bound.archivedAt !== undefined
+			)
+				taskStartIntent = undefined;
+		}
 		if (
 			presetSwitchUnknown &&
 			event.type === "preset.switch" &&
@@ -886,6 +1006,7 @@ function receive(raw: unknown): void {
 		if (!gainedControl) {
 			previewCommand = undefined;
 			approvalExpanded = undefined;
+			taskStartIntent = undefined;
 			// A privacy decision belongs to the controller that opened it.
 			traceConsent = false;
 			// A confirmation describes the former controller's pending action;
@@ -941,6 +1062,7 @@ function receive(raw: unknown): void {
 			permissionConfirm = undefined;
 			traceConsent = false;
 			submittingAnswers.clear();
+			taskStartIntent = undefined;
 			appRoot.dataset.readonly = "1";
 			if (typeof frame.commandId !== "string")
 				pushNotice(
@@ -987,6 +1109,36 @@ function canRead(): boolean {
 
 function canSend(): boolean {
 	return canRead() && control === true;
+}
+
+function mainDraftEdit(
+	options: {
+		allowConflict?: boolean;
+		allowTaskChoice?: boolean;
+		allowUnclaimed?: boolean;
+		allowSwitching?: boolean;
+	} = {},
+): MainDraftEditDecision {
+	// Before the first hello a tab may keep a local-only draft (it is never
+	// written to the server until control is granted); control === false is a
+	// confirmed read-only window and stays locked.
+	const canEdit = options.allowUnclaimed ? canRead() && control !== false : canSend();
+	return mainDraftEditAccess({
+		canSend: canEdit,
+		switchingSession: !options.allowSwitching && switchingSession,
+		draftConflict: !options.allowConflict && !!draftConflict,
+		draftConflictRead: !options.allowConflict && !!draftConflictRead,
+		draftNeedsServer: !options.allowConflict && draftNeedsServer,
+		taskDraftChoicePending: !options.allowTaskChoice && taskDraftChoicePending(),
+	});
+}
+
+function pushMainDraftBlocked(access: MainDraftEditDecision, readonlyMessage?: string): void {
+	if (!access.allowed)
+		pushNotice(
+			"warning",
+			access.reason === "readonly" && readonlyMessage ? readonlyMessage : (access.message ?? "当前不能修改主草稿。"),
+		);
 }
 
 function send(command: unknown): boolean {
@@ -1112,7 +1264,7 @@ function handleResult(result: CommandResult): void {
 		return;
 	}
 	if (searchRequest && result.commandId === searchRequest.id) {
-		const { more } = searchRequest;
+		const { more, query } = searchRequest;
 		searchRequest = undefined;
 		searchLoading = false;
 		const page = result.ok ? (result.data as { search?: SessionSearchPage } | undefined)?.search : undefined;
@@ -1120,17 +1272,19 @@ function handleResult(result: CommandResult): void {
 			const previous = more ? (searchResult?.hits ?? []) : [];
 			const hits = more ? [...previous, ...page.hits] : page.hits;
 			searchResult = { ...page, hits };
+			searchResultQuery = query;
 			if (!more) searchIndex = -1;
 			if (searchIndex >= hits.length) searchIndex = -1;
 			if (more && searchMoreJump && page.hits.length) {
-				searchMoreJump = false;
-				activateSearchHit(previous.length);
+				const keyboard = searchMoreJump === "keyboard";
+				searchMoreJump = undefined;
+				activateSearchHit(previous.length, keyboard);
 			} else {
-				searchMoreJump = false;
+				searchMoreJump = undefined;
 				render();
 			}
 		} else {
-			searchMoreJump = false;
+			searchMoreJump = undefined;
 			searchError = result.message ?? "搜索失败，请重试";
 			render();
 		}
@@ -1204,7 +1358,10 @@ function handleResult(result: CommandResult): void {
 				appRoot
 					.querySelector(".preview-transcript mark, .preview-transcript .entry-focused")
 					?.scrollIntoView?.({ block: "center" });
-			if (!direction) appRoot.querySelector<HTMLButtonElement>("#close-preview")?.focus({ preventScroll: true });
+			if (!direction) {
+				const next = previewOpener === "conversation-search" && appRoot.querySelector<HTMLButtonElement>("#preview-search-next");
+				(next || appRoot.querySelector<HTMLButtonElement>("#close-preview"))?.focus({ preventScroll: true });
+			}
 		} else {
 			if (returnToTask) fragmentFeedback = { text: result.message ?? "找不到片段原文", error: true };
 			else if (searchOpen) searchError = result.message ?? "读取会话预览失败";
@@ -1220,12 +1377,17 @@ function handleResult(result: CommandResult): void {
 	// generic notice after the scope was reset.
 	if (result.commandId.startsWith("traces-")) return;
 	if (submitPending && result.commandId === submitPending.commandId) {
-		const { text, key, projectId, imageIds } = submitPending;
+		const { text, key, projectId, imageIds, taskId } = submitPending;
 		submitPending = undefined;
-		if (result.ok && key) void markTaskStarted(projectId, key);
+		if (result.ok && taskId) void markTaskStarted(projectId, taskId);
 		if (key && result.code === "unconfirmed")
 			unconfirmedSubmits.set(draftStorageKey(key, projectId), result.commandId);
+		if (result.ok && projectId && key && imageIds?.length)
+			clearSentComposerAttachments(projectId, { presetId: key.presetId, sessionId: key.sessionId }, imageIds);
 		if (state.projectId !== projectId || !sameSession(key, draftKey)) {
+			// The sent brief is no longer the draft being edited in its original
+			// session either; release its copy attribution before leaving.
+			if (result.ok && key) releaseTaskDraftVisible(key);
 			render();
 			return;
 		}
@@ -1233,13 +1395,12 @@ function handleResult(result: CommandResult): void {
 			// Only clear the box when the user has not typed something newer while
 			// the turn was being admitted.
 			if (draft === text) {
+				// The sent brief is no longer being edited; a follow-up message must
+				// not be written into its page copy.
+				if (key) releaseTaskDraftVisible(key);
 				draft = "";
 				draftDirty = true;
 				void flushDraft();
-			}
-			if (imageIds?.length) {
-				const sent = new Set(imageIds);
-				composerImages = composerImages.filter(image => !sent.has(image.id));
 			}
 			if (key) unconfirmedSubmits.delete(draftStorageKey(key, projectId));
 		} else {
@@ -1286,6 +1447,7 @@ function reloadProject(): void {
 
 function refreshWorkspace(): void {
 	state = { ...state, project: undefined, ui: undefined };
+	taskStartIntent = undefined;
 	const projectCommand = projectReadCommand(state, context());
 	if (projectCommand) {
 		projectReader = projectCommand.commandId;
@@ -1302,6 +1464,8 @@ function resetDraftTarget(): void {
 	// Cache the old target's text before dropping the key (project switched to a
 	// workspace with no active session, or the session disappeared).
 	if (draftDirty && draftKey) cacheDraft(draftKey, draft, undefined, draftProjectId);
+	// No draft target means no task brief can still be pending for submission.
+	taskStartIntent = undefined;
 	draftKey = undefined;
 	draftProjectId = state.projectId;
 	draft = "";
@@ -1321,6 +1485,12 @@ function resetDraftTarget(): void {
 	}
 }
 
+function applyPendingTaskDraftAfterSync(): void {
+	if (draftConflict) return;
+	const allowSwitching = switchingSession && !!sessionSwitchTargetKey && !!draftKey && sameDraftKey(draftKey, sessionSwitchTargetKey);
+	maybeApplyTaskDraft({ allowSwitching });
+}
+
 function syncDraftFromServer(): void {
 	const key = draftKeyForSession(state.session);
 	if (!key) {
@@ -1334,6 +1504,12 @@ function syncDraftFromServer(): void {
 		!sameDraftKey(draftKey, key);
 	if (changedKey) {
 		mainSelection = undefined;
+		// An explicit task start belongs to the draft target it was prepared in.
+		if (
+			taskStartIntent &&
+			(taskStartIntent.projectId !== state.projectId || !sameDraftKey(taskStartIntent.key, key))
+		)
+			taskStartIntent = undefined;
 		// Preserve the outgoing key's text before switching the draft target.
 		if (draftTimer) {
 			clearTimeout(draftTimer);
@@ -1347,6 +1523,10 @@ function syncDraftFromServer(): void {
 		draftProjectId = state.projectId;
 		draftConflict = undefined;
 		draftNeedsServer = false;
+		// A comparison belongs to the textarea that was on screen. Switching
+		// sessions invalidates it instead of leaving a snapshot that no longer
+		// matches the draft being edited.
+		taskDraftChoice = undefined;
 		draftBase = stored;
 		draftBaseRevision = revision;
 		const decision = decideDraftTakeover({ local: unsaved, serverText: stored, serverRevision: revision });
@@ -1393,17 +1573,40 @@ function syncDraftFromServer(): void {
 				break;
 		}
 		skillHidden = true;
-		if (!draftConflict && !draftDirty) maybeApplyTaskDraft();
+		// The loaded text may be the other version from a previous visit, or a
+		// newer server text. Keep taskDraftVisible only when a slot still matches.
+		alignTaskDraftVisibleToText(draft);
+		// A queued task brief may be for this newly loaded session. maybeApply
+		// only applies it to an empty/equal draft and otherwise compares against
+		// the textarea text just loaded, including a kept local draft.
+		// During a switch, a real worker emits runtime before the command result;
+		// allow only when this draft is the explicit switch recipient.
+		applyPendingTaskDraftAfterSync();
 		return;
 	}
 	if (!draftDirty) {
-		const stored = draftFor(state, key);
-		draft = stored ?? "";
-		draftBase = stored ?? "";
-		draftBaseRevision = state.ui?.revision ?? draftBaseRevision;
+		const stored = draftFor(state, key) ?? "";
+		const revision = state.ui?.revision ?? draftBaseRevision;
+		const choice = taskDraftChoice;
+		if (choice && choice.projectId === state.projectId && sameDraftKey(choice.key, key)) {
+			if (stored !== draft) {
+				// Do not silently keep a comparison whose existing side no longer
+				// matches the server. Close it and let the user re-open the task card.
+				taskDraftChoice = undefined;
+				pushNotice("warning", "服务器草稿已更新；任务说明对比已关闭，请重新打开任务卡确认。");
+			} else {
+				// The textarea already shows the newest server text. Both sides of
+				// the comparison now replace that same text, so both baselines move.
+				syncTaskDraftChoiceBase(key, stored, revision);
+			}
+		}
+		draft = stored;
+		draftBase = stored;
+		draftBaseRevision = revision;
+		alignTaskDraftVisibleToText(draft);
 		if (draftConflict && sameDraftKey(draftConflict.key, key))
 			draftConflict = { ...draftConflict, serverText: draft, serverRevision: draftBaseRevision };
-		if (!draftConflict) maybeApplyTaskDraft();
+		applyPendingTaskDraftAfterSync();
 	}
 }
 
@@ -1424,6 +1627,8 @@ function reconcileDraftAfterTakeover(): void {
 		draftDirty = false;
 		draftBase = serverText;
 		draftBaseRevision = serverRevision;
+		alignTaskDraftVisibleToText(draft);
+		syncTaskDraftChoiceBase(key, draft, draftBaseRevision);
 		if (draftConflict.serverText !== serverText)
 			draftConflict = { ...draftConflict, serverText, serverRevision };
 		return;
@@ -1459,6 +1664,9 @@ function reconcileDraftAfterTakeover(): void {
 			draft = serverText;
 			draftDirty = false;
 			draftStatus = "idle";
+			// A draft conflict owns the composer; a task-version comparison from
+			// before it is no longer safe to apply.
+			taskDraftChoice = undefined;
 			draftConflict = {
 				key,
 				projectId: state.projectId,
@@ -1480,6 +1688,10 @@ function reconcileDraftAfterTakeover(): void {
 			);
 			break;
 	}
+	alignTaskDraftVisibleToText(draft);
+	// The comparison's baselines always describe the server copy, even when the
+	// textarea keeps a local draft that the server has not seen yet.
+	syncTaskDraftChoiceBase(key, serverText, serverRevision);
 }
 
 function resumeOwnDraftSafely(): void {
@@ -1544,15 +1756,69 @@ function taskDraftKeyId(key: DraftKeyWire): string {
 	return JSON.stringify([key.presetId, key.sessionId, key.channelId]);
 }
 
-/** A two-version task brief choice belongs to the draft target on screen. */
+/** A task brief choice belongs to the draft target on screen. */
 function taskDraftChoicePending(): boolean {
 	const choice = taskDraftChoice;
 	return !!choice && choice.projectId === state.projectId && !!draftKey && sameDraftKey(choice.key, draftKey);
 }
 
+function taskDraftMarker(task: Pick<ProjectTaskWire, "number" | "id" | "title">): string {
+	return `任务：${taskLabel(task)}`;
+}
+
+/**
+ * Registers one explicit task start. Only the exact bound task can later be
+ * moved to active, and only if the brief heading is still in the message.
+ */
+function recordTaskStartIntent(task: ProjectTaskWire, key: DraftKeyWire): void {
+	if (!state.projectId) return;
+	const current = state.project?.tasks.find(item => item.id === task.id) ?? task;
+	if (current.stage !== "queued" || current.cancelled || current.archivedAt !== undefined) {
+		if (taskStartIntent?.projectId === state.projectId && sameDraftKey(taskStartIntent.key, key))
+			taskStartIntent = undefined;
+		return;
+	}
+	taskStartIntent = {
+		projectId: state.projectId,
+		taskId: current.id,
+		key,
+		briefMarker: taskDraftMarker(current),
+	};
+}
+
+function clearTaskStartIntent(taskId?: string, projectId?: string): void {
+	const intent = taskStartIntent;
+	if (!intent) return;
+	if (projectId && intent.projectId !== projectId) return;
+	if (taskId && intent.taskId !== taskId) return;
+	taskStartIntent = undefined;
+}
+
+/** Consumes the intent for this send; anything not matching is not a task start. */
+function consumeTaskStartIntent(
+	key: DraftKeyWire | undefined,
+	projectId: string | undefined,
+	text: string,
+): string | undefined {
+	const intent = taskStartIntent;
+	if (!intent) return undefined;
+	if (!key || !projectId || intent.projectId !== projectId || !sameDraftKey(intent.key, key)) {
+		// A send into another project or draft target invalidates the old start.
+		taskStartIntent = undefined;
+		return undefined;
+	}
+	taskStartIntent = undefined;
+	// Quoting a title in a question is not submission of the prepared brief.
+	if (text.trimStart().split("\n", 1)[0]?.trimEnd() !== intent.briefMarker) return undefined;
+	const task = state.project?.tasks.find(item => item.id === intent.taskId);
+	if (!task || task.stage !== "queued" || task.cancelled || task.archivedAt !== undefined) return undefined;
+	if (!task.sessions.some(link => sameSession(link, key))) return undefined;
+	return task.id;
+}
+
 /** The editable brief shown when a task is opened before its first message. */
 function taskDraftText(task: ProjectTaskWire): string {
-	const lines = [`任务：${taskLabel(task)}`];
+	const lines = [taskDraftMarker(task)];
 	if (task.description) lines.push(`目标：${task.description}`);
 	if (task.nextStep) lines.push(`下一步：${task.nextStep}`);
 	if (task.acceptance.length) {
@@ -1573,86 +1839,221 @@ function taskDraftText(task: ProjectTaskWire): string {
 	return lines.join("\n");
 }
 
-function taskDraftExisting(key: DraftKeyWire): { text: string; baseText: string; baseRevision: number } | undefined {
-	const stored = draftFor(state, key) ?? "";
-	if (stored.trim())
-		return { text: stored, baseText: stored, baseRevision: state.ui?.revision ?? 0 };
-	const local = localDraft(key);
-	return local?.text.trim() ? local : undefined;
-}
-
 /**
  * Prepares the task brief as an ordinary unsaved draft. It never sends and
  * never replaces a non-empty draft: that case surfaces a two-version choice.
+ * Both copies stay in this page until the user discards them or switches away
+ * from the project; picking one never deletes the other. Re-entering while a
+ * copy is being edited uses the current editor text, not the last saved one.
  */
-function prepareTaskDraft(task: ProjectTaskWire, session: SessionKey): void {
+function prepareTaskDraft(
+	task: ProjectTaskWire,
+	session: SessionKey,
+	options: { allowSwitching?: boolean } = {},
+): void {
 	if (!state.projectId) return;
-	const key = mainDraftKey(session);
-	const offer: PreparedTaskDraft = {
-		projectId: state.projectId,
-		taskId: task.id,
-		key,
-		text: taskDraftText(task),
-	};
-	taskDraftOffers.set(task.id, offer);
-	const existing = taskDraftExisting(key);
-	if (existing && existing.text.trim() && existing.text.trim() !== offer.text.trim()) {
-		taskDraftChoice = {
-			projectId: offer.projectId,
-			taskId: task.id,
-			key,
-			prepared: offer.text,
-			existing: existing.text,
-			existingBase: existing.baseText,
-			existingRevision: existing.baseRevision,
-		};
+	const access = mainDraftEdit({ allowSwitching: options.allowSwitching });
+	if (!access.allowed) {
+		// A blocked task-card open must not leave a bindable start intent behind.
+		clearTaskStartIntent(task.id, state.projectId);
+		if (access.reason === "conflict")
+			pushNotice("warning", "请先处理草稿冲突，再载入任务说明。");
+		else if (access.reason === "task-choice")
+			pushNotice("warning", "请先选择保留现有草稿还是改用任务说明，再载入任务说明。");
+		else if (access.reason === "switching")
+			pushNotice("warning", "正在切换会话；请稍后再载入任务说明。");
 		return;
 	}
+	const key = mainDraftKey(session);
+	recordTaskStartIntent(task, key);
+	// The textarea belongs to the target session only when its current draft key
+	// matches. A stale taskDraftVisible from another session must never make this
+	// session's draft look like the task's current copy.
+	const textareaHere =
+		!!draftKey && draftProjectId === state.projectId && sameDraftKey(draftKey, key);
+	if (textareaHere) rememberTaskDraftEdit(draft);
+	const previous = taskDraftCopies.get(task.id)?.get("brief");
+	const text = previous && sameDraftKey(previous.key, key) && previous.text.trim() ? previous.text : taskDraftText(task);
+	const offer = storeTaskDraftCopy({ projectId: state.projectId, taskId: task.id, key, text, version: "brief" });
+	// If the session is still loading, compare only when its own textarea is ready.
 	pendingTaskDrafts.set(taskDraftKeyId(key), offer);
-	maybeApplyTaskDraft();
+	if (textareaHere) maybeApplyTaskDraft(options);
 }
 
-function maybeApplyTaskDraft(): void {
+function storeTaskDraftCopy(copy: PreparedTaskDraft): PreparedTaskDraft {
+	let copies = taskDraftCopies.get(copy.taskId);
+	if (!copies) {
+		copies = new Map();
+		taskDraftCopies.set(copy.taskId, copies);
+	}
+	const previous = copies.get(copy.version);
+	if (previous && !sameDraftKey(previous.key, copy.key)) {
+		// Relinking the task changes the preferred destination. Keep edits bound
+		// to the old session so an unsuccessful switch cannot destroy them.
+		const version = nextTaskDraftVersion(copies);
+		copies.set(version, { ...previous, version });
+		if (taskDraftVisible?.taskId === copy.taskId && taskDraftVisible.version === previous.version &&
+			sameDraftKey(taskDraftVisible.key, previous.key)) taskDraftVisible.version = version;
+	}
+	copies.set(copy.version, copy);
+	return copy;
+}
+
+/** A newly arrived server draft may be unrelated to either edited page copy. */
+function existingTaskDraftVersion(offer: PreparedTaskDraft): TaskDraftVersion {
+	const visible = taskDraftVisibleForCurrentDraft();
+	if (visible?.taskId === offer.taskId) return visible.version;
+	const copies = taskDraftCopies.get(offer.taskId);
+	if (!copies) return "personal";
+	for (const copy of copies.values()) {
+		if (sameDraftKey(copy.key, offer.key) && copy.text === draft) return copy.version;
+	}
+	return copies.has("personal") ? nextTaskDraftVersion(copies) : "personal";
+}
+
+function nextTaskDraftVersion(copies: ReadonlyMap<TaskDraftVersion, PreparedTaskDraft>): number {
+	let version = 3;
+	while (copies.has(version)) version++;
+	return version;
+}
+
+/**
+ * The visible task-draft copy is only meaningful for the textarea it belongs
+ * to. A session switch leaves the stale record in place for when the user
+ * returns, but every read must recompute this guard so another session's draft
+ * can never be labelled as this task's copy.
+ */
+function taskDraftVisibleForCurrentDraft():
+	| { projectId: string; taskId: string; key: DraftKeyWire; version: TaskDraftVersion }
+	| undefined {
+	const visible = taskDraftVisible;
+	if (
+		!visible ||
+		visible.projectId !== state.projectId ||
+		draftProjectId !== state.projectId ||
+		!draftKey ||
+		!sameDraftKey(visible.key, draftKey)
+	)
+		return undefined;
+	return visible;
+}
+
+/**
+ * When the server replaces the textarea text, the previously visible copy may
+ * no longer be the one on screen. Re-attribute it to the slot whose text now
+ * matches, or drop the attribution if the text is not one of the saved copies.
+ * Otherwise later edits would be written into the wrong slot.
+ */
+function alignTaskDraftVisibleToText(text: string): void {
+	const visible = taskDraftVisible;
+	if (
+		!visible ||
+		visible.projectId !== state.projectId ||
+		!draftKey ||
+		!sameDraftKey(visible.key, draftKey)
+	)
+		return;
+	const copies = taskDraftCopies.get(visible.taskId);
+	if (copies?.get(visible.version)?.text === text) return;
+	const match = [...(copies?.values() ?? [])].find(copy => sameDraftKey(copy.key, visible.key) && copy.text === text);
+	taskDraftVisible = match ? { ...visible, version: match.version } : undefined;
+}
+
+/** Drop the visible-copy binding once the composer no longer shows that draft. */
+function releaseTaskDraftVisible(key: DraftKeyWire | undefined): void {
+	const visible = taskDraftVisible;
+	if (!visible || !key || visible.projectId !== state.projectId || !sameDraftKey(visible.key, key)) return;
+	taskDraftVisible = undefined;
+}
+
+/** Remember edits made to whichever copy is visible, without saving the other. */
+function rememberTaskDraftEdit(text: string): void {
+	const visible = taskDraftVisibleForCurrentDraft();
+	if (!visible) return;
+	// Sending or clearing the composer must not erase the last non-empty page
+	// copy; an explicitly emptied copy can still be restored from the task card.
+	if (!text.trim()) return;
+	const slot = taskDraftCopies.get(visible.taskId)?.get(visible.version);
+	if (!slot || !draftKey || !sameDraftKey(slot.key, draftKey)) return;
+	slot.text = text;
+}
+
+function showTaskDraftSwitch(input: {
+	projectId: string;
+	taskId: string;
+	key: DraftKeyWire;
+	existing: string;
+	existingVersion: TaskDraftVersion;
+	existingBase: string;
+	existingRevision: number;
+	prepared: string;
+	preparedVersion: TaskDraftVersion;
+}): void {
+	taskDraftChoice = {
+		...input,
+		// An explicit switch replaces the visible server draft; the other copy
+		// stays in this page. The save still carries the current server revision,
+		// so another window's newer write is rejected rather than overwritten.
+		preparedBase: draftFor(state, input.key) ?? "",
+		preparedRevision: state.ui?.revision ?? 0,
+		...taskDraftChoiceLabels(input.existingVersion, input.preparedVersion),
+	};
+}
+
+/**
+ * Keep an open comparison's server baselines in step with the newest saved
+ * draft. Both sides will replace the current server text when chosen, so both
+ * bases move to that text/revision. If the saved text is no longer the
+ * comparison's existing side, close the comparison instead of applying stale
+ * bases later.
+ */
+function syncTaskDraftChoiceBase(key: DraftKeyWire, serverText: string, revision: number): void {
+	const choice = taskDraftChoice;
+	if (!choice || choice.projectId !== state.projectId || !sameDraftKey(choice.key, key)) return;
+	if (choice.existing !== serverText) {
+		taskDraftChoice = undefined;
+		pushNotice("warning", "服务器草稿已更新；任务说明对比已关闭，请重新打开任务卡确认。");
+		return;
+	}
+	taskDraftChoice = {
+		...choice,
+		existingBase: serverText,
+		existingRevision: revision,
+		preparedBase: serverText,
+		preparedRevision: revision,
+	};
+}
+
+function maybeApplyTaskDraft(options: { allowSwitching?: boolean } = {}): void {
 	const key = draftKey;
-	if (!key || !state.projectId || draftConflict || draftConflictRead) return;
+	if (!key || !state.projectId || !mainDraftEdit({ allowSwitching: options.allowSwitching }).allowed) return;
 	const id = taskDraftKeyId(key);
 	const offer = pendingTaskDrafts.get(id);
 	if (!offer || offer.projectId !== state.projectId) return;
-	if (offer.force) {
-		// Explicit "restore original draft": replace the visible brief, which
-		// remains in taskDraftOffers so the two versions can still be swapped.
-		draft = offer.text;
-		draftDirty = true;
-		draftStatus = "idle";
-		pendingTaskDrafts.delete(id);
-		scheduleDraftSave();
-		render();
-		return;
-	}
-	if (draft.trim() && draft.trim() !== offer.text.trim()) {
-		pendingTaskDrafts.delete(id);
-		taskDraftChoice = {
+	// Save the visible copy first, so a switch can only replace it after its
+	// latest text is already stored in this page.
+	rememberTaskDraftEdit(draft);
+	pendingTaskDrafts.delete(id);
+	if (draft.trim() && draft !== offer.text) {
+		showTaskDraftSwitch({
 			projectId: offer.projectId,
 			taskId: offer.taskId,
 			key,
-			prepared: offer.text,
 			existing: draft,
+			existingVersion: existingTaskDraftVersion(offer),
 			existingBase: draftBase,
 			existingRevision: draftBaseRevision,
-		};
+			prepared: offer.text,
+			preparedVersion: offer.version,
+		});
 		render();
 		return;
 	}
-	if (draft.trim() === offer.text.trim()) {
-		pendingTaskDrafts.delete(id);
-		taskDraftOffers.delete(offer.taskId);
-		return;
-	}
+	taskDraftVisible = { projectId: offer.projectId, taskId: offer.taskId, key, version: offer.version };
+	if (draft === offer.text) return;
 	draft = offer.text;
 	draftDirty = true;
 	draftStatus = "idle";
-	pendingTaskDrafts.delete(id);
-	taskDraftOffers.delete(offer.taskId);
 	scheduleDraftSave();
 	render();
 }
@@ -1661,83 +2062,79 @@ function renderTaskDraftChoice(): string {
 	const choice = taskDraftChoice;
 	if (!choice || !taskDraftChoicePending()) return "";
 	return `<section class="draft-conflict task-draft-choice" role="alert" aria-label="任务说明与现有草稿">
-		<strong>会话里已有草稿</strong>
-		<p>任务说明不会自动覆盖现有草稿。请选择一项；未采用的另一版仍保留在本页的任务卡中。</p>
+		<strong>比较两版草稿</strong>
+		<p>${esc(choice.note)}</p>
 		<div class="draft-compare">
-			<div><strong>任务说明（待发送）</strong><pre>${esc(choice.prepared)}</pre></div>
-			<div><strong>现有草稿</strong><pre>${esc(choice.existing)}</pre></div>
+			<div><strong>${esc(choice.existingTitle)}</strong><pre>${esc(choice.existing)}</pre></div>
+			<div><strong>${esc(choice.preparedTitle)}</strong><pre>${esc(choice.prepared)}</pre></div>
 		</div>
 		<div class="composer-actions">
-			<button type="button" data-task-draft-choice="existing" ${canSend() ? "" : "disabled"}>保留现有草稿</button>
-			<button type="button" data-task-draft-choice="prepared" ${canSend() ? "" : "disabled"}>改用任务说明（原稿仅本页可恢复）</button>
+			<button type="button" data-task-draft-choice="existing" ${mainDraftEdit({ allowTaskChoice: true }).allowed ? "" : "disabled"}>${esc(choice.existingAction)}</button>
+			<button type="button" data-task-draft-choice="prepared" ${mainDraftEdit({ allowTaskChoice: true }).allowed ? "" : "disabled"}>${esc(choice.preparedAction)}</button>
 		</div>
 	</section>`;
 }
 
 function applyTaskDraftChoice(choice: "existing" | "prepared"): void {
-	const current = taskDraftChoice;
-	if (!current || current.projectId !== state.projectId || !draftKey || !sameDraftKey(current.key, draftKey)) return;
-	if (choice === "existing") {
-		// Keep the existing text untouched; the task brief remains available from
-		// the card so neither version is lost.
-		taskDraftChoice = undefined;
-		projectFeedback = { text: "已保留现有草稿；任务说明仍可从任务卡载入" };
-		render();
+	const access = mainDraftEdit({ allowTaskChoice: true });
+	if (!access.allowed) {
+		pushMainDraftBlocked(access);
 		return;
 	}
-	if (current.existing.trim())
-		taskDraftBackups.set(current.taskId, {
-			projectId: current.projectId,
-			taskId: current.taskId,
-			key: current.key,
-			text: current.existing,
-		});
-	draft = current.prepared;
-	draftBase = current.existingBase;
-	draftBaseRevision = current.existingRevision;
-	draftDirty = true;
-	draftStatus = "idle";
-	pendingTaskDrafts.delete(taskDraftKeyId(current.key));
+	const current = taskDraftChoice;
+	if (!current || current.projectId !== state.projectId || !draftKey || !sameDraftKey(current.key, draftKey)) return;
+	const { projectId, taskId, key } = current;
+	const keep = choice === "existing";
+	const version = keep ? current.existingVersion : current.preparedVersion;
+	// Preserve the text before scheduling any save, including a third draft
+	// received from another window. The prepared copy is already in the store.
+	storeTaskDraftCopy({ projectId, taskId, key, version: current.existingVersion, text: current.existing });
+	taskDraftVisible = { projectId, taskId, key, version };
+	const task = state.project?.tasks.find(item => item.id === taskId);
+	if (version === "brief" && task) recordTaskStartIntent(task, key);
+	else clearTaskStartIntent();
+	draftBase = keep ? current.existingBase : current.preparedBase;
+	draftBaseRevision = keep ? current.existingRevision : current.preparedRevision;
 	taskDraftChoice = undefined;
-	scheduleDraftSave();
-	projectFeedback = { text: "已载入任务说明；发送前可继续编辑" };
+	const text = keep ? current.existing : current.prepared;
+	if (draft !== text) {
+		draft = text;
+		draftDirty = true;
+		scheduleDraftSave();
+	}
+	if (typeof current.existingVersion === "number") {
+		pushNotice("info", "原草稿仍保留在任务卡，其他版本也可从任务卡找回。刷新或切换项目后仅保留已保存的输入框内容。");
+	}
+	projectFeedback = {
+		text: "输入框中的草稿会继续自动保存，其他版本仅保留在本页，刷新或切换项目后不可用",
+	};
 	render();
 }
 
-function queueTaskDraft(text: string, key: DraftKeyWire, taskId: string, force = false): void {
-	if (!state.projectId) return;
-	pendingTaskDrafts.set(taskDraftKeyId(key), { projectId: state.projectId, taskId, key, text, force });
-}
-
-/** Cancel/archive must not let an obsolete task brief prefill a later session. */
-function forgetTaskDraft(taskId: string): void {
+/** Cancel automatic actions without discarding recoverable page copies. */
+function cancelPendingTaskDraft(taskId: string): void {
 	for (const [id, offer] of pendingTaskDrafts)
 		if (offer.taskId === taskId) pendingTaskDrafts.delete(id);
-	taskDraftOffers.delete(taskId);
 	if (taskDraftChoice?.taskId === taskId) taskDraftChoice = undefined;
+	if (taskDraftVisible?.taskId === taskId) taskDraftVisible = undefined;
+	clearTaskStartIntent(taskId);
 }
 
-function loadTaskDraftOffer(taskId: string): void {
-	const offer = taskDraftOffers.get(taskId);
-	if (!offer || offer.projectId !== state.projectId || !canSend()) return;
-	if (draftKey && sameDraftKey(draftKey, offer.key)) {
-		queueTaskDraft(offer.text, offer.key, taskId);
-		maybeApplyTaskDraft();
+function loadTaskDraft(taskId: string, version: TaskDraftVersion): void {
+	const offer = taskDraftCopies.get(taskId)?.get(version);
+	if (!offer || offer.projectId !== state.projectId) return;
+	const access = mainDraftEdit();
+	if (!access.allowed) {
+		if (access.reason === "readonly") return;
+		pushNotice("warning", "请先处理草稿冲突，再切换任务说明或原草稿。");
 		return;
 	}
-	queueTaskDraft(offer.text, offer.key, taskId);
-	void switchSession(offer.key);
-}
-
-function restoreTaskDraftBackup(taskId: string): void {
-	const backup = taskDraftBackups.get(taskId);
-	if (!backup || backup.projectId !== state.projectId || !canSend()) return;
-	taskDraftBackups.delete(taskId);
-	// Restoring is an explicit choice: the prepared brief stays in
-	// taskDraftOffers, so this may replace the visible draft directly.
-	queueTaskDraft(backup.text, backup.key, taskId, true);
-	if (draftKey && sameDraftKey(draftKey, backup.key)) maybeApplyTaskDraft();
-	else void switchSession(backup.key);
+	const task = state.project?.tasks.find(item => item.id === taskId);
+	if (task && version === "brief") recordTaskStartIntent(task, offer.key);
+	else clearTaskStartIntent();
+	pendingTaskDrafts.set(taskDraftKeyId(offer.key), offer);
+	if (draftKey && sameDraftKey(draftKey, offer.key)) maybeApplyTaskDraft();
+	else void switchSession(offer.key);
 }
 
 function renderDraftConflict(): string {
@@ -1754,11 +2151,11 @@ function renderDraftConflict(): string {
 			</div>
 		</details>
 		<div class="composer-actions">
-			<button type="button" data-draft-conflict="local" ${canSend() ? "" : "disabled"}>采用本页草稿</button>
-			<button type="button" data-draft-conflict="server" ${canSend() ? "" : "disabled"}>采用服务器草稿</button>
-			<button type="button" data-draft-conflict="archive" ${canSend() ? "" : "disabled"}>下载本页草稿副本</button>
+			<button type="button" data-draft-conflict="local" ${mainDraftEdit({ allowConflict: true }).allowed ? "" : "disabled"}>采用本页草稿</button>
+			<button type="button" data-draft-conflict="server" ${mainDraftEdit({ allowConflict: true }).allowed ? "" : "disabled"}>采用服务器草稿</button>
+			<button type="button" data-draft-conflict="archive" ${mainDraftEdit({ allowConflict: true }).allowed ? "" : "disabled"}>下载本页草稿副本</button>
 		</div>
-		${canSend() ? "" : '<p class="task-meta">接管控制后可选择保留哪一版；此前不会写入服务器。</p>'}
+		${mainDraftEdit({ allowConflict: true }).allowed ? "" : '<p class="task-meta">接管控制后可选择保留哪一版；此前不会写入服务器。</p>'}
 	</section>`;
 }
 
@@ -1777,6 +2174,13 @@ async function resolveDraftConflict(choice: "local" | "server" | "archive"): Pro
 	const conflict = draftConflict;
 	if (!conflict || conflict.projectId !== state.projectId || !draftKey || !sameDraftKey(conflict.key, draftKey))
 		return;
+	// Resolving a conflict explicitly writes/replaces the formal draft. A stale
+	// read-only tab or an in-progress switch must not perform that write.
+	const access = mainDraftEdit({ allowConflict: true });
+	if (!access.allowed) {
+		pushMainDraftBlocked(access, "只读窗口不能处理草稿冲突；接管控制后重试。");
+		return;
+	}
 	if (choice === "archive") {
 		// Downloading is not an acknowledgement that the file was saved. Keep the
 		// local conflict copy until the user explicitly picks a version.
@@ -1791,6 +2195,7 @@ async function resolveDraftConflict(choice: "local" | "server" | "archive"): Pro
 	draftBaseRevision = state.ui?.revision ?? conflict.serverRevision;
 	if (choice === "local") {
 		draft = conflict.localText;
+		alignTaskDraftVisibleToText(draft);
 		draftDirty = true;
 		draftStatus = "idle";
 		cacheDraft(
@@ -1805,6 +2210,7 @@ async function resolveDraftConflict(choice: "local" | "server" | "archive"): Pro
 	}
 	cacheDraft(conflict.key, undefined, undefined, conflict.projectId);
 	draft = conflict.serverText;
+	alignTaskDraftVisibleToText(draft);
 	draftDirty = false;
 	draftStatus = "idle";
 	pushNotice("info", "已采用服务器草稿；本页草稿已丢弃。");
@@ -1879,6 +2285,9 @@ function applyDraftCheckpoint(next: DraftCheckpoint): void {
 	draftBase = next.baseText;
 	draftBaseRevision = next.baseRevision;
 	draftDirty = next.dirty;
+	// The server may have replaced the visible copy's text; never keep writing
+	// later edits into the slot of the version that used to be visible.
+	alignTaskDraftVisibleToText(next.text);
 }
 
 function raiseDraftConflict(
@@ -1888,6 +2297,7 @@ function raiseDraftConflict(
 	local: StoredDraft,
 ): void {
 	if (!draftKey || draftProjectId !== state.projectId || !sameDraftKey(draftKey, key)) return;
+	taskDraftChoice = undefined;
 	draftConflict = {
 		key,
 		projectId: state.projectId,
@@ -1903,6 +2313,7 @@ function raiseDraftConflict(
 	draftDirty = false;
 	draftStatus = "idle";
 	draftNeedsServer = false;
+	alignTaskDraftVisibleToText(serverText);
 	cacheDraft(key, local.text, { text: local.baseText, revision: local.baseRevision });
 	pushNotice(
 		"warning",
@@ -1930,6 +2341,7 @@ function noteServerDraftChange(): void {
 		return;
 	}
 	applyDraftCheckpoint(result.state);
+	syncTaskDraftChoiceBase(key, result.state.baseText, result.state.baseRevision);
 	if (result.kind === "saved" && draftDirty)
 		cacheDraft(key, draft, { text: draftBase, revision: draftBaseRevision });
 	else cacheDraft(key);
@@ -1971,6 +2383,7 @@ function refreshDraftAfterSaveConflict(key: DraftKeyWire, projectId = draftProje
 				case "saved":
 				case "adopted":
 					applyDraftCheckpoint(sync.state);
+					syncTaskDraftChoiceBase(key, sync.state.baseText, sync.state.baseRevision);
 					cacheDraft(key);
 					draftStatus = "saved";
 					return "resolved";
@@ -1989,6 +2402,7 @@ function refreshDraftAfterSaveConflict(key: DraftKeyWire, projectId = draftProje
 }
 
 function scheduleDraftSave(): void {
+	if (draftDirty) rememberTaskDraftEdit(draft);
 	if (draftProjectId !== state.projectId) {
 		if (draftDirty && draftKey) cacheDraft(draftKey, draft, undefined, draftProjectId);
 		return;
@@ -2014,6 +2428,7 @@ async function flushDraft(retryAfterCompare = true): Promise<boolean> {
 	// The target project changed; the old text was cached on switch and the new
 	// project must not inherit or be blocked by it.
 	if (draftProjectId !== state.projectId) return true;
+	if (draftDirty) rememberTaskDraftEdit(draft);
 	// A cached conflict is already preserved locally; navigation may proceed
 	// and will recreate the comparison when the user returns to that draft.
 	if (draftConflict) return true;
@@ -2054,6 +2469,7 @@ async function flushDraft(retryAfterCompare = true): Promise<boolean> {
 	}
 	if (sync.kind !== "unchanged") {
 		applyDraftCheckpoint(sync.state);
+		syncTaskDraftChoiceBase(key, sync.state.baseText, sync.state.baseRevision);
 		if (sync.kind === "saved" && draftDirty)
 			cacheDraft(key, draft, { text: draftBase, revision: draftBaseRevision });
 		else cacheDraft(key);
@@ -2103,6 +2519,9 @@ async function flushDraft(retryAfterCompare = true): Promise<boolean> {
 				// text is now the server base for the newer local draft.
 				draftBase = text;
 				draftBaseRevision = ui?.revision ?? state.ui?.revision ?? draftBaseRevision;
+				// A successful save of the visible draft also becomes the base for the
+				// other side of an open comparison.
+				syncTaskDraftChoiceBase(key, text, draftBaseRevision);
 				if (draft === text) {
 					draftDirty = false;
 					cacheDraft(key);
@@ -2170,7 +2589,8 @@ function submit(delivery?: "steer"): void {
 		return;
 	}
 	const text = draft;
-	const images = composerImages;
+	const images = readyComposerImages();
+	const imageIds = composerAttachments.map(attachment => attachment.id);
 	const slash = parseWorkbenchSlash(text);
 	if (delivery && slash) {
 		pushNotice("warning", "引导仅接收普通文字。命令和技能请从原入口执行。");
@@ -2182,6 +2602,17 @@ function submit(delivery?: "steer"): void {
 			return;
 		}
 		runWorkbenchCommand(slash.name || "help", slash.args, true);
+		return;
+	}
+	// Sending before the reads finish would omit a placeholder now and leave a
+	// stale read that could reappear later. Wait for all of them, then send the
+	// exact ordered list shown in the composer.
+	const loading = pendingComposerImages();
+	if (loading) {
+		pushNotice(
+			"warning",
+			`还有 ${loading} 张图片正在读取；读取完成后再发送，已读完的图片不会丢失，也不会重复发送。`,
+		);
 		return;
 	}
 	if (submitPending || switchingSession || modelChangePending || state.runtime?.chatWorkRunning || !canSend()) return;
@@ -2197,25 +2628,38 @@ function submit(delivery?: "steer"): void {
 		else if (delivery) pushNotice("warning", "这一轮任务已结束或停止，草稿已保留。");
 		return;
 	}
+	// Any send consumes the prepared start intent; only a normal (non-steer)
+	// message may bind the task id to the submission.
+	const startedTaskId = consumeTaskStartIntent(draftKey, state.projectId, text);
+	const taskId = delivery === undefined ? startedTaskId : undefined;
 	if (send(command)) {
 		submitPending = {
 			commandId: command.commandId,
 			text,
 			key: draftKey,
 			projectId: state.projectId,
-			imageIds: images.map(image => image.id),
+			imageIds,
+			...(taskId ? { taskId } : {}),
 		};
 		render();
 	}
 }
 
-/** Reads pasted/dropped/selected files; every rejection is visible instead of dropping silently. */
+/**
+ * Reads pasted/dropped/selected files. Each file gets its own placeholder
+ * first, and a completed read only fills that row. Removing the placeholder or
+ * changing session invalidates it, so a late read cannot re-add a removed or
+ * already-sent image.
+ */
 async function attachComposerImages(files: readonly File[]): Promise<void> {
 	if (!files.length) return;
-	const session = state.session;
-	const projectId = state.projectId;
 	if (!canSend()) {
 		pushNotice("warning", "只读窗口不能添加图片；接管控制后重试。");
+		return;
+	}
+	const access = mainDraftEdit();
+	if (!access.allowed) {
+		pushMainDraftBlocked(access);
 		return;
 	}
 	if (!currentModelSupportsImages()) {
@@ -2225,35 +2669,58 @@ async function attachComposerImages(files: readonly File[]): Promise<void> {
 		);
 		return;
 	}
-	let next = composerImages;
-	const added: string[] = [];
+	syncComposerAttachments();
 	for (const file of files) {
-		try {
-			const image = await readComposerImage(file);
-			const result = addComposerImage(next, image);
-			if (result.error) {
-				pushNotice("warning", result.error);
-				continue;
-			}
-			next = result.images;
-			added.push(image.name);
-		} catch (error) {
-			pushNotice("warning", error instanceof Error ? error.message : String(error));
+		const rejection = composerImageAddError(composerAttachments, file);
+		if (rejection) {
+			pushNotice("warning", rejection);
+			continue;
 		}
+		const attachment: ComposerAttachment = {
+			id: crypto.randomUUID(),
+			name: file.name || "粘贴的图片",
+			bytes: file.size,
+			session: state.session,
+			projectId: state.projectId,
+		};
+		setComposerAttachments([...composerAttachments, attachment]);
+		render();
+		void readComposerImage(file)
+			.then(image => {
+				const key = composerDraftKey(attachment.projectId, attachment.session);
+				// The placeholder may have been removed from its own session draft,
+				// or the whole project/session draft was deleted. Never resurrect it.
+				if (!key || !composerAttachmentDrafts.hasAttachment(key, attachment)) return;
+				const next: ComposerAttachment = { ...attachment, image, bytes: image.bytes };
+				if (key === currentComposerAttachmentKey() && key === composerAttachmentsDraftKey) {
+					const index = composerAttachments.findIndex(item => item.id === attachment.id);
+					if (index < 0) return;
+					setComposerAttachments(
+						composerAttachments.map((item, itemIndex) => (itemIndex === index ? next : item)),
+					);
+					render();
+					return;
+				}
+				// The read finished while another session is on screen: fill that
+				// session's stored placeholder so returning to it shows the image.
+				composerAttachmentDrafts.replaceAttachment(key, attachment, next);
+			})
+			.catch(error => {
+				const key = composerDraftKey(attachment.projectId, attachment.session);
+				if (!key || !composerAttachmentDrafts.hasAttachment(key, attachment)) return;
+				const isCurrent = key === currentComposerAttachmentKey();
+				removeComposerAttachment(attachment);
+				if (!isCurrent) return;
+				render();
+				pushNotice("warning", error instanceof Error ? error.message : String(error));
+			});
 	}
-	if (!added.length) return;
-	if (projectId !== state.projectId || !sameSession(session, state.session)) {
-		pushNotice("warning", "会话已切换，这次添加的图片没有附加；请重新选择。");
-		return;
-	}
-	composerImages = next;
-	composerImagesSession = session;
-	render();
 }
 
 function insertFileReferenceIntoDraft(relativePath: string): void {
-	if (!state.projectId || !canSend() || draftConflict || taskDraftChoicePending()) {
-		pushNotice("warning", "请先接管控制并处理草稿冲突，再插入文件引用。");
+	const access = mainDraftEdit();
+	if (!state.projectId || !access.allowed) {
+		pushMainDraftBlocked(access, "请先接管控制并处理草稿冲突，再插入文件引用。");
 		return;
 	}
 	draft = insertFileReference(draft, relativePath);
@@ -2323,6 +2790,11 @@ const draftPausedInFlight = new Set<string>();
 
 /** Put text back in the composer without sending or re-queueing it. */
 function fillComposer(text: string): void {
+	const access = mainDraftEdit();
+	if (!access.allowed) {
+		pushMainDraftBlocked(access);
+		return;
+	}
 	draft = draft.trim() ? `${draft.replace(/\s+$/u, "")}\n\n${text}` : text;
 	draftDirty = true;
 	draftStatus = "idle";
@@ -2334,7 +2806,11 @@ function fillComposer(text: string): void {
 
 /** Put the failed prompt back into the editable composer without sending it. */
 function adoptRecoveryPrompt(entryId: string): void {
-	if (!canSend()) return;
+	const access = mainDraftEdit();
+	if (!access.allowed) {
+		if (access.reason !== "readonly") pushMainDraftBlocked(access);
+		return;
+	}
 	const entry = state.transcript.find(item => item.id === entryId);
 	if (!entry?.recovery) return;
 	if (entry.recovery.delivery === "unconfirmed" && !recoveryChecked.has(recoveryStorageKey(recoveryKeyOf(entry))))
@@ -2376,6 +2852,7 @@ function requestRecoveryRetry(entryId: string): void {
 		pushNotice("warning", "这次请求可能未送达。请先查看最近消息，确认没有已送达的回合，再决定是否重试。");
 		return;
 	}
+	recoveryReplay = undefined;
 	if (recoveryNeedsConfirmation(entry.recovery) && recoveryConfirm !== entryId) {
 		recoveryConfirm = entryId;
 		render();
@@ -2391,13 +2868,90 @@ async function sendRecoveryRetry(entryId: string): Promise<void> {
 	const command = retryCommand(state, context(), latest.recovery?.key);
 	if (!command) return;
 	recoveryConfirm = undefined;
+	recoveryReplay = undefined;
 	retryPending = entryId;
 	render();
 	const result = await awaitCommand(command);
 	if (retryPending === entryId) retryPending = undefined;
 	if (!result) pushNotice("warning", "重试结果未确认；请检查是否出现了新的模型请求，不要再次点击。");
 	else if (!result.ok) pushNotice("warning", result.message ?? "没有可继续的失败或中断回答。");
-	else pushNotice("info", "已请求继续上一轮；没有自动重放工具操作。");
+	else {
+		const notice = recoveryRetryNotice(result.data as { mode?: "continue" | "replay"; calls?: { name: string }[] });
+		pushNotice(notice.level, notice.message);
+	}
+	render();
+}
+
+/** Ask the runtime which exact calls it would replay, then show that plan. */
+async function requestRecoveryReplay(entryId: string): Promise<void> {
+	if (!canSend() || isRunning(state) || retryPending || recoveryReplayPending) return;
+	const entry = state.transcript.find(item => item.id === entryId);
+	if (!entry?.recovery) return;
+	if (entry.recovery.delivery === "unconfirmed" && !recoveryChecked.has(recoveryStorageKey(recoveryKeyOf(entry)))) {
+		pushNotice("warning", "这次请求可能未送达。请先查看最近消息，确认没有已送达的回合，再决定是否重跑工具。");
+		return;
+	}
+	if (!recoveryCanRequestReplay(entry.recovery)) {
+		pushNotice("warning", "这一轮没有可重新执行的失败工具批次；请使用继续回答，已记录的工具结果会保留。");
+		return;
+	}
+	const recoveryId = recoveryKeyOf(entry);
+	const command = retryPlanCommand(state, context(), recoveryId);
+	if (!command) return;
+	recoveryConfirm = undefined;
+	recoveryReplay = undefined;
+	recoveryReplayPending = recoveryId;
+	render();
+	const result = await awaitCommand(command);
+	if (recoveryReplayPending === recoveryId) recoveryReplayPending = undefined;
+	if (!result) pushNotice("warning", "重放计划未确认；请核对最近消息后再试。");
+	else if (!result.ok) pushNotice("warning", result.message ?? "读取重放计划失败。");
+	else {
+		const plan = (result.data as { plan?: RetryPlanWire } | undefined)?.plan;
+		if (!plan?.retryable) pushNotice("warning", "没有可重试的失败或中断回答。");
+		else if (plan.mode !== "replay" || plan.calls.length === 0)
+			pushNotice("warning", "运行端当前只会继续这一轮，不会重新执行工具；已记录的结果会保留。");
+		else {
+			const latest = latestRecoveryEntry(state.transcript);
+			if (!latest || recoveryKeyOf(latest) !== recoveryId)
+				pushNotice("warning", "会话或待恢复消息已变化，请重新核对最近消息。");
+			else recoveryReplay = { recoveryId, calls: plan.calls };
+		}
+	}
+	render();
+}
+
+async function sendRecoveryReplay(entryId: string): Promise<void> {
+	if (retryPending) return;
+	const latest = latestRecoveryEntry(state.transcript);
+	if (!latest || latest.id !== entryId) return;
+	const recoveryId = recoveryKeyOf(latest);
+	const shown = recoveryReplay;
+	if (!shown || shown.recoveryId !== recoveryId) return;
+	const plan = recoveryReplayPlan(latest.recovery, shown.calls);
+	if (!plan) {
+		recoveryReplay = undefined;
+		render();
+		return;
+	}
+	const command = retryCommand(state, context(), latest.recovery?.key, plan.callIds);
+	if (!command) return;
+	recoveryReplay = undefined;
+	retryPending = entryId;
+	render();
+	const result = await awaitCommand(command);
+	if (retryPending === entryId) retryPending = undefined;
+	if (!result) pushNotice("warning", "重放结果未确认；请检查是否出现了新的工具执行，不要再次点击。");
+	else if (!result.ok) pushNotice("warning", result.message ?? "没有可重放的工具批次。");
+	else {
+		const receipt = result.data as { mode?: "continue" | "replay"; calls?: { name: string }[] } | undefined;
+		if (receipt?.mode === "replay") {
+			const notice = recoveryRetryNotice(receipt);
+			pushNotice(notice.level, notice.message);
+		} else {
+			pushNotice("warning", "运行端没有确认重新执行工具；请核对最近消息，不要再次点击。");
+		}
+	}
 	render();
 }
 
@@ -2410,6 +2964,7 @@ async function dismissRecovery(entryId: string): Promise<void> {
 	const key = recoveryStorageKey(recoveryId);
 	dismissedRecoveryLocal.add(key);
 	recoveryConfirm = undefined;
+	recoveryReplay = undefined;
 	render();
 	const result = await awaitCommand(command);
 	if (!result?.ok) {
@@ -2486,7 +3041,7 @@ async function runGoalAction(action: "pause" | "resume" | "drop"): Promise<void>
 	else
 		pushNotice(
 			"info",
-			action === "pause" ? "目标已暂停；计划、模式和预设控件已恢复。" : action === "resume" ? "目标已继续。" : "目标已放弃。",
+			action === "pause" ? "目标已暂停；计划、模式和预设控件已恢复。" : action === "resume" ? "目标已继续，已提交本轮续跑请求；需要下一轮时请先暂停目标，再点击继续。" : "目标已放弃。",
 		);
 	render();
 }
@@ -2513,9 +3068,10 @@ async function discardPaused(id: string): Promise<void> {
 }
 
 async function draftPaused(id: string): Promise<void> {
-	if (!canSend() || draftPausedInFlight.has(id) || !draftKey || taskDraftChoicePending()) return;
-	if (draftConflict || draftConflictRead || draftNeedsServer) {
-		pushNotice("warning", "请先处理草稿冲突或等待服务器草稿核对完成，再转为草稿。");
+	if (draftPausedInFlight.has(id) || !draftKey) return;
+	const access = mainDraftEdit();
+	if (!access.allowed) {
+		pushMainDraftBlocked(access, "只读窗口不能把暂停消息转为草稿；接管控制后重试。");
 		return;
 	}
 	const key = draftKey;
@@ -2526,7 +3082,18 @@ async function draftPaused(id: string): Promise<void> {
 			pushNotice("warning", "当前草稿尚未保存，消息仍保持暂停。");
 			return;
 		}
-		if (!canSend() || draftKey !== key || draftDirty || draftConflict || projectId !== state.projectId) return;
+		if (
+			!canSend() ||
+			switchingSession ||
+			draftKey !== key ||
+			draftDirty ||
+			draftConflict ||
+			draftConflictRead ||
+			draftNeedsServer ||
+			taskDraftChoicePending() ||
+			projectId !== state.projectId
+		)
+			return;
 		const command = draftPausedCommand(state, id, context());
 		if (!command) return;
 		const result = await awaitCommand(command);
@@ -2897,11 +3464,10 @@ function render(): void {
 				denyReasonDrafts.delete(requestId);
 			}
 	}
-	// Image drafts belong to one session; switching or deleting the session must
-	// not make a pasted screenshot look like it is still attached elsewhere.
-	if (composerImages.length && (!state.session || !composerImagesSession || !sameSession(composerImagesSession, state.session)))
-		composerImages = [];
-	composerImagesSession = state.session;
+	// Load the attachment draft for the current project/preset/session. The
+	// outgoing list stays in the in-memory store so switching back restores it;
+	// refresh/close still clears every draft as the composer note states.
+	syncComposerAttachments();
 	// Rebuilding the shell while an IME composition is open would discard the
 	// candidate window; batch those updates until composition ends.
 	if (composing) {
@@ -3904,14 +4470,26 @@ function pricingLabel(pricing: "fixed" | "free" | "included" | "variable" | "unk
 	}
 }
 
+function formatUsdCost(value: number): string {
+	return value > 0 && value < 0.01 ? `$${value.toFixed(6)}` : `$${value.toFixed(4)}`;
+}
+
 function costLabel(usage: RuntimeUsageSnapshot | undefined): string {
 	if (!usage) return "未知";
-	if (usage.pricing === "free") return "免费";
-	if (usage.pricing === "included") return "订阅内";
-	if (usage.pricing !== "fixed") return "未知（缺少定价数据）";
-	if (usage.costUsd === undefined) return "未知（缺少定价数据）";
-	const value = usage.costUsd;
-	return value > 0 && value < 0.01 ? `$${value.toFixed(6)}` : `$${value.toFixed(4)}`;
+	const current = `当前模型：${pricingLabel(usage.pricing)}`;
+	const accumulated = usage.accumulatedCostUsd;
+	const unpriced = usage.unpricedCalls ?? 0;
+	if (accumulated !== undefined) {
+		const amount = formatUsdCost(accumulated);
+		if (unpriced > 0)
+			return `${current} · 本会话累计估算 ${amount}（部分未计价：${unpriced} 次调用缺少价格或用量）`;
+		return `${current} · 本会话累计估算 ${amount}`;
+	}
+	// Older workers only sent `costUsd` when the active model had usable
+	// pricing. Keep that legacy display without pretending an unlabeled zero
+	// is known.
+	if (usage.costUsd !== undefined) return `${current} · 本会话累计估算 ${formatUsdCost(usage.costUsd)}`;
+	return `${current} · 本会话累计 未知（缺少定价数据）`;
 }
 
 function goalStatusLabel(status: "active" | "paused" | "budget-limited" | "completed" | "dropped"): string {
@@ -3966,7 +4544,7 @@ function renderRuntimeStrip(): string {
 	const goalHint = goal
 		? goalBlocksControls
 			? "目标进行中：计划模式、运行模式和预设切换暂不可用；暂停或放弃目标后恢复。"
-			: "目标已暂停：计划模式、运行模式和预设切换已恢复；继续会重新启动目标。"
+			: "目标已暂停：计划模式、运行模式和预设切换已恢复；继续会重新启动目标并提交本轮续跑，本轮结束后如需下一轮，请先暂停目标再点击继续。"
 		: "";
 	const goalResumeTitle = isRunning(state)
 		? "回答正在运行；先停止或等待完成再继续目标"
@@ -4075,10 +4653,14 @@ function shell(): string {
 			: history.length
 				? `<details class="notice-history" ${noticeHistoryOpen ? "open" : ""}><summary>${historyCount}</summary><ul>${historyRows}</ul></details>`
 				: "";
-	const sessions: WorkbenchState["sessions"] =
-		runtime && !state.sessions.some(item => sameSession(item.key, runtime.session))
-			? [{ key: runtime.session, title: "新会话", updatedAt: 0, active: true }, ...state.sessions]
-			: state.sessions;
+	const sessions = [...state.sessions];
+	if (runtime && !sessions.some(item => sameSession(item.key, runtime.session)))
+		sessions.unshift({ key: runtime.session, title: "新会话", updatedAt: 0, active: true });
+	// The server cannot see page-only pictures and hides otherwise empty sessions.
+	for (const key of composerAttachmentDrafts.sessions(state.projectId, state.session?.presetId)) {
+		if (!sessions.some(item => sameSession(item.key, key)))
+			sessions.push({ key, title: "新会话 · 本页有未发送图片", updatedAt: 0, active: false });
+	}
 	const visibleSessions = sessions
 		.filter(item => !!item.archived === showArchivedSessions)
 		.sort((left, right) => Number(!!right.pinned) - Number(!!left.pinned));
@@ -4152,7 +4734,7 @@ function shell(): string {
 				runtime?.pausedMessages?.length
 					? `<section class="message-queue paused-queue" aria-label="已暂停的消息">
 				<strong>已暂停${runtime.stopUnconfirmed ? "（停止未确认）" : ""} · 待你决定 · ${runtime.pausedMessages.length}</strong>
-				<p class="paused-hint">${runtime.stopUnconfirmed ? "停止未确认，回答可能仍在运行。" : ""}这些消息不会自动执行。继续会把该消息作为新消息发送${isRunning(state) ? "（排在当前回答之后）" : ""}；转为草稿只放回输入框，不发送。</p>
+				<p class="paused-hint">${runtime.stopUnconfirmed ? "停止未确认，回答可能仍在运行。" : ""}这些消息不会自动执行。继续会把该消息作为新消息发送${isRunning(state) ? "（排在当前回答之后）" : ""}；转为草稿只放回输入框，不发送。暂停项与图片保存在本机会话目录的 paused-messages.json 中，每个会话最多保存 20 条、合计 32 MiB。超出部分仅保留在当前进程中，重启后无法恢复。已保存的消息重启后仍保持暂停，继续、丢弃或删除会话后清除。</p>
 				<ul>${runtime.pausedMessages
 					.map(
 						item => `<li data-paused-id="${esc(item.id)}">
@@ -4184,7 +4766,7 @@ function shell(): string {
 				${renderTaskDraftChoice()}
 				${control === false ? `<p class="readonly-explanation" role="note">当前页只读：输入框不可编辑，审批和回答也需先<button type="button" data-take-control>接管控制</button>。历史、搜索和文件预览仍可查看。</p>` : ""}
 				${renderComposerImages()}
-				<textarea id="draft" rows="2" aria-label="输入任务" aria-autocomplete="list" ${switchingSession || !state.session || draftConflict || taskDraftChoice || control === false ? "readonly" : ""}
+				<textarea id="draft" rows="2" aria-label="输入任务" aria-autocomplete="list" ${!state.session || mainDraftEdit({ allowUnclaimed: true }).readonly ? "readonly" : ""}
 					aria-controls="${visibleWorkbenchCommands().length ? "slash-list" : "skill-list"}"
 					placeholder="${control === false ? "只读窗口；接管控制后可输入" : "输入任务，/ 命令，$ 技能，Shift+Enter 换行"}"></textarea>
 				<input id="image-attach" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden />
@@ -4193,8 +4775,8 @@ function shell(): string {
 					${renderModelControls()}
 					<div class="composer-actions">
 						<button type="button" id="open-commands" aria-expanded="${visibleWorkbenchCommands().length > 0}" ${canSend() && !draftConflict && !taskDraftChoicePending() ? "" : "disabled"}>命令</button>
-						<button type="button" id="open-file-reference" title="从工作区选择文件，只插入相对路径" ${canSend() && !draftConflict && !taskDraftChoicePending() ? "" : "disabled"}>插入文件引用</button>
-						<button type="button" id="add-image" title="${currentModelSupportsImages() ? "添加图片附件" : "当前模型不支持图片输入"}" ${canSend() && !switchingSession ? "" : "disabled"}>添加图片${composerImages.length ? `（${composerImages.length}）` : ""}</button>
+						<button type="button" id="open-file-reference" title="从工作区选择文件，只插入相对路径" ${mainDraftEdit().allowed ? "" : "disabled"}>插入文件引用</button>
+						<button type="button" id="add-image" title="${currentModelSupportsImages() ? `添加图片附件。${COMPOSER_DRAFT_LIMIT_NOTE}` : "当前模型不支持图片输入"}" ${mainDraftEdit().allowed ? "" : "disabled"}>添加图片${composerAttachments.length ? `（${composerAttachments.length}）` : ""}</button>
 						<button type="button" id="open-history" ${state.session && canRead() && !previewCommand ? "" : "disabled"}>历史消息</button>
 						<button type="button" id="find-in-session" aria-keyshortcuts="Control+F Meta+F" ${state.session && canRead() ? "" : "disabled"}>查找本会话</button>
 						${runtime?.jobs.length ? `<button type="button" id="open-job-logs" data-panel="jobs" aria-expanded="${activePanel === "jobs"}">命令日志</button>` : ""}
@@ -4353,12 +4935,30 @@ function forgetLocalSessionCopies(projectId: string, key: SessionKey): boolean {
 		closeSearch();
 		searchResult = undefined;
 	}
-	for (const copies of [pendingTaskDrafts, taskDraftOffers, taskDraftBackups])
-		for (const [id, entry] of copies) if (sameSession(entry.key, key)) copies.delete(id);
+	for (const [id, entry] of pendingTaskDrafts) if (sameSession(entry.key, key)) pendingTaskDrafts.delete(id);
+	for (const [taskId, copies] of taskDraftCopies) {
+		for (const [version, copy] of copies) if (sameSession(copy.key, key)) copies.delete(version);
+		if (!copies.size) taskDraftCopies.delete(taskId);
+	}
 	if (sameSession(taskDraftChoice?.key, key)) taskDraftChoice = undefined;
+	if (sameSession(taskDraftVisible?.key, key)) taskDraftVisible = undefined;
+	if (
+		projectId === state.projectId &&
+		taskStartIntent?.projectId === projectId &&
+		sameSession(taskStartIntent.key, key)
+	)
+		taskStartIntent = undefined;
 	if (state.ui)
 		state = { ...state, ui: { ...state.ui, drafts: state.ui.drafts.filter(entry => !sameSession(entry.key, key)) } };
-	if (sameSession(composerImagesSession, key)) composerImages = [];
+	const deletedComposerKey = composerDraftKey(projectId, key);
+	composerAttachmentDrafts.removeSession(projectId, key);
+	if (
+		composerAttachmentsDraftKey === deletedComposerKey ||
+		currentComposerAttachmentKey() === deletedComposerKey
+	) {
+		composerAttachments = [];
+		composerAttachmentsDraftKey = undefined;
+	}
 	if (sameSession(draftKey, key)) {
 		draftDirty = false;
 		resetDraftTarget();
@@ -4403,7 +5003,7 @@ async function organizeSession(key: SessionKey, action: SessionOrganizationActio
 	}
 }
 
-function taskLabel(task: ProjectTaskWire): string {
+function taskLabel(task: Pick<ProjectTaskWire, "number" | "id" | "title">): string {
 	return task.number ? `T${task.number} · ${task.title}` : task.title;
 }
 
@@ -4450,6 +5050,9 @@ function renderPreview(): string {
 					</button>`
 					: ""
 			}
+			${searchOpen && searchSession && previewPage?.focus && searchResult?.hits.length
+				? '<button type="button" id="preview-search-next" title="回车到下一处，Shift+回车到上一处">下一处</button>'
+				: ""}
 			<button id="close-preview">${taskReadingPosition ? "返回任务" : "关闭预览"}</button>
 		</header>
 		${renderSessionTasks(previewSession)}
@@ -4578,13 +5181,15 @@ function renderWorkbenchCommands(): string {
 }
 
 function runWorkbenchCommand(name: string, args = "", consume = false): void {
+	// Menu and shortcut command paths are not task starts either.
+	clearTaskStartIntent();
 	if (taskDraftChoicePending()) {
 		pushNotice("warning", "请先选择保留现有草稿还是改用任务说明，再运行命令。");
 		return;
 	}
 	if (!canSend() || switchingSession) return;
-	if (draftConflict) {
-		pushNotice("warning", "请先处理草稿冲突，再运行命令。");
+	if (draftConflict || draftConflictRead || draftNeedsServer) {
+		pushNotice("warning", "请先处理草稿冲突或等待草稿核对完成，再运行命令。");
 		return;
 	}
 	const item = WORKBENCH_COMMANDS.find(command => command.name === name);
@@ -4596,6 +5201,7 @@ function runWorkbenchCommand(name: string, args = "", consume = false): void {
 	if (args && !("argument" in item)) return usage();
 	const finish = () => {
 		if (consume) {
+			releaseTaskDraftVisible(draftKey);
 			draft = "";
 			draftDirty = true;
 			scheduleDraftSave();
@@ -5318,7 +5924,7 @@ function renderSideChatPanel(): string {
 			<div class="task-actions">
 				<button type="submit" class="primary" ${view && canSend() && !sideRequest && !switchingSession && !view.soulWrite?.pending && view.historyState !== "loading" ? "" : "disabled"}>${busy ? "等回复…" : view?.historyState === "loading" ? "读取历史…" : "发送"}</button>
 				<button type="button" id="side-stop" ${busy && !sideRequest?.stopping && canSend() ? "" : "disabled"}>停止回复</button>
-				<button type="button" id="side-insert" ${hasReply && !switchingSession && !draftConflict ? "" : "disabled"}>插入工作区草稿</button>
+				<button type="button" id="side-insert" ${hasReply && mainDraftEdit().allowed ? "" : "disabled"}>插入工作区草稿</button>
 			</div>
 		</form>`;
 }
@@ -5520,15 +6126,22 @@ function currentModelSupportsImages(): boolean {
 }
 
 function renderComposerImages(): string {
-	if (!composerImages.length) return "";
+	if (!composerAttachments.length) return "";
+	const ready = composerAttachments.filter(attachment => attachment.image).length;
+	const pending = composerAttachments.length - ready;
+	const bytes = composerAttachments.reduce((sum, attachment) => sum + attachment.bytes, 0);
 	return `<div class="composer-attachments" role="group" aria-label="图片附件">
-		<p class="files-note">${esc(composerImagesSummary(composerImages))}</p>
-		<ul class="composer-image-list">${composerImages
-			.map(
-				image =>
-					`<li class="composer-image"><img src="${esc(image.previewUrl)}" alt="${esc(image.name)}" />
-					<div><span dir="auto">${esc(image.name)}</span><span class="task-meta"> · ${esc(formatAttachmentBytes(image.bytes))}</span></div>
-					<button type="button" data-remove-image="${esc(image.id)}" aria-label="移除图片 ${esc(image.name)}" ${canSend() && !submitPending ? "" : "disabled"}>移除</button></li>`,
+		<p class="files-note">${esc(composerAttachmentsSummary({ ready, pending, bytes }))}</p>
+		<p class="files-note composer-draft-note">${esc(COMPOSER_DRAFT_LIMIT_NOTE)}</p>
+		<ul class="composer-image-list">${composerAttachments
+			.map(attachment =>
+				attachment.image
+					? `<li class="composer-image"><img src="${esc(attachment.image.previewUrl)}" alt="${esc(attachment.name)}" />
+					<div><span dir="auto">${esc(attachment.name)}</span><span class="task-meta"> · ${esc(formatAttachmentBytes(attachment.image.bytes))}</span></div>
+					<button type="button" data-remove-image="${esc(attachment.id)}" aria-label="移除图片 ${esc(attachment.name)}" ${mainDraftEdit().allowed && !submitPending ? "" : "disabled"}>移除</button></li>`
+					: `<li class="composer-image is-loading"><span class="composer-image-placeholder" aria-hidden="true">读取中…</span>
+					<div><span dir="auto">${esc(attachment.name)}</span><span class="task-meta"> · 读取中</span></div>
+					<button type="button" data-remove-image="${esc(attachment.id)}" aria-label="取消读取图片 ${esc(attachment.name)}" ${mainDraftEdit().allowed && !submitPending ? "" : "disabled"}>移除</button></li>`,
 			)
 			.join("")}</ul>
 	</div>`;
@@ -5796,10 +6409,25 @@ function renderAcceptanceHistory(task: ProjectTaskWire): string {
 		<strong>验收记录</strong>
 		<ol>${items
 			.map(
-				item => `<li data-acceptance-version="${item.version}">
-			<span>第 ${item.version} 次 · ${esc(new Date(item.at).toLocaleString())} · 结论：已验收</span>
+				item => `<li data-acceptance-version="${item.version}"${item.legacy ? ' data-legacy="true"' : ""}${item.atUnknown ? ' data-at-unknown="true"' : ""}>
+			<span>第 ${item.version} 次 · ${item.legacy || item.atUnknown ? esc(LEGACY_ACCEPTANCE_NOTE) : `${esc(new Date(item.at).toLocaleString())} · 结论：已验收`}</span>
 			<span>验收时条件：${item.criteria.length ? item.criteria.map(esc).join("；") : "（无）"}</span>
 			<span>依据：${esc(item.evidence)}</span>
+		</li>`,
+			)
+			.join("")}</ol>
+	</div>`;
+}
+
+function renderCancellationHistory(task: ProjectTaskWire): string {
+	if (!task.cancellationHistory?.length) return "";
+	return `<div class="task-acceptances task-cancellations">
+		<strong>取消与重开记录</strong>
+		<ol>${task.cancellationHistory
+			.map(
+				(item, index) => `<li data-cancellation-index="${index}">
+			<span>已取消：${esc(item.reason)} · ${esc(new Date(item.at).toLocaleString())}</span>
+			<span>${item.reopenedAt === undefined ? "重开时间未知" : `已重新打开：${esc(new Date(item.reopenedAt).toLocaleString())}`}</span>
 		</li>`,
 			)
 			.join("")}</ol>
@@ -5879,8 +6507,13 @@ function renderProjectTask(task: ProjectTaskWire): string {
 	const cancelled = task.cancelled;
 	const archived = task.archivedAt !== undefined;
 	const closed = done || !!cancelled;
-	const offer = taskDraftOffers.get(task.id);
-	const backup = taskDraftBackups.get(task.id);
+	const copies = taskDraftCopies.get(task.id);
+	const offer = copies?.get("brief");
+	const backup = copies?.get("personal");
+	const extraVersions = [...(copies?.keys() ?? [])].filter(version => typeof version === "number");
+	// A draft conflict owns the composer until resolved; offering a version
+	// switch now would write behind the conflict prompt.
+	const draftSwitchDisabled = disabled || !!draftConflict || !!draftConflictRead ? "disabled" : "";
 	return `<li class="project-task stage-${esc(projectStageClass(task.stage))}${cancelled ? " is-cancelled" : ""}${archived ? " is-archived" : ""}" data-project-task="${esc(task.id)}">
 		<div class="task-head">
 			<strong>${esc(taskLabel(task))}</strong>
@@ -5889,8 +6522,9 @@ function renderProjectTask(task: ProjectTaskWire): string {
 		</div>
 		${task.waiting && !closed && !archived ? `<div class="task-waiting">${esc(waitingLabels[task.waiting.kind])} · ${esc(task.waiting.reason)}</div>` : ""}
 		${cancelled ? `<div class="task-cancelled">已取消：${esc(cancelled.reason)} · ${esc(new Date(cancelled.at).toLocaleString())}</div>` : ""}
+		${renderCancellationHistory(task)}
 		${!closed && !archived && task.nextStep ? `<p class="task-next-step"><strong>下一步</strong> ${esc(task.nextStep)}</p>` : ""}
-		${!closed && !archived && task.sessions.length && task.stage === "queued" ? `<p class="task-meta">已关联会话，任务说明待发送；发送第一条消息后才会显示为执行中。</p>` : ""}
+		${!closed && !archived && task.sessions.length && task.stage === "queued" ? `<p class="task-meta">已关联会话，任务说明待发送。开始任务并发送对应说明后才会显示为执行中。</p>` : ""}
 		${renderTaskPrimary(task)}
 		${task.description ? `<p class="task-description">${esc(task.description)}</p>` : ""}
 		${task.acceptance.length ? renderAcceptance(task) : ""}
@@ -5924,11 +6558,12 @@ function renderProjectTask(task: ProjectTaskWire): string {
 							<button data-task="${esc(task.id)}" data-action="cancel" ${disabled}>取消任务</button>`
 						}
 						${
-							offer
-								? `<button data-task="${esc(task.id)}" data-action="load-task-draft" ${disabled}>载入任务说明</button>`
+							offer?.text.trim()
+								? `<button data-task="${esc(task.id)}" data-action="load-task-draft" ${draftSwitchDisabled} title="任务说明会随草稿自动保存；切换不会发送消息。另一版仅保留在本页，刷新或切换项目后不可用">载入任务说明</button>`
 								: ""
 						}
-						${backup ? `<button data-task="${esc(task.id)}" data-action="restore-task-draft" ${disabled} title="恢复改用任务说明前的草稿；只在本页有效，刷新后不可用">恢复原草稿（本页，刷新后不可用）</button>` : ""}
+						${backup?.text.trim() ? `<button data-task="${esc(task.id)}" data-action="restore-task-draft" ${draftSwitchDisabled} title="原草稿仅保留在本页，刷新或切换项目后不可用；切回后会随草稿自动保存，切换不会发送消息">恢复原草稿（本页，刷新后不可用）</button>` : ""}
+						${extraVersions.map(version => `<button data-task="${esc(task.id)}" data-action="restore-extra-draft" data-version="${version}" ${draftSwitchDisabled}>恢复草稿第 ${version} 版（仅本页）</button>`).join("")}
 						<button data-task="${esc(task.id)}" data-action="archive" ${disabled} title="归档只从日常列表隐藏任务，不会停止仍在运行的任务" aria-label="归档 ${esc(taskLabel(task))}（仅隐藏在列表中的显示，不会停止正在运行的任务）">归档</button>`
 			}
 		</div>
@@ -5938,19 +6573,6 @@ function renderProjectTask(task: ProjectTaskWire): string {
 function projectStageClass(stage: ProjectTaskWire["stage"]): string {
 	// A corrupt/forward-compatible record must not smuggle markup into a class name.
 	return stage === "queued" || stage === "active" || stage === "review" || stage === "done" ? stage : "queued";
-}
-
-function stageLabel(stage: ProjectTaskWire["stage"]): string {
-	switch (stage) {
-		case "queued":
-			return "排队";
-		case "active":
-			return "进行中";
-		case "review":
-			return "待验收";
-		default:
-			return "已完成";
-	}
 }
 
 async function saveProject(command: ProjectApplyCommandWire): Promise<CommandResult | undefined> {
@@ -5978,19 +6600,15 @@ async function saveProject(command: ProjectApplyCommandWire): Promise<CommandRes
  * A task is active only once its first message is accepted. The worker already
  * linked the session; this second write records that work actually started.
  */
-async function markTaskStarted(projectId: string | undefined, key: DraftKeyWire): Promise<void> {
+async function markTaskStarted(projectId: string | undefined, taskId: string): Promise<void> {
 	if (!projectId || state.projectId !== projectId) return;
-	const tasks =
-		state.project?.tasks.filter(
-			task =>
-				task.stage === "queued" &&
-				!task.cancelled &&
-				task.archivedAt === undefined &&
-				task.sessions.some(link => sameSession(link, key)),
-		) ?? [];
-	for (const task of tasks) {
-		if (state.projectId !== projectId) return;
-		const result = await saveProject({ type: "stage", taskId: task.id, stage: "active" });
+	const task = state.project?.tasks.find(item => item.id === taskId);
+	if (!task || task.stage !== "queued" || task.cancelled || task.archivedAt !== undefined) return;
+	const writeKey = JSON.stringify([projectId, taskId]);
+	if (taskStageWrites.has(writeKey)) return;
+	taskStageWrites.add(writeKey);
+	try {
+		const result = await saveProject({ type: "stage", taskId, stage: "active" });
 		if (state.projectId !== projectId) return;
 		if (!result?.ok) {
 			const text =
@@ -6005,9 +6623,11 @@ async function markTaskStarted(projectId: string | undefined, key: DraftKeyWire)
 			render();
 			return;
 		}
+		projectFeedback = { text: "第一条消息已发送，任务转为执行中" };
+		render();
+	} finally {
+		taskStageWrites.delete(writeKey);
 	}
-	if (tasks.length) projectFeedback = { text: "第一条消息已发送，任务转为执行中" };
-	render();
 }
 
 async function applyProject(command: ProjectApplyCommandWire, form?: TaskForm): Promise<void> {
@@ -6025,7 +6645,7 @@ async function applyProject(command: ProjectApplyCommandWire, form?: TaskForm): 
 	}
 	if (result?.ok) {
 		projectFeedback = { text: projectApplyFeedback(command) };
-		if (command.type === "cancel" || command.type === "archive") forgetTaskDraft(command.taskId);
+		if (command.type === "cancel" || command.type === "archive") cancelPendingTaskDraft(command.taskId);
 		if (command.type === "create") {
 			selectedTask = undefined;
 			expandedTaskGroups.add("queued");
@@ -6173,7 +6793,7 @@ function renderRecoveryBlock(entry: TranscriptEntry): string {
 			: unconfirmed && !checked
 				? "请求可能未送达；请先查看最近消息再重试"
 				: recovery.unknown.length
-					? "有结果未知的操作；确认后才会重试"
+					? "有结果未知的操作；继续会保留已有结果，不会重新执行工具"
 					: "";
 	const editDisabled = !canSend() || prompt === undefined || busy || (unconfirmed && !checked);
 	const editTitle = !canSend()
@@ -6195,17 +6815,20 @@ function renderRecoveryBlock(entry: TranscriptEntry): string {
 					? ""
 					: "当前会话忙，暂时不能切换模型";
 	const heading = recovery.kind === "cancelled" ? "回答已停止" : "模型请求失败";
+	const replayAvailable = recoveryCanRequestReplay(recovery);
+	const replayPlan =
+		recoveryReplay?.recoveryId === recoveryId ? recoveryReplayPlan(recovery, recoveryReplay.calls) : undefined;
 	const completed = recovery.completed.length
 		? `<div class="recovery-operations"><strong>已完成的操作</strong><ul>${recovery.completed
 				.map(
 					item =>
-						`<li>${esc(item.name)} · ${item.status === "failed" ? "失败" : "成功"}${item.summary ? `<span class="hint">${esc(item.summary)}</span>` : ""}</li>`,
+						`<li>${esc(item.name)}${item.target ? ` · ${esc(item.target)}` : ""} · ${item.status === "failed" ? "失败" : "成功"}${item.summary ? `<span class="hint">${esc(item.summary)}</span>` : ""}</li>`,
 				)
 				.join("")}</ul></div>`
 		: "";
 	const unknown = recovery.unknown.length
-		? `<div class="recovery-operations recovery-unknown"><strong>结果未知的操作（重试可能再次执行）</strong><ul>${recovery.unknown
-				.map(item => `<li>${esc(item.name)}</li>`)
+		? `<div class="recovery-operations recovery-unknown"><strong>结果未知的操作（继续会保留已有结果，不会重新执行）</strong><ul>${recovery.unknown
+				.map(item => `<li>${esc(item.name)}${item.target ? ` · ${esc(item.target)}` : ""}</li>`)
 				.join("")}</ul></div>`
 		: "";
 	const truncated = recovery.truncated
@@ -6215,10 +6838,24 @@ function renderRecoveryBlock(entry: TranscriptEntry): string {
 		recoveryConfirm === entry.id
 			? `<div class="recovery-confirm" role="alert">
 				<p>${recovery.unknown.length
-					? `有 ${recovery.unknown.length} 个操作结果未知；确认重试可能会再次执行它们。`
-					: "确认重试这个失败回合？不会自动重放工具调用。"}</p>
-				<button type="button" class="primary" data-recovery-confirm="${esc(entry.id)}" ${retryDisabled ? "disabled" : ""}>确认重试</button>
+					? `有 ${recovery.unknown.length} 个操作结果未知；继续会保留已有工具结果，不会重新执行工具。确认继续这个失败回合？`
+					: "确认继续这个失败回合？已记录的工具结果会保留，不会重新执行工具。"}</p>
+				<button type="button" class="primary" data-recovery-confirm="${esc(entry.id)}" ${retryDisabled ? "disabled" : ""}>确认继续</button>
 				<button type="button" data-recovery-cancel="${esc(entry.id)}">取消</button>
+			</div>`
+			: "";
+	const replayConfirmation =
+		replayPlan
+			? `<div class="recovery-confirm" role="alert">
+				<p>将重新执行 ${replayPlan.operations.length} 个上次失败的工具操作（运行端给出的实际重放批次）。重放可能重复产生副作用，确认后运行端会再次核对这份清单。</p>
+				<ul>${replayPlan.operations
+					.map(
+						item =>
+							`<li>${esc(item.name)}${item.target ? ` · ${esc(item.target)}` : ""} · 上次：${esc(item.lastResult)} · ${esc(item.risk)}</li>`,
+					)
+					.join("")}</ul>
+				<button type="button" class="primary" data-recovery-replay-confirm="${esc(entry.id)}" ${retryDisabled ? "disabled" : ""}>确认重新执行</button>
+				<button type="button" data-recovery-replay-cancel="${esc(entry.id)}">取消</button>
 			</div>`
 			: "";
 	return `<div class="entry-recovery" role="group" aria-label="失败恢复">
@@ -6238,10 +6875,12 @@ function renderRecoveryBlock(entry: TranscriptEntry): string {
 			<button type="button" data-recovery-copy="${esc(entry.id)}">复制诊断</button>
 			<button type="button" data-recovery-edit="${esc(entry.id)}" title="${esc(editTitle)}" ${editDisabled ? "disabled" : ""}>编辑并重发</button>
 			${unconfirmed && !checked ? `<button type="button" data-recovery-history="${esc(entry.id)}" ${canSend() ? "" : "disabled"}>查看最近消息</button>` : ""}
+			${replayAvailable ? `<button type="button" data-recovery-replay="${esc(entry.id)}" title="向运行端获取并单独确认实际会重放的工具批次" ${retryDisabled || recoveryReplayPending === recoveryId ? "disabled" : ""}>${recoveryReplayPending === recoveryId ? "读取重放计划…" : "重新执行工具…"}</button>` : ""}
 			<button type="button" data-recovery-retry="${esc(entry.id)}" title="${esc(retryTitle)}" ${retryDisabled ? "disabled" : ""}>${busy ? "处理中…" : recovery.kind === "cancelled" ? "继续" : "重试 / 继续"}</button>
 			<button type="button" data-recovery-dismiss="${esc(entry.id)}" ${canSend() && !busy ? "" : "disabled"}>放弃</button>
 		</div>
 		${confirmation}
+		${replayConfirmation}
 	</div>`;
 }
 
@@ -7308,9 +7947,16 @@ async function stopSideChat(): Promise<void> {
 }
 
 function insertSideChatReply(): void {
-	if (switchingSession) return;
-	if (draftConflict) {
-		pushNotice("warning", "请先处理草稿冲突，再把侧聊回复插入主草稿。");
+	const access = mainDraftEdit();
+	if (!access.allowed) {
+		pushMainDraftBlocked(
+			access,
+			access.reason === "readonly"
+				? "只读窗口不能把侧聊回复插入主草稿；接管控制后重试。"
+				: access.reason === "conflict"
+					? "请先处理草稿冲突，再把侧聊回复插入主草稿。"
+					: undefined,
+		);
 		return;
 	}
 	const last = sideChatView()?.items.findLast(item => item.role === "assistant");
@@ -7344,9 +7990,10 @@ function closeSearch(): void {
 	searchSession = undefined;
 	searchVersion++;
 	searchRequest = undefined;
+	searchResultQuery = undefined;
 	searchLoading = false;
 	searchIndex = -1;
-	searchMoreJump = false;
+	searchMoreJump = undefined;
 	if (searchOrigin) pendingTranscriptRestore = searchOrigin;
 	searchOrigin = undefined;
 	liveSearchFocus = undefined;
@@ -7359,6 +8006,7 @@ function findInSession(): void {
 	if (!sameSession(searchSession, state.session)) {
 		searchSession = state.session;
 		searchResult = undefined;
+		searchResultQuery = undefined;
 		searchError = undefined;
 		searchIndex = -1;
 	}
@@ -7373,7 +8021,8 @@ function requestSearch(cursor?: string): void {
 	// Search is a project-scoped read; it must work in a read-only window.
 	if (!searchOpen || !state.projectId || !canRead()) return;
 	const commandId = `navigation-${nextCommandId()}`;
-	searchRequest = { id: commandId, more: cursor !== undefined };
+	const query = searchQuery.trim();
+	searchRequest = { id: commandId, more: cursor !== undefined, query };
 	searchLoading = true;
 	searchError = undefined;
 	const command = {
@@ -7382,7 +8031,7 @@ function requestSearch(cursor?: string): void {
 		controllerId,
 		type: "sessions.search",
 		target: { kind: "workspace", projectId: state.projectId },
-		query: searchQuery.trim(),
+		query,
 		cursor,
 		session: searchSession,
 	} satisfies GuiCommand;
@@ -7397,9 +8046,10 @@ function updateSearch(value: string, session?: SessionKey): void {
 	navigationVersion++;
 	searchVersion++;
 	searchRequest = undefined;
+	searchResultQuery = undefined;
 	searchLoading = false;
 	searchIndex = -1;
-	searchMoreJump = false;
+	searchMoreJump = undefined;
 	liveSearchFocus = undefined;
 	if (searchTimer) clearTimeout(searchTimer);
 	searchQuery = value;
@@ -7709,6 +8359,7 @@ async function switchSession(
 	}
 	const version = ++navigationVersion;
 	switchingSession = true;
+	sessionSwitchTargetKey = key ? mainDraftKey(key) : undefined;
 	if (presetId) setPresetPhase("saving");
 	render();
 	try {
@@ -7776,6 +8427,7 @@ async function switchSession(
 		return result?.ok;
 	} finally {
 		switchingSession = false;
+		sessionSwitchTargetKey = undefined;
 		render();
 	}
 }
@@ -7860,7 +8512,7 @@ async function openTaskSession(task: ProjectTaskWire): Promise<void> {
 				return;
 			}
 			linkedNew = await link(session);
-			if (linkedNew) prepareTaskDraft(task, session);
+			if (linkedNew) prepareTaskDraft(task, session, { allowSwitching: true });
 		});
 		if (linkedNew) enterTaskChat();
 	} finally {
@@ -7887,7 +8539,9 @@ function openSearchHitPreview(hit: SessionSearchHit): void {
  * opens the read-only preview, which centers the requested occurrence even
  * when it lies beyond the first 8,000 characters.
  */
-function activateSearchHit(index: number): void {
+function activateSearchHit(index: number, keyboard = false): void {
+	// In a narrow layout the preview is modal. Keep Enter within the active
+	// surface and return focus to the input when we move to a visible match.
 	const hit = searchResult?.hits[index];
 	if (!hit) return;
 	searchIndex = index;
@@ -7917,15 +8571,17 @@ function activateSearchHit(index: number): void {
 		render();
 		const article = appRoot.querySelector<HTMLElement>(`.transcript [data-entry-id="${CSS.escape(entry.id)}"]`);
 		article?.scrollIntoView?.({ block: "center" });
-		article?.focus?.({ preventScroll: true });
+		if (keyboard) document.getElementById("conversation-search")?.focus({ preventScroll: true });
+		else article?.focus?.({ preventScroll: true });
 		return;
 	}
 	liveSearchFocus = undefined;
 	openSearchHitPreview(hit);
+	if (keyboard) previewOpener = "conversation-search";
 	render();
 }
 
-function navigateSearch(delta: number): void {
+function navigateSearch(delta: number, keyboard = false): void {
 	if (!searchSession || searchLoading) return;
 	const hits = searchResult?.hits ?? [];
 	if (!hits.length) {
@@ -7933,15 +8589,15 @@ function navigateSearch(delta: number): void {
 		return;
 	}
 	if (searchIndex < 0) {
-		activateSearchHit(delta >= 0 ? 0 : hits.length - 1);
+		activateSearchHit(searchHitIndex(searchIndex, hits.length, delta), keyboard);
 		return;
 	}
 	if (delta > 0 && searchIndex >= hits.length - 1 && searchResult?.cursor) {
-		searchMoreJump = true;
+		searchMoreJump = keyboard ? "keyboard" : "button";
 		requestSearch(searchResult.cursor);
 		return;
 	}
-	activateSearchHit((searchIndex + delta + hits.length) % hits.length);
+	activateSearchHit(searchHitIndex(searchIndex, hits.length, delta), keyboard);
 }
 
 function openHit(hit: SessionSearchHit): void {
@@ -8096,12 +8752,12 @@ function exportText(entry: TranscriptEntry, text: string): void {
 }
 
 function selectSkill(index: number): void {
-	if (taskDraftChoicePending()) {
-		pushNotice("warning", "请先选择保留现有草稿还是改用任务说明，再选择技能。");
-		return;
-	}
-	if (draftConflict) {
-		pushNotice("warning", "请先处理草稿冲突，再选择技能。");
+	const access = mainDraftEdit();
+	if (!access.allowed) {
+		if (access.reason === "task-choice")
+			pushNotice("warning", "请先选择保留现有草稿还是改用任务说明，再选择技能。");
+		else if (access.reason === "conflict") pushNotice("warning", "请先处理草稿冲突，再选择技能。");
+		else pushMainDraftBlocked(access);
 		return;
 	}
 	const option = currentSkills()[index];
@@ -8426,10 +9082,27 @@ function bind(): void {
 			if (event.key !== "Enter") return;
 			event.preventDefault();
 			if (!searchQuery.trim()) return;
-			if (searchTimer) clearTimeout(searchTimer);
-			navigationVersion++;
-			searchOpen = true;
-			requestSearch();
+			// A request is already in flight (initial search or loading more):
+			// keep the visible "搜索中…" state instead of sending a duplicate.
+			// A pending debounce timer has no request yet; Enter may run it once.
+			if (searchLoading && searchRequest) return;
+			const scoped = search.id === "conversation-search" && searchSession !== undefined;
+			const action = scoped
+				? searchEnterAction({
+						query: searchQuery,
+						lastQuery: searchResultQuery,
+						hasResults: Boolean(searchResult?.hits.length || searchResult?.cursor),
+						shift: event.shiftKey,
+					})
+				: "search";
+			if (action === "search") {
+				if (searchTimer) clearTimeout(searchTimer);
+				navigationVersion++;
+				searchOpen = true;
+				requestSearch();
+			} else {
+				navigateSearch(action === "next" ? 1 : -1, true);
+			}
 		});
 	}
 	appRoot.querySelector("#search-prev")?.addEventListener("click", () => navigateSearch(-1));
@@ -8809,8 +9482,9 @@ function bind(): void {
 			else if (action === "archive") void applyProject({ type: "archive", taskId });
 			else if (action === "restore") void applyProject({ type: "restore", taskId });
 			else if (action === "reopen") void applyProject({ type: "reopen", taskId });
-			else if (action === "load-task-draft") void loadTaskDraftOffer(taskId);
-			else if (action === "restore-task-draft") void restoreTaskDraftBackup(taskId);
+			else if (action === "load-task-draft") loadTaskDraft(taskId, "brief");
+			else if (action === "restore-task-draft") loadTaskDraft(taskId, "personal");
+			else if (action === "restore-extra-draft") loadTaskDraft(taskId, Number(button.dataset.version));
 		});
 	}
 	appRoot.querySelector("#new-session")?.addEventListener("click", () => {
@@ -8855,6 +9529,13 @@ function bind(): void {
 	}
 	appRoot.querySelector("#open-history")?.addEventListener("click", () => {
 		openCurrentHistory("open-history");
+	});
+	const previewNext = appRoot.querySelector<HTMLButtonElement>("#preview-search-next");
+	previewNext?.addEventListener("click", () => navigateSearch(1));
+	previewNext?.addEventListener("keydown", event => {
+		if (event.key !== "Enter") return;
+		event.preventDefault();
+		if (!event.isComposing && !composing && event.keyCode !== 229) navigateSearch(event.shiftKey ? -1 : 1, true);
 	});
 	appRoot.querySelector("#close-preview")?.addEventListener("click", closeHistory);
 	appRoot.querySelector("#preview-activate")?.addEventListener("click", () => {
@@ -8971,7 +9652,21 @@ function bind(): void {
 			cacheDraft(owner.key, textarea.value, { text: owner.baseText, revision: owner.baseRevision }, owner.projectId);
 			return;
 		}
+		// R3 keeps a local edit beside an open task-draft comparison; the DOM
+		// readonly attribute still prevents typing in that state, while
+		// read-only/conflict/switching inputs are rejected below.
+		const access = mainDraftEdit({ allowUnclaimed: true, allowTaskChoice: true });
+		if (!access.allowed) {
+			// A forced input event on a read-only/conflicted composer must not
+			// mutate the formal draft or schedule a server save.
+			textarea.value = draft;
+			return;
+		}
 		draft = textarea.value;
+		if (!draft.trim()) {
+			releaseTaskDraftVisible(draftKey);
+			clearTaskStartIntent();
+		}
 		updateSkillCursor(textarea);
 		slashHelpOpen = false;
 		slashHidden = false;
@@ -9061,6 +9756,39 @@ function bind(): void {
 			preserveLateComposition(owner, value);
 			return;
 		}
+		const access = mainDraftEdit({ allowUnclaimed: true });
+		if (!access.allowed) {
+			renderPending = false;
+			const currentConflict =
+				draftConflict && draftKey && sameDraftKey(draftConflict.key, draftKey) ? draftConflict : undefined;
+			if (currentConflict) {
+				// Keep the composed text as the local side of the conflict choice;
+				// the formal draft and its dirty/save state stay untouched.
+				draftConflict = { ...currentConflict, localText: value };
+				cacheDraft(
+					currentConflict.key,
+					value,
+					{ text: currentConflict.baseText, revision: currentConflict.baseRevision },
+					currentConflict.projectId,
+				);
+				pushNotice(
+					"warning",
+					access.reason === "readonly"
+						? "只读窗口的输入法内容只保留在本页冲突副本，未写入主草稿。"
+						: "输入法完成时发现草稿冲突；本段文字已作为本页副本保留，未写入主草稿。",
+				);
+				render();
+				return;
+			}
+			pushMainDraftBlocked(
+				access,
+				access.reason === "readonly"
+					? "只读窗口的输入法内容未写入主草稿；接管控制后可重新编辑。"
+					: "当前不能修改主草稿；输入法完成的内容未写入主草稿。",
+			);
+			render();
+			return;
+		}
 		if (draftConflict) {
 			// Control arrived while the IME was open: keep the server draft in the
 			// box and treat the composed text as the local side of the choice.
@@ -9132,7 +9860,15 @@ function bind(): void {
 	});
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-remove-image]")) {
 		button.addEventListener("click", () => {
-			composerImages = removeComposerImage(composerImages, button.dataset.removeImage ?? "");
+			const access = mainDraftEdit();
+			if (!access.allowed) {
+				pushMainDraftBlocked(access);
+				return;
+			}
+			syncComposerAttachments();
+			setComposerAttachments(
+				composerAttachments.filter(attachment => attachment.id !== button.dataset.removeImage),
+			);
 			render();
 			appRoot.querySelector<HTMLButtonElement>("#add-image")?.focus({ preventScroll: true });
 		});
@@ -9165,7 +9901,7 @@ function bind(): void {
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-draft-paused]")) {
 		button.addEventListener("click", () => {
 			const pauseId = button.dataset.draftPaused;
-			if (pauseId && canSend()) void draftPaused(pauseId);
+			if (pauseId) void draftPaused(pauseId);
 		});
 	}
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-discard-paused]")) {
@@ -9204,6 +9940,24 @@ function bind(): void {
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-recovery-cancel]")) {
 		button.addEventListener("click", () => {
 			recoveryConfirm = undefined;
+			render();
+		});
+	}
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-recovery-replay]")) {
+		button.addEventListener("click", () => {
+			const entryId = button.dataset.recoveryReplay;
+			if (entryId) void requestRecoveryReplay(entryId);
+		});
+	}
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-recovery-replay-confirm]")) {
+		button.addEventListener("click", () => {
+			const entryId = button.dataset.recoveryReplayConfirm;
+			if (entryId && !isRunning(state)) void sendRecoveryReplay(entryId);
+		});
+	}
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-recovery-replay-cancel]")) {
+		button.addEventListener("click", () => {
+			recoveryReplay = undefined;
 			render();
 		});
 	}
@@ -9604,7 +10358,10 @@ appRoot.addEventListener("click", event => {
 			button.textContent = "请选中代码复制";
 			return;
 		}
-		void navigator.clipboard.writeText(code.textContent ?? "").then(
+		// Highlight spans are display-only; copy the original source text so
+		// whitespace, entities and markup match exactly.
+		const copyText = code.getAttribute("data-copy-text") ?? code.textContent ?? "";
+		void navigator.clipboard.writeText(copyText).then(
 			() => {
 				button.textContent = "已复制";
 			},

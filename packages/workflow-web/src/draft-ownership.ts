@@ -199,3 +199,60 @@ export function compositionTarget(
 	if (owner.projectId !== current.projectId) return "original";
 	return sameDraftKey(owner.key, current.key) ? "current" : "original";
 }
+
+export type MainDraftEditBlock = "readonly" | "switching" | "conflict" | "task-choice";
+
+export interface MainDraftEditAccessInput {
+	canSend: boolean;
+	switchingSession?: boolean;
+	draftConflict?: boolean;
+	draftConflictRead?: boolean;
+	draftNeedsServer?: boolean;
+	taskDraftChoicePending?: boolean;
+}
+
+export interface MainDraftEditDecision {
+	allowed: boolean;
+	readonly: boolean;
+	reason?: MainDraftEditBlock;
+	message?: string;
+}
+
+/**
+ * One gate for every entry point that mutates the main composer draft (typing,
+ * side-chat insertion, file references, task briefs, pasted/dropped images and
+ * paused-message transfers). A read-only window or a conflict/pending choice
+ * must never change the formal draft; local copies stay local until explicit
+ * takeover/conflict resolution.
+ */
+export function mainDraftEditAccess(input: MainDraftEditAccessInput): MainDraftEditDecision {
+	if (!input.canSend)
+		return {
+			allowed: false,
+			readonly: true,
+			reason: "readonly",
+			message: "当前页只读或连接不可用；请先接管控制后再修改主草稿。",
+		};
+	if (input.switchingSession)
+		return {
+			allowed: false,
+			readonly: true,
+			reason: "switching",
+			message: "正在切换会话；请稍后再修改主草稿。",
+		};
+	if (input.draftConflict || input.draftConflictRead || input.draftNeedsServer)
+		return {
+			allowed: false,
+			readonly: true,
+			reason: "conflict",
+			message: "请先处理草稿冲突或等待草稿核对完成，再修改主草稿。",
+		};
+	if (input.taskDraftChoicePending)
+		return {
+			allowed: false,
+			readonly: true,
+			reason: "task-choice",
+			message: "请先选择保留现有草稿还是改用任务说明，再修改主草稿。",
+		};
+	return { allowed: true, readonly: false };
+}

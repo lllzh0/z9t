@@ -19,6 +19,31 @@ export function skillOptions(resources: ResourceSummary[], value: string, cursor
 	);
 }
 
+export type SearchEnterAction = "next" | "prev" | "search";
+
+/**
+ * Decide what Enter in the in-session search box should do. Once a query has
+ * results, repeated Enter / Shift+Enter reuse the existing next/previous hit
+ * navigation instead of re-querying and resetting the current hit index.
+ */
+export function searchEnterAction(options: {
+	query: string;
+	lastQuery?: string;
+	hasResults: boolean;
+	shift?: boolean;
+}): SearchEnterAction {
+	const query = options.query.trim();
+	if (!query || query !== (options.lastQuery ?? "").trim() || !options.hasResults) return "search";
+	return options.shift ? "prev" : "next";
+}
+
+/** Move through loaded hits in either direction, wrapping around at the ends. */
+export function searchHitIndex(index: number, total: number, delta: number): number {
+	if (total <= 0) return -1;
+	if (index < 0 || index >= total) return delta >= 0 ? 0 : total - 1;
+	return (((index + delta) % total) + total) % total;
+}
+
 interface SessionBadge {
 	kind: "approval" | "question" | "running" | "background" | "error" | "stopped" | "idle" | "unknown";
 	label: string;

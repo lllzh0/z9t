@@ -54,6 +54,38 @@ export function removeComposerImage(images: readonly ComposerImage[], id: string
 	return images.filter(image => image.id !== id);
 }
 
+/**
+ * Reserve capacity before an async read starts. `attachments` includes both
+ * finished images and placeholders for reads in progress, so two pastes cannot
+ * jointly exceed the count or byte limits while one of them is still loading.
+ */
+export function composerImageAddError(
+	attachments: readonly { bytes: number }[],
+	file: Pick<File, "type" | "size">,
+): string | undefined {
+	if (attachments.length >= MAX_IMAGE_ATTACHMENTS) return `每条消息最多 ${MAX_IMAGE_ATTACHMENTS} 张图片。`;
+	if (!isSupportedImageMime(file.type)) return "仅支持 PNG、JPEG、GIF、WebP 图片。";
+	if (file.size > MAX_IMAGE_ATTACHMENT_BYTES) return "这张图片超过单张 6 MiB 上限。";
+	const bytes = attachments.reduce((sum, item) => sum + item.bytes, 0);
+	if (bytes + file.size > MAX_IMAGE_ATTACHMENT_TOTAL_BYTES)
+		return "图片总量超过每条消息 8 MiB 上限。";
+	return undefined;
+}
+
+/** Summary for the composer, including images whose bytes are still loading. */
+export function composerAttachmentsSummary(input: {
+	ready: number;
+	pending: number;
+	bytes: number;
+}): string {
+	const count = input.ready + input.pending;
+	if (!count) return "未附加图片";
+	const parts = [`${count} 张图片`];
+	if (input.pending) parts.push(`${input.pending} 张仍在读取`);
+	parts.push(formatAttachmentBytes(input.bytes), "仅随本条消息发送");
+	return parts.join(" · ");
+}
+
 export function imageAttachmentWire(image: ComposerImage): ImageAttachmentWire {
 	return { mimeType: image.mimeType, data: image.data, ...(image.name ? { name: image.name } : {}) };
 }

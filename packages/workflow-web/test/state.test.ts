@@ -21,6 +21,8 @@ import {
 	projectApplyCommand,
 	projectProgress,
 	resumePausedCommand,
+	retryCommand,
+	retryPlanCommand,
 	setPermissionsCommand,
 	setPlanCommand,
 	submitCommand,
@@ -308,6 +310,34 @@ test("runtime and session commands carry the live runtime scope", () => {
 	expect(submitCommand(initialState(), "x", context)).toBeUndefined();
 });
 
+test("retry carries a replay confirmation only when the user approved exact calls", () => {
+	const state = open();
+	expect(retryCommand(state, context, "recovery-key")).toMatchObject({
+		type: "chat.retry",
+		target: scope,
+		recoveryId: "recovery-key",
+		commandId: "command-1",
+		controllerId: "controller-1",
+	});
+	expect(retryCommand(state, context, "recovery-key", ["call_write", "call_bash"])).toMatchObject({
+		type: "chat.retry",
+		target: scope,
+		recoveryId: "recovery-key",
+		replay: { callIds: ["call_write", "call_bash"] },
+	});
+	// Cancelling the replay panel leaves the ordinary continue command untouched.
+	const cancelled = retryCommand(state, context, "recovery-key", []);
+	expect(cancelled?.type).toBe("chat.retry");
+	if (cancelled?.type === "chat.retry") expect(cancelled.replay).toBeUndefined();
+	// The plan query names the same failure turn and does not carry call ids.
+	expect(retryPlanCommand(state, context, "recovery-key")).toMatchObject({
+		type: "chat.retry.plan",
+		target: scope,
+		recoveryId: "recovery-key",
+	});
+	expect(retryPlanCommand(initialState(), context, "recovery-key")).toBeUndefined();
+});
+
 test("paused message commands only address ids present in the runtime snapshot", () => {
 	const paused = open({
 		...snapshot,
@@ -538,4 +568,28 @@ test("transcript.remove deletes only the named entries in the active session", (
 		}),
 	);
 	expect(foreign.transcript.map(item => item.id)).toEqual(["b"]);
+});
+
+test("review tasks waiting on a dependency do not add dependency to waitingKinds", () => {
+	const withDependency = {
+		...project,
+		revision: 3,
+		tasks: [
+			...project.tasks,
+			{
+				...project.tasks[0]!,
+				id: "review-dependency",
+				stage: "review" as const,
+				focused: false,
+				waiting: { kind: "dependency" as const, reason: "服务维护" },
+			},
+		],
+	};
+	expect(projectProgress(withDependency)).toMatchObject({
+		total: 5,
+		done: 1,
+		focused: 2,
+		waiting: 2,
+		waitingKinds: ["user"],
+	});
 });
