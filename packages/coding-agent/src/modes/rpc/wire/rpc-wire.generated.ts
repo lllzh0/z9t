@@ -634,6 +634,8 @@ export interface SessionStats {
 	tokens: TokenUsage;
 	premiumRequests: number;
 	cost: number;
+	knownCost: number;
+	unpricedCalls: number;
 	sessionFile?: string;
 	credits?: SessionCredits;
 	routedModels?: Record<string, number>;

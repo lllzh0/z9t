@@ -3031,6 +3031,12 @@
 				"cost": {
 					"type": "number"
 				},
+				"knownCost": {
+					"type": "number"
+				},
+				"unpricedCalls": {
+					"type": "integer"
+				},
 				"sessionFile": {
 					"type": "string"
 				},
@@ -3057,7 +3063,9 @@
 				"totalMessages",
 				"tokens",
 				"premiumRequests",
-				"cost"
+				"cost",
+				"knownCost",
+				"unpricedCalls"
 			]
 		},
 		"MessagesPage": {

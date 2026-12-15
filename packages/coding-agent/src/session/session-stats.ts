@@ -6,6 +6,13 @@ import {
 	type SessionMessageEntry,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Model, ProviderResponseMetadata, Usage } from "@oh-my-pi/pi-ai";
+import {
+	getBundledModel,
+	getModelPricingStatus,
+	isGeneratedProvider,
+	type GeneratedProvider,
+} from "@oh-my-pi/pi-catalog/models";
+import type { ModelPricingStatus } from "@oh-my-pi/pi-catalog/types";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
@@ -59,8 +66,15 @@ function isUsageWindowBoundary(entry: SessionEntry): boolean {
 	);
 }
 
+function isPricedStatus(status: ModelPricingStatus): boolean {
+	return status === "fixed" || status === "free" || status === "included";
+}
+
 /** Model calls belonging to the same active transcript window as `agent.state.messages`. */
-function forEachActiveModelUsage(branch: readonly SessionEntry[], visit: (usage: Usage) => void): void {
+function forEachActiveModelUsage(
+	branch: readonly SessionEntry[],
+	visit: (usage: Usage, provider: string, model: string) => void,
+): void {
 	const latestCompaction = getLatestCompactionEntry(branch);
 	const compactionIndex = latestCompaction ? branch.lastIndexOf(latestCompaction) : -1;
 	let resetIndex = -1;
@@ -80,7 +94,7 @@ function forEachActiveModelUsage(branch: readonly SessionEntry[], visit: (usage:
 	}
 	for (let index = startIndex; index < branch.length; index++) {
 		const entry = branch[index];
-		if (entry.type === "model_usage") visit(entry.usage);
+		if (entry.type === "model_usage") visit(entry.usage, entry.provider, entry.model);
 	}
 }
 
@@ -138,11 +152,10 @@ export class SessionStatsTracker {
 			if (message.role === "assistant") {
 				if (message.usage) addUsage(message.usage);
 			} else if (message.role === "toolResult" && message.toolName === "task") {
-				const usage = taskToolUsage(message.details);
-				if (usage) addUsage(usage);
+				for (const item of taskToolUsageItems(message.details)) addUsage(item.usage);
 			}
 		}
-		forEachActiveModelUsage(this.#host.sessionManager.getBranchView(), addUsage);
+		forEachActiveModelUsage(this.#host.sessionManager.getBranchView(), usage => addUsage(usage));
 		return tokens;
 	}
 
@@ -160,6 +173,8 @@ export class SessionStatsTracker {
 		let totalCacheWrite = 0;
 		let totalTokens = 0;
 		let totalCost = 0;
+		let knownCost = 0;
+		let unpricedCalls = 0;
 		let totalPremiumRequests = 0;
 		let creditCost = 0;
 		let committedCreditCost = 0;
@@ -183,14 +198,69 @@ export class SessionStatsTracker {
 				committedAcuCost += credits.acuCost ?? 0;
 			}
 		};
+		const pricingStatus = (provider: string | undefined, modelId: string | undefined): ModelPricingStatus => {
+			if (!provider || !modelId) return "unknown";
+			const candidates = [modelId];
+			// A selector can carry an explicit thinking suffix; the identity field
+			// normally omits it, but older task results only kept the selector.
+			const colon = modelId.lastIndexOf(":");
+			if (colon > 0) candidates.push(modelId.slice(0, colon));
+			for (const candidate of candidates) {
+				const model =
+					this.#host.modelRegistry.find(provider, candidate) ??
+					(isGeneratedProvider(provider) ? getBundledModel(provider as GeneratedProvider, candidate) : undefined);
+				if (model) return getModelPricingStatus(model);
+			}
+			return "unknown";
+		};
+		// Resolve each model at most once per snapshot, even after many compactions.
+		const pricedModels = new Map<string, boolean>();
+		const addPricedUsage = (
+			usage: Usage,
+			provider: string | undefined,
+			modelId: string | undefined,
+			calls = 1,
+		): void => {
+			const key = `${provider ?? ""}\0${modelId ?? ""}`;
+			let priced = pricedModels.get(key);
+			if (priced === undefined) {
+				priced = isPricedStatus(pricingStatus(provider, modelId));
+				pricedModels.set(key, priced);
+			}
+			if (priced) knownCost += usage.cost.total;
+			else unpricedCalls += Math.max(1, calls);
+		};
+		// The active context loses messages on compaction. Once that happens, price
+		// the complete current branch instead, including kept turns exactly once.
+		// Token counts and goal budgets still measure only the live context.
+		const branch = this.#host.sessionManager.getBranchView();
+		const useJournal = getLatestCompactionEntry(branch) !== null;
+		if (useJournal) {
+			for (const entry of branch) {
+				if (entry.type === "model_usage") {
+					addPricedUsage(entry.usage, entry.provider, entry.model);
+				} else if (entry.type === "message") {
+					const message = entry.message;
+					if (message.role === "assistant") {
+						if (message.usage) addPricedUsage(message.usage, message.provider, message.model);
+						else unpricedCalls++;
+					} else if (message.role === "toolResult" && message.toolName === "task") {
+						for (const item of taskToolUsageItems(message.details))
+							addPricedUsage(item.usage, item.provider, item.model, item.calls);
+					}
+				}
+			}
+		}
 		for (const message of state.messages) {
 			if (message.role === "user") {
 				userMessages++;
 			} else if (message.role === "toolResult") {
 				toolResults++;
 				if (message.toolName === "task") {
-					const usage = taskToolUsage(message.details);
-					if (usage) addUsage(usage);
+					for (const item of taskToolUsageItems(message.details)) {
+						addUsage(item.usage);
+						if (!useJournal) addPricedUsage(item.usage, item.provider, item.model, item.calls);
+					}
 				}
 			} else if (message.role === "assistant") {
 				assistantMessages++;
@@ -199,14 +269,21 @@ export class SessionStatsTracker {
 				}
 				// Persisted and imported transcripts can predate usage metadata despite the current message type.
 				const usage = message.usage;
-				if (!usage) continue;
+				if (!usage) {
+					if (!useJournal) unpricedCalls++;
+					continue;
+				}
 				addUsage(usage);
+				if (!useJournal) addPricedUsage(usage, message.provider, message.model);
 				if (message.upstreamModel !== undefined) {
 					routedModels[message.upstreamModel] = (routedModels[message.upstreamModel] ?? 0) + 1;
 				}
 			}
 		}
-		forEachActiveModelUsage(this.#host.sessionManager.getBranchView(), addUsage);
+		forEachActiveModelUsage(branch, (usage, provider, model) => {
+			addUsage(usage);
+			if (!useJournal) addPricedUsage(usage, provider, model);
+		});
 		return {
 			sessionFile: this.#host.sessionManager.getSessionFile(),
 			sessionId: this.#host.sessionId(),
@@ -224,6 +301,8 @@ export class SessionStatsTracker {
 				total: totalTokens,
 			},
 			cost: totalCost,
+			knownCost,
+			unpricedCalls,
 			premiumRequests: totalPremiumRequests,
 			...(hasCredits
 				? {
@@ -459,6 +538,63 @@ function taskToolUsage(details: unknown): Usage | undefined {
 	if (!details || typeof details !== "object") return undefined;
 	const usage = Reflect.get(details, "usage");
 	return isUsage(usage) ? usage : undefined;
+}
+
+interface TaskUsageItem {
+	usage: Usage;
+	provider?: string;
+	model?: string;
+	/** Number of assistant requests represented by this result, when known. */
+	calls: number;
+}
+
+/**
+ * Extract per-model task usage from `details.results[]`, which carries the
+ * `resolvedModel`/`resolvedModelIdentity` that produced each sub-run's usage.
+ * The aggregate `details.usage` is only a fallback; using both would double
+ * count. Older payloads without results keep the aggregate as one unpriced
+ * entry rather than guessing a model.
+ */
+function parseResolvedModel(value: unknown): { provider: string; model: string } | undefined {
+	if (typeof value !== "string") return undefined;
+	const raw = value.trim();
+	const slash = raw.indexOf("/");
+	if (slash <= 0 || slash === raw.length - 1) return undefined;
+	const provider = raw.slice(0, slash).trim();
+	let model = raw.slice(slash + 1).trim();
+	// formatModelStringWithRouting appends `@upstream` for routed models.
+	const at = model.lastIndexOf("@");
+	if (at > 0) model = model.slice(0, at).trim();
+	if (!provider || !model) return undefined;
+	return { provider, model };
+}
+
+function resultCallCount(result: Record<string, unknown>): number {
+	const requests = result.requests;
+	return typeof requests === "number" && Number.isFinite(requests) && requests > 0 ? Math.floor(requests) : 1;
+}
+
+function taskToolUsageItems(details: unknown): TaskUsageItem[] {
+	if (!isRecord(details)) return [];
+	const results = Array.isArray(details.results) ? details.results : [];
+	const items: TaskUsageItem[] = [];
+	for (const result of results) {
+		if (!isRecord(result) || !isUsage(result.usage)) continue;
+		const resolved = parseResolvedModel(result.resolvedModelIdentity ?? result.resolvedModel);
+		items.push({
+			usage: result.usage,
+			calls: resultCallCount(result),
+			...resolved,
+		});
+	}
+	if (items.length > 0) return items;
+	const aggregate = taskToolUsage(details);
+	if (!aggregate) return [];
+	if (results.length === 1 && isRecord(results[0])) {
+		const resolved = parseResolvedModel(results[0].resolvedModelIdentity ?? results[0].resolvedModel);
+		if (resolved) return [{ usage: aggregate, calls: resultCallCount(results[0]), ...resolved }];
+	}
+	return [{ usage: aggregate, calls: 1 }];
 }
 
 function isUsage(value: unknown): value is Usage {

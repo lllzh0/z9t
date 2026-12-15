@@ -807,6 +807,8 @@ class SessionStats:
     tokens: TokenUsage
     premium_requests: float
     cost: float
+    known_cost: float
+    unpriced_calls: int
     session_file: str | None = None
     credits: SessionCredits | None = None
     routed_models: dict[str, float] | None = None
@@ -2104,6 +2106,8 @@ def parse_session_stats(value: object, path: str = "SessionStats") -> SessionSta
         tokens=required(payload, "tokens", parse_token_usage, path),
         premium_requests=required(payload, "premiumRequests", decode_float, path),
         cost=required(payload, "cost", decode_float, path),
+        known_cost=required(payload, "knownCost", decode_float, path),
+        unpriced_calls=required(payload, "unpricedCalls", decode_int, path),
         session_file=optional(payload, "sessionFile", decode_str, path),
         credits=optional(payload, "credits", parse_session_credits, path),
         routed_models=optional(payload, "routedModels", record(decode_float), path),

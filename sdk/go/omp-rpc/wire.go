@@ -2958,6 +2958,8 @@ type SessionStats struct {
 	Tokens            TokenUsage         `json:"tokens"`
 	PremiumRequests   float64            `json:"premiumRequests"`
 	Cost              float64            `json:"cost"`
+	KnownCost         float64            `json:"knownCost"`
+	UnpricedCalls     int64              `json:"unpricedCalls"`
 	SessionFile       *string            `json:"sessionFile,omitempty"`
 	Credits           *SessionCredits    `json:"credits,omitempty"`
 	RoutedModels      map[string]float64 `json:"routedModels,omitempty"`
@@ -2980,6 +2982,8 @@ func (v *SessionStats) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("tokens", &out.Tokens)
 	d.required("premiumRequests", &out.PremiumRequests)
 	d.required("cost", &out.Cost)
+	d.required("knownCost", &out.KnownCost)
+	d.required("unpricedCalls", &out.UnpricedCalls)
 	d.optional("sessionFile", &out.SessionFile)
 	d.optional("credits", &out.Credits)
 	d.optional("routedModels", &out.RoutedModels)

@@ -227,6 +227,8 @@ export const stateDefs = {
 		tokens: "TokenUsage",
 		premiumRequests: "number",
 		cost: "number",
+		knownCost: "number",
+		unpricedCalls: "number.integer",
 		"credits?": "SessionCredits",
 		"routedModels?": "Record<string, number>",
 		"contextUsage?": "ContextUsage",

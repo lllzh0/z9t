@@ -3276,6 +3276,10 @@ pub struct SessionStats {
 	#[serde(rename = "premiumRequests")]
 	pub premium_requests: f64,
 	pub cost: f64,
+	#[serde(rename = "knownCost")]
+	pub known_cost: f64,
+	#[serde(rename = "unpricedCalls")]
+	pub unpriced_calls: i64,
 	#[serde(rename = "sessionFile", default, skip_serializing_if = "Option::is_none")]
 	pub session_file: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]

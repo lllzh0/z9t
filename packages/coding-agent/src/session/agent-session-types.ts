@@ -558,6 +558,13 @@ export interface SessionStats {
 	};
 	premiumRequests: number;
 	cost: number;
+	/** Estimated USD cost of calls whose provider/model has usable pricing. */
+	knownCost: number;
+	/**
+	 * Model calls excluded from `knownCost` because pricing/usage/model could not
+	 * be resolved (task results count their reported assistant requests).
+	 */
+	unpricedCalls: number;
 	credits?: {
 		cost: number;
 		committedCost: number;
