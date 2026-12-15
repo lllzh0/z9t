@@ -1238,10 +1238,40 @@ test.skipIf(process.platform === "win32")(
 				await ui.wait(() => ui.screen().includes("从一个任务开始") && ui.idle(), "new session B");
 				await Bun.sleep(400);
 				// The active editor is empty; A's draft exists only in the parked map.
+				const chatMark = ui.output().length;
 				ui.send("/preset use chat --new\r");
-				await ui.wait(() => ui.screen().includes("预设 chat ·") && ui.idle(), "chat handoff");
+				await ui.wait(
+					() =>
+						ui.screen().includes("切换到预设 chat") &&
+						ui.screen().includes("继续切换") &&
+						ui.screen().includes("取消"),
+					"chat preset confirmation",
+				);
+				ui.send("\r");
+				await ui.wait(
+					() =>
+						ui.screen().includes("z9t · 预设 chat ·") &&
+						ui.idle() &&
+						ui.output().slice(chatMark).includes("输入已就绪"),
+					"chat handoff ready",
+				);
+				const bareMark = ui.output().length;
 				ui.send("/preset use bare --new\r");
-				await ui.wait(() => ui.screen().includes("预设 bare ·") && ui.idle(), "bare handoff");
+				await ui.wait(
+					() =>
+						ui.screen().includes("切换到预设 bare") &&
+						ui.screen().includes("继续切换") &&
+						ui.screen().includes("取消"),
+					"bare preset confirmation",
+				);
+				ui.send("\r");
+				await ui.wait(
+					() =>
+						ui.screen().includes("z9t · 预设 bare ·") &&
+						ui.idle() &&
+						ui.output().slice(bareMark).includes("输入已就绪"),
+					"bare handoff ready",
+				);
 				ui.send(`/resume ${aId}\r`);
 				await ui.wait(
 					() =>
@@ -1275,13 +1305,78 @@ test.skipIf(process.platform === "win32")(
 			const ui = openTerminal(f.home, f.cwd, ["--preset", "bare"]);
 			try {
 				await ui.ready();
+				const chatMark = ui.output().length;
 				ui.send("/preset use chat --new\r");
+				await ui.wait(
+					() =>
+						ui.screen().includes("切换到预设 chat") &&
+						ui.screen().includes("继续切换") &&
+						ui.screen().includes("取消"),
+					"chat preset confirmation",
+				);
+				ui.send("\r");
+				await ui.wait(() => ui.screen().includes("正在准备预设，输入已冻结"), "handoff input frozen");
 				for (let index = 0; index < 20; index++) {
 					ui.send("x");
 					await Bun.sleep(25);
 				}
-				await ui.wait(() => ui.screen().includes("预设 chat ·") && ui.idle(), "chat handoff");
-				expect(ui.output()).toContain("切换期间的按键未录入");
+				await ui.wait(
+					() =>
+						ui.screen().includes("z9t · 预设 chat ·") &&
+						ui.idle() &&
+						ui.output().slice(chatMark).includes("输入已就绪"),
+					"chat handoff ready",
+				);
+				expect(ui.output().slice(chatMark)).toContain("切换期间的按键未录入");
+				await ui.quit();
+			} finally {
+				await ui.close();
+			}
+		} finally {
+			await f.close();
+		}
+	},
+	60_000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"cancelling the preset switch confirmation keeps the original session ready",
+	async () => {
+		const f = await fixture();
+		try {
+			await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+			const ui = openTerminal(f.home, f.cwd, ["--preset", "bare"]);
+			try {
+				await ui.ready();
+				ui.send("CANCEL_PRESET_HISTORY\r");
+				await ui.wait(() => f.requests.length === 1 && ui.idle(), "original session history turn");
+				const originalId = f.requestHeaders[0]!.sessionId!;
+				const switchMark = ui.output().length;
+				ui.send("/preset use chat --new\r");
+				await ui.wait(
+					() =>
+						ui.screen().includes("切换到预设 chat") &&
+						ui.screen().includes("继续切换") &&
+						ui.screen().includes("取消"),
+					"chat preset confirmation",
+				);
+				// Cursor starts on 继续切换; move to 取消 explicitly.
+				ui.send("\x1b[B\r");
+				await ui.wait(
+					() =>
+						!ui.screen().includes("继续切换") &&
+						ui.screen().includes("z9t · 预设 bare ·") &&
+						ui.idle(),
+					"cancel returns to original session",
+				);
+				expect(ui.output().slice(switchMark)).not.toContain("输入已就绪");
+				expect(f.requests).toHaveLength(1);
+				ui.send("STILL_IN_BARE_SESSION\r");
+				await ui.wait(() => f.requests.length === 2 && ui.idle(), "original session accepts next turn");
+				expect(f.requestHeaders[1]?.sessionId).toBe(originalId);
+				expect(f.requests[1]?.messages.findLast(message => message.role === "user")?.content).toEqual([
+					{ type: "text", text: "STILL_IN_BARE_SESSION" },
+				]);
 				await ui.quit();
 			} finally {
 				await ui.close();

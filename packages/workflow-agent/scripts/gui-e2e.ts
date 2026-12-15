@@ -24,11 +24,14 @@ import {
 	type GuiCommand,
 	type GuiEvent,
 	type GuiSnapshot,
+	type RuntimeScope,
+	type TranscriptEntry,
 	type TranscriptPage,
 } from "@z9t/workflow-ui-protocol";
 
 import { saveConfig, type Config } from "../src/config/config";
-import { fixture } from "../test/helpers";
+import { fixture, type WireRequest } from "../test/helpers";
+import { renderMarkdown } from "../../workflow-web/src/markdown";
 import deepseekStreamShape from "../test/fixtures/deepseek-stream-shape.json";
 
 const repo = path.resolve(import.meta.dir, "../../..");
@@ -39,6 +42,12 @@ const sessionControlsOnly = process.argv.includes("--session-controls");
 const reportIndex = process.argv.indexOf("--report");
 const reportPath = reportIndex >= 0 ? nativePath(process.argv[reportIndex + 1] ?? "") : undefined;
 const browserPath = process.env.MY_AGENT_TEST_BROWSER ? nativePath(process.env.MY_AGENT_TEST_BROWSER) : undefined;
+const initialSessionPrompt = "初始会话保留正文 · INITIAL_SESSION_BODY";
+const initialSessionReply = "INITIAL_SESSION_OK";
+const longSearchNeedle = "长文搜索命中关键词";
+const longSearchPrompt = `${"前".repeat(8_200)}${longSearchNeedle}${"后文".repeat(20)}`;
+const searchPreviewQuery = "收到了这条消息";
+const searchVisibleQuery = "确认收到";
 
 interface StepResult {
 	name: string;
@@ -154,6 +163,11 @@ class ProtoClient {
 		}
 	}
 
+	/** Boolean conditions must wait for true; `false` is not a completed value. */
+	async waitTrue(predicate: () => boolean, timeout = stepTimeout, label = "等待条件满足"): Promise<void> {
+		await this.waitWhere(() => (predicate() ? true : undefined), timeout, label);
+	}
+
 	waitEvent(predicate: (event: GuiEvent) => boolean, timeout = stepTimeout, label?: string): Promise<GuiEvent> {
 		let cursor = 0;
 		const read = (): GuiEvent | undefined => {
@@ -211,6 +225,97 @@ function runtimeScopeOf(snapshot: GuiSnapshot) {
 	const scope = snapshot.runtime?.scope;
 	if (!scope) throw new Error("快照没有运行时作用域");
 	return scope;
+}
+
+function observedPermissions(client: ProtoClient): string | undefined {
+	const event = client.events.findLast(
+		entry =>
+			(entry.type === "runtime" && typeof (entry.payload as { permissions?: unknown }).permissions === "string") ||
+			(entry.type === "snapshot" && typeof (entry.payload as GuiSnapshot).runtime?.permissions === "string"),
+	);
+	if (!event) return undefined;
+	if (event.type === "runtime") return (event.payload as { permissions?: string }).permissions;
+	return (event.payload as GuiSnapshot).runtime?.permissions;
+}
+
+/** Reads a fresh snapshot instead of trusting cached runtime events. */
+async function snapshotPermissions(client: ProtoClient): Promise<string | undefined> {
+	const observer = await ProtoClient.connect(client.url, client.token);
+	try {
+		const snapshot = await observer.waitEvent(event => event.type === "snapshot", 15_000, "读取权限快照");
+		return snapshot.type === "snapshot" ? (snapshot.payload as GuiSnapshot).runtime?.permissions : undefined;
+	} finally {
+		observer.close();
+	}
+}
+
+async function expectReadOnlyError(
+	client: ProtoClient,
+	body: Record<string, unknown>,
+	controllerId: string,
+	label: string,
+	timeout = 15_000,
+): Promise<void> {
+	const built = command(body, controllerId);
+	client.send({ type: "command", command: built });
+	await client.waitTrue(
+		() =>
+			client.frames.some(
+				frame => frame.type === "error" && frame.code === "read_only" && frame.commandId === built.commandId,
+			),
+		timeout,
+		label,
+	);
+}
+
+async function probeControllerWrite(
+	client: ProtoClient,
+	workspace: { kind: "workspace"; projectId: string },
+	controllerId: string,
+): Promise<CommandResult> {
+	const read = await request(client, { type: "ui.read", target: workspace }, 15_000, controllerId);
+	if (!read.ok) return read;
+	const revision = (read.data as { ui?: { revision?: number } } | undefined)?.ui?.revision;
+	if (typeof revision !== "number") throw new Error("ui.read 缺少 revision");
+	return request(
+		client,
+		{ type: "ui.save", target: workspace, expectedRevision: revision, update: { drafts: [] } },
+		15_000,
+		controllerId,
+	);
+}
+
+/** Merges late source-id updates into the same entry id instead of counting them as new messages. */
+function mergedTranscriptEntries(events: readonly GuiEvent[], afterSeq: number): Map<string, TranscriptEntry> {
+	const merged = new Map<string, TranscriptEntry>();
+	for (const event of events) {
+		if (event.seq <= afterSeq || event.type !== "transcript.append") continue;
+		for (const entry of event.payload.entries) {
+			const existing = merged.get(entry.id);
+			merged.set(entry.id, existing ? { ...existing, ...entry } : entry);
+		}
+	}
+	return merged;
+}
+
+function contentText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content
+		.map(part =>
+			part &&
+			typeof part === "object" &&
+			(part as { type?: unknown }).type === "text" &&
+			typeof (part as { text?: unknown }).text === "string"
+				? (part as { text: string }).text
+				: "",
+		)
+		.join("");
+}
+
+function lastUserText(request: { messages: readonly { role: string; content: unknown }[] }): string {
+	const message = request.messages.findLast(entry => entry.role === "user");
+	return message ? contentText(message.content).trim() : "";
 }
 interface CdpResult<T> {
 	result?: { value?: T };
@@ -334,6 +439,47 @@ async function browserLeg(url: string, outDir: string, workspace: string): Promi
 		cdp = await CdpSession.connect(page.webSocketDebuggerUrl);
 		await cdp.call("Page.enable");
 		await cdp.call("Runtime.enable");
+		await cdp.call("Page.addScriptToEvaluateOnNewDocument", {
+			source: `(() => {
+				const originalSend = WebSocket.prototype.send;
+				window.e2eSent = [];
+				window.e2eResults = [];
+				window.e2eErrors = [];
+				window.e2eCommandTypes = {};
+				const watched = new WeakSet();
+				WebSocket.prototype.send = function(data) {
+					let parsed;
+					try { parsed = JSON.parse(data); } catch {}
+					if (parsed?.type === "command" && parsed.command) {
+						window.e2eCommandTypes[parsed.command.commandId] = parsed.command.type;
+						window.e2eSent.push({ command: parsed.command, at: performance.now() });
+					}
+					if (!watched.has(this)) {
+						watched.add(this);
+						this.addEventListener("message", event => {
+							try {
+								const frame = JSON.parse(event.data);
+								if (frame.type === "result") {
+									const result = frame.result;
+									const type = window.e2eCommandTypes[result.commandId];
+									const keepData = type === "ui.save" || type === "ui.read" || type === "permissions.set";
+									window.e2eResults.push({
+										commandId: result.commandId,
+										ok: result.ok,
+										code: result.code,
+										message: result.message,
+										...(keepData ? { data: result.data } : {}),
+									});
+								} else if (frame.type === "error") {
+									window.e2eErrors.push(frame);
+								}
+							} catch {}
+						});
+					}
+					return originalSend.call(this, data);
+				};
+			})()`,
+		});
 		await cdp.call("Page.navigate", { url });
 		await cdp.waitFor(
 			`document.querySelector(".status-open") !== null && location.href === ${JSON.stringify(url)}`,
@@ -460,56 +606,7 @@ async function browserLeg(url: string, outDir: string, workspace: string): Promi
 		await cdp.evaluate(`document.querySelector("#close-panel")?.click()`);
 		pass("浏览器: 任务与会话双向导航");
 
-		await cdp.evaluate(`(() => {
-			const search = document.querySelector("#session-search");
-			search.focus();
-			search.value = "确认收到";
-			search.dispatchEvent(new Event("input", { bubbles: true }));
-		})()`);
-		await cdp.waitFor(
-			`document.querySelector("[data-search-hit] mark")?.textContent === "确认收到"`,
-			15_000,
-			"搜索已保存会话正文",
-		);
-		await cdp.evaluate(`window.activeBeforeLocate = document.querySelector(".session.active")?.dataset.session;
-			document.querySelector("[data-search-hit]")?.click()`);
-		await cdp.waitFor(
-			`(() => {
-			const mark = document.querySelector(".preview-transcript mark");
-			const view = document.querySelector(".preview-transcript")?.getBoundingClientRect();
-			const rect = mark?.getBoundingClientRect();
-			return mark?.textContent === "确认收到" && view && rect && rect.top >= view.top && rect.bottom <= view.bottom
-				&& window.activeBeforeLocate === document.querySelector(".session.active")?.dataset.session;
-		})()`,
-			15_000,
-			"搜索滚到正文命中词并保留执行会话",
-		);
-		await cdp.evaluate(`document.querySelector("#close-preview")?.click()`);
-		pass("浏览器: 正文搜索定位且不激活会话");
-
-		await cdp.evaluate(`document.querySelector("#draft").dispatchEvent(new KeyboardEvent("keydown", {
-			key: "f", metaKey: true, bubbles: true, cancelable: true,
-		}))`);
-		await cdp.waitFor(`document.activeElement?.id === "conversation-search"`, 15_000, "Cmd+F 聚焦本会话查找");
-		await cdp.evaluate(`(() => {
-			const search = document.querySelector("#conversation-search");
-			search.value = "确认收到";
-			search.dispatchEvent(new Event("input", { bubbles: true }));
-		})()`);
-		await cdp.waitFor(
-			`document.querySelector(".conversation-search-panel [data-search-hit] mark")?.textContent === "确认收到"`,
-			15_000,
-			"本会话查找显示命中的正文",
-		);
-		await cdp.evaluate(`document.querySelector(".conversation-search-panel [data-search-hit]").click()`);
-		await cdp.waitFor(
-			`document.querySelector(".preview-transcript mark")?.textContent === "确认收到"
-				&& window.activeBeforeLocate === document.querySelector(".session.active")?.dataset.session`,
-			15_000,
-			"本会话查找定位到保存的消息并保持当前会话",
-		);
-		await cdp.evaluate(`document.querySelector("#close-preview").click()`);
-		pass("浏览器: Cmd+F 查询本会话并高亮定位正文");
+		await verifySearchHighlights(cdp);
 
 		await cdp.evaluate(`(() => {
 			const original = WebSocket.prototype.send;
@@ -546,7 +643,13 @@ async function browserLeg(url: string, outDir: string, workspace: string): Promi
 			"新搜索没有被迟到的会话切换覆盖",
 		);
 		if (await cdp.evaluate<boolean>(`window.navActivationSent`)) throw new Error("旧会话切换仍被发送");
-		await cdp.evaluate(`window.restoreNavSend(); document.querySelector("#close-search")?.click()`);
+		await cdp.evaluate(`window.restoreNavSend(); document.querySelector("#close-search")?.click();
+			document.querySelector("#close-preview")?.click()`);
+		await cdp.waitFor(
+			`!document.querySelector(".session-search-panel") && !document.querySelector(".preview-overlay")`,
+			15_000,
+			"取消会话切换后关闭搜索与预览",
+		);
 		pass("浏览器: 草稿保存期间的新搜索取消旧会话切换");
 
 		await cdp.evaluate(`(() => {
@@ -600,6 +703,12 @@ async function browserLeg(url: string, outDir: string, workspace: string): Promi
 		const waitingSkill = `document.querySelector(".interaction h3")?.textContent.includes("browser-gated")
 			&& document.querySelector(".session.active .status-approval") !== null && document.title.includes("1 等待处理")`;
 		await cdp.waitFor(waitingSkill, 15_000, "技能临时审批、会话徽标和标签页计数");
+		await cdp.waitFor(
+			`document.querySelector("#reply-status")?.textContent === "等待你批准"
+				&& document.querySelector("#reply-jump:not([hidden])") !== null`,
+			15_000,
+			"运行状态显示当前审批",
+		);
 		await cdp.evaluate(`document.querySelector("#reply-jump").click()`);
 		await cdp.waitFor(
 			`document.querySelector("#reply-status")?.textContent === "等待你批准" &&
@@ -733,6 +842,7 @@ async function browserLeg(url: string, outDir: string, workspace: string): Promi
 		await verifyInterruptedReply(cdp);
 		await verifyProjectAcceptance(cdp, workspace);
 		await verifySessionCommands(cdp);
+		await verifyFullAccessConfirmation(cdp);
 
 		for (const width of [1440, 1024, 768, 390]) {
 			await cdp.call("Emulation.setDeviceMetricsOverride", {
@@ -766,15 +876,53 @@ async function browserLeg(url: string, outDir: string, workspace: string): Promi
 		);
 		pass("浏览器: 窄窗会话抽屉键盘及焦点返回");
 
-		await cdp.call("Emulation.setEmulatedMedia", {
-			features: [{ name: "prefers-color-scheme", value: "light" }],
-		});
-		const lightBackground = await cdp.evaluate<string>(`getComputedStyle(document.body).backgroundColor`);
-		await cdp.call("Emulation.setEmulatedMedia", {
-			features: [{ name: "prefers-color-scheme", value: "dark" }],
-		});
-		await Bun.sleep(200);
-		const darkBackground = await cdp.evaluate<string>(`getComputedStyle(document.body).backgroundColor`);
+		const applyColorScheme = async (scheme: "light" | "dark"): Promise<string> => {
+			const session = cdp;
+			if (!session) throw new Error("CDP 未连接");
+			await session.call("Emulation.setEmulatedMedia", {
+				features: [{ name: "prefers-color-scheme", value: scheme }],
+			});
+			await session.waitFor(
+				`matchMedia(${JSON.stringify(`(prefers-color-scheme: ${scheme})`)}).matches`,
+				10_000,
+				`浏览器应用${scheme}配色`,
+			);
+			// Read the product background token after the media query settles.
+			// Edge headless auto-darkens the rendered root scroller (both schemes can
+			// report the same computed body color), while the CSS token remains the
+			// authoritative product theme value.
+			return await session.waitFor(
+				`getComputedStyle(document.documentElement).getPropertyValue("--bg").trim()`,
+				10_000,
+				`等待${scheme}主题背景生效`,
+			);
+		};
+		// Exercise the rendered code with the deployed stylesheet and actual layout.
+		const sample = renderMarkdown('~~~ts\nconst demo = "' + "x".repeat(512) + '"; // a comment\n~~~');
+		const inspectCode = async (session: CdpSession) =>
+			session.evaluate<string>(`(() => {
+			const host = document.createElement("div");
+			host.style.cssText = "position:fixed;left:-1000px;width:240px";
+			host.innerHTML = ${JSON.stringify(sample)};
+			document.body.appendChild(host);
+			try {
+				const pre = host.querySelector(".code-block pre");
+				const code = pre.querySelector("code");
+				if (pre.scrollWidth <= pre.clientWidth || !["auto", "scroll"].includes(getComputedStyle(pre).overflowX)
+					|| getComputedStyle(code).whiteSpace !== "pre" || getComputedStyle(code).overflowWrap !== "normal")
+					throw new Error("长代码没有在代码框内横向滚动");
+				const colors = [".tok-keyword", ".tok-string", ".tok-comment"].map(selector =>
+					getComputedStyle(code.querySelector(selector)).color);
+				if (new Set(colors).size < 2) throw new Error("代码标记没有可区分的颜色");
+				return colors.join("|");
+			} finally { host.remove(); }
+		})()`);
+		const lightBackground = await applyColorScheme("light");
+		const lightCode = await inspectCode(cdp);
+		const darkBackground = await applyColorScheme("dark");
+		const darkCode = await inspectCode(cdp);
+		if (!lightCode || !darkCode || lightCode === darkCode) throw new Error("代码高亮颜色未随主题变化");
+		pass("浏览器: 代码块在明暗主题下高亮且长行可滚动");
 		evidence.darkMode = Boolean(lightBackground && darkBackground && lightBackground !== darkBackground);
 		if (evidence.darkMode) pass("浏览器: 明暗模式切换", `${lightBackground} → ${darkBackground}`);
 		else fail("浏览器: 明暗模式切换", `${lightBackground} 未变化`);
@@ -797,13 +945,296 @@ async function browserLeg(url: string, outDir: string, workspace: string): Promi
 	return evidence;
 }
 
-async function enterDraft(cdp: CdpSession, text: string): Promise<void> {
+async function setDraftWithReceipt(cdp: CdpSession, text: string): Promise<{ commandId: string; revision: number }> {
+	const target = await cdp.evaluate<{ preset: string; session: string }>(`(() => {
+		const active = document.querySelector(".session.active");
+		if (!active?.dataset.session) throw new Error("没有活动会话");
+		window.e2eDraftMark = window.e2eSent.length;
+		return { preset: active.dataset.preset ?? "", session: active.dataset.session };
+	})()`);
+	if (!target) throw new Error("无法读取目标会话");
 	await cdp.evaluate(`(() => {
 		const draft = document.querySelector("#draft");
 		draft.value = ${JSON.stringify(text)};
 		draft.dispatchEvent(new Event("input", { bubbles: true }));
 	})()`);
-	await cdp.waitFor(`document.querySelector(".draft-status")?.textContent === "草稿已保存"`, 15_000, "等待草稿写入");
+	await cdp.waitFor(
+		`(() => {
+			const expectedPreset = ${JSON.stringify(target.preset)};
+			const expectedSession = ${JSON.stringify(target.session)};
+			const expectedText = ${JSON.stringify(text)};
+			for (const sent of window.e2eSent.slice(window.e2eDraftMark)) {
+				const command = sent.command;
+				if (command?.type !== "ui.save") continue;
+				const entry = command.update?.drafts?.find(item =>
+					item.key?.presetId === expectedPreset && item.key?.sessionId === expectedSession
+					&& item.key?.channelId === "main" && item.text === expectedText);
+				if (!entry) continue;
+				const result = window.e2eResults.find(item => item.commandId === command.commandId);
+				if (!result) continue;
+				if (!result.ok) throw new Error("草稿保存被拒绝：" + (result.message ?? result.code ?? "未知错误"));
+				const saved = result.data?.ui?.drafts?.find(item =>
+					item.key?.presetId === expectedPreset && item.key?.sessionId === expectedSession
+					&& item.key?.channelId === "main");
+				if (saved?.text === expectedText) {
+					window.e2eDraftReceipt = { commandId: command.commandId, revision: result.data.ui.revision };
+					return true;
+				}
+			}
+			return false;
+		})()`,
+		15_000,
+		"等待本次草稿保存成功回执",
+	);
+	await cdp.waitFor(
+		`document.querySelector(".session.active")?.dataset.session === ${JSON.stringify(target.session)}
+			&& document.querySelector("#draft")?.value === ${JSON.stringify(text)}`,
+		5_000,
+		"保存后保持目标会话与草稿正文",
+	);
+	const receipt = await cdp.evaluate<{ commandId: string; revision: number } | undefined>(`window.e2eDraftReceipt`);
+	if (!receipt) throw new Error("缺少草稿保存回执记录");
+	return receipt;
+}
+
+async function verifyDraftSavedNotice(
+	cdp: CdpSession,
+	text: string,
+): Promise<{ commandId: string; revision: number; elapsedMs: number }> {
+	const receipt = await setDraftWithReceipt(cdp, text);
+	await cdp.waitFor(
+		`document.querySelector(".draft-status")?.textContent === "草稿已保存"`,
+		5_000,
+		"等待草稿保存提示出现",
+	);
+	const shownAt = await cdp.evaluate<number>(`performance.now()`);
+	await cdp.waitFor(`document.querySelector(".draft-status")?.textContent === ""`, 10_000, "等待草稿保存提示自动消失");
+	const hiddenAt = await cdp.evaluate<number>(`performance.now()`);
+	if (shownAt === undefined || hiddenAt === undefined) throw new Error("无法测量草稿保存提示时长");
+	const elapsedMs = hiddenAt - shownAt;
+	if (elapsedMs < 1_500 || elapsedMs > 4_500)
+		throw new Error(`草稿保存提示应短暂出现后自动消失，实测约 ${Math.round(elapsedMs)}ms`);
+	return { ...receipt, elapsedMs };
+}
+
+async function verifySearchHighlights(cdp: CdpSession): Promise<void> {
+	const activeNow = `document.querySelector(".session.active")?.dataset.session`;
+	const draftNow = `document.querySelector("#draft")?.value`;
+	const searchDraft = "搜索定位时保留的草稿";
+	await setDraftWithReceipt(cdp, searchDraft);
+	const openConversation = async () => {
+		await cdp.evaluate(`document.querySelector("#draft").dispatchEvent(new KeyboardEvent("keydown", {
+			key: "f", metaKey: true, bubbles: true, cancelable: true,
+		}))`);
+		await cdp.waitFor(`document.activeElement?.id === "conversation-search"`, 15_000, "Cmd+F 聚焦本会话查找");
+	};
+	const setSearch = (selector: string, query: string) =>
+		cdp.evaluate(`(() => {
+			const search = document.querySelector(${JSON.stringify(selector)});
+			search.focus();
+			search.value = ${JSON.stringify(query)};
+			search.dispatchEvent(new Event("input", { bubbles: true }));
+		})()`);
+	const closeSearch = async () => {
+		await cdp.evaluate(`document.querySelector("#close-search")?.click()`);
+		await cdp.waitFor(`!document.querySelector(".session-search-panel")`, 15_000, "关闭查找面板");
+	};
+
+	// Unloaded session hit: global search opens the read-only preview.
+	await setSearch("#session-search", searchPreviewQuery);
+	await cdp.waitFor(
+		`document.querySelector("[data-search-hit] mark")?.textContent === ${JSON.stringify(searchPreviewQuery)}`,
+		15_000,
+		"全局搜索命中其他会话正文",
+	);
+	await cdp.evaluate(`window.searchActiveBefore = ${activeNow};
+		window.searchDraftBefore = ${draftNow};
+		document.querySelector("[data-search-hit]")?.click()`);
+	await cdp.waitFor(
+		`(() => {
+			const mark = document.querySelector(".preview-transcript mark");
+			const view = document.querySelector(".preview-transcript")?.getBoundingClientRect();
+			const rect = mark?.getBoundingClientRect();
+			return mark?.textContent === ${JSON.stringify(searchPreviewQuery)} && view && rect
+				&& rect.top >= view.top && rect.bottom <= view.bottom
+				&& document.querySelector(".preview-overlay") !== null
+				&& !document.querySelector(".chat > .transcript mark")
+				&& window.searchActiveBefore === ${activeNow}
+				&& window.searchDraftBefore === ${draftNow};
+		})()`,
+		15_000,
+		"未加载会话在预览中高亮并保留活动会话与草稿",
+	);
+	await cdp.evaluate(`document.querySelector("#close-preview")?.click()`);
+	await closeSearch();
+	pass("浏览器: 未加载会话搜索命中在预览高亮且保留活动会话和草稿");
+
+	const pressEnter = async () => {
+		await cdp.call("Input.dispatchKeyEvent", {
+			type: "rawKeyDown",
+			key: "Enter",
+			code: "Enter",
+			windowsVirtualKeyCode: 13,
+		});
+		await cdp.call("Input.dispatchKeyEvent", {
+			type: "keyUp",
+			key: "Enter",
+			code: "Enter",
+			windowsVirtualKeyCode: 13,
+		});
+	};
+	// Current-session long hit beyond the loaded slice: preview centers the occurrence.
+	await openConversation();
+	await setSearch("#conversation-search", longSearchNeedle);
+	await cdp.waitFor(
+		`document.querySelector(".conversation-search-panel [data-search-hit] mark")?.textContent === ${JSON.stringify(longSearchNeedle)}`,
+		15_000,
+		"本会话查找命中超长消息",
+	);
+	await cdp.evaluate(`window.searchActiveBefore = ${activeNow};
+		window.searchDraftBefore = ${draftNow};`);
+	await pressEnter();
+	await cdp.waitFor(
+		`(() => {
+			const mark = document.querySelector(".preview-transcript mark");
+			return mark?.textContent === ${JSON.stringify(longSearchNeedle)}
+				&& document.activeElement?.id === "preview-search-next"
+				&& !document.querySelector(".chat > .transcript mark")
+				&& window.searchActiveBefore === ${activeNow}
+				&& window.searchDraftBefore === ${draftNow};
+		})()`,
+		15_000,
+		"超长命中在预览中高亮并保留活动会话与草稿",
+	);
+	await pressEnter();
+	await cdp.waitFor(
+		`document.activeElement?.id === "preview-search-next" && document.querySelector(".preview-transcript mark")`,
+		5_000,
+		"预览中连续按回车不会关闭预览",
+	);
+	await cdp.evaluate(`document.querySelector("#close-preview")?.click()`);
+	await closeSearch();
+	pass("浏览器: 超长消息命中在预览高亮且保留活动会话和草稿");
+
+	// Visible loaded hit: highlighted in place in the main transcript, no preview.
+	await openConversation();
+	await setSearch("#conversation-search", searchVisibleQuery);
+	await cdp.waitFor(
+		`document.querySelector(".conversation-search-panel [data-search-hit] mark")?.textContent === ${JSON.stringify(searchVisibleQuery)}`,
+		15_000,
+		"本会话查找显示可见命中",
+	);
+	await pressEnter();
+	await pressEnter();
+	await cdp.waitFor(
+		`document.activeElement?.id === "conversation-search" && document.querySelector(".chat > .transcript mark")`,
+		5_000,
+		"连续按回车后仍可从查找框继续定位",
+	);
+	await cdp.evaluate(`window.searchActiveBefore = ${activeNow};
+		window.searchDraftBefore = ${draftNow};
+		document.querySelector(".conversation-search-panel [data-search-hit]").click()`);
+	await cdp.waitFor(
+		`(() => {
+			const mark = document.querySelector(".chat > .transcript mark");
+			const article = mark?.closest("[data-entry-id]");
+			return mark?.textContent === ${JSON.stringify(searchVisibleQuery)}
+				&& !!article && document.activeElement === article
+				&& !document.querySelector(".preview-overlay")
+				&& window.searchActiveBefore === ${activeNow}
+				&& window.searchDraftBefore === ${draftNow};
+		})()`,
+		15_000,
+		"当前会话可见命中在原位高亮并保留活动会话与草稿",
+	);
+	await closeSearch();
+	await cdp.waitFor(`!document.querySelector(".chat > .transcript mark")`, 15_000, "关闭查找后清除原位高亮");
+	pass("浏览器: 当前会话可见命中原位高亮且保留活动会话和草稿");
+}
+
+async function verifyFullAccessConfirmation(cdp: CdpSession): Promise<void> {
+	const selectValue = `document.querySelector("#permissions")?.value`;
+	const initial = await cdp.evaluate<string>(selectValue);
+	if (initial !== "manual") throw new Error(`完全访问验收需要从手动授权开始，当前为 ${initial}`);
+	await cdp.evaluate(`(() => {
+		window.permissionMark = window.e2eSent.length;
+		const select = document.querySelector("#permissions");
+		select.value = "full";
+		select.dispatchEvent(new Event("change", { bubbles: true }));
+	})()`);
+	const dialogReady = `(() => {
+		const dialog = document.querySelector(".permission-confirm");
+		const body = dialog?.querySelector("#permission-confirm-body")?.textContent ?? "";
+		return !!dialog
+			&& dialog.querySelector("#permission-confirm-title")?.textContent.includes("切换到完整授权")
+			&& body.includes("不再逐项批准")
+			&& body.includes("工作区之外的文件")
+			&& body.includes("命令不再使用沙箱隔离")
+			&& dialog.querySelector("#permission-confirm-cancel") !== null
+			&& dialog.querySelector("#permission-confirm-yes") !== null;
+	})()`;
+	await cdp.waitFor(dialogReady, 15_000, "完全访问影响范围确认框");
+	const permissionSends = `window.e2eSent.slice(window.permissionMark).filter(entry => entry.command.type === "permissions.set").length`;
+	if ((await cdp.evaluate<number>(permissionSends)) !== 0) throw new Error("确认完全访问前不应发送权限切换请求");
+	await cdp.evaluate(`document.querySelector("#permission-confirm-cancel").click()`);
+	await cdp.waitFor(
+		`!document.querySelector(".permission-confirm")
+			&& document.querySelector("#permissions")?.value === "manual"
+			&& document.querySelector("#full-access-badge") === null`,
+		15_000,
+		"取消后保持手动授权",
+	);
+	if ((await cdp.evaluate<number>(permissionSends)) !== 0) throw new Error("取消后仍发送了权限切换请求");
+	await cdp.evaluate(`(() => {
+		const select = document.querySelector("#permissions");
+		select.value = "full";
+		select.dispatchEvent(new Event("change", { bubbles: true }));
+	})()`);
+	await cdp.waitFor(dialogReady, 15_000, "再次打开完全访问确认框");
+	await cdp.evaluate(`document.querySelector("#permission-confirm-yes").click()`);
+	await cdp.waitFor(
+		`(() => {
+			const sent = window.e2eSent.slice(window.permissionMark).filter(entry => entry.command.type === "permissions.set");
+			const last = sent.at(-1)?.command;
+			if (!last || last.mode !== "full" || last.confirmed !== true) return false;
+			const result = window.e2eResults.find(item => item.commandId === last.commandId);
+			return result?.ok === true
+				&& typeof result.data?.approvalModeNotice === "string"
+				&& result.data.approvalModeNotice.includes("完整授权");
+		})()`,
+		15_000,
+		"正式确认完全访问并收到成功回执",
+	);
+	await cdp.waitFor(
+		`document.querySelector("#permissions")?.value === "full"
+			&& document.querySelector("#full-access-badge") !== null
+			&& !document.querySelector(".permission-confirm")`,
+		15_000,
+		"顶栏显示完整授权徽标",
+	);
+	await cdp.evaluate(`(() => {
+		const select = document.querySelector("#permissions");
+		select.value = "manual";
+		select.dispatchEvent(new Event("change", { bubbles: true }));
+	})()`);
+	await cdp.waitFor(
+		`(() => {
+			const sent = window.e2eSent.slice(window.permissionMark).filter(entry => entry.command.type === "permissions.set");
+			const last = sent.at(-1)?.command;
+			if (!last || last.mode !== "manual") return false;
+			const result = window.e2eResults.find(item => item.commandId === last.commandId);
+			return result?.ok === true;
+		})()`,
+		15_000,
+		"恢复手动授权回执",
+	);
+	await cdp.waitFor(
+		`document.querySelector("#permissions")?.value === "manual"
+			&& document.querySelector("#full-access-badge") === null`,
+		15_000,
+		"恢复手动授权显示",
+	);
+	pass("浏览器: 完全访问确认取消保持授权、正式确认与恢复原授权");
 }
 
 async function verifySessionCommands(cdp: CdpSession): Promise<void> {
@@ -812,13 +1243,13 @@ async function verifySessionCommands(cdp: CdpSession): Promise<void> {
 	);
 	const active = 'document.querySelector(".session.active")?.dataset.session';
 	const submit = async (text: string) => {
-		await enterDraft(cdp, text);
+		await setDraftWithReceipt(cdp, text);
 		await cdp.evaluate(`document.querySelector("#draft").dispatchEvent(new KeyboardEvent("keydown", {
 			key: "Enter", bubbles: true, cancelable: true,
 		}))`);
 	};
 	const original = await cdp.evaluate<string>(active);
-	await enterDraft(cdp, "/");
+	await setDraftWithReceipt(cdp, "/");
 	await cdp.waitFor(`document.querySelector('#slash-list [data-slash="new"]')`, 5_000, "斜杠命令菜单");
 	await cdp.evaluate(`document.querySelector("#draft").dispatchEvent(new KeyboardEvent("keydown", {
 		key: "ArrowDown", bubbles: true, cancelable: true,
@@ -904,9 +1335,9 @@ async function verifyDraftRecovery(cdp: CdpSession): Promise<void> {
 		);
 	};
 
-	await enterDraft(cdp, currentDraft);
+	const currentDraftReceipt = await setDraftWithReceipt(cdp, currentDraft);
 	await activate(previous, "");
-	await enterDraft(cdp, originalDraft);
+	await setDraftWithReceipt(cdp, originalDraft);
 	await activate(current, currentDraft);
 	await reload(currentDraft, 0);
 	await cdp.evaluate(`document.querySelector("[data-panel=project]").click();
@@ -928,24 +1359,96 @@ async function verifyDraftRecovery(cdp: CdpSession): Promise<void> {
 	);
 	await reload("", 1);
 	await activate(previous, originalDraft);
+	pass(
+		"浏览器: 草稿保存成功回执与刷新后正文核对",
+		`revision=${currentDraftReceipt.revision} · 刷新后恢复目标会话草稿且发送计数唯一`,
+	);
+	const notice = await verifyDraftSavedNotice(cdp, `${originalDraft} · 提示时长`);
+	await setDraftWithReceipt(cdp, originalDraft);
+	pass(
+		"浏览器: 草稿保存提示短暂显示后自动消失",
+		`revision=${notice.revision} · 显示约 ${Math.round(notice.elapsedMs)}ms`,
+	);
 	pass("浏览器: 两个会话的草稿隔离、刷新恢复及已发消息去重");
 }
 
+async function verifySideChatHistoryLoading(cdp: CdpSession): Promise<void> {
+	const draft = "历史读取期间保留的侧聊草稿";
+	const mark = await cdp.evaluate<number>(`window.e2eSent.length`);
+	await cdp.evaluate(`(() => {
+		const original = WebSocket.prototype.send;
+		window.sideHistoryHeld = false;
+		window.sideHistoryRestore = () => { WebSocket.prototype.send = original; };
+		WebSocket.prototype.send = function(data) {
+			let frame;
+			try { frame = JSON.parse(data); } catch { return original.call(this, data); }
+			if (!window.sideHistoryHeld && frame.command?.type === "sidechat.history") {
+				window.sideHistoryHeld = true;
+				window.sideHistoryRelease = () => {
+					window.sideHistoryRestore();
+					return original.call(this, data);
+				};
+				return;
+			}
+			return original.call(this, data);
+		};
+		document.querySelector("[data-panel=sidechat]").click();
+	})()`);
+	await cdp.waitFor(
+		`window.sideHistoryHeld
+		&& document.querySelector("#side-form button[type=submit]")?.disabled === true
+		&& document.querySelector("#side-form button[type=submit]")?.textContent.trim() === "读取历史…"
+		&& document.querySelector(".side-context")?.textContent.includes("正在读取本组本地历史")`,
+		15_000,
+		"侧聊历史读取期间禁用发送",
+	);
+	await cdp.evaluate(`(() => {
+		const side = document.querySelector("#side-input");
+		side.value = ${JSON.stringify(draft)};
+		side.dispatchEvent(new Event("input", { bubbles: true }));
+		document.querySelector("#side-form").requestSubmit();
+	})()`);
+	// sendSideChat rejects the submit synchronously while historyState is loading.
+	const loading = await cdp.evaluate<{ value: string; label: string; submitted: number }>(`(() => ({
+		value: document.querySelector("#side-input")?.value ?? "",
+		label: document.querySelector("#side-form button[type=submit]")?.textContent.trim() ?? "",
+		submitted: window.e2eSent.slice(${mark}).filter(entry => entry.command.type === "sidechat.submit").length,
+	}))()`);
+	if (!loading || loading.value !== draft || loading.label !== "读取历史…" || loading.submitted !== 0)
+		throw new Error("历史读取期间提交被错误接纳或草稿丢失");
+	await cdp.evaluate(`window.sideHistoryRelease()`);
+	await cdp.waitFor(
+		`document.querySelector("#side-form button[type=submit]:not(:disabled)")?.textContent.trim() === "发送"
+		&& !document.querySelector(".side-context")?.textContent.includes("正在读取本组本地历史")`,
+		15_000,
+		"侧聊历史读取完成且发送可用",
+	);
+	const restored = await cdp.evaluate<string>(`document.querySelector("#side-input")?.value ?? ""`);
+	if (restored !== draft) throw new Error("侧聊历史读取完成后草稿未保留");
+	pass("浏览器: 侧聊历史读取期间草稿保留且提交被拦截", draft);
+}
+
 async function verifySideChat(cdp: CdpSession): Promise<void> {
+	await verifySideChatHistoryLoading(cdp);
 	const prompt = "GUI fixture: side chat only";
 	const before = (await cdp.evaluate<string>(`document.querySelector("#draft").value`)) ?? "";
 	const combined = [before, "LOCAL_GUI_SIDE_REPLY"].filter(Boolean).join("\n\n");
 	await cdp.evaluate(`(() => {
-		document.querySelector("[data-panel=sidechat]").click();
 		const side = document.querySelector("#side-input");
 		side.value = ${JSON.stringify(prompt)};
 		side.dispatchEvent(new Event("input", { bubbles: true }));
-		document.querySelector("#side-form").requestSubmit();
 	})()`);
 	await cdp.waitFor(
-		`document.querySelector(".side-assistant")?.textContent === "LOCAL_GUI_SIDE_REPLY"`,
+		`document.querySelector("#side-form button[type=submit]:not(:disabled)")?.textContent.trim() === "发送"`,
 		15_000,
-		"旁问回复显示在侧聊",
+		"旁问发送按钮可用",
+	);
+	await cdp.evaluate(`document.querySelector("#side-form").requestSubmit()`);
+	await cdp.waitFor(
+		`[...document.querySelectorAll(".side-user")].some(node => node.textContent === ${JSON.stringify(prompt)})
+		&& document.querySelector(".side-assistant")?.textContent === "LOCAL_GUI_SIDE_REPLY"`,
+		15_000,
+		"旁问显示本次消息和回复",
 	);
 	await cdp.evaluate(`document.querySelector("#side-insert").click()`);
 	await cdp.waitFor(
@@ -962,8 +1465,13 @@ async function verifySideChat(cdp: CdpSession): Promise<void> {
 		const side = document.querySelector("#side-input");
 		side.value = "GUI fixture: dispatch from chat";
 		side.dispatchEvent(new Event("input", { bubbles: true }));
-		document.querySelector("#side-form").requestSubmit();
 	})()`);
+	await cdp.waitFor(
+		`document.querySelector("#side-form button[type=submit]:not(:disabled)")?.textContent.trim() === "发送"`,
+		15_000,
+		"聊天派单发送按钮可用",
+	);
+	await cdp.evaluate(`document.querySelector("#side-form").requestSubmit()`);
 	await cdp.waitFor(
 		`[...document.querySelectorAll(".project-panel .file-approval")].some(node =>
 			node.querySelector(".approval-target")?.textContent.includes("dual-window-fixture.txt") &&
@@ -976,8 +1484,13 @@ async function verifySideChat(cdp: CdpSession): Promise<void> {
 		const side = document.querySelector("#side-input");
 		side.value = "GUI fixture: continue chat while waiting";
 		side.dispatchEvent(new Event("input", { bubbles: true }));
-		document.querySelector("#side-form").requestSubmit();
 	})()`);
+	await cdp.waitFor(
+		`document.querySelector("#side-form button[type=submit]:not(:disabled)")?.textContent.trim() === "发送"`,
+		15_000,
+		"等待期间继续聊天发送按钮可用",
+	);
+	await cdp.evaluate(`document.querySelector("#side-form").requestSubmit()`);
 	await cdp.waitFor(
 		`[...document.querySelectorAll(".side-assistant")].some(node => node.textContent === "CHAT_DURING_WORK")`,
 		15_000,
@@ -1003,8 +1516,9 @@ async function verifySideChat(cdp: CdpSession): Promise<void> {
 			15_000,
 			label,
 		);
-	await switchGroup("soul-e2e");
-	await expectStyle("default", "新聊天分组使用默认风格");
+	const soulGroup = "e2e";
+	await switchGroup(soulGroup);
+	await expectStyle("default", "另一聊天分组使用默认风格");
 	await cdp.evaluate(`(() => {
 		const style = document.querySelector("#side-soul");
 		style.value = "radio";
@@ -1013,7 +1527,7 @@ async function verifySideChat(cdp: CdpSession): Promise<void> {
 	await expectStyle("radio", "切换为电台口语");
 	await switchGroup("main");
 	await expectStyle("default", "原聊天分组继续使用默认风格");
-	await switchGroup("soul-e2e");
+	await switchGroup(soulGroup);
 	await expectStyle("radio", "重开分组后恢复电台口语");
 	await cdp.evaluate(`document.querySelector("#close-panel")?.click()`);
 	pass("浏览器: Soul 可手动切换，聊天分组分别保留选择");
@@ -1022,15 +1536,35 @@ async function verifySideChat(cdp: CdpSession): Promise<void> {
 async function verifyTracePanel(cdp: CdpSession): Promise<void> {
 	const first = "GUI fixture: trace first";
 	const second = "GUI fixture: trace second";
+	const traceSessionBefore = await cdp.evaluate<string>(`document.querySelector(".session.active")?.dataset.session`);
+	await cdp.evaluate(`document.querySelector("#new-session").click()`);
+	await cdp.waitFor(
+		`document.querySelector(".session.active")?.dataset.session !== ${JSON.stringify(traceSessionBefore)}
+			&& document.querySelector(".session.active .status-idle") !== null`,
+		30_000,
+		"轨迹验收使用新的独立会话",
+	);
 	await cdp.evaluate(`document.querySelector("[data-panel=runtime]").click()`);
 	await cdp.waitFor(`document.querySelector("#traces-toggle:not(:disabled)")`, 15_000, "轨迹开关可用");
 	if ((await cdp.evaluate<boolean>(`document.querySelector("#traces-toggle").checked`)) !== false)
 		throw new Error("新实例默认开启了轨迹记录");
 	await cdp.evaluate(`document.querySelector("#traces-toggle").click()`);
-	await cdp.waitFor(`document.querySelector("#traces-toggle")?.checked`, 15_000, "开启轨迹记录");
+	await cdp.waitFor(
+		`document.querySelector(".trace-consent") !== null
+			&& document.querySelector("#trace-enable-confirm:not(:disabled)") !== null`,
+		15_000,
+		"开启轨迹记录前确认隐私范围",
+	);
+	await cdp.evaluate(`document.querySelector("#trace-enable-confirm").click()`);
+	await cdp.waitFor(
+		`document.querySelector("#traces-toggle")?.checked === true
+			&& document.querySelector(".trace-consent") === null`,
+		15_000,
+		"开启轨迹记录",
+	);
 	await cdp.evaluate(`document.querySelector("#close-panel").click()`);
 	for (const prompt of [first, second]) {
-		await enterDraft(cdp, prompt);
+		await setDraftWithReceipt(cdp, prompt);
 		await cdp.evaluate(`document.querySelector("#composer").requestSubmit()`);
 		await cdp.waitFor(
 			`document.querySelector("#draft")?.value === ""
@@ -1085,7 +1619,7 @@ async function verifyCodeMode(cdp: CdpSession): Promise<void> {
 	};
 	await setMode("auto");
 	await cdp.evaluate(`document.querySelector("#close-panel").click()`);
-	await enterDraft(cdp, codePrompt);
+	await setDraftWithReceipt(cdp, codePrompt);
 	await cdp.evaluate(`document.querySelector("#composer").requestSubmit()`);
 	await cdp.waitFor(
 		`(() => {
@@ -1111,11 +1645,12 @@ async function verifyInterruptedReply(cdp: CdpSession): Promise<void> {
 		.filter(entry => entry.textContent === "回答已停止").length`;
 	const initialBodyCount = (await cdp.evaluate<number>(bodyCount)) ?? 0;
 	const initialStoppedCount = (await cdp.evaluate<number>(stoppedCount)) ?? 0;
-	await enterDraft(cdp, `${stopPrompt} (browser)`);
+	await setDraftWithReceipt(cdp, `${stopPrompt} (browser)`);
 	await cdp.evaluate(`document.querySelector("#composer").requestSubmit()`);
 	await cdp.waitFor(
 		`document.querySelector("#stop:not([disabled])") && ${bodyCount} === ${initialBodyCount + 1}
 			&& document.querySelector("#reply-status")?.textContent === "正在输出正文"
+			&& document.querySelector("#reply-jump:not([hidden])") !== null
 			&& document.querySelector("#draft")?.value === ""`,
 		15_000,
 		"长回答输出时已清除发送草稿，正文可见且可以停止",
@@ -1123,11 +1658,11 @@ async function verifyInterruptedReply(cdp: CdpSession): Promise<void> {
 	await cdp.evaluate(`document.querySelector("#reply-jump").click()`);
 	await cdp.waitFor(
 		`document.activeElement?.matches(".chat > .transcript > .role-assistant")
-			&& document.activeElement.querySelector(".entry-text")?.textContent === ${JSON.stringify(stoppedText)}`,
+			&& document.activeElement.querySelector(".entry-text")?.textContent.trim() === ${JSON.stringify(stoppedText)}`,
 		15_000,
 		"从运行状态跳到正在输出的回复",
 	);
-	await enterDraft(cdp, "浏览器待撤回的消息");
+	await setDraftWithReceipt(cdp, "浏览器待撤回的消息");
 	await cdp.evaluate(`document.querySelector("#composer").requestSubmit()`);
 	await cdp.waitFor(
 		`document.querySelector(".message-queue")?.textContent.includes("浏览器待撤回的消息")
@@ -1152,7 +1687,9 @@ async function verifyInterruptedReply(cdp: CdpSession): Promise<void> {
 	}))`);
 	const expected = `${bodyCount} === ${initialBodyCount + 1} && ${stoppedCount} === ${initialStoppedCount + 1}`;
 	await cdp.waitFor(
-		`document.querySelector("#stop[disabled]") && ${expected}`,
+		`document.querySelector("#stop:not([disabled])") === null
+			&& document.querySelector(".session.active .status-stopped") !== null
+			&& ${expected}`,
 		15_000,
 		"停止后保留正文并显示中文提示",
 	);
@@ -1200,13 +1737,18 @@ async function verifyProjectAcceptance(cdp: CdpSession, workspace: string): Prom
 	await cdp.evaluate(`${taskPrimary}.click()`);
 	await cdp.waitFor(
 		`${active} && ${active} !== ${JSON.stringify(original)} && ${taskLink}
-			&& !document.querySelector(".project-panel") && document.querySelector("#draft")?.value === ""
+			&& !document.querySelector(".project-panel")
+			&& document.querySelector("#draft")?.value.includes(${JSON.stringify(title)})
+			&& document.querySelector("#draft")?.value.includes(${JSON.stringify(criterion)})
 			&& !document.querySelector(".chat .role-user")`,
 		30_000,
 		"开始任务创建并关联空白会话",
 	);
 	const taskSession = await cdp.evaluate<string>(active);
-	await enterDraft(cdp, taskApproval.prompt);
+	const taskBrief = (await cdp.evaluate<string>(`document.querySelector("#draft")?.value ?? ""`)) ?? "";
+	if (!taskBrief.includes(title) || !taskBrief.includes(criterion))
+		throw new Error("任务会话没有预填可编辑的任务说明");
+	await setDraftWithReceipt(cdp, `${taskBrief}\n\n${taskApproval.prompt}`);
 	await cdp.evaluate(`document.querySelector("#composer").requestSubmit()`);
 	const preview = `document.querySelector("#interactions .file-approval")`;
 	await cdp.waitFor(
@@ -1263,27 +1805,27 @@ async function verifyProjectAcceptance(cdp: CdpSession, workspace: string): Prom
 	pass("浏览器: 保存验收条件、送审、人工验收并回看证据");
 }
 
-async function startInstance(modelConfig: Config): Promise<{
+interface WorkbenchInstance {
 	url: string;
 	base: string;
 	home: string;
 	workspace: string;
 	log: string;
 	stop: () => Promise<void>;
-}> {
+}
+
+async function startInstance(modelConfig: Config): Promise<WorkbenchInstance> {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gui-e2e-"));
 	const home = path.join(root, "home");
 	const workspace = path.join(root, "workspace");
 	const log = path.join(root, "gui.log");
 	await fs.mkdir(workspace, { recursive: true });
 	const skill = path.join(workspace, "browser-skill", "SKILL.md");
-	await fs.mkdir(path.dirname(skill), { recursive: true });
 	await Bun.write(
 		skill,
 		`---\nname: browser-skill\ndescription: "${"ThisSkillDescriptionMustWrapInTheBrowser".repeat(30)}"\n---\nConfirm the request in one sentence.\n`,
 	);
 	const gated = path.join(workspace, "browser-gated", "SKILL.md");
-	await fs.mkdir(path.dirname(gated), { recursive: true });
 	await Bun.write(gated, "---\nname: browser-gated\ndescription: Requires approval.\n---\nConfirm the request.\n");
 	await Bun.write(path.join(workspace, "code-mode-fixture.txt"), "GUI_CODE_FIXTURE");
 	const config = modelConfig;
@@ -1362,7 +1904,7 @@ const replayReasoningParts = replayParts(deepseekStreamShape.reasoning, 0);
 const replayTextParts = replayParts(deepseekStreamShape.text, 1_000);
 const replayText = replayTextParts.map(part => part.text).join("");
 
-async function verifyStreamReplay(client: ProtoClient, runtime: ReturnType<typeof runtimeScopeOf>): Promise<void> {
+async function verifyStreamReplay(client: ProtoClient, runtime: RuntimeScope): Promise<void> {
 	const cursor = client.events.at(-1)?.seq ?? 0;
 	const submitted = await request(client, { type: "chat.submit", target: runtime, text: replayPrompt });
 	if (!submitted.ok) throw new Error(submitted.message ?? "流式回放请求未接纳");
@@ -1416,8 +1958,9 @@ const approvalCases = [
 
 async function verifyToolApprovals(
 	client: ProtoClient,
-	runtime: ReturnType<typeof runtimeScopeOf>,
+	runtime: RuntimeScope,
 	workspace: string,
+	model: { requests: readonly WireRequest[] },
 ): Promise<void> {
 	for (const example of approvalCases) {
 		const cursor = client.events.at(-1)?.seq ?? 0;
@@ -1440,10 +1983,15 @@ async function verifyToolApprovals(
 			preview.truncated
 		)
 			throw new Error("新建文件的审批没有携带可核对的差异");
-		const followUps = example.decision === "once" ? ["排队第一条", "排队第二条"] : [];
+		// The repeated text is a distinct message with its own entry id: it must be
+		// counted twice, while a late source-id update for one message stays one.
+		const followUps = example.decision === "once" ? ["排队第一条", "排队第二条", "排队第一条"] : [];
 		for (const text of followUps) {
 			const queued = await request(client, { type: "chat.submit", target: runtime, text });
 			if (!queued.ok) throw new Error(queued.message ?? "运行中无法接纳后续消息");
+			// Distinct submissions need distinct timestamps; same-millisecond process
+			// calls otherwise collide in persistence keys for identical text.
+			await Bun.sleep(10);
 		}
 		const output = path.join(workspace, example.file);
 		const readOutput = () =>
@@ -1452,6 +2000,7 @@ async function verifyToolApprovals(
 				throw error;
 			});
 		if ((await readOutput()) !== null) throw new Error("文件在审批前已被写入");
+		const modelRequestMark = model.requests.length;
 		client.send({
 			type: "answer",
 			requestId: event.payload.requestId,
@@ -1476,15 +2025,59 @@ async function verifyToolApprovals(
 			entry => entry.seq > result.seq && entry.type === "runtime" && entry.payload.status === "idle",
 		);
 		if (followUps.length) {
-			const posted = client.events.flatMap(entry =>
-				entry.seq > result.seq && entry.type === "transcript.append"
-					? entry.payload.entries
-							.filter(item => item.role === "user" && followUps.includes(item.text))
-							.map(item => item.text)
-					: [],
-			);
-			if (posted.join("\n") !== followUps.join("\n")) throw new Error("排队消息未在原回合后按顺序发送一次");
-			pass("后续消息按顺序发送且不重复");
+			const deadline = Date.now() + 15_000;
+			let userEntries: TranscriptEntry[] = [];
+			for (;;) {
+				const merged = [...mergedTranscriptEntries(client.events, result.seq).values()];
+				userEntries = merged.filter(entry => entry.role === "user" && followUps.includes(entry.text));
+				if (userEntries.length === followUps.length) break;
+				if (Date.now() > deadline)
+					throw new Error(
+						`排队消息数量不符：${userEntries.map(entry => `${entry.id}:${entry.sourceId ?? "无"}`).join(",")}`,
+					);
+				await Bun.sleep(20);
+			}
+			const posted = userEntries.map(entry => entry.text);
+			if (posted.join("\n") !== followUps.join("\n"))
+				throw new Error(`排队消息未在原回合后按顺序发送一次：${posted.join(" | ")}`);
+			if (new Set(userEntries.map(entry => entry.id)).size !== followUps.length)
+				throw new Error("不同编号的同文排队消息被错误合并");
+			const modelOrder = model.requests
+				.slice(modelRequestMark)
+				.map(request => lastUserText(request))
+				.filter(text => followUps.includes(text));
+			if (modelOrder.join("\n") !== followUps.join("\n"))
+				throw new Error(`实际模型输入顺序不符：${modelOrder.join(" | ")}`);
+			const finalRequest = model.requests.at(-1);
+			const finalContext = (finalRequest?.messages ?? [])
+				.filter(message => message.role === "user")
+				.map(message => contentText(message.content).trim())
+				.filter(text => followUps.includes(text));
+			if (finalContext.join("\n") !== followUps.join("\n"))
+				throw new Error(`最终模型上下文中的排队消息顺序不符：${finalContext.join(" | ")}`);
+			const persistDeadline = Date.now() + 15_000;
+			let persisted: string[] = [];
+			let historyError: string | undefined;
+			for (;;) {
+				const history = await request(client, {
+					type: "sessions.read",
+					target: { kind: "workspace", projectId: runtime.projectId },
+					session: { presetId: runtime.presetId, sessionId: runtime.sessionId },
+				});
+				const page = (history.data as { page?: TranscriptPage } | undefined)?.page;
+				historyError = history.ok ? undefined : history.message;
+				persisted =
+					page?.entries
+						.filter(entry => entry.role === "user" && followUps.includes(entry.text))
+						.map(entry => entry.text) ?? [];
+				if (persisted.join("\n") === followUps.join("\n")) break;
+				if (Date.now() > persistDeadline)
+					throw new Error(
+						`持久化排队消息条数或顺序不符：${historyError ?? (persisted.join(" | ") || "缺少历史页")}`,
+					);
+				await Bun.sleep(50);
+			}
+			pass("后续消息按编号合并、模型输入顺序与持久化条数一致", `${followUps.length} 条（含同文不同编号，各一次）`);
 		}
 		const actual = await readOutput();
 		const expected = example.decision === "once" ? approvedFileContent : null;
@@ -1494,65 +2087,105 @@ async function verifyToolApprovals(
 	}
 }
 
-async function verifyBackgroundJobs(client: ProtoClient, runtime: ReturnType<typeof runtimeScopeOf>): Promise<void> {
+async function verifyBackgroundJobs(
+	client: ProtoClient,
+	runtime: RuntimeScope,
+	originalPermissions: "manual" | "auto" | "full",
+): Promise<void> {
 	const target = { kind: "workspace", projectId: runtime.projectId };
 	// Exercise job management with fixed local commands in the disposable fixture.
 	// Isolation and tool approvals have their own checks and may be unavailable on the test host.
-	const full = await request(client, { type: "permissions.set", target: runtime, mode: "full" });
-	if (!full.ok) throw new Error(full.message ?? "无法准备后台任务测试");
-	for (const example of jobCases) {
-		const cursor = client.events.at(-1)?.seq ?? 0;
-		const submitted = await request(client, { type: "chat.submit", target: runtime, text: example.prompt });
-		if (!submitted.ok) throw new Error(submitted.message ?? "后台命令请求未接纳");
-		const started = await client.waitEvent(
-			event =>
-				event.seq > cursor &&
-				event.type === "jobs" &&
-				event.payload.jobs.some(job => job.command.includes(example.marker) && job.status === "running"),
+	const before = (await snapshotPermissions(client)) ?? observedPermissions(client) ?? originalPermissions;
+	const runtimeEventsBefore = client.events.filter(event => event.type === "runtime").length;
+	const refused = await request(client, { type: "permissions.set", target: runtime, mode: "full" });
+	if (refused.ok) throw new Error("未确认的完整授权请求不应通过");
+	if (!refused.message?.includes("确认")) throw new Error(`未确认的完整授权拒绝信息不明确：${refused.message}`);
+	const runtimeEventsAfter = client.events.filter(event => event.type === "runtime").length;
+	if (runtimeEventsAfter !== runtimeEventsBefore) throw new Error("未确认的完整授权请求发布了 runtime 权限变更事件");
+	const afterRefusal = await snapshotPermissions(client);
+	if (afterRefusal !== before) throw new Error(`未确认的完整授权改变了权限：${afterRefusal ?? "未知"}`);
+	const fullCursor = client.events.at(-1)?.seq ?? 0;
+	let fullSucceeded = false;
+	try {
+		const full = await request(client, {
+			type: "permissions.set",
+			target: runtime,
+			mode: "full",
+			confirmed: true,
+		});
+		if (!full.ok) throw new Error(full.message ?? "无法准备后台任务测试");
+		fullSucceeded = true;
+		const notice = (full.data as { approvalModeNotice?: unknown } | undefined)?.approvalModeNotice;
+		if (typeof notice !== "string" || !notice.includes("完整授权"))
+			throw new Error("正式确认完整授权后没有返回影响范围回执");
+		await client.waitEvent(
+			event => event.seq > fullCursor && event.type === "runtime" && event.payload.permissions === "full",
 			stepTimeout,
-			"等待后台任务启动",
+			"等待完整授权生效",
 		);
-		const job = started.type === "jobs" && started.payload.jobs.find(job => job.command.includes(example.marker));
-		if (!job) throw new Error("未收到后台任务");
-		const output = { type: "jobs.output", target, jobId: job.id };
-		if (example.status === "cancelled") {
+		for (const example of jobCases) {
+			const cursor = client.events.at(-1)?.seq ?? 0;
+			const submitted = await request(client, { type: "chat.submit", target: runtime, text: example.prompt });
+			if (!submitted.ok) throw new Error(submitted.message ?? "后台命令请求未接纳");
+			const started = await client.waitEvent(
+				event =>
+					event.seq > cursor &&
+					event.type === "jobs" &&
+					event.payload.jobs.some(job => job.command.includes(example.marker) && job.status === "running"),
+				stepTimeout,
+				"等待后台任务启动",
+			);
+			const job = started.type === "jobs" && started.payload.jobs.find(job => job.command.includes(example.marker));
+			if (!job) throw new Error("未收到后台任务");
+			const output = { type: "jobs.output", target, jobId: job.id };
+			if (example.status === "cancelled") {
+				await client.waitEvent(
+					event => event.seq > started.seq && event.type === "runtime" && event.payload.status === "idle",
+				);
+				const liveLog = await request(client, output);
+				if (!liveLog.ok || !String(liveLog.data?.text).includes(example.marker))
+					throw new Error(liveLog.message ?? "后台任务日志缺少运行中的输出");
+				const stopped = await request(client, { type: "jobs.stop", target, jobId: job.id });
+				if (!stopped.ok) throw new Error(stopped.message ?? "停止后台任务失败");
+			}
+			await client.waitEvent(
+				event =>
+					event.seq > started.seq &&
+					event.type === "jobs" &&
+					event.payload.jobs.some(entry => entry.id === job.id && entry.status !== "running"),
+				stepTimeout,
+				"等待后台任务结束状态",
+			);
 			await client.waitEvent(
 				event => event.seq > started.seq && event.type === "runtime" && event.payload.status === "idle",
 			);
-			const liveLog = await request(client, output);
-			if (!liveLog.ok || !String(liveLog.data?.text).includes(example.marker))
-				throw new Error(liveLog.message ?? "后台任务日志缺少运行中的输出");
-			const stopped = await request(client, { type: "jobs.stop", target, jobId: job.id });
-			if (!stopped.ok) throw new Error(stopped.message ?? "停止后台任务失败");
+			const log = await request(client, output);
+			const lastJobs = client.events.findLast(event => event.type === "jobs");
+			const status = lastJobs?.payload.jobs.find(entry => entry.id === job.id)?.status;
+			if (status !== example.status)
+				throw new Error(
+					`后台任务状态为 ${status}，预期 ${example.status}。日志：${String(log.data?.text ?? log.message)}`,
+				);
+			if (!log.ok || !String(log.data?.text).includes(example.marker))
+				throw new Error(log.message ?? "后台任务结束后无法读取日志");
+			pass(example.status === "succeeded" ? "后台任务自然完成并推送状态" : "主回复结束后读取并停止后台任务");
 		}
-		await client.waitEvent(
-			event =>
-				event.seq > started.seq &&
-				event.type === "jobs" &&
-				event.payload.jobs.some(entry => entry.id === job.id && entry.status !== "running"),
-			stepTimeout,
-			"等待后台任务结束状态",
-		);
-		await client.waitEvent(
-			event => event.seq > started.seq && event.type === "runtime" && event.payload.status === "idle",
-		);
-		const log = await request(client, output);
-		const lastJobs = client.events.findLast(event => event.type === "jobs");
-		const status = lastJobs?.payload.jobs.find(entry => entry.id === job.id)?.status;
-		if (status !== example.status)
-			throw new Error(
-				`后台任务状态为 ${status}，预期 ${example.status}。日志：${String(log.data?.text ?? log.message)}`,
+	} finally {
+		const restoreCursor = client.events.at(-1)?.seq ?? 0;
+		const restored = await request(client, { type: "permissions.set", target: runtime, mode: before });
+		if (!restored.ok) throw new Error(restored.message ?? "后台任务测试后未恢复原授权");
+		if (fullSucceeded && before !== "full")
+			await client.waitEvent(
+				event => event.seq > restoreCursor && event.type === "runtime" && event.payload.permissions === before,
+				stepTimeout,
+				"等待恢复原授权",
 			);
-		if (!log.ok || !String(log.data?.text).includes(example.marker))
-			throw new Error(log.message ?? "后台任务结束后无法读取日志");
-		pass(example.status === "succeeded" ? "后台任务自然完成并推送状态" : "主回复结束后读取并停止后台任务");
 	}
-	const manual = await request(client, { type: "permissions.set", target: runtime, mode: "manual" });
-	if (!manual.ok) throw new Error(manual.message ?? "后台任务测试后未恢复手动授权");
+	pass("完全访问正式确认与恢复原授权", `原授权 ${before}`);
 }
 
-async function runWorkbench(modelConfig: Config): Promise<void> {
-	let instance: Awaited<ReturnType<typeof startInstance>> | undefined;
+async function runWorkbench(modelConfig: Config, model: { requests: readonly WireRequest[] }): Promise<void> {
+	let instance: WorkbenchInstance | undefined;
 	let client: ProtoClient | undefined;
 	try {
 		instance = await startInstance(modelConfig);
@@ -1595,6 +2228,25 @@ async function runWorkbench(modelConfig: Config): Promise<void> {
 		);
 
 		let runtime = runtimeScopeOf(snapshot);
+
+		const initialSubmitted = await request(client, {
+			type: "chat.submit",
+			target: runtime,
+			text: initialSessionPrompt,
+		});
+		if (!initialSubmitted.ok) throw new Error(initialSubmitted.message ?? "初始会话消息未被接纳");
+		const initialReply = await client.waitEvent(
+			event =>
+				event.seq > snapshot.cursor &&
+				event.type === "transcript.append" &&
+				event.payload.entries.some(entry => entry.role === "assistant" && entry.text === initialSessionReply),
+			240_000,
+			"等待初始会话回复",
+		);
+		await client.waitEvent(
+			event => event.seq > initialReply.seq && event.type === "runtime" && event.payload.status === "idle",
+		);
+		pass("初始会话保存可识别正文", initialSessionReply);
 
 		const created = await request(client, {
 			type: "sessions.new",
@@ -1719,9 +2371,7 @@ async function runWorkbench(modelConfig: Config): Promise<void> {
 		} finally {
 			afterReplay.close();
 		}
-		const stoppedEntries = client.events.flatMap(event =>
-			event.seq > visible.seq && event.type === "transcript.append" ? event.payload.entries : [],
-		);
+		const stoppedEntries = [...mergedTranscriptEntries(client.events, visible.seq).values()];
 		if (!stoppedEntries.some(entry => entry.id === visibleId && entry.text === stoppedText))
 			throw new Error("停止事件没有保留已流出的正文");
 		if (stoppedEntries.some(entry => entry.role === "user" && entry.text === queuedText))
@@ -1789,6 +2439,40 @@ async function runWorkbench(modelConfig: Config): Promise<void> {
 		);
 		runtime = (switched.payload as { scope: typeof runtime }).scope;
 		pass("切换会话", other.key.sessionId);
+		const switchedHistory = await request(client, {
+			type: "sessions.read",
+			target: { kind: "workspace", projectId: snapshot.workspace.projectId },
+			session: { presetId: runtime.presetId, sessionId: runtime.sessionId },
+		});
+		const switchedPage = (switchedHistory.data as { page?: TranscriptPage } | undefined)?.page;
+		if (
+			!switchedHistory.ok ||
+			switchedPage?.entries.filter(entry => entry.role === "user" && entry.text === initialSessionPrompt).length !==
+				1 ||
+			switchedPage.entries.filter(entry => entry.role === "assistant" && entry.text === initialSessionReply)
+				.length !== 1
+		)
+			throw new Error(switchedHistory.message ?? "切回初始会话后正文缺失、重复或与切换前不同");
+		pass("切回初始会话后正文相同", initialSessionPrompt);
+
+		const longCursor = client.events.at(-1)?.seq ?? 0;
+		const longSubmitted = await request(client, {
+			type: "chat.submit",
+			target: runtime,
+			text: longSearchPrompt,
+		});
+		if (!longSubmitted.ok) throw new Error(longSubmitted.message ?? "超长消息未被接纳");
+		const longReply = await client.waitEvent(
+			event =>
+				event.seq > longCursor &&
+				event.type === "transcript.append" &&
+				event.payload.entries.some(entry => entry.role === "assistant" && entry.text === "LOCAL_GUI_OK"),
+			240_000,
+			"等待超长消息回复",
+		);
+		await client.waitEvent(
+			event => event.seq > longReply.seq && event.type === "runtime" && event.payload.status === "idle",
+		);
 
 		const projectRead = await request(client, {
 			type: "project.read",
@@ -1867,30 +2551,92 @@ async function runWorkbench(modelConfig: Config): Promise<void> {
 		if (!sidechat.ok || sideReply !== "LOCAL_GUI_OK") throw new Error(sidechat.message ?? "侧聊回复不符合预期");
 		pass("侧聊回合", sideReply);
 
-		await verifyToolApprovals(client, runtime, instance.workspace);
-		await verifyBackgroundJobs(client, runtime);
+		await verifyToolApprovals(client, runtime, instance.workspace, model);
+		await verifyBackgroundJobs(client, runtime, snapshot.runtime.permissions ?? "manual");
 
 		const second = await ProtoClient.connect(socketUrl, token);
 		try {
+			const workspaceTarget = { kind: "workspace" as const, projectId: snapshot.workspace.projectId };
 			const secondHello = await second.waitFrame("hello");
 			if (secondHello.control !== false) throw new Error("第二个连接不应直接获得控制权");
-			const deniedCommand = command({
-				type: "sessions.list",
-				target: { kind: "workspace", projectId: snapshot.workspace.projectId },
-			});
-			second.send({ type: "command", command: deniedCommand });
-			await second.waitWhere(
-				() => second.frames.some(frame => frame.type === "error" && frame.code === "read_only"),
+			const secondList = await request(
+				second,
+				{ type: "sessions.list", target: workspaceTarget },
 				15_000,
-				"等待只读拒绝",
+				"e2e-second",
 			);
+			const secondSessions = (
+				secondList.data as { sessions?: { key: { presetId: string; sessionId: string } }[] } | undefined
+			)?.sessions;
+			if (!secondList.ok || !Array.isArray(secondSessions))
+				throw new Error(secondList.message ?? "只读页无法列出会话");
+			if (!secondSessions.some(entry => entry.key.sessionId === runtime.sessionId))
+				throw new Error("只读页会话列表缺少当前会话");
+			await expectReadOnlyError(
+				second,
+				{
+					type: "sessions.activate",
+					target: workspaceTarget,
+					session: secondSessions[0]!.key,
+				},
+				"e2e-second",
+				"只读页应拒绝切换会话",
+			);
+			await expectReadOnlyError(
+				second,
+				{ type: "chat.submit", target: runtime, text: "只读页不应发送消息" },
+				"e2e-second",
+				"只读页应拒绝发送消息",
+			);
+			const firstList = await request(
+				client,
+				{ type: "sessions.list", target: workspaceTarget },
+				15_000,
+				"e2e-controller",
+			);
+			if (!firstList.ok) throw new Error(firstList.message ?? "控制页无法列出会话");
+			const firstProbe = await probeControllerWrite(client, workspaceTarget, "e2e-controller");
+			if (!firstProbe.ok) throw new Error(firstProbe.message ?? "接管前控制页应能写入界面状态");
+			const takeoverMark = second.frames.length;
 			second.send({ type: "takeControl" });
-			await second.waitWhere(
-				() => second.frames.some(frame => frame.type === "hello" && frame.control === true),
+			await second.waitTrue(
+				() => second.frames.slice(takeoverMark).some(frame => frame.type === "hello" && frame.control === true),
 				15_000,
 				"等待接管确认",
 			);
-			pass("控制租约", "第二窗口只读 → 显式接管");
+			const secondAfterList = await request(
+				second,
+				{ type: "sessions.list", target: workspaceTarget },
+				15_000,
+				"e2e-second",
+			);
+			if (!secondAfterList.ok) throw new Error(secondAfterList.message ?? "接管后第二页无法列出会话");
+			const secondProbe = await probeControllerWrite(second, workspaceTarget, "e2e-second");
+			if (!secondProbe.ok) throw new Error(secondProbe.message ?? "接管后第二页应能写入界面状态");
+			const firstAfterList = await request(
+				client,
+				{ type: "sessions.list", target: workspaceTarget },
+				15_000,
+				"e2e-controller",
+			);
+			if (!firstAfterList.ok) throw new Error(firstAfterList.message ?? "失去控制后仍应可列出会话");
+			await expectReadOnlyError(
+				client,
+				{
+					type: "sessions.activate",
+					target: workspaceTarget,
+					session: secondSessions[0]!.key,
+				},
+				"e2e-controller",
+				"接管后原控制页应拒绝切换会话",
+			);
+			await expectReadOnlyError(
+				client,
+				{ type: "chat.submit", target: runtime, text: "旧控制页不应发送消息" },
+				"e2e-controller",
+				"接管后原控制页应拒绝发送消息",
+			);
+			pass("控制租约", "两页接管前只读可读不可写、控制页可写；接管后权限互换并实际验证");
 		} finally {
 			second.close();
 		}
@@ -1934,6 +2680,7 @@ const model = await fixture();
 try {
 	model.respond(request => {
 		const text = JSON.stringify(request.messages.findLast(message => message.role === "user")?.content);
+		if (text?.includes("INITIAL_SESSION_BODY")) return { text: initialSessionReply };
 		if (text?.includes(stopPrompt))
 			return {
 				pendingStream: [
@@ -1994,7 +2741,7 @@ try {
 			return { text: "LOCAL_GUI_OK" };
 		return { call: { name: "write", arguments: { path: example.file, content: approvedFileContent } } };
 	});
-	await runWorkbench(model.config);
+	await runWorkbench(model.config, model);
 } finally {
 	await model.close();
 }
