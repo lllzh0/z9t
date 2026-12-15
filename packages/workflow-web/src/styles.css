@@ -14,6 +14,18 @@
 	--danger: #c62828;
 	--warn: #83510e;
 	--ok: #1b7a3d;
+	--syntax-comment: #5b6270;
+	--syntax-string: #1f6f3f;
+	--syntax-number: #9a4a00;
+	--syntax-keyword: #8a1c9e;
+	--syntax-function: #0b4fb3;
+	--syntax-type: #7a3e00;
+	--syntax-variable: #5b2bb8;
+	--syntax-property: #0a5c73;
+	--syntax-tag: #a11d5a;
+	--syntax-attr: #0f6655;
+	--syntax-heading: #0a52c4;
+	--syntax-link: #0a52c4;
 }
 @media (prefers-color-scheme: dark) {
 	:root {
@@ -27,6 +39,18 @@
 		--danger: #ff6b6b;
 		--warn: #f0bb73;
 		--ok: #5ad08a;
+		--syntax-comment: #a3a8b3;
+		--syntax-string: #8fd39b;
+		--syntax-number: #f0b072;
+		--syntax-keyword: #dfa6ff;
+		--syntax-function: #8cc0ff;
+		--syntax-type: #ffc08a;
+		--syntax-variable: #cdb3ff;
+		--syntax-property: #8fd4e8;
+		--syntax-tag: #ff9cc0;
+		--syntax-attr: #8fdcc8;
+		--syntax-heading: #9dc2ff;
+		--syntax-link: #9dc2ff;
 	}
 }
 * {
@@ -587,7 +611,55 @@ button.primary {
 .code-block pre {
 	margin: 0;
 	padding: 0.5rem;
+	max-width: 100%;
 	overflow-x: auto;
+}
+.code-block code {
+	display: block;
+	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+	white-space: pre;
+	overflow-wrap: normal;
+	tab-size: 2;
+}
+.tok-comment {
+	color: var(--syntax-comment);
+	font-style: italic;
+}
+.tok-string {
+	color: var(--syntax-string);
+}
+.tok-number {
+	color: var(--syntax-number);
+}
+.tok-keyword {
+	color: var(--syntax-keyword);
+	font-weight: 600;
+}
+.tok-function {
+	color: var(--syntax-function);
+}
+.tok-type {
+	color: var(--syntax-type);
+}
+.tok-variable {
+	color: var(--syntax-variable);
+}
+.tok-property {
+	color: var(--syntax-property);
+}
+.tok-tag {
+	color: var(--syntax-tag);
+}
+.tok-attr {
+	color: var(--syntax-attr);
+}
+.tok-heading {
+	color: var(--syntax-heading);
+	font-weight: 600;
+}
+.tok-link {
+	color: var(--syntax-link);
+	text-decoration: underline;
 }
 .entry-source {
 	border: 1px solid var(--accent);
