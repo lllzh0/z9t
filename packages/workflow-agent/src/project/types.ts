@@ -31,12 +31,32 @@ export interface ProjectAcceptance {
 	at: number;
 	criteria: string[];
 	evidence: string;
+	/** Inferred from pre-versioned history; the original criteria were not verified. */
+	legacy?: boolean;
+	/** Legacy record with no known timestamp; `at` is only a storage fallback. */
+	atUnknown?: boolean;
 }
 
 /** A cancellation concludes the work without counting as delivery. */
 export interface ProjectCancellation {
 	reason: string;
 	at: number;
+}
+
+/** A past cancellation kept after reopening; the current state stays separate. */
+export interface ProjectCancellationHistoryEntry {
+	reason: string;
+	at: number;
+	reopenedAt?: number;
+}
+
+/** Archived and cancelled work stays readable but is not part of daily progress. */
+export function isDailyTask(task: Pick<ProjectTask, "archivedAt" | "cancelled">): boolean {
+	return task.archivedAt === undefined && !task.cancelled;
+}
+
+export function dailyProjectTasks<T extends Pick<ProjectTask, "archivedAt" | "cancelled">>(tasks: readonly T[]): T[] {
+	return tasks.filter(isDailyTask);
 }
 
 export interface ProjectTask {
@@ -55,6 +75,7 @@ export interface ProjectTask {
 	waiting?: ProjectWaiting;
 	acceptances?: ProjectAcceptance[];
 	cancelled?: ProjectCancellation;
+	cancellationHistory?: ProjectCancellationHistoryEntry[];
 	archivedAt?: number;
 	createdAt: number;
 	updatedAt: number;

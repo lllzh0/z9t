@@ -574,3 +574,344 @@ test("archive and restore round-trips typos, duplicates, active and accepted wor
 		await fs.rm(root, { recursive: true, force: true });
 	}
 });
+
+async function writeLegacyTask(
+	store: ProjectStore,
+	options: { acceptance?: string[]; evidence?: { kind: string; summary: string; at: number }[] } = {},
+): Promise<{ id: string; snapshot: ProjectSnapshot }> {
+	let snapshot = await store.apply(
+		{ type: "create", title: "旧版任务", acceptance: options.acceptance ?? ["旧条件 A"] },
+		(await store.read()).revision,
+	);
+	const id = snapshot.tasks[0]!.id;
+	snapshot = await store.apply({ type: "stage", taskId: id, stage: "review" }, snapshot.revision);
+	snapshot = await store.apply(
+		{ type: "accept", taskId: id, evidence: { kind: "user", summary: "旧验收通过" } },
+		snapshot.revision,
+	);
+	const raw = JSON.parse(await fs.readFile(store.file, "utf8")) as {
+		tasks: Record<string, unknown>[];
+	};
+	const task = raw.tasks.find(item => item.id === id)!;
+	delete task.acceptances;
+	if (options.evidence !== undefined) task.evidence = options.evidence;
+	await fs.writeFile(store.file, JSON.stringify(raw));
+	return { id, snapshot: await store.read() };
+}
+
+test("legacy tasks backfill one marked acceptance record before reopen and keep versions unique", async () => {
+	const { root, home, workspace, store } = await fixture();
+	try {
+		const { id } = await writeLegacyTask(store);
+		// Repeated loads never backfill on their own or duplicate a record.
+		expect((await store.read()).tasks[0]?.acceptances).toBeUndefined();
+		expect((await (await ProjectStore.open(home, workspace)).read()).tasks[0]?.acceptances).toBeUndefined();
+
+		const before = await store.read();
+		const reopened = await store.apply({ type: "reopen", taskId: id }, before.revision);
+		expect(reopened.tasks[0]?.stage).toBe("review");
+		expect(reopened.tasks[0]?.acceptances).toEqual([
+			{
+				version: 1,
+				at: expect.any(Number),
+				criteria: ["旧条件 A"],
+				evidence: "旧验收通过",
+				legacy: true,
+			},
+		]);
+		// Loading again after the backfill keeps exactly one legacy record.
+		expect((await (await ProjectStore.open(home, workspace)).read()).tasks[0]?.acceptances).toHaveLength(1);
+
+		const edited = await store.apply(
+			{ type: "update", taskId: id, acceptance: ["新条件 B"] },
+			reopened.revision,
+		);
+		expect(edited.tasks[0]?.acceptances).toHaveLength(1);
+		expect(edited.tasks[0]?.acceptances?.[0]).toMatchObject({ version: 1, legacy: true });
+		const accepted = await store.apply(
+			{ type: "accept", taskId: id, evidence: { kind: "user", summary: "新验收通过" } },
+			edited.revision,
+		);
+		expect(accepted.tasks[0]?.acceptances?.map(item => [item.version, item.criteria, item.evidence])).toEqual([
+			[1, ["旧条件 A"], "旧验收通过"],
+			[2, ["新条件 B"], "新验收通过"],
+		]);
+		expect(accepted.tasks[0]?.acceptances?.[0]?.legacy).toBe(true);
+		expect(accepted.tasks[0]?.acceptances?.[1]?.legacy).toBeUndefined();
+
+		// A second reopen and acceptance keeps the old record and never repeats 1 or 2.
+		const reopenedAgain = await store.apply({ type: "reopen", taskId: id }, accepted.revision);
+		const editedAgain = await store.apply(
+			{ type: "update", taskId: id, acceptance: ["第三版 C"] },
+			reopenedAgain.revision,
+		);
+		const acceptedAgain = await store.apply(
+			{ type: "accept", taskId: id, evidence: { kind: "user", summary: "第三版通过" } },
+			editedAgain.revision,
+		);
+		expect(acceptedAgain.tasks[0]?.acceptances?.map(item => item.version)).toEqual([1, 2, 3]);
+		expect(acceptedAgain.tasks[0]?.acceptances?.filter(item => item.legacy)).toHaveLength(1);
+		expect(acceptedAgain.tasks[0]?.acceptances?.[0]).toMatchObject({
+			criteria: ["旧条件 A"],
+			evidence: "旧验收通过",
+			legacy: true,
+		});
+		const reread = await (await ProjectStore.open(home, workspace)).read();
+		expect(reread.tasks[0]?.acceptances).toHaveLength(3);
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});
+
+test("legacy backfill uses the last readable evidence or clearly marks unknown evidence", async () => {
+	const { root, store } = await fixture();
+	try {
+		const multiple = await writeLegacyTask(store, {
+			acceptance: ["多依据条件"],
+			evidence: [
+				{ kind: "agent", summary: "旧检查", at: 100 },
+				{ kind: "user", summary: "旧验收", at: 200 },
+				{ kind: "check", summary: "最后一条旧依据", at: 300 },
+			],
+		});
+		let snapshot = await store.read();
+		snapshot = await store.apply({ type: "reopen", taskId: multiple.id }, snapshot.revision);
+		expect(snapshot.tasks[0]?.acceptances).toEqual([
+			{
+				version: 1,
+				at: 300,
+				criteria: ["多依据条件"],
+				evidence: "最后一条旧依据",
+				legacy: true,
+			},
+		]);
+
+		const noEvidence = await store.apply(
+			{ type: "create", title: "无旧依据任务", acceptance: ["无依据条件"] },
+			snapshot.revision,
+		);
+		const noEvidenceId = noEvidence.tasks.at(-1)!.id;
+		snapshot = await store.apply({ type: "stage", taskId: noEvidenceId, stage: "review" }, noEvidence.revision);
+		snapshot = await store.apply(
+			{ type: "accept", taskId: noEvidenceId, evidence: { kind: "user", summary: "旧验收" } },
+			snapshot.revision,
+		);
+		// Remove both versioned history and evidence to simulate an old record.
+		const raw = JSON.parse(await fs.readFile(store.file, "utf8")) as {
+			tasks: Record<string, unknown>[];
+		};
+		const rawTask = raw.tasks.find(item => item.id === noEvidenceId)!;
+		delete rawTask.acceptances;
+		rawTask.evidence = [];
+		await fs.writeFile(store.file, JSON.stringify(raw));
+		snapshot = await store.read();
+		snapshot = await store.apply({ type: "reopen", taskId: noEvidenceId }, snapshot.revision);
+		const legacy = snapshot.tasks.find(task => task.id === noEvidenceId)?.acceptances?.[0];
+		expect(legacy).toMatchObject({
+			version: 1,
+			criteria: ["无依据条件"],
+			evidence: "旧版记录，原始条件未核实",
+			legacy: true,
+			atUnknown: true,
+		});
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});
+
+test("tasks with versioned sign-offs are never backfilled, and new task behavior is unchanged", async () => {
+	const { root, store } = await fixture();
+	try {
+		let snapshot = await store.apply(
+			{ type: "create", title: "新任务", acceptance: ["条件一"] },
+			(await store.read()).revision,
+		);
+		const id = snapshot.tasks[0]!.id;
+		snapshot = await store.apply({ type: "stage", taskId: id, stage: "review" }, snapshot.revision);
+		snapshot = await store.apply(
+			{ type: "accept", taskId: id, evidence: { kind: "user", summary: "第一次验收" } },
+			snapshot.revision,
+		);
+		expect(snapshot.tasks[0]?.acceptances).toEqual([
+			{ version: 1, at: expect.any(Number), criteria: ["条件一"], evidence: "第一次验收" },
+		]);
+		const reopened = await store.apply({ type: "reopen", taskId: id }, snapshot.revision);
+		expect(reopened.tasks[0]?.acceptances).toHaveLength(1);
+		expect(reopened.tasks[0]?.acceptances?.[0]).not.toHaveProperty("legacy");
+		const edited = await store.apply(
+			{ type: "update", taskId: id, acceptance: ["条件二"] },
+			reopened.revision,
+		);
+		const accepted = await store.apply(
+			{ type: "accept", taskId: id, evidence: { kind: "user", summary: "第二次验收" } },
+			edited.revision,
+		);
+		expect(accepted.tasks[0]?.acceptances?.map(item => item.version)).toEqual([1, 2]);
+		expect(accepted.tasks[0]?.acceptances?.some(item => item.legacy)).toBe(false);
+
+		// A task with multiple existing versions keeps numbering from its maximum.
+		const raw = JSON.parse(await fs.readFile(store.file, "utf8")) as {
+			tasks: Record<string, unknown>[];
+		};
+		const rawTask = raw.tasks.find(item => item.id === id)!;
+		rawTask.acceptances = [
+			{ version: 2, at: 1, criteria: ["条件一"], evidence: "第一次验收" },
+			{ version: 5, at: 2, criteria: ["条件二"], evidence: "第二次验收" },
+		];
+		await fs.writeFile(store.file, JSON.stringify(raw));
+		snapshot = await store.read();
+		snapshot = await store.apply({ type: "reopen", taskId: id }, snapshot.revision);
+		expect(snapshot.tasks[0]?.acceptances?.map(item => item.version)).toEqual([2, 5]);
+		snapshot = await store.apply({ type: "update", taskId: id, acceptance: ["条件三"] }, snapshot.revision);
+		snapshot = await store.apply(
+			{ type: "accept", taskId: id, evidence: { kind: "user", summary: "第三次验收" } },
+			snapshot.revision,
+		);
+		expect(snapshot.tasks[0]?.acceptances?.map(item => item.version)).toEqual([2, 5, 6]);
+		expect(snapshot.tasks[0]?.acceptances?.some(item => item.legacy)).toBe(false);
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});
+
+test("consecutive cancel and reopen keeps both reasons and times without starting the task", async () => {
+	const { root, home, workspace, store } = await fixture();
+	try {
+		let snapshot = await created(store, "反复取消的任务");
+		const id = snapshot.tasks[0]!.id;
+		snapshot = await store.apply({ type: "stage", taskId: id, stage: "active" }, snapshot.revision);
+		snapshot = await store.apply({ type: "cancel", taskId: id, reason: "第一次误取消" }, snapshot.revision);
+		const firstCancelAt = snapshot.tasks[0]!.cancelled!.at;
+		snapshot = await store.apply({ type: "reopen", taskId: id }, snapshot.revision);
+		const firstReopenAt = snapshot.tasks[0]!.updatedAt;
+		expect(snapshot.tasks[0]).toMatchObject({
+			stage: "queued",
+			sessions: [],
+			cancellationHistory: [
+				{ reason: "第一次误取消", at: firstCancelAt, reopenedAt: firstReopenAt },
+			],
+		});
+		expect(snapshot.tasks[0]).not.toHaveProperty("cancelled");
+
+		snapshot = await store.apply({ type: "cancel", taskId: id, reason: "第二次取消" }, snapshot.revision);
+		const secondCancelAt = snapshot.tasks[0]!.cancelled!.at;
+		expect(snapshot.tasks[0]?.stage).toBe("queued");
+		snapshot = await store.apply({ type: "reopen", taskId: id }, snapshot.revision);
+		const secondReopenAt = snapshot.tasks[0]!.updatedAt;
+		expect(snapshot.tasks[0]).toMatchObject({
+			stage: "queued",
+			sessions: [],
+			cancellationHistory: [
+				{ reason: "第一次误取消", at: firstCancelAt, reopenedAt: firstReopenAt },
+				{ reason: "第二次取消", at: secondCancelAt, reopenedAt: secondReopenAt },
+			],
+		});
+		expect(snapshot.tasks[0]).not.toHaveProperty("cancelled");
+		expect(snapshot.tasks[0]?.stage).not.toBe("active");
+		const reread = await (await ProjectStore.open(home, workspace)).read();
+		expect(reread.tasks[0]?.cancellationHistory).toEqual(snapshot.tasks[0]?.cancellationHistory);
+		expect(reread.tasks[0]?.stage).toBe("queued");
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});
+
+test("legacy review tasks with evidence backfill when criteria change, but new tasks do not", async () => {
+	const { root, store } = await fixture();
+	try {
+		let snapshot = await store.apply(
+			{ type: "create", title: "旧版待评审", acceptance: ["旧条件"] },
+			(await store.read()).revision,
+		);
+		const oldId = snapshot.tasks[0]!.id;
+		snapshot = await store.apply({ type: "stage", taskId: oldId, stage: "review" }, snapshot.revision);
+		const raw = JSON.parse(await fs.readFile(store.file, "utf8")) as { tasks: Record<string, unknown>[] };
+		const oldRaw = raw.tasks.find(task => task.id === oldId)!;
+		oldRaw.evidence = [
+			{ kind: "agent", summary: "旧检查", at: 100 },
+			{ kind: "check", summary: "旧复核", at: 200 },
+		];
+		await fs.writeFile(store.file, JSON.stringify(raw));
+		snapshot = await store.read();
+
+		const updated = await store.apply(
+			{ type: "update", taskId: oldId, acceptance: ["新条件 A"] },
+			snapshot.revision,
+		);
+		expect(updated.tasks[0]?.acceptances).toEqual([
+			{
+				version: 1,
+				at: 200,
+				criteria: ["旧条件"],
+				evidence: "旧复核",
+				legacy: true,
+			},
+		]);
+		const editedAgain = await store.apply(
+			{ type: "update", taskId: oldId, acceptance: ["新条件 B"] },
+			updated.revision,
+		);
+		expect(editedAgain.tasks[0]?.acceptances).toHaveLength(1);
+		expect(editedAgain.tasks[0]?.acceptances?.[0]).toMatchObject({
+			version: 1,
+			criteria: ["旧条件"],
+			legacy: true,
+		});
+		const accepted = await store.apply(
+			{ type: "accept", taskId: oldId, evidence: { kind: "user", summary: "新验收" } },
+			editedAgain.revision,
+		);
+		expect(accepted.tasks[0]?.acceptances?.map(item => [item.version, item.criteria])).toEqual([
+			[1, ["旧条件"]],
+			[2, ["新条件 B"]],
+		]);
+
+		// A brand new review task with no evidence or acceptances stays clean.
+		const fresh = await store.apply(
+			{ type: "create", title: "新待评审", acceptance: ["初始条件"] },
+			accepted.revision,
+		);
+		const freshId = fresh.tasks.at(-1)!.id;
+		const freshReview = await store.apply({ type: "stage", taskId: freshId, stage: "review" }, fresh.revision);
+		const freshEdited = await store.apply(
+			{ type: "update", taskId: freshId, acceptance: ["修改后的初始条件"] },
+			freshReview.revision,
+		);
+		expect(freshEdited.tasks.find(task => task.id === freshId)).not.toHaveProperty("acceptances");
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});
+
+test("project parser rejects malformed cancellation history entries", async () => {
+	const { root, store } = await fixture();
+	try {
+		const snapshot = await created(store, "带历史的任务");
+		const id = snapshot.tasks[0]!.id;
+		const raw = JSON.parse(await fs.readFile(store.file, "utf8")) as { tasks: Record<string, unknown>[] };
+		const task = raw.tasks.find(item => item.id === id)!;
+		const badValues: unknown[] = [
+			"not-array",
+			[{ reason: "", at: 1 }],
+			[{ reason: "误取消", at: "1" }],
+			[{ reason: "误取消", at: 1, reopenedAt: "2" }],
+		];
+		for (const bad of badValues) {
+			task.cancellationHistory = bad;
+			await fs.writeFile(store.file, JSON.stringify(raw));
+			await expect(store.read()).rejects.toMatchObject({ code: "invalid" });
+		}
+		task.cancellationHistory = [
+			{ reason: "第一次误取消", at: 1, reopenedAt: 2 },
+			{ reason: "第二次取消", at: 3 },
+		];
+		await fs.writeFile(store.file, JSON.stringify(raw));
+		const reread = await store.read();
+		expect(reread.tasks[0]?.cancellationHistory).toEqual([
+			{ reason: "第一次误取消", at: 1, reopenedAt: 2 },
+			{ reason: "第二次取消", at: 3 },
+		]);
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});

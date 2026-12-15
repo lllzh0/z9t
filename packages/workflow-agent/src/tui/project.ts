@@ -1,8 +1,15 @@
-import type { ProjectMemorySnapshot, ProjectMemoryMode } from "@z9t/workflow-ui-protocol";
+import { LEGACY_ACCEPTANCE_NOTE, type ProjectMemorySnapshot, type ProjectMemoryMode } from "@z9t/workflow-ui-protocol";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { replaceTabs } from "@oh-my-pi/pi-tui";
-import { ProjectStore } from "../project/store";
-import type { ProjectEvidence, ProjectSnapshot, ProjectStage, ProjectTask, ProjectWaitingKind } from "../project/types";
+import { projectSummary, ProjectStore } from "../project/store";
+import {
+	dailyProjectTasks,
+	type ProjectEvidence,
+	type ProjectSnapshot,
+	type ProjectStage,
+	type ProjectTask,
+	type ProjectWaitingKind,
+} from "../project/types";
 import type { Task as WorkflowTask, TaskStatus } from "../workflow/workflow";
 import type { RunState } from "../runtime/state";
 
@@ -71,12 +78,20 @@ const memoryModeLabels: Record<ProjectMemoryMode, [string, string]> = {
 	auto: ["自动保存", "Agent 的新建议直接保存，你可以查看、修改或移除。"],
 };
 
-/** Same grouping rules as the workbench: attention first, focused work next. */
+/** Same grouping rules as the workbench: archived/cancelled stay out of daily work. */
 function taskNeedsAttention(task: ProjectTask): boolean {
+	if (task.archivedAt !== undefined || task.cancelled) return false;
 	return (
 		task.stage !== "done" &&
 		(task.stage === "review" || (task.waiting !== undefined && task.waiting.kind !== "dependency"))
 	);
+}
+
+function statusSuffix(task: ProjectTask): string[] {
+	return [
+		task.cancelled ? "已取消" : undefined,
+		task.archivedAt !== undefined ? "已归档" : undefined,
+	].filter((value): value is string => !!value);
 }
 
 export function orderProjectTasks(tasks: readonly ProjectTask[]): ProjectTask[] {
@@ -132,6 +147,7 @@ function taskLines(task: ProjectTask): string[] {
 	const head = [
 		projectTaskHeading(task),
 		projectStageLabel(task.stage),
+		...statusSuffix(task),
 		...(task.focus && task.stage !== "done" ? ["关注"] : []),
 	].join(" · ");
 	const details: string[] = [];
@@ -231,14 +247,15 @@ export function formatProjectOverview(project: ProjectLoad): string {
 		lines.push("", "查看本轮步骤：/todo · 项目记忆能力：/project memory");
 		return lines.join("\n");
 	}
-	const done = snapshot.tasks.filter(task => task.stage === "done").length;
-	const focused = snapshot.tasks.filter(task => task.stage !== "done" && task.focus).length;
-	const waiting = snapshot.tasks.filter(taskNeedsAttention).length;
-	lines.push(`进度：已完成 ${done}/${snapshot.tasks.length} · 关注 ${focused} · 等你处理 ${waiting}`);
+	const daily = dailyProjectTasks(snapshot.tasks);
+	const summary = projectSummary(snapshot);
+	lines.push(`进度：已完成 ${summary.done}/${summary.total} · 关注 ${summary.focused} · 等你处理 ${summary.waiting}`);
 	lines.push(`项目文件：${singleLine(project.file)}`);
 	lines.push(`项目修订：${snapshot.revision} · 本机记录 · 审批和阶段修改在浏览器工作台`);
+	if (!daily.length)
+		lines.push("日常列表不包含已取消或已归档任务；可用 /project <T#> 或 /project find <词> 查看历史记录。");
 	lines.push("");
-	const ordered = orderProjectTasks(snapshot.tasks);
+	const ordered = orderProjectTasks(daily);
 	for (const group of groupOrder) {
 		const tasks = ordered.filter(group.match);
 		if (!tasks.length) continue;
@@ -255,11 +272,16 @@ export function formatProjectOverview(project: ProjectLoad): string {
 
 /**
  * What the workbench actually offers for a task that cannot be started:
- * done tasks have no reopen entry, and waiting/review tasks hide "开始任务".
+ * done/cancelled tasks reopen from the browser, and waiting/review tasks hide
+ * "开始任务".
  */
 export function projectStartBlockedHint(task: ProjectTask): string | undefined {
+	if (task.archivedAt !== undefined)
+		return "任务已归档：仅从日常列表隐藏，不会停止仍在运行的工作；请在浏览器工作台「项目」面板恢复归档后再继续；终端不会创建会话或派发任务。";
 	if (task.stage === "done")
-		return "任务已完成验收；工作台没有重新打开已完成任务的入口。如需继续这项工作，请在浏览器工作台新建任务；终端不会重开或派发。";
+		return "任务已完成验收；可在浏览器工作台重新打开已完成/已取消任务，再继续或验收；终端不会重开或派发。";
+	if (task.cancelled)
+		return `任务已取消（${singleLine(task.cancelled.reason)}）；可在浏览器工作台重新打开已完成/已取消任务，再继续；终端不会重开或派发。`;
 	if (task.sessions.some(link => link && typeof link === "object")) return undefined;
 	const blocked = [
 		task.waiting ? `正在等待（${waitingLabel(task.waiting.kind)} · ${singleLine(task.waiting.reason)}）` : undefined,
@@ -330,6 +352,11 @@ export function formatProjectTaskDetail(
 	options: { presetId: string; sessionId: string; handoffEnabled: boolean },
 ): string {
 	const lines = [projectTaskHeading(task), `阶段：${projectStageLabel(task.stage)}${task.focus ? " · 关注" : ""}`];
+	if (statusSuffix(task).length) lines.push(`状态：${statusSuffix(task).join(" · ")}`);
+	if (task.archivedAt !== undefined)
+		lines.push("归档：仅从日常列表隐藏，不会停止仍在运行的工作；恢复归档不会自动派单。");
+	if (task.cancelled)
+		lines.push(`当前取消：${singleLine(task.cancelled.reason)} · ${when(task.cancelled.at)}`);
 	if (task.stage !== "done" && task.nextStep) lines.push(`下一步：${singleLine(task.nextStep)}`);
 	if (task.stage !== "done" && task.waiting)
 		lines.push(`等待：${waitingLabel(task.waiting.kind)} · ${singleLine(task.waiting.reason)}`);
@@ -337,10 +364,32 @@ export function formatProjectTaskDetail(
 	lines.push("");
 	lines.push(task.acceptance.length ? `验收条件（${task.acceptance.length}）：` : "验收条件：未填写。");
 	for (const [index, item] of task.acceptance.entries()) lines.push(`  ${index + 1}. ${singleLine(item)}`);
+	if (task.acceptances?.length) {
+		lines.push("");
+		lines.push(`验收记录（${task.acceptances.length}）：`);
+		for (const record of task.acceptances) {
+			const label =
+				record.legacy || record.atUnknown ? LEGACY_ACCEPTANCE_NOTE : `${when(record.at)} · 已验收`;
+			const criteria = record.criteria.length ? record.criteria.map(singleLine).join("；") : "（无）";
+			lines.push(
+				`  - 第 ${record.version} 次 · ${label} · 条件：${criteria} · 依据：${singleLine(record.evidence)}`,
+			);
+		}
+	}
 	lines.push("");
 	lines.push(task.evidence.length ? `验收与依据（${task.evidence.length}）：` : "验收与依据：还没有记录。");
 	for (const evidence of task.evidence)
 		if (evidence && typeof evidence === "object") lines.push(`  - ${evidenceSummary(evidence)}`);
+	if (task.cancellationHistory?.length) {
+		lines.push("");
+		lines.push(`取消与重开记录（${task.cancellationHistory.length}）：`);
+		for (const entry of task.cancellationHistory)
+			lines.push(
+				`  - 取消：${singleLine(entry.reason)} · ${when(entry.at)} · 重开：${
+					entry.reopenedAt === undefined ? "时间未知" : when(entry.reopenedAt)
+				}`,
+			);
+	}
 	lines.push("");
 	lines.push(...sessionDetail(task, options));
 	lines.push("");
@@ -358,7 +407,10 @@ export function formatProjectMatches(tasks: readonly ProjectTask[], query: strin
 			"按 T#、编号、会话 ID 或标题片段查找；/project 查看全部项目任务。",
 		].join("\n");
 	const lines = [`匹配“${singleLine(query)}”的项目任务 ${matches.length} 个：`];
-	for (const task of matches) lines.push(`  ${projectTaskHeading(task)} · ${projectStageLabel(task.stage)}`);
+	for (const task of matches)
+		lines.push(
+			`  ${projectTaskHeading(task)} · ${[projectStageLabel(task.stage), ...statusSuffix(task)].join(" · ")}`,
+		);
 	if (matches.length === 1) lines.push("", `使用 /project ${projectTaskLabel(matches[0]!)} 查看详情。`);
 	else lines.push("", "输入 /project <T#或标题> 查看详情；多个匹配时请使用编号。");
 	return lines.join("\n");
@@ -397,15 +449,16 @@ function formatProjectForTodo(project: ProjectLoad): string {
 		lines.push(...projectEmptyLines(project).map(line => `  ${line}`));
 		return lines.join("\n");
 	}
-	const done = project.snapshot.tasks.filter(task => task.stage === "done").length;
-	const waiting = project.snapshot.tasks.filter(taskNeedsAttention).length;
+	const daily = dailyProjectTasks(project.snapshot.tasks);
+	const summary = projectSummary(project.snapshot);
 	lines.push(
-		`  已完成 ${done}/${project.snapshot.tasks.length} · 等你处理 ${waiting} · 文件：${singleLine(project.file)}`,
+		`  已完成 ${summary.done}/${summary.total} · 等你处理 ${summary.waiting} · 文件：${singleLine(project.file)}`,
 	);
-	for (const task of orderProjectTasks(project.snapshot.tasks).slice(0, 8))
+	for (const task of orderProjectTasks(daily).slice(0, 8))
 		lines.push(...taskLines(task).map(line => `  ${line}`));
-	if (project.snapshot.tasks.length > 8)
-		lines.push(`  ……还有 ${project.snapshot.tasks.length - 8} 个；/project 查看全部。`);
+	if (daily.length > 8) lines.push(`  ……还有 ${daily.length - 8} 个；/project 查看全部。`);
+	if (!daily.length && project.snapshot.tasks.length)
+		lines.push("  日常列表不包含已取消或已归档任务；/project <T#> 可查历史记录。");
 	return lines.join("\n");
 }
 

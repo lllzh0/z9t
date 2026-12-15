@@ -2,6 +2,7 @@ import { mkdir } from "node:fs/promises";
 import * as path from "node:path";
 import { withFileLock } from "@oh-my-pi/pi-utils";
 import {
+	LEGACY_ACCEPTANCE_NOTE,
 	MAX_TASK_FRAGMENTS,
 	MAX_TASK_FRAGMENT_SNIPPET,
 	MAX_TASK_NEXT_STEP_CHARS,
@@ -13,6 +14,7 @@ import { digest } from "../storage";
 import { workspaceStorageKey } from "../workspace-moves";
 import { ProjectCorruptFileError, readJsonDocument, writeJsonDocument } from "./files";
 import {
+	dailyProjectTasks,
 	MAX_FOCUSED_TASKS,
 	PROJECT_SCHEMA_VERSION,
 	ProjectStorageError,
@@ -36,20 +38,71 @@ export function emptyProject(projectId: string, workspace: string): ProjectSnaps
 	};
 }
 
+function taskNeedsAttention(task: ProjectTask): boolean {
+	return (
+		task.stage !== "done" &&
+		(task.stage === "review" || (task.waiting !== undefined && task.waiting.kind !== "dependency"))
+	);
+}
+
 export function projectSummary(snapshot: ProjectSnapshot): ProjectSummary {
 	// Archived and cancelled work stays readable but is not part of the daily
 	// progress, focus or waiting counts.
-	const active = snapshot.tasks.filter(task => task.archivedAt === undefined && !task.cancelled);
+	const active = dailyProjectTasks(snapshot.tasks);
 	const done = active.filter(task => task.stage === "done").length;
-	const waiting = active.filter(task => task.waiting);
-	const kinds = [...new Set(waiting.map(task => task.waiting!.kind))];
+	const waiting = active.filter(taskNeedsAttention);
+	const kinds = [
+		...new Set(
+			waiting.flatMap(task => (task.waiting && task.waiting.kind !== "dependency" ? [task.waiting.kind] : [])),
+		),
+	];
 	return {
 		total: active.length,
 		done,
-		focused: active.filter(task => task.focus).length,
+		focused: active.filter(task => task.focus && task.stage !== "done").length,
 		waiting: waiting.length,
 		waitingKinds: kinds,
 	};
+}
+
+/**
+ * Preserve the readable criteria and evidence summary of an older task before
+ * its stage or criteria change. It is inferred once and clearly marked legacy;
+ * a task that already has versioned sign-offs is never touched.
+ */
+function ensureLegacyAcceptance(task: ProjectTask): void {
+	if (task.acceptances?.length) return;
+	const userEvidence = task.evidence.some(
+		item => item && typeof item === "object" && item.kind === "user" && typeof item.summary === "string",
+	);
+	// Older versions have no versioned sign-offs at all: a done task or a
+	// review task with readable evidence and criteria may have been accepted.
+	// A new task without evidence or acceptance history stays untouched.
+	const hasLegacyHistory =
+		task.stage === "done" ||
+		userEvidence ||
+		(task.acceptance.length > 0 && task.evidence.length > 0);
+	if (!hasLegacyHistory) return;
+	const last = [...task.evidence]
+		.reverse()
+		.find(
+			item =>
+				item &&
+				typeof item === "object" &&
+				typeof item.summary === "string" &&
+				item.summary.trim().length > 0,
+		);
+	const atKnown = last !== undefined && typeof last.at === "number" && Number.isFinite(last.at);
+	task.acceptances = [
+		{
+			version: 1,
+			at: atKnown ? last.at : task.updatedAt,
+			...(atKnown ? {} : { atUnknown: true }),
+			criteria: [...task.acceptance],
+			evidence: last?.summary.trim() || LEGACY_ACCEPTANCE_NOTE,
+			legacy: true,
+		},
+	];
 }
 
 function sameAcceptance(left: readonly string[], right: readonly string[]): boolean {
@@ -163,6 +216,7 @@ export function applyProjectCommand(
 				// the old sign-off is never silently inherited.
 				if (task.stage === "done" && !sameAcceptance(task.acceptance, acceptance))
 					throw new ProjectStorageError("invalid", "已完成任务需先重新打开，才能修改验收条件");
+				if (!sameAcceptance(task.acceptance, acceptance)) ensureLegacyAcceptance(task);
 				task.acceptance = acceptance;
 			}
 			touch(task, now);
@@ -269,10 +323,13 @@ export function applyProjectCommand(
 			if (task.stage === "done") throw new ProjectStorageError("invalid", "任务已经完成");
 			requireEditable(task);
 			// Snapshot this version's criteria before marking it done: a later edit
-			// and re-acceptance must keep both sign-offs separate.
+			// and re-acceptance must keep both sign-offs separate. Older tasks get
+			// their inferred record first, and versions never reuse a number.
+			ensureLegacyAcceptance(task);
 			const acceptances = (task.acceptances ??= []);
+			const nextVersion = acceptances.reduce((max, item) => Math.max(max, item.version), 0) + 1;
 			acceptances.push({
-				version: acceptances.length + 1,
+				version: nextVersion,
 				at: now,
 				criteria: [...task.acceptance],
 				evidence: summary,
@@ -317,15 +374,22 @@ export function applyProjectCommand(
 			const task = findTask(next, command.taskId);
 			if (task.archivedAt !== undefined)
 				throw new ProjectStorageError("invalid", "任务已归档，请先恢复再重新打开");
+			if (task.stage !== "done" && !task.cancelled)
+				throw new ProjectStorageError("invalid", "任务未完成或取消，无需重新打开");
+			ensureLegacyAcceptance(task);
 			if (task.stage === "done") {
 				// Keep every earlier acceptance record; the task returns to review
 				// so changing criteria requires a fresh sign-off.
 				task.stage = "review";
 			} else if (task.cancelled) {
+				const cancelled = task.cancelled;
 				delete task.cancelled;
+				(task.cancellationHistory ??= []).push({
+					reason: cancelled.reason,
+					at: cancelled.at,
+					reopenedAt: now,
+				});
 				task.stage = task.stage === "active" ? "queued" : task.stage;
-			} else {
-				throw new ProjectStorageError("invalid", "任务未完成或取消，无需重新打开");
 			}
 			task.waiting = undefined;
 			task.focus = false;
@@ -340,7 +404,14 @@ export function applyProjectCommand(
 
 function isAcceptance(value: unknown): boolean {
 	if (!value || typeof value !== "object") return false;
-	const record = value as { version?: unknown; at?: unknown; criteria?: unknown; evidence?: unknown };
+	const record = value as {
+		version?: unknown;
+		at?: unknown;
+		criteria?: unknown;
+		evidence?: unknown;
+		legacy?: unknown;
+		atUnknown?: unknown;
+	};
 	return (
 		Number.isSafeInteger(record.version) &&
 		(record.version as number) >= 1 &&
@@ -349,7 +420,9 @@ function isAcceptance(value: unknown): boolean {
 		Array.isArray(record.criteria) &&
 		record.criteria.every(item => typeof item === "string") &&
 		typeof record.evidence === "string" &&
-		record.evidence.length > 0
+		record.evidence.length > 0 &&
+		(record.legacy === undefined || typeof record.legacy === "boolean") &&
+		(record.atUnknown === undefined || typeof record.atUnknown === "boolean")
 	);
 }
 
@@ -361,6 +434,15 @@ function isCancellation(value: unknown): boolean {
 		record.reason.trim().length > 0 &&
 		typeof record.at === "number" &&
 		Number.isFinite(record.at)
+	);
+}
+
+function isCancellationHistoryEntry(value: unknown): boolean {
+	if (!isCancellation(value)) return false;
+	const record = value as { reopenedAt?: unknown };
+	return (
+		record.reopenedAt === undefined ||
+		(typeof record.reopenedAt === "number" && Number.isFinite(record.reopenedAt))
 	);
 }
 
@@ -390,8 +472,21 @@ function parseTask(value: unknown, index: number): ProjectTask {
 	if (task.nextStep !== undefined) parseNextStep(task.nextStep);
 	if (task.acceptances !== undefined && (!Array.isArray(task.acceptances) || !task.acceptances.every(isAcceptance)))
 		throw new ProjectStorageError("invalid", `项目文件第 ${index + 1} 个任务验收记录无效`);
+	if (task.acceptances !== undefined) {
+		const versions = new Set<number>();
+		for (const record of task.acceptances) {
+			if (versions.has(record.version))
+				throw new ProjectStorageError("corrupt", `项目文件第 ${index + 1} 个任务验收版本重复`);
+			versions.add(record.version);
+		}
+	}
 	if (task.cancelled !== undefined && !isCancellation(task.cancelled))
 		throw new ProjectStorageError("invalid", `项目文件第 ${index + 1} 个任务取消记录无效`);
+	if (
+		task.cancellationHistory !== undefined &&
+		(!Array.isArray(task.cancellationHistory) || !task.cancellationHistory.every(isCancellationHistoryEntry))
+	)
+		throw new ProjectStorageError("invalid", `项目文件第 ${index + 1} 个任务取消历史无效`);
 	if (task.archivedAt !== undefined && (typeof task.archivedAt !== "number" || !Number.isFinite(task.archivedAt)))
 		throw new ProjectStorageError("invalid", `项目文件第 ${index + 1} 个任务归档时间无效`);
 	return {

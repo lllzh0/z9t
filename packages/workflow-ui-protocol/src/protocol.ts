@@ -669,18 +669,31 @@ export interface ProjectWaitingWire {
 	reason: string;
 }
 
+export const LEGACY_ACCEPTANCE_NOTE = "旧版记录，原始条件未核实";
+
 /** One sign-off: the criteria snapshot that was accepted and the evidence given. */
 export interface ProjectAcceptanceWire {
 	version: number;
 	at: number;
 	criteria: string[];
 	evidence: string;
+	/** Backfilled from an older task that had no versioned sign-off. */
+	legacy?: boolean;
+	/** Legacy record with no known timestamp; `at` is only a storage fallback. */
+	atUnknown?: boolean;
 }
 
 /** A cancellation is a work conclusion; the task stays readable and reversible. */
 export interface ProjectCancellationWire {
 	reason: string;
 	at: number;
+}
+
+/** A past cancellation kept after reopening, independent of the current state. */
+export interface ProjectCancellationHistoryWire {
+	reason: string;
+	at: number;
+	reopenedAt?: number;
 }
 
 export interface ProjectFragmentRef {
@@ -710,6 +723,8 @@ export interface ProjectTaskWire extends ProjectTaskSnapshot {
 	/** Newest last; every acceptance keeps its own criteria snapshot and evidence. */
 	acceptances?: ProjectAcceptanceWire[];
 	cancelled?: ProjectCancellationWire;
+	/** Cancellations kept after reopening; current cancellation remains separate. */
+	cancellationHistory?: ProjectCancellationHistoryWire[];
 	/** Archived tasks stay intact but do not count toward progress or focus slots. */
 	archivedAt?: number;
 	updatedAt: number;

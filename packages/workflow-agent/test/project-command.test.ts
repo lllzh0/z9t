@@ -2,9 +2,10 @@ import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { ProjectTask } from "../src/project/types";
+import type { ProjectSnapshot, ProjectTask } from "../src/project/types";
 import { ProjectMemoryStore } from "../src/project/memory";
-import { ProjectStore } from "../src/project/store";
+import { applyProjectCommand, projectSummary, ProjectStore } from "../src/project/store";
+import { projectProgress } from "../../workflow-web/src/state";
 import {
 	findProjectTasks,
 	formatProjectMemory,
@@ -162,8 +163,9 @@ test("task detail shows stage, next step, waiting, sessions, acceptance, evidenc
 		{ ...baseTask, stage: "done", focus: false, evidence: [{ kind: "user", summary: "验收通过", at: 1 }] },
 		{ presetId: "legacy", sessionId: "current", handoffEnabled: false },
 	);
-	expect(done).toContain("工作台没有重新打开已完成任务的入口");
-	expect(done).toContain("新建任务");
+	expect(done).toContain("可在浏览器工作台重新打开已完成/已取消任务");
+	expect(done).not.toContain("工作台没有重新打开已完成任务的入口");
+	expect(done).not.toContain("新建任务");
 });
 
 test("empty project file, empty board and missing steps are described differently", () => {
@@ -336,7 +338,8 @@ test(
 			const doneDetail = display("项目任务 · T2");
 			expect(doneDetail).toContain("已完成");
 			expect(doneDetail).toContain("关联会话：未关联会话。");
-			expect(doneDetail).toContain("工作台没有重新打开已完成任务的入口");
+			expect(doneDetail).toContain("可在浏览器工作台重新打开已完成/已取消任务");
+			expect(doneDetail).not.toContain("工作台没有重新打开已完成任务的入口");
 
 			const found = display("项目任务 · 查找");
 			expect(found).toContain("T1 · 登录页修复");
@@ -492,4 +495,221 @@ test("memory formatting never claims TUI approval and flags unreadable files", (
 	expect(broken).toContain("无法读取");
 	expect(broken).toContain("终端不会创建或覆盖它");
 	expect(broken).not.toContain("已保存");
+});
+
+test("terminal overview shares daily filtering and counts with projectSummary across cancel, archive, restore and reopen", () => {
+	const baseTask = (task: Pick<ProjectTask, "id" | "title" | "stage" | "number">): ProjectTask => ({
+		focus: false,
+		acceptance: [],
+		evidence: [],
+		sessions: [],
+		createdAt: 1,
+		updatedAt: 1,
+		revision: 1,
+		...task,
+	});
+	let snapshot: ProjectSnapshot = {
+		schemaVersion: 1,
+		projectId: "id",
+		workspace: "/tmp/work",
+		revision: 1,
+		updatedAt: 1,
+		tasks: [
+			{ ...baseTask({ id: "task-focused", title: "执行中任务", stage: "active", number: 1 }), focus: true },
+			{
+				...baseTask({ id: "task-waiting", title: "等待任务", stage: "queued", number: 2 }),
+				waiting: { kind: "user", reason: "等确认" },
+			},
+			{
+				...baseTask({ id: "task-done", title: "已完成任务", stage: "done", number: 3 }),
+				acceptance: ["通过"],
+				evidence: [{ kind: "user", summary: "验收通过", at: 1 }],
+				acceptances: [{ version: 1, at: 1, criteria: ["通过"], evidence: "验收通过" }],
+			},
+			{ ...baseTask({ id: "task-cancelled", title: "将取消任务", stage: "active", number: 4 }), focus: true },
+		],
+	};
+	const load = () => ({ file: "/tmp/home/projects/id/project.json", exists: true, snapshot });
+	const check = () => {
+		const summary = projectSummary(snapshot);
+		const overview = formatProjectOverview(load());
+		expect(overview).toContain(
+			`进度：已完成 ${summary.done}/${summary.total} · 关注 ${summary.focused} · 等你处理 ${summary.waiting}`,
+		);
+		return { summary, overview };
+	};
+	let checked = check();
+	expect(checked.summary).toMatchObject({ total: 4, done: 1, focused: 2, waiting: 1 });
+	expect(checked.overview).toContain("执行中任务");
+	expect(checked.overview).toContain("将取消任务");
+
+	// Cancel: the task leaves daily progress and focus but stays queryable by T#.
+	snapshot = applyProjectCommand(
+		snapshot,
+		{ type: "cancel", taskId: "task-cancelled", reason: "重复创建" },
+		10,
+	);
+	checked = check();
+	expect(checked.summary).toMatchObject({ total: 3, done: 1, focused: 1, waiting: 1 });
+	expect(checked.overview).not.toContain("将取消任务");
+	expect(formatTodo({ workflow: [], project: load() })).toContain("已完成 1/3");
+	expect(findProjectTasks(snapshot.tasks, "T4").map(task => task.id)).toEqual(["task-cancelled"]);
+	const cancelledDetail = formatProjectTaskDetail(snapshot.tasks.find(task => task.id === "task-cancelled")!, {
+		presetId: "legacy",
+		sessionId: "current",
+		handoffEnabled: false,
+	});
+	expect(cancelledDetail).toContain("状态：已取消");
+	expect(cancelledDetail).toContain("当前取消：重复创建");
+	expect(cancelledDetail).toContain("可在浏览器工作台重新打开已完成/已取消任务");
+
+	// Reopen: the task returns to the daily queue and its past reason remains.
+	snapshot = applyProjectCommand(snapshot, { type: "reopen", taskId: "task-cancelled" }, 20);
+	checked = check();
+	expect(checked.summary).toMatchObject({ total: 4, done: 1, focused: 1, waiting: 1 });
+	expect(checked.overview).toContain("将取消任务");
+	const reopenedDetail = formatProjectTaskDetail(snapshot.tasks.find(task => task.id === "task-cancelled")!, {
+		presetId: "legacy",
+		sessionId: "current",
+		handoffEnabled: false,
+	});
+	expect(reopenedDetail).toContain("取消与重开记录（1）");
+	expect(reopenedDetail).toContain("重复创建");
+
+	// Archive: visibility changes, running stage and detail remain intact.
+	snapshot = applyProjectCommand(snapshot, { type: "archive", taskId: "task-focused" }, 30);
+	checked = check();
+	expect(checked.summary).toMatchObject({ total: 3, done: 1, focused: 0, waiting: 1 });
+	expect(checked.overview).not.toContain("执行中任务");
+	const archivedDetail = formatProjectTaskDetail(snapshot.tasks.find(task => task.id === "task-focused")!, {
+		presetId: "legacy",
+		sessionId: "current",
+		handoffEnabled: false,
+	});
+	expect(archivedDetail).toContain("状态：已归档");
+	expect(archivedDetail).toContain("仅从日常列表隐藏，不会停止仍在运行的工作");
+
+	// Restore: back in daily counts without starting or dispatching anything.
+	snapshot = applyProjectCommand(snapshot, { type: "restore", taskId: "task-focused" }, 40);
+	checked = check();
+	expect(checked.summary).toMatchObject({ total: 4, done: 1, focused: 0, waiting: 1 });
+	expect(checked.overview).toContain("执行中任务");
+	expect(snapshot.tasks.find(task => task.id === "task-focused")).toMatchObject({
+		stage: "active",
+		sessions: [],
+	});
+	expect(snapshot.tasks.find(task => task.id === "task-focused")).not.toHaveProperty("archivedAt");
+
+	// Reopening done work returns it to review and changes done/waiting counts.
+	const doneDetail = formatProjectTaskDetail(snapshot.tasks.find(task => task.id === "task-done")!, {
+		presetId: "legacy",
+		sessionId: "current",
+		handoffEnabled: false,
+	});
+	expect(doneDetail).toContain("可在浏览器工作台重新打开已完成/已取消任务");
+	snapshot = applyProjectCommand(snapshot, { type: "reopen", taskId: "task-done" }, 50);
+	checked = check();
+	expect(checked.summary).toMatchObject({ total: 4, done: 0, focused: 0, waiting: 2 });
+	expect(snapshot.tasks.find(task => task.id === "task-done")).toMatchObject({ stage: "review" });
+});
+
+test("task detail shows every cancellation history entry and unknown legacy timestamps", () => {
+	const task: ProjectTask = {
+		...baseTask,
+		stage: "queued",
+		focus: false,
+		acceptances: [
+			{
+				version: 1,
+				at: 0,
+				criteria: ["旧条件"],
+				evidence: "旧版记录，原始条件未核实",
+				legacy: true,
+				atUnknown: true,
+			},
+		],
+		cancellationHistory: [
+			{ reason: "第一次误取消", at: 1_700_000_000_000, reopenedAt: 1_700_000_060_000 },
+			{ reason: "第二次取消", at: 1_700_000_120_000 },
+		],
+	};
+	const text = formatProjectTaskDetail(task, {
+		presetId: "legacy",
+		sessionId: "current",
+		handoffEnabled: false,
+	});
+	expect(text).toContain("验收记录（1）");
+	expect(text).toContain("第 1 次 · 旧版记录，原始条件未核实");
+	expect(text).toContain("取消与重开记录（2）");
+	expect(text).toContain("第一次误取消");
+	expect(text).toContain("第二次取消");
+	expect(text).toContain("重开：时间未知");
+	expect(text).not.toContain("1970-01-01");
+});
+
+test("web projectProgress and store projectSummary agree on daily counts and waitingKinds", () => {
+	const make = (
+		id: string,
+		number: number,
+		stage: ProjectTask["stage"],
+		extra: Partial<ProjectTask> = {},
+	): ProjectTask => ({
+		...baseTask,
+		id,
+		number,
+		title: `任务 ${number}`,
+		stage,
+		focus: false,
+		acceptance: [],
+		evidence: [],
+		sessions: [],
+		...extra,
+	});
+	const snapshot: ProjectSnapshot = {
+		schemaVersion: 1,
+		projectId: "id",
+		workspace: "/tmp/work",
+		revision: 1,
+		updatedAt: 1,
+		tasks: [
+			make("review-dep", 1, "review", { waiting: { kind: "dependency", reason: "等外部" } }),
+			make("queued-user", 2, "queued", { waiting: { kind: "user", reason: "等确认" } }),
+			make("active-approval", 3, "active", { waiting: { kind: "approval", reason: "等审批" } }),
+			make("active-dep", 4, "active", { waiting: { kind: "dependency", reason: "等依赖" } }),
+			make("active-focus", 5, "active", { focus: true }),
+			make("done-focus", 6, "done", { focus: true }),
+			make("cancelled", 7, "active", { cancelled: { reason: "重复", at: 2 } }),
+			make("archived", 8, "review", { archivedAt: 2 }),
+		],
+	};
+	const wire = {
+		v: 1 as const,
+		projectId: snapshot.projectId,
+		workspace: snapshot.workspace,
+		revision: snapshot.revision,
+		updatedAt: snapshot.updatedAt,
+		tasks: snapshot.tasks.map(task => ({
+			id: task.id,
+			number: task.number,
+			title: task.title,
+			...(task.description === undefined ? {} : { description: task.description }),
+			...(task.nextStep === undefined ? {} : { nextStep: task.nextStep }),
+			stage: task.stage,
+			focused: task.focus,
+			acceptance: task.acceptance,
+			evidence: task.evidence,
+			sessions: task.sessions.map(({ presetId, sessionId }) => ({ presetId, sessionId })),
+			...(task.waiting ? { waiting: task.waiting } : {}),
+			...(task.acceptances?.length ? { acceptances: task.acceptances } : {}),
+			...(task.cancelled ? { cancelled: task.cancelled } : {}),
+			...(task.cancellationHistory?.length ? { cancellationHistory: task.cancellationHistory } : {}),
+			...(task.archivedAt === undefined ? {} : { archivedAt: task.archivedAt }),
+			updatedAt: task.updatedAt,
+			revision: task.revision,
+		})),
+	};
+	const summary = projectSummary(snapshot);
+	expect(summary).toMatchObject({ total: 6, done: 1, focused: 1, waiting: 3 });
+	expect(summary.waitingKinds).toEqual(["user", "approval"]);
+	expect(projectProgress(wire)).toEqual(summary);
 });
