@@ -173,9 +173,39 @@ function abortedToolCallTail(messages: readonly AgentMessage[]): boolean {
 	const beforeTurn = messages[turnEnd - 2];
 	return beforeTurn?.role === "toolResult" && beforeTurn.isError === true;
 }
+/** One tool call a confirmed retry would execute again. */
+export interface RetryToolCall {
+	callId: string;
+	name: string;
+}
+
+/** What a retry would do before it mutates the transcript. */
+export interface RetryPlan {
+	retryable: boolean;
+	/** `continue` keeps every recorded tool result; `replay` re-executes the batch. */
+	mode: "continue" | "replay";
+	calls: RetryToolCall[];
+}
+
+export interface RetryOptions {
+	skipCustomTypes?: readonly string[];
+	toolReplay?: boolean;
+	replayCallIds?: readonly string[];
+}
+
+/** What a retry request actually did, reported back to the UI. */
+export interface RetryReceipt extends RetryPlan {
+	started: boolean;
+	refusal?: "busy" | "none" | "replay-not-available" | "replay-plan-changed" | "replay-call-ids-required";
+}
+
+function refuseRetry(refusal: NonNullable<RetryReceipt["refusal"]>): RetryReceipt {
+	return { started: false, retryable: false, mode: "continue", calls: [], refusal };
+}
+
 /**
- * Index of the first trailing failed tool result to strip for a tool replay,
- * or undefined when the tail does not qualify.
+ * The trailing failed/aborted tool batch to strip for a tool replay, or
+ * undefined when the tail does not qualify.
  *
  * Qualifies when the transcript ends in a fully failed/aborted tool batch
  * whose anchor assistant turn completed with runnable arguments
@@ -188,7 +218,7 @@ function abortedToolCallTail(messages: readonly AgentMessage[]): boolean {
  * either — their anchor is the aborted turn itself and its arguments may be
  * truncated, so those are re-generated via a fresh model call instead.
  */
-function toolReplayStart(messages: readonly AgentMessage[]): number | undefined {
+function toolReplayPlan(messages: readonly AgentMessage[]): { start: number; calls: RetryToolCall[] } | undefined {
 	let end = messages.length;
 	const tail = messages[end - 1];
 	if (tail?.role === "assistant") {
@@ -202,18 +232,26 @@ function toolReplayStart(messages: readonly AgentMessage[]): number | undefined 
 	const anchor = messages[start - 1];
 	if (anchor?.role !== "assistant") return undefined;
 	if (anchor.stopReason !== "toolUse" && anchor.stopReason !== "stop") return undefined;
-	const callIds = new Set<string>();
+	const calls = new Map<string, string>();
 	for (const block of anchor.content) {
-		if (block.type === "toolCall") callIds.add(block.id);
+		if (block.type === "toolCall") calls.set(block.id, block.name);
 	}
-	if (end - start !== callIds.size) return undefined;
+	if (end - start !== calls.size) return undefined;
 	for (let i = start; i < end; i++) {
 		const result = messages[i];
-		if (result.role !== "toolResult" || result.isError !== true || !callIds.has(result.toolCallId)) {
+		if (result.role !== "toolResult" || result.isError !== true || !calls.has(result.toolCallId)) {
 			return undefined;
 		}
 	}
-	return start;
+	return { start, calls: [...calls].map(([callId, name]) => ({ callId, name })) };
+}
+
+/** Compare the user-approved call ids with the batch that would actually run. */
+function sameReplayCalls(planned: readonly RetryToolCall[], approved: readonly string[]): boolean {
+	if (planned.length !== approved.length) return false;
+	const approvedSet = new Set(approved);
+	if (approvedSet.size !== approved.length) return false;
+	return planned.every(call => approvedSet.has(call.callId));
 }
 
 /** Result shape shared with automatic maintenance recovery. */
@@ -3172,20 +3210,79 @@ export class TurnRecovery {
 	 * context. In that case, the persisted display transcript remains the source
 	 * of truth for whether the current branch has a retryable failed tail.
 	 *
-	 * When the failure is a fully failed/aborted tool batch with complete
-	 * arguments (see {@link toolReplayStart}), the retry strips the failed
-	 * results (and the aborted boundary) instead of the whole turn, leaving the
-	 * tool-calling assistant as the tail — the continuation then re-executes
-	 * the same tool calls directly rather than paying a model call to re-issue
-	 * them.
+	 * The default mode is `continue`: every recorded tool result is kept and no
+	 * tool runs again. Only an explicit `toolReplay: true` with the approved
+	 * `replayCallIds` strips a fully failed/aborted batch (see
+	 * {@link toolReplayPlan}) and lets the continuation re-execute those calls.
 	 *
-	 * @returns true if retry was initiated, false if no failed turn to retry or agent is busy
+	 * @returns the actual mode and tool calls; `started` is false when no failed
+	 * turn exists, the agent is busy, no approved call ids were supplied, or a
+	 * requested replay no longer matches.
 	 */
-	async retry(options?: {
-		skipCustomTypes?: readonly string[];
-		hasPrunedTerminalFailure?: boolean;
-	}): Promise<boolean> {
-		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) return false;
+	async retry(options?: RetryOptions & { hasPrunedTerminalFailure?: boolean }): Promise<RetryReceipt> {
+		const inspection = this.#inspectRetry(options);
+		if (inspection.kind !== "ready") return refuseRetry(inspection.kind);
+
+		let mode: RetryPlan["mode"] = "continue";
+		let calls: RetryToolCall[] = [];
+		if (options?.toolReplay === true) {
+			if (!options.replayCallIds?.length) return refuseRetry("replay-call-ids-required");
+			if (!inspection.replay) return refuseRetry("replay-not-available");
+			if (!sameReplayCalls(inspection.replay.calls, options.replayCallIds))
+				return refuseRetry("replay-plan-changed");
+			await this.#stripForToolReplay(inspection.inspected, inspection.replay.start);
+			mode = "replay";
+			calls = inspection.replay.calls;
+		} else if (inspection.activeTurnEnd !== undefined) {
+			// Default continue: keep the failed tool results in context and only
+			// remove the failed/aborted assistant message (and any synthetic
+			// placeholders). The model sees the recorded outcomes and asks for a
+			// fresh action instead of silently repeating side effects.
+			this.#host.agent.replaceMessages([
+				...inspection.messages.slice(0, inspection.activeTurnEnd - 1),
+				...inspection.notices,
+			]);
+		}
+
+		// Reset retry budget for a fresh attempt
+		this.#retryAttempt = 0;
+
+		// Re-attempt the turn
+		this.#host.scheduleAgentContinue({ source: "manual-retry", delayMs: 1 });
+
+		return { started: true, retryable: true, mode, calls };
+	}
+
+	/**
+	 * Report what {@link retry} would do without mutating anything. The browser
+	 * uses this to distinguish continue from an explicit tool replay.
+	 */
+	planRetry(options?: { skipCustomTypes?: readonly string[]; hasPrunedTerminalFailure?: boolean }): RetryPlan {
+		const inspection = this.#inspectRetry(options);
+		if (inspection.kind !== "ready") return { retryable: false, mode: "continue", calls: [] };
+		return {
+			retryable: true,
+			mode: inspection.replay ? "replay" : "continue",
+			calls: inspection.replay?.calls ?? [],
+		};
+	}
+
+	/**
+	 * Shared lookback for planRetry/retry. Returns `busy` while another run owns
+	 * the session, `none` when the tail has nothing retryable, and the inspected
+	 * messages (with the optional replay batch) otherwise.
+	 */
+	#inspectRetry(options?: { skipCustomTypes?: readonly string[]; hasPrunedTerminalFailure?: boolean }):
+		| { kind: "busy" | "none" }
+		| {
+				kind: "ready";
+				messages: AgentMessage[];
+				inspected: AgentMessage[];
+				notices: AgentMessage[];
+				activeTurnEnd: number | undefined;
+				replay?: { start: number; calls: RetryToolCall[] };
+		  } {
+		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) return { kind: "busy" };
 
 		const messages = this.#host.agent.state.messages;
 		const beforeNotices = (items: readonly AgentMessage[]): number => {
@@ -3202,40 +3299,21 @@ export class TurnRecovery {
 		const notices = messages.slice(end);
 		// A pruned failure already left a request-ready transcript.
 		const activeTurnEnd = options?.hasPrunedTerminalFailure ? undefined : retryableAssistantTurnEnd(inspected);
-		if (activeTurnEnd !== undefined) {
-			// Context-changing notices must remain on the persisted branch, including
-			// on immediate cancellation. Keep paired failed results and ask the model
-			// to continue with the new context instead of replaying stale tool calls.
-			const replayStart = notices.length ? undefined : toolReplayStart(inspected);
-			if (replayStart !== undefined) {
-				await this.#stripForToolReplay(inspected, replayStart);
-			} else {
-				// Remove the failed/aborted assistant message plus its synthetic tool
-				// results (same as auto-retry does before re-attempting).
-				this.#host.agent.replaceMessages([...messages.slice(0, activeTurnEnd - 1), ...notices]);
-			}
-		} else if (!options?.hasPrunedTerminalFailure) {
+		if (activeTurnEnd === undefined && !options?.hasPrunedTerminalFailure) {
 			// A restored session already dropped the failed assistant turn (and its
 			// paired synthetic tool results) from provider context, so the persisted
 			// display transcript is the source of truth for a retryable failed tail.
 			const transcriptMessages = this.#host.sessionManager.buildSessionContext({ transcript: true }).messages;
 			if (retryableAssistantTurnEnd(transcriptMessages.slice(0, beforeNotices(transcriptMessages))) === undefined)
-				return false;
-			// The boundary is already gone from active context; when the intact
-			// failed batch is still the tail, replay the tools directly.
-			const replayStart = notices.length ? undefined : toolReplayStart(inspected);
-			if (replayStart !== undefined) {
-				await this.#stripForToolReplay(inspected, replayStart);
-			}
+				return { kind: "none" };
 		}
-
-		// Reset retry budget for a fresh attempt
-		this.#retryAttempt = 0;
-
-		// Re-attempt the turn
-		this.#host.scheduleAgentContinue({ source: "manual-retry", delayMs: 1 });
-
-		return true;
+		// Context-changing notices disable replay: the model must see them before
+		// any tool runs again. A restored session may still carry the intact
+		// failed batch as its active tail even though the failed assistant
+		// boundary is gone, so inspect the active tail regardless of
+		// `activeTurnEnd`.
+		const replay = notices.length === 0 ? toolReplayPlan(inspected) : undefined;
+		return { kind: "ready", messages, inspected, notices, activeTurnEnd, replay };
 	}
 	/**
 	 * Strip the failed tool batch (and any aborted boundary) for a tool replay:

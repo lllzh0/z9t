@@ -88,6 +88,338 @@ describe("AgentSession manual retry", () => {
 		expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "recovered after manual retry" });
 	});
 
+	it("default continue keeps a partially failed batch and runs no tool again", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
+
+		const executed: string[] = [];
+		const schema = type({ value: type("string") });
+		const probe: AgentTool<typeof schema, { value: string }> = {
+			name: "probe",
+			label: "Probe",
+			description: "Counts every execution and fails one value after a partial write",
+			parameters: schema,
+			async execute(_id, { value }) {
+				executed.push(value);
+				if (value === "partial") throw new Error("write failed after a partial side effect");
+				return { content: [{ type: "text", text: `ok:${value}` }] };
+			},
+		};
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [
+						{ type: "toolCall", id: "call_partial", name: "probe", arguments: { value: "partial" } },
+						{ type: "toolCall", id: "call_ok", name: "probe", arguments: { value: "ok" } },
+					],
+					stopReason: "toolUse",
+				},
+				{ content: [], stopReason: "error", errorMessage: "network interrupted after the tool batch" },
+				{ content: ["continuing with the recorded results"], stopReason: "stop" },
+			],
+		});
+		const agent = new Agent({
+			convertToLlm,
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: { model, systemPrompt: ["Test"], tools: [probe], messages: [] },
+			streamFn: mock.stream,
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+			modelRegistry,
+			toolRegistry: new Map([["probe", probe]]),
+		});
+		session.subscribe(() => {});
+
+		await session.prompt("run the mixed batch");
+		await session.waitForIdle();
+		expect(executed).toEqual(["partial", "ok"]);
+
+		const before = session.agent.state.messages.length;
+		expect(session.retryPlan()).toEqual({ retryable: true, mode: "continue", calls: [] });
+		// Planning is read-only: nothing runs or changes until retry is called.
+		expect(session.agent.state.messages.length).toBe(before);
+		expect(executed).toEqual(["partial", "ok"]);
+
+		const receipt = await session.retryDetailed();
+		expect(receipt).toMatchObject({ started: true, mode: "continue", calls: [] });
+		await session.waitForIdle();
+
+		expect(executed).toEqual(["partial", "ok"]);
+		expect(mock.calls.length).toBe(3);
+		expect(lastAgentMessage(session).content).toContainEqual({
+			type: "text",
+			text: "continuing with the recorded results",
+		});
+	});
+
+	it("replays a fully failed batch once only after an exact, explicit confirmation", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
+
+		const executed: string[] = [];
+		const schema = type({ value: type("string") });
+		const probe: AgentTool<typeof schema, { value: string }> = {
+			name: "probe",
+			label: "Probe",
+			description: "Counts every execution and always fails",
+			parameters: schema,
+			async execute(_id, { value }) {
+				executed.push(value);
+				throw new Error(`failed:${value}`);
+			},
+		};
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [
+						{ type: "toolCall", id: "call_fail_a", name: "probe", arguments: { value: "a" } },
+						{ type: "toolCall", id: "call_fail_b", name: "probe", arguments: { value: "b" } },
+					],
+					stopReason: "toolUse",
+				},
+				{ content: [], stopReason: "error", errorMessage: "the next model request failed" },
+				{ content: ["done after the approved replay"], stopReason: "stop" },
+			],
+		});
+		const agent = new Agent({
+			convertToLlm,
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: { model, systemPrompt: ["Test"], tools: [probe], messages: [] },
+			streamFn: mock.stream,
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+			modelRegistry,
+			toolRegistry: new Map([["probe", probe]]),
+		});
+		session.subscribe(() => {});
+
+		await session.prompt("run the failing batch");
+		await session.waitForIdle();
+		expect(executed).toEqual(["a", "b"]);
+
+		const plan = session.retryPlan();
+		expect(plan.retryable).toBe(true);
+		expect(plan.mode).toBe("replay");
+		expect(plan.calls.map(call => call.callId)).toEqual(["call_fail_a", "call_fail_b"]);
+
+		// A replay must name the approved calls; an unbound request is refused.
+		const unbound = await session.retryDetailed({ toolReplay: true });
+		expect(unbound).toMatchObject({ started: false, refusal: "replay-call-ids-required" });
+		expect(executed).toEqual(["a", "b"]);
+
+		// A confirmation that names only part of the batch is refused untouched.
+		const rejected = await session.retryDetailed({
+			toolReplay: true,
+			replayCallIds: ["call_fail_a"],
+		});
+		expect(rejected).toMatchObject({ started: false, refusal: "replay-plan-changed" });
+		expect(executed).toEqual(["a", "b"]);
+
+		const receipt = await session.retryDetailed({
+			toolReplay: true,
+			replayCallIds: plan.calls.map(call => call.callId),
+		});
+		expect(receipt).toMatchObject({ started: true, mode: "replay" });
+		expect(receipt.calls.map(call => call.callId)).toEqual(["call_fail_a", "call_fail_b"]);
+		await session.waitForIdle();
+
+		// Exactly one replay per approved call; the continuation itself runs no tool.
+		expect(executed).toEqual(["a", "b", "a", "b"]);
+		expect(mock.calls.length).toBe(3);
+		expect(lastAgentMessage(session).content).toContainEqual({
+			type: "text",
+			text: "done after the approved replay",
+		});
+	});
+
+	it("plans and replays only the trailing failed batch after an earlier failed batch", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
+
+		const executed: string[] = [];
+		const schema = type({ value: type("string") });
+		const probe: AgentTool<typeof schema, { value: string }> = {
+			name: "probe",
+			label: "Probe",
+			description: "Counts every execution and always fails",
+			parameters: schema,
+			async execute(_id, { value }) {
+				executed.push(value);
+				throw new Error(`failed:${value}`);
+			},
+		};
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [{ type: "toolCall", id: "call_batch_a", name: "probe", arguments: { value: "a" } }],
+					stopReason: "toolUse",
+				},
+				{
+					content: [{ type: "toolCall", id: "call_batch_b", name: "probe", arguments: { value: "b" } }],
+					stopReason: "toolUse",
+				},
+				{ content: [], stopReason: "error", errorMessage: "the next model request failed" },
+				{ content: ["done after the trailing batch"], stopReason: "stop" },
+			],
+		});
+		const agent = new Agent({
+			convertToLlm,
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: { model, systemPrompt: ["Test"], tools: [probe], messages: [] },
+			streamFn: mock.stream,
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+			modelRegistry,
+			toolRegistry: new Map([["probe", probe]]),
+		});
+		session.subscribe(() => {});
+
+		await session.prompt("run two failing batches");
+		await session.waitForIdle();
+		expect(executed).toEqual(["a", "b"]);
+
+		const plan = session.retryPlan();
+		expect(plan.mode).toBe("replay");
+		expect(plan.calls.map(call => call.callId)).toEqual(["call_batch_b"]);
+
+		const receipt = await session.retryDetailed({
+			toolReplay: true,
+			replayCallIds: plan.calls.map(call => call.callId),
+		});
+		expect(receipt).toMatchObject({ started: true, mode: "replay" });
+		expect(receipt.calls.map(call => call.callId)).toEqual(["call_batch_b"]);
+		await session.waitForIdle();
+
+		// Only the trailing call ran a second time.
+		expect(executed).toEqual(["a", "b", "b"]);
+		const persistedResults = session.sessionManager
+			.buildSessionContext({ transcript: true })
+			.messages.filter(
+				(message): message is Extract<typeof message, { role: "toolResult" }> => message.role === "toolResult",
+			);
+		expect(persistedResults.filter(message => message.toolCallId === "call_batch_a")).toHaveLength(1);
+		expect(persistedResults.filter(message => message.toolCallId === "call_batch_b")).toHaveLength(1);
+		expect(lastAgentMessage(session).content).toContainEqual({
+			type: "text",
+			text: "done after the trailing batch",
+		});
+	});
+
+	it("keeps an interrupted result when no replay is confirmed and continue is chosen", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
+
+		const executed: string[] = [];
+		const schema = type({ value: type("string") });
+		const probe: AgentTool<typeof schema, { value: string }> = {
+			name: "probe",
+			label: "Probe",
+			description: "Must not run while the replay is unconfirmed",
+			parameters: schema,
+			async execute(_id, { value }) {
+				executed.push(value);
+				return { content: [{ type: "text", text: `ok:${value}` }] };
+			},
+		};
+		const mock = createMockModel({
+			responses: [{ content: ["answered from the recorded results"], stopReason: "stop" }],
+		});
+		const zeroUsage = {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+		const toolTurn: AssistantMessage = {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "call_interrupted", name: "probe", arguments: { value: "maybe" } }],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: zeroUsage,
+			stopReason: "toolUse",
+			timestamp: Date.now(),
+		};
+		const agent = new Agent({
+			convertToLlm,
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: {
+				model,
+				systemPrompt: ["Test"],
+				tools: [probe],
+				messages: [
+					{ role: "user", content: "run the probe", timestamp: Date.now() },
+					toolTurn,
+					{
+						role: "toolResult",
+						toolCallId: "call_interrupted",
+						toolName: "probe",
+						content: [{ type: "text", text: "Interrupted by user." }],
+						isError: true,
+						timestamp: Date.now(),
+					},
+					{
+						role: "assistant",
+						content: [{ type: "text", text: "" }],
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+						usage: zeroUsage,
+						stopReason: "aborted",
+						errorMessage: "Interrupted by user",
+						timestamp: Date.now(),
+					},
+				],
+			},
+			streamFn: mock.stream,
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+			modelRegistry,
+			toolRegistry: new Map([["probe", probe]]),
+		});
+		session.subscribe(() => {});
+
+		// The user opens the replay plan but cancels: no retry command is sent.
+		const plan = session.retryPlan();
+		expect(plan.mode).toBe("replay");
+		expect(executed).toEqual([]);
+
+		// The ordinary continue action keeps the interrupted result.
+		const receipt = await session.retryDetailed();
+		expect(receipt).toMatchObject({ started: true, mode: "continue" });
+		await session.waitForIdle();
+
+		expect(executed).toEqual([]);
+		expect(mock.calls.length).toBe(1);
+		expect(session.agent.state.messages.map(message => message.role)).toEqual([
+			"user",
+			"assistant",
+			"toolResult",
+			"assistant",
+		]);
+		expect(
+			session.agent.state.messages.some(message => message.role === "toolResult" && message.isError === true),
+		).toBe(true);
+		expect(lastAgentMessage(session).content).toContainEqual({
+			type: "text",
+			text: "answered from the recorded results",
+		});
+	});
+
 	it.each(["retry", "new", "clear", "tree", "switch"])("handles a pruned terminal failure before %s", async action => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
@@ -407,7 +739,7 @@ describe("AgentSession manual retry", () => {
 		it(
 			withNotice
 				? "keeps changed-context notices after retry cancellation and asks the model before repeating tools"
-				: "re-executes the aborted tool call instead of re-issuing it via the model",
+				: "re-executes an explicitly approved aborted tool call instead of re-issuing it via the model",
 			async () => {
 				const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 				if (!model) {
@@ -500,9 +832,12 @@ describe("AgentSession manual retry", () => {
 						content: "Restored files; read again.",
 						display: true,
 					});
-				await expect(session.retry(withNotice ? { skipCustomTypes: ["file-undo"] } : undefined)).resolves.toBe(
-					true,
-				);
+				const approve = session.retryPlan().calls.map(call => call.callId);
+				await expect(
+					session.retry(
+						withNotice ? { skipCustomTypes: ["file-undo"] } : { toolReplay: true, replayCallIds: approve },
+					),
+				).resolves.toBe(true);
 				if (withNotice) {
 					session.clearQueue({ forInterrupt: true });
 					await session.abort();
@@ -684,13 +1019,16 @@ describe("AgentSession manual retry", () => {
 		});
 		session.subscribe(() => {});
 
-		// The user presses Esc while the tool runs, then resumes with /retry.
+		// The user presses Esc while the tool runs, then explicitly approves the
+		// replay while resuming with /retry.
 		const run = session.prompt("run the probe");
 		await firstRunStarted.promise;
 		await session.abort({ reason: USER_INTERRUPT_LABEL });
 		await run.catch(() => {});
 		await session.waitForIdle();
-		await expect(session.retry()).resolves.toBe(true);
+		const approvedReplay = session.retryPlan().calls.map(call => call.callId);
+		expect(approvedReplay).toHaveLength(1);
+		await expect(session.retry({ toolReplay: true, replayCallIds: approvedReplay })).resolves.toBe(true);
 		await session.waitForIdle();
 		expect(probeRuns).toBe(2);
 		expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "done after retry" });

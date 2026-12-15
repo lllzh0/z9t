@@ -450,7 +450,13 @@ import { resolveOpenAIWebsocketPreference } from "./settings-stream-fn";
 import type { ShakeMode, ShakeResult } from "./shake-types";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
-import { TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
+import {
+	TurnRecovery,
+	type RetryOptions,
+	type RetryPlan,
+	type RetryReceipt,
+	type TurnRecoveryHost,
+} from "./turn-recovery";
 import { YieldQueue } from "./yield-queue";
 
 export * from "./agent-session-events";
@@ -11151,14 +11157,32 @@ export class AgentSession implements SettingsScope {
 		return this.#recovery.hasAbortedToolCallTail;
 	}
 
-	/** Retry the last failed assistant turn when idle; opted-in custom notices survive the retry. */
-	async retry(options?: { skipCustomTypes?: readonly string[] }): Promise<boolean> {
+	/**
+	 * Retry the last failed assistant turn when idle; opted-in custom notices
+	 * survive the retry. Defaults to `continue`: recorded tool results stay in
+	 * context and no tool runs again. A caller that has shown the user the actual
+	 * tool calls must pass `toolReplay: true` with the approved `replayCallIds`.
+	 */
+	async retry(options?: RetryOptions): Promise<boolean> {
+		return (await this.retryDetailed(options)).started;
+	}
+
+	/** Report what {@link retry} would do without mutating the transcript. */
+	retryPlan(options?: { skipCustomTypes?: readonly string[] }): RetryPlan {
+		return this.#recovery.planRetry({
+			...options,
+			hasPrunedTerminalFailure: this.#prunedTerminalFailure !== undefined,
+		});
+	}
+
+	/** Same as {@link retry}, but reports the mode and calls that actually ran. */
+	async retryDetailed(options?: RetryOptions): Promise<RetryReceipt> {
 		const retry = () =>
 			this.#recovery.retry({ ...options, hasPrunedTerminalFailure: this.#prunedTerminalFailure !== undefined });
-		const didRetry = await (this.#submissionGuard ? this.#admitSubmission(retry) : retry());
+		const receipt = await (this.#submissionGuard ? this.#admitSubmission(retry) : retry());
 		// An accepted manual retry resumes the run the user previously interrupted.
-		if (didRetry) this.#advisors.autoResumeSuppressed = false;
-		return didRetry;
+		if (receipt.started) this.#advisors.autoResumeSuppressed = false;
+		return receipt;
 	}
 
 	/**
@@ -11167,10 +11191,10 @@ export class AgentSession implements SettingsScope {
 	 * A turn cut off without an exit record (a crash, SIGKILL or power loss records
 	 * none) is first closed the way exit recovery closes one whose exit was recorded:
 	 * its unfinished tool calls get "outcome unknown" results and an interrupted-turn
-	 * abort ends it. That turn is then retried as `/retry` does: a batch whose every
-	 * call was cut off runs again, otherwise the model answers from where the
-	 * transcript stops. A turn that finished, failed, or the user interrupted stays
-	 * as it is.
+	 * abort ends it. The explicit restore then replays that cut-off batch, matching
+	 * the command's documented contract; an ordinary `/retry` keeps the recorded
+	 * results and runs nothing again. A turn that finished, failed, or the user
+	 * interrupted stays as it is.
 	 *
 	 * @returns whether a continuation was scheduled; false while a turn runs, without
 	 * a model, or with nothing left unfinished.
@@ -11190,7 +11214,17 @@ export class AgentSession implements SettingsScope {
 			this.sessionManager.appendMessage(abort);
 			this.agent.replaceMessages(this.buildDisplaySessionContext().messages);
 		}
-		return this.retry();
+		// `omp --restore` is the user's explicit request to resume the cut-off turn:
+		// replay a batch whose every call was cut off, otherwise let the model
+		// continue from the recorded results. Bind restore to the same inspected ids.
+		const plan = this.retryPlan();
+		return (
+			await this.retryDetailed(
+				plan.mode === "replay"
+					? { toolReplay: true, replayCallIds: plan.calls.map(call => call.callId) }
+					: undefined,
+			)
+		).started;
 	}
 
 	// =========================================================================
