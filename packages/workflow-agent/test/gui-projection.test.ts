@@ -1,7 +1,13 @@
 import { expect, test } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
-import { jobSummaries, MAX_ENTRY_CHARS, sessionSummaries, transcriptEntriesFromMessages } from "../src/gui/projection";
+import {
+	describeRetryPlan,
+	jobSummaries,
+	MAX_ENTRY_CHARS,
+	sessionSummaries,
+	transcriptEntriesFromMessages,
+} from "../src/gui/projection";
 import type { Job } from "../src/processes/supervisor";
 
 function messages(value: unknown[]): AgentMessage[] {
@@ -479,7 +485,7 @@ test("unknown calls are prioritized over completed operations when the recovery 
 	);
 	const recovery = entries.at(-1)?.recovery;
 	expect(recovery?.completed).toHaveLength(24);
-	expect(recovery?.unknown).toEqual([{ name: "bash" }]);
+	expect(recovery?.unknown).toEqual([{ callId: "call-unknown", name: "bash", target: "sleep 1" }]);
 	expect(recovery?.truncated).toBe(true);
 });
 
@@ -756,4 +762,261 @@ test("malformed image blocks do not shift the shared image index", () => {
 		{ imageIndex: 0, mimeType: "image/png", available: false },
 		{ imageIndex: 1, mimeType: "image/png", available: true },
 	]);
+});
+
+/** One long turn: a prompt at index 0, tool pairs, then a failed assistant reply. */
+function longTurn(totalMessages: number): AgentMessage[] {
+	const model = {
+		api: "anthropic-messages" as const,
+		provider: "anthropic",
+		model: "deepseek-v4.1-flash",
+		usage: {
+			input: 1,
+			output: 1,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 2,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+	};
+	const out: AgentMessage[] = [{ role: "user", content: "ORIGINAL_LONG_REQUIREMENT", timestamp: 1 } as AgentMessage];
+	let call = 0;
+	while (out.length < totalMessages - 1) {
+		if ((totalMessages - 1 - out.length) % 2 === 1) {
+			out.push({
+				role: "developer",
+				content: [{ type: "text", text: `notice ${out.length}` }],
+				timestamp: 2,
+			} as AgentMessage);
+			continue;
+		}
+		out.push({
+			role: "assistant",
+			content: [
+				{
+					type: "toolCall",
+					id: `call-${call}`,
+					name: "read",
+					arguments: { path: `file-${call}.txt` },
+				},
+			],
+			stopReason: "toolUse",
+			...model,
+			timestamp: 3 + call * 2,
+		} as AgentMessage);
+		out.push({
+			role: "toolResult",
+			toolCallId: `call-${call}`,
+			toolName: "read",
+			content: [{ type: "text", text: `result ${call}` }],
+			timestamp: 4 + call * 2,
+		} as AgentMessage);
+		call++;
+	}
+	out.push({
+		role: "assistant",
+		content: [],
+		stopReason: "error",
+		errorMessage: "network interrupted before the reply",
+		...model,
+		timestamp: 10_000,
+	} as AgentMessage);
+	return out;
+}
+
+test("recovery identity is computed before the live 100-message trim at every boundary", () => {
+	for (const total of [99, 100, 101, 102, 150]) {
+		const all = longTurn(total);
+		expect(all).toHaveLength(total);
+		const full = transcriptEntriesFromMessages(all);
+		const fullRecovery = full.findLast(entry => entry.recovery)?.recovery;
+		expect(fullRecovery?.prompt).toBe("ORIGINAL_LONG_REQUIREMENT");
+		expect(fullRecovery?.key).toBeDefined();
+
+		const offset = Math.max(0, all.length - 100);
+		const live = transcriptEntriesFromMessages(all.slice(offset), false, undefined, {
+			recovery: { messages: all, offset },
+		});
+		const liveRecovery = live.findLast(entry => entry.recovery)?.recovery;
+		expect(liveRecovery?.prompt, `prompt at ${total} messages`).toBe("ORIGINAL_LONG_REQUIREMENT");
+		expect(liveRecovery?.key, `key at ${total} messages`).toBe(fullRecovery?.key);
+	}
+});
+
+test("a recovery operation names the failed call and its display target for the replay plan", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{ role: "user", content: "WRITE_AND_FAIL", timestamp: 1 },
+			{
+				role: "assistant",
+				content: [
+					{ type: "toolCall", id: "call-write", name: "write", arguments: { path: "src/report.md" } },
+					{ type: "toolCall", id: "call-bash", name: "bash", arguments: { command: "npm test" } },
+				],
+				stopReason: "toolUse",
+				timestamp: 2,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "call-write",
+				toolName: "write",
+				content: [{ type: "text", text: "disk full" }],
+				isError: true,
+				timestamp: 3,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "call-bash",
+				toolName: "bash",
+				content: [{ type: "text", text: "exit 1" }],
+				isError: true,
+				timestamp: 4,
+			},
+			{
+				role: "assistant",
+				content: [],
+				stopReason: "error",
+				errorMessage: "the next request failed",
+				timestamp: 5,
+			},
+		]),
+	);
+	expect(entries.at(-1)?.recovery?.completed).toEqual([
+		{
+			callId: "call-write",
+			name: "write",
+			status: "failed",
+			target: "src/report.md",
+			summary: "disk full",
+		},
+		{
+			callId: "call-bash",
+			name: "bash",
+			status: "failed",
+			target: "npm test",
+			summary: "exit 1",
+		},
+	]);
+});
+
+test("recovery targets redact credentials from commands and URLs", () => {
+	const entries = transcriptEntriesFromMessages(
+		messages([
+			{ role: "user", content: "REDACT_TARGETS", timestamp: 1 },
+			{
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						id: "call-bash",
+						name: "bash",
+						arguments: { command: "curl -H 'Authorization: Bearer sk-live-secret-123456' https://example.test" },
+					},
+					{
+						type: "toolCall",
+						id: "call-browser",
+						name: "browser",
+						arguments: { url: "https://example.test/?access_token=sk-live-secret-654321" },
+					},
+					{
+						type: "toolCall",
+						id: "call-basic",
+						name: "bash",
+						arguments: {
+							command:
+								"curl -H 'Authorization: Basic dXNlcjpwYXNz' 'https://example.test/?token=plain-token-value&password=hunter2'",
+						},
+					},
+				],
+				stopReason: "toolUse",
+				timestamp: 2,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "call-bash",
+				toolName: "bash",
+				content: [{ type: "text", text: "unauthorized" }],
+				isError: true,
+				timestamp: 3,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "call-browser",
+				toolName: "browser",
+				content: [{ type: "text", text: "unauthorized" }],
+				isError: true,
+				timestamp: 4,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "call-basic",
+				toolName: "bash",
+				content: [{ type: "text", text: "unauthorized" }],
+				isError: true,
+				timestamp: 4,
+			},
+			{ role: "assistant", content: [], stopReason: "error", errorMessage: "network", timestamp: 5 },
+		]),
+	);
+	const completed = entries.at(-1)?.recovery?.completed ?? [];
+	expect(completed).toHaveLength(3);
+	for (const item of completed) {
+		expect(item.target).toContain("[REDACTED]");
+		expect(item.target).not.toContain("sk-live-secret-");
+		expect(item.target).not.toContain("plain-token-value");
+		expect(item.target).not.toContain("hunter2");
+		expect(item.target).not.toContain("dXNlcjpwYXNz");
+	}
+});
+
+test("a long turn exposes only the actual replay batch with its redacted target and last outcome", () => {
+	const history = messages([
+		{ role: "user", content: "long task" },
+		...Array.from({ length: 26 }, (_, i) => [
+			{
+				role: "assistant",
+				content: [{ type: "toolCall", name: "read", id: String(i), arguments: { path: "skip-" + i } }],
+			},
+			{ role: "toolResult", toolCallId: String(i), toolName: "read", content: [{ type: "text", text: "ok" }] },
+		]).flat(),
+		{
+			role: "assistant",
+			content: [
+				{
+					type: "toolCall",
+					id: "late",
+					name: "fetch",
+					arguments: { url: "https://example.test/file?token=private" },
+				},
+			],
+		},
+		{
+			role: "toolResult",
+			toolCallId: "late",
+			toolName: "fetch",
+			isError: true,
+			content: [{ type: "text", text: "request failed" }],
+		},
+	]);
+	const { calls } = describeRetryPlan(history, {
+		mode: "replay",
+		retryable: true,
+		calls: [{ callId: "late", name: "fetch" }],
+	});
+	expect(calls).toHaveLength(1);
+	expect(calls[0]?.target).toContain("example.test/file");
+	expect(calls[0]?.target).not.toContain("private");
+	expect(calls[0]?.lastResult).toBe("request failed");
+});
+
+test("a replay confirmation shows later command lines and flags clipped targets", () => {
+	const target = (command: string) =>
+		describeRetryPlan(
+			messages([
+				{ role: "assistant", content: [{ type: "toolCall", id: "cmd", name: "bash", arguments: { command } }] },
+			]),
+			{ mode: "replay", retryable: true, calls: [{ callId: "cmd", name: "bash" }] },
+		).calls[0]?.target;
+	expect(target("cd docs\nprintf draft > report.md")).toContain("report.md");
+	expect(target("cd docs\n" + "x".repeat(300))).toContain("…");
 });

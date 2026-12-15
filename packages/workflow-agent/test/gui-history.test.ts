@@ -600,3 +600,84 @@ test("slicing never splits a surrogate pair at the 8,000 boundary", async () => 
 		await cleanup(seeded);
 	}
 });
+
+function longFailedTurn(total: number): Message[] {
+	const model = {
+		api: "anthropic-messages" as const,
+		provider: "anthropic",
+		model: "deepseek-v4.1-flash",
+		usage: {
+			input: 1,
+			output: 1,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 2,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+	};
+	const out: Message[] = [userMessage("ORIGINAL_LONG_REQUIREMENT", 1)];
+	let call = 0;
+	while (out.length < total - 2) {
+		if ((total - 2 - out.length) % 2 === 1) {
+			out.push({
+				role: "developer",
+				content: [{ type: "text", text: `notice ${out.length}` }],
+				timestamp: 2,
+			} as Message);
+			continue;
+		}
+		out.push({
+			role: "assistant",
+			content: [{ type: "toolCall", id: `call-${call}`, name: "read", arguments: { path: `file-${call}.txt` } }],
+			stopReason: "toolUse",
+			...model,
+			timestamp: 3 + call * 2,
+		} as Message);
+		out.push({
+			role: "toolResult",
+			toolCallId: `call-${call}`,
+			toolName: "read",
+			content: [{ type: "text", text: `result ${call}` }],
+			timestamp: 4 + call * 2,
+		} as Message);
+		call++;
+	}
+	out.push({
+		role: "assistant",
+		content: [],
+		stopReason: "error",
+		errorMessage: "network interrupted before the reply",
+		...model,
+		timestamp: 10_000,
+	} as Message);
+	return out;
+}
+
+test("a 102-message failed turn keeps one recovery key across live trim, refresh and restart", async () => {
+	const seeded = await seedSession(() => longFailedTurn(102));
+	try {
+		const root = { sessionDir: seeded.sessionDir, blobRoots: [] };
+		const key = { presetId: "default", sessionId: seeded.sessionId };
+		// Refresh / restart both go through the persisted file with no in-memory
+		// state, so two independent reads must agree with each other.
+		const first = await readTranscriptPage({ root, key, limit: 100 });
+		const second = await readTranscriptPage({ root, key, limit: 100 });
+		const expected = transcriptEntriesFromMessages(longFailedTurn(102)).findLast(
+			entry => entry.recovery,
+		)?.recovery?.key;
+		expect(expected).toBeDefined();
+		expect(first.entries.findLast(entry => entry.recovery)?.recovery?.key).toBe(expected);
+		expect(second.entries.findLast(entry => entry.recovery)?.recovery?.key).toBe(expected);
+
+		// The live worker projects only the last 100 messages but must compute
+		// recovery identity from the complete turn.
+		const all = longFailedTurn(102);
+		const live = transcriptEntriesFromMessages(all.slice(2), false, undefined, {
+			recovery: { messages: all, offset: 2 },
+		});
+		expect(live.findLast(entry => entry.recovery)?.recovery?.key).toBe(expected);
+		expect(live.findLast(entry => entry.recovery)?.recovery?.prompt).toBe("ORIGINAL_LONG_REQUIREMENT");
+	} finally {
+		await cleanup(seeded);
+	}
+});

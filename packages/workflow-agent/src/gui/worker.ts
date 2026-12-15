@@ -12,7 +12,6 @@ import { codeMode, setCodeMode } from "../code-mode/control";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
-import { imageDecodeFailureReason } from "@oh-my-pi/pi-tui/chat/image-loading";
 import { prompt } from "@oh-my-pi/pi-utils";
 import chatWorkRequest from "../prompts/chat-work-request.md" with { type: "text" };
 import chatWorkDelivery from "../prompts/chat-work-delivery.md" with { type: "text" };
@@ -22,12 +21,8 @@ import { SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-co
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { setSessionArchived, setSessionPinned } from "@oh-my-pi/pi-coding-agent/session/session-pins";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { parseImageMetadata, sanitizeText } from "@oh-my-pi/pi-utils";
+import { sanitizeText } from "@oh-my-pi/pi-utils";
 import {
-	IMAGE_ATTACHMENT_MIME_TYPES,
-	MAX_IMAGE_ATTACHMENTS,
-	MAX_IMAGE_ATTACHMENT_BYTES,
-	MAX_IMAGE_ATTACHMENT_TOTAL_BYTES,
 	MAX_INTERACTION_DETAIL_CHARS,
 	steeringAuthorizationNotice,
 	latestRecoveryEntry,
@@ -57,6 +52,7 @@ import type {
 	ProjectSnapshotWire,
 	QueuedMessage,
 	ResourceSummary,
+	RetryPlanWire,
 	RuntimeScope,
 	RuntimeSnapshot,
 	RuntimeUsageSnapshot,
@@ -121,6 +117,13 @@ import {
 	restoreChanges as restoreJournalChanges,
 	type RestoreChangeInput,
 } from "./changes";
+import { imageContentsFromWire } from "./image-attachments";
+import {
+	loadPausedEntries,
+	pauseScopeKey,
+	savePausedEntries,
+	type PausedEntry,
+} from "./paused-messages";
 import {
 	listSessions,
 	readSessionAttachment,
@@ -135,7 +138,7 @@ import {
 import { researchSourceDetail, researchSourceList } from "./research";
 import { SessionSearch } from "./search";
 import { InteractionBroker, type InteractionRequest } from "./interaction-broker";
-import { jobSummaries, transcriptEntriesFromMessages } from "./projection";
+import { describeRetryPlan, jobSummaries, transcriptEntriesFromMessages } from "./projection";
 import { classifyCompactionFailure, RuntimeActivityTracker, runtimeStatus } from "./runtime-activity";
 import {
 	GUI_WORKER_TOKEN_ENV,
@@ -146,62 +149,6 @@ import {
 } from "./worker-protocol";
 
 const chatWorkOrigin = new AsyncLocalStorage<string>();
-/** A compressed payload can decode into a huge raster; cap the decoded budget too. */
-const MAX_DECODED_IMAGE_PIXELS = 24_000_000;
-
-/**
- * Re-checks browser image attachments inside the worker. The protocol parser
- * already bounded them, but the model capability and decodability are only
- * known here; rejecting before prompt admission keeps the draft intact.
- */
-async function imageContentsFromWire(images: readonly ImageAttachmentWire[] | undefined): Promise<ImageContent[]> {
-	if (!images?.length) return [];
-	if (images.length > MAX_IMAGE_ATTACHMENTS)
-		throw new Error(`每条消息最多附加 ${MAX_IMAGE_ATTACHMENTS} 张图片`);
-	let total = 0;
-	const contents: ImageContent[] = [];
-	for (const [index, image] of images.entries()) {
-		if (!(IMAGE_ATTACHMENT_MIME_TYPES as readonly string[]).includes(image.mimeType))
-			throw new Error(`第 ${index + 1} 张图片格式不受支持`);
-		if (!/^[A-Za-z0-9+/]+={0,2}$/.test(image.data)) throw new Error(`第 ${index + 1} 张图片数据无效`);
-		const bytes = Buffer.from(image.data, "base64");
-		if (!bytes.length) throw new Error(`第 ${index + 1} 张图片为空`);
-		if (bytes.toString("base64").replace(/=+$/, "") !== image.data.replace(/=+$/, ""))
-			throw new Error(`第 ${index + 1} 张图片数据损坏`);
-		if (bytes.length > MAX_IMAGE_ATTACHMENT_BYTES) throw new Error(`第 ${index + 1} 张图片超过单张大小上限`);
-		const detected = parseImageMetadata(bytes.subarray(0, 64));
-		if (!detected)
-			throw new Error(`第 ${index + 1} 张图片不是可识别的 PNG、JPEG、GIF 或 WebP 文件`);
-		if (detected.mimeType !== image.mimeType.toLowerCase())
-			throw new Error(`第 ${index + 1} 张图片声明为 ${image.mimeType}，实际内容是 ${detected.mimeType}`);
-		total += bytes.length;
-		if (total > MAX_IMAGE_ATTACHMENT_TOTAL_BYTES) throw new Error("图片总量超过每条消息上限");
-		const content: ImageContent = { type: "image", data: image.data, mimeType: image.mimeType };
-		const failure = await imageDecodeFailureReason(content, { maxPixels: MAX_DECODED_IMAGE_PIXELS });
-		if (failure) {
-			if (/maxPixels/i.test(failure))
-				throw new Error(
-					`第 ${index + 1} 张图片解码后超过 ${MAX_DECODED_IMAGE_PIXELS / 10_000} 万像素上限`,
-				);
-			throw new Error(`第 ${index + 1} 张图片无法解码：${failure}`);
-		}
-		contents.push(content);
-	}
-	return contents;
-}
-
-interface PausedEntry extends PausedMessage, RestoredQueuedMessage {
-	/**
-	 * Project/preset/session identity the message was paused in. Ids are only
-	 * resumable in that session; a stop that races a session switch must not make
-	 * the old queue addressable in the replacement session.
-	 */
-	sessionKey: string;
-}
-
-function pauseScopeKey(scope: RuntimeScope): string {
-	return `${scope.projectId}\u0000${scope.presetId}\u0000${scope.sessionId}`;
-}
 
 /** Adds the persisted source id to linkable entries, leaving notices/customs alone. */
 function sourcedEntries(entries: TranscriptEntry[], sourceId: string): TranscriptEntry[] {
@@ -306,15 +253,26 @@ function projectWire(
 			...(task.waiting ? { waiting: { kind: task.waiting.kind, reason: task.waiting.reason } } : {}),
 			...(task.acceptances?.length
 				? {
-						acceptances: task.acceptances.map(({ version, at, criteria, evidence }) => ({
+						acceptances: task.acceptances.map(({ version, at, criteria, evidence, legacy, atUnknown }) => ({
 							version,
 							at,
 							criteria,
 							evidence,
+							...(legacy === undefined ? {} : { legacy }),
+							...(atUnknown === undefined ? {} : { atUnknown }),
 						})),
 					}
 				: {}),
 			...(task.cancelled ? { cancelled: { reason: task.cancelled.reason, at: task.cancelled.at } } : {}),
+			...(task.cancellationHistory?.length
+				? {
+						cancellationHistory: task.cancellationHistory.map(({ reason, at, reopenedAt }) => ({
+							reason,
+							at,
+							...(reopenedAt === undefined ? {} : { reopenedAt }),
+						})),
+					}
+				: {}),
 			...(task.archivedAt === undefined ? {} : { archivedAt: task.archivedAt }),
 			updatedAt: task.updatedAt,
 			revision: task.revision,
@@ -463,13 +421,16 @@ class WorkerInteractions {
 	}
 }
 
-class WorkerRuntime implements RuntimePort {
+export class WorkerRuntime implements RuntimePort {
 	readonly #host: Host;
 	readonly #scope: () => RuntimeScope;
 	readonly #actions: ProductActions;
 	readonly #queued = new WeakMap<AgentMessage, { view: QueuedMessage; messages: readonly AgentMessage[] }>();
 	/** Stopped-but-undelivered user messages; never part of the agent queues. */
 	readonly #paused: PausedEntry[] = [];
+	/** Ids whose explicit resume is still awaiting admission; they stay paused until admitted. */
+	readonly #pausedResuming = new Set<string>();
+	#pausedPersistTail: Promise<void> = Promise.resolve();
 	#stopTask?: Promise<void>;
 	#stopTaskScope?: RuntimeScope;
 	#stopUnconfirmed = false;
@@ -480,6 +441,7 @@ class WorkerRuntime implements RuntimePort {
 	readonly #activity: RuntimeActivityTracker;
 	#manualCompaction?: { since: number };
 	#usageCache?: { key: string; value: RuntimeUsageSnapshot };
+	#goalResumePending = false;
 	/** Recovery actions the user gave up on, keyed by runtime session scope. */
 	readonly #dismissedRecovery = new Map<string, Set<string>>();
 	#changed: () => void = () => {};
@@ -601,20 +563,25 @@ class WorkerRuntime implements RuntimePort {
 
 	/**
 	 * Session usage for the lightweight strip. Context numbers are local
-	 * estimates; cost is omitted when the catalog has no usable pricing so a
-	 * recorded 0 cannot be presented as free.
+	 * estimates. The active model's pricing status is reported separately from
+	 * the session's accumulated cost, which is priced per historical call so
+	 * switching models cannot hide earlier spending. Calls without pricing or
+	 * usage are counted as partial instead of being presented as $0.
 	 */
 	usage(): RuntimeUsageSnapshot | undefined {
 		const session = this.#host.session;
 		const model = this.#host.state.models?.activeModel();
-		const key = `${this.scope().sessionId}:${session.agent.state.messages.length}:${session.contextUsageRevision}:${model?.provider ?? ""}/${model?.id ?? ""}`;
+		const branch = session.sessionManager.getBranchView().length;
+		const pricing = model ? getModelPricingStatus(model) : "unknown";
+		const key = `${this.scope().sessionId}:${session.agent.state.messages.length}:${branch}:${session.contextUsageRevision}:${model?.provider ?? ""}/${model?.id ?? ""}:${pricing}`;
 		if (this.#usageCache?.key === key) return this.#usageCache.value;
 		let value: RuntimeUsageSnapshot;
 		try {
 			const stats = session.getSessionStats();
 			const context = session.getContextUsage();
-			const pricing = model ? getModelPricingStatus(model) : "unknown";
-			const costKnown = pricing === "fixed" || pricing === "free" || pricing === "included";
+			const accumulatedCostUsd = stats.knownCost;
+			const unpricedCalls = stats.unpricedCalls;
+			const costPartial = unpricedCalls > 0;
 			value = {
 				...(context
 					? {
@@ -631,8 +598,11 @@ class WorkerRuntime implements RuntimePort {
 				cacheReadTokens: stats.tokens.cacheRead,
 				cacheWriteTokens: stats.tokens.cacheWrite,
 				totalTokens: stats.tokens.total,
-				...(costKnown ? { costUsd: stats.cost } : {}),
+				...(costPartial ? {} : { costUsd: accumulatedCostUsd }),
 				pricing,
+				accumulatedCostUsd,
+				unpricedCalls,
+				costPartial,
 			};
 		} catch {
 			return undefined;
@@ -667,18 +637,65 @@ class WorkerRuntime implements RuntimePort {
 		this.#changed();
 	}
 
-	/** Retry/continue the last failed or interrupted reply after an explicit click. */
-	async retry(recoveryId?: string): Promise<{ started: true }> {
+	/**
+	 * Report the exact batch the runtime would replay for this failed turn.
+	 * The browser renders only these calls; a later confirmation is re-checked
+	 * against the same plan before anything is stripped.
+	 */
+	async retryPlan(recoveryId: string): Promise<RetryPlanWire> {
+		if (recoveryId !== this.latestRecoveryId())
+			throw new Error("待重试的回答已变化，请重新核对最近消息。");
+		if (this.#manualCompaction) throw new Error("正在整理上下文；请等待完成后再重试。");
+		if (this.status() !== "idle")
+			throw new Error("回答仍在运行或正在自动重试；先停止或等待完成后再重试。");
+		const session = this.#host.session;
+		return describeRetryPlan(session.agent.state.messages, session.retryPlan({ skipCustomTypes: ["file-undo"] }));
+	}
+
+	/**
+	 * Retry/continue the last failed or interrupted reply after an explicit
+	 * click. Without `replayCallIds` this is continue: recorded tool results are
+	 * kept and no tool runs again. A replay is only accepted when the browser
+	 * echoes the exact call ids it showed, and the underlying batch still
+	 * qualifies; otherwise nothing is executed.
+	 */
+	async retry(
+		recoveryId?: string,
+		replayCallIds?: readonly string[],
+	): Promise<{ started: true; mode: "continue" | "replay"; calls: { callId: string; name: string }[] }> {
 		if (recoveryId !== undefined && recoveryId !== this.latestRecoveryId())
 			throw new Error("待重试的回答已变化，请重新核对最近消息。");
 		if (this.#manualCompaction) throw new Error("正在整理上下文；请等待完成后再重试。");
 		if (this.status() !== "idle")
 			throw new Error("回答仍在运行或正在自动重试；先停止或等待完成后再重试。");
-		const started = await this.#host.session.retry({ skipCustomTypes: ["file-undo"] });
-		if (!started) throw new Error("没有可重试的失败或中断回答。");
+		if (replayCallIds !== undefined) {
+			if (!recoveryId) throw new Error("重新执行工具必须指定待恢复的失败回合；未执行任何操作。");
+			if (!replayCallIds.length) throw new Error("重放确认没有指定工具调用；未执行任何操作。");
+			const plan = this.#host.session.retryPlan({ skipCustomTypes: ["file-undo"] });
+			if (!plan.retryable) throw new Error("没有可重试的失败或中断回答。");
+			if (plan.mode !== "replay")
+				throw new Error(
+					"底层恢复计划已变化：这一批工具不再满足整批重放条件，未重新执行；请改用继续回答。",
+				);
+			const planned = plan.calls.map(call => call.callId);
+			const approved = [...replayCallIds];
+			if (planned.length !== approved.length || planned.some(id => !approved.includes(id)))
+				throw new Error("待重放的工具操作已变化，请重新核对后再确认。");
+			const receipt = await this.#host.session.retryDetailed({
+				skipCustomTypes: ["file-undo"],
+				toolReplay: true,
+				replayCallIds: approved,
+			});
+			if (!receipt.started) throw new Error("重放没有被接纳；未执行工具，请重新核对恢复列表。");
+			this.#clearStopUnconfirmed();
+			this.#changed();
+			return { started: true, mode: receipt.mode, calls: receipt.calls };
+		}
+		const receipt = await this.#host.session.retryDetailed({ skipCustomTypes: ["file-undo"] });
+		if (!receipt.started) throw new Error("没有可重试的失败或中断回答。");
 		this.#clearStopUnconfirmed();
 		this.#changed();
-		return { started: true };
+		return { started: true, mode: receipt.mode, calls: receipt.calls };
 	}
 
 	/** Manually compact the session; a second request while running is refused. */
@@ -825,7 +842,6 @@ class WorkerRuntime implements RuntimePort {
 					state.sessions?.assertIdle();
 					if (!selected && !access?.effectiveSkills().some(item => item.filePath === skill.filePath))
 						throw new Error("技能授权已失效，请重新调用");
-					if (decision.userTask) state.policy.setUserTask(decision.userTask);
 					const receipt = await this.#actions.submitPrompt(decision.text, onPromptDispatched =>
 						this.#host.session.promptCustomMessage(
 							{
@@ -839,6 +855,9 @@ class WorkerRuntime implements RuntimePort {
 						),
 					);
 					accepted = receipt.admitted;
+					// Only an admitted skill switches the task later approvals are judged
+					// against; a refused submission keeps the previous review basis.
+					if (accepted && decision.userTask) state.policy.setUserTask(decision.userTask);
 					if (accepted) this.#clearStopUnconfirmed();
 					return receipt;
 				} catch (error) {
@@ -999,19 +1018,26 @@ class WorkerRuntime implements RuntimePort {
 			await this.#stopTask.catch(() => {});
 			assertCurrent();
 		}
-		const scopeKey = pauseScopeKey(target);
 		const task = (async () => {
 			this.#skillPreparation?.abort(new Error("技能调用已取消"));
-			this.#capturePausedMessages(scopeKey);
+			this.#capturePausedMessages(target);
 			let overtaken = false;
 			const result = await this.#actions.stop(() => {
 				if (!sameRuntimeScope(target, this.scope())) {
 					overtaken = true;
 					return false;
 				}
-				this.#capturePausedMessages(scopeKey);
+				this.#capturePausedMessages(target);
 				return true;
 			});
+			try {
+				await this.#persistPausedScopeWithRetry(target);
+			} catch (error) {
+				this.#notify(
+					"warning",
+					`暂停消息未能写入本地存储：${error instanceof Error ? error.message : String(error)}；本次运行内仍可继续或丢弃。`,
+				);
+			}
 			if (overtaken) {
 				this.#stopUnconfirmed = false;
 				this.#notify("warning", "会话已切换，停止未执行；原会话排队消息已暂停，不会在新会话执行。");
@@ -1046,7 +1072,8 @@ class WorkerRuntime implements RuntimePort {
 		this.#changed();
 	}
 
-	#capturePausedMessages(scopeKey: string): void {
+	#capturePausedMessages(target: RuntimeScope): void {
+		const scopeKey = pauseScopeKey(target);
 		const captured = this.#host.session.clearQueue({ forInterrupt: true });
 		const pausedAt = Date.now();
 		const add = ({ text, images }: RestoredQueuedMessage, queue: PausedMessage["queue"]): void => {
@@ -1055,6 +1082,59 @@ class WorkerRuntime implements RuntimePort {
 		};
 		for (const message of captured.steering) add(message, "steer");
 		for (const message of captured.followUp) add(message, "followUp");
+	}
+
+	#persistPausedScope(scope: RuntimeScope): Promise<void> {
+		const scopeKey = pauseScopeKey(scope);
+		const task = this.#pausedPersistTail.catch(() => {}).then(async () => {
+			const entries = this.#paused.filter(entry => entry.sessionKey === scopeKey);
+			const unsaved = await savePausedEntries(this.#host.state.home, scope, entries);
+			if (unsaved.length) {
+				this.#notify(
+					"warning",
+					`暂停列表第 ${unsaved.join("、")} 条因超出存储上限或内容无效仅保留在内存中，重启后会丢失。请在退出前处理。`,
+				);
+			}
+		});
+		this.#pausedPersistTail = task.catch(() => {});
+		return task;
+	}
+
+	async #persistPausedScopeWithRetry(scope: RuntimeScope): Promise<void> {
+		let lastError: unknown;
+		for (let attempt = 0; attempt < 2; attempt++) {
+			try {
+				await this.#persistPausedScope(scope);
+				return;
+			} catch (error) {
+				lastError = error;
+				if (attempt === 0) await Bun.sleep(50);
+			}
+		}
+		throw lastError instanceof Error ? lastError : new Error(String(lastError));
+	}
+
+	/**
+	 * Loads paused entries for the active project/preset/session from its state
+	 * directory. They stay paused and never run until an explicit resume.
+	 * A switch while the file read is in flight discards the stale result.
+	 */
+	async restorePausedMessages(): Promise<number> {
+		const scope = this.scope();
+		const scopeKey = pauseScopeKey(scope);
+		const loaded = await loadPausedEntries(this.#host.state.home, scope);
+		if (!sameRuntimeScope(scope, this.scope()) || pauseScopeKey(this.scope()) !== scopeKey) return 0;
+		if (!loaded.length) return 0;
+		const ids = new Set(this.#paused.map(entry => entry.id));
+		let restored = 0;
+		for (const entry of loaded) {
+			if (entry.sessionKey !== scopeKey || ids.has(entry.id)) continue;
+			this.#paused.push(entry);
+			ids.add(entry.id);
+			restored++;
+		}
+		if (restored > 0) this.#changed();
+		return restored;
 	}
 
 	#notify(level: "info" | "warning" | "error", message: string): void {
@@ -1072,34 +1152,66 @@ class WorkerRuntime implements RuntimePort {
 		// A stop may still be aborting the old turn; resuming into that teardown
 		// could strand the message again.
 		await this.#stopTask;
-		const scopeKey = pauseScopeKey(this.scope());
+		const scope = this.scope();
+		const scopeKey = pauseScopeKey(scope);
 		const index = this.#paused.findIndex(item => item.id === id && item.sessionKey === scopeKey);
 		if (index < 0) return { status: "missing" };
+		if (this.#pausedResuming.has(id))
+			return { status: "refused", error: "这条暂停消息正在继续；请稍候核对，不会重复发送。" };
 		const entry = this.#paused[index]!;
 		if (entry.images?.length && !this.supportsImages())
 			return { status: "refused", error: "当前模型不支持图片输入，消息和图片仍保持暂停。请先切换支持图片的模型。" };
-		this.#paused.splice(index, 1);
-		this.#changed();
+		this.#pausedResuming.add(id);
 		try {
-			const receipt = await this.#submitContent(entry.text, entry.images ?? []);
-			if (receipt.admitted) return { status: "resumed" };
-			this.#paused.splice(index, 0, entry);
+			// Keep the entry and its durable copy until the submission is
+			// admitted; a refusal/crash therefore leaves it paused, not lost.
+			let receipt: { admitted: boolean; error?: string };
+			try {
+				receipt = await this.#submitContent(entry.text, entry.images ?? []);
+			} catch (error) {
+				return { status: "refused", error: error instanceof Error ? error.message : String(error) };
+			}
+			if (!receipt.admitted)
+				return { status: "refused", error: receipt.error ?? "消息未被接纳；仍保持暂停。" };
+			const currentIndex = this.#paused.findIndex(item => item.id === id && item.sessionKey === scopeKey);
+			if (currentIndex >= 0) this.#paused.splice(currentIndex, 1);
 			this.#changed();
-			return { status: "refused", error: receipt.error ?? "消息未被接纳；仍保持暂停。" };
-		} catch (error) {
-			this.#paused.splice(index, 0, entry);
-			this.#changed();
-			return { status: "refused", error: error instanceof Error ? error.message : String(error) };
+			try {
+				await this.#persistPausedScopeWithRetry(scope);
+			} catch (error) {
+				// The message already reached the agent; never pretend it failed to
+				// send. Warn visibly so the user can discard any resurrected copy.
+				this.#notify(
+					"warning",
+					`消息已发送，但本地暂停记录未能删除（${error instanceof Error ? error.message : String(error)}）；重启工作台后这条消息可能再次出现，请核对后丢弃。`,
+				);
+			}
+			return { status: "resumed" };
+		} finally {
+			this.#pausedResuming.delete(id);
 		}
 	}
 
 	/** Drop a paused message without sending anything; repeated calls are no-ops. */
-	discardPausedMessage(id: string): { status: "discarded" | "missing" } {
-		const scopeKey = pauseScopeKey(this.scope());
+	async discardPausedMessage(id: string): Promise<{ status: "discarded" | "missing" }> {
+		if (this.#pausedResuming.has(id))
+			throw new Error("这条暂停消息正在继续；请稍候核对后再决定。");
+		const scope = this.scope();
+		const scopeKey = pauseScopeKey(scope);
 		const index = this.#paused.findIndex(item => item.id === id && item.sessionKey === scopeKey);
 		if (index < 0) return { status: "missing" };
+		const entry = this.#paused[index]!;
 		this.#paused.splice(index, 1);
 		this.#changed();
+		try {
+			await this.#persistPausedScopeWithRetry(scope);
+		} catch (error) {
+			this.#paused.splice(index, 0, entry);
+			this.#changed();
+			throw new Error(
+				`丢弃未完成：无法更新本地暂停记录（${error instanceof Error ? error.message : String(error)}）；消息仍保持暂停。`,
+			);
+		}
 		return { status: "discarded" };
 	}
 
@@ -1112,10 +1224,13 @@ class WorkerRuntime implements RuntimePort {
 		return this.#paused.filter(item => item.sessionKey === scopeKey).length;
 	}
 
-	/** A switch completed while an old-session pause was captured; keep it visible. */
-	sessionActivated(): void {
+	/** Load the activated session's paused entries and warn about stranded old-session pauses. */
+	async sessionActivated(): Promise<void> {
+		const restored = await this.restorePausedMessages();
 		const scopeKey = pauseScopeKey(this.scope());
 		const stale = this.#paused.filter(item => item.sessionKey !== scopeKey).length;
+		if (restored > 0)
+			this.#notify("info", `已恢复 ${restored} 条暂停消息；不会自动发送，请继续或丢弃。`);
 		if (stale > 0)
 			this.#notify(
 				"warning",
@@ -1129,10 +1244,78 @@ class WorkerRuntime implements RuntimePort {
 	}
 
 	async resumeGoal(): Promise<void> {
+		if (this.#goalResumePending) throw new Error("目标正在继续处理中；请勿重复点击。");
+		const session = this.#host.session;
+		const current = session.getGoalModeState();
+		if (current?.enabled && current.goal?.status === "active")
+			throw new Error("目标已在运行，无需重复继续。");
 		if (this.status() !== "idle")
 			throw new Error("回答仍在运行或正在整理上下文；先停止或等待完成后再继续目标。");
-		await this.#host.session.goalRuntime.resumeGoal();
-		this.#changed();
+		if (
+			this.#skillPreparation ||
+			session.queuedMessageCount > 0 ||
+			session.hasAdmittedSubmission ||
+			session.hasPostPromptWork ||
+			session.hasPendingAsyncWork() ||
+			session.hasActiveEphemeralTurns ||
+			session.isSessionTransitioning ||
+			this.#host.state.sessions?.busy === true ||
+			this.#host.state.models?.busy === true
+		)
+			throw new Error("当前会话仍在准备、排队或等待后台工作完成；请先处理后再继续目标。");
+		if (this.plan() || session.getPlanModeState()?.enabled)
+			throw new Error("计划模式不能恢复持续目标；请先切回执行模式（不会自动切换模式）。");
+		if (!current?.goal) throw new Error("没有可继续的暂停目标。");
+		if (
+			current.goal.status === "budget-limited" ||
+			(current.goal.tokenBudget !== undefined && current.goal.tokensUsed >= current.goal.tokenBudget)
+		)
+			throw new Error("目标预算已耗尽；请先增加预算或放弃目标后再继续。");
+		if (current.goal.status !== "paused")
+			throw new Error(`目标当前状态为 ${String(current.goal.status)}，不能继续。`);
+		this.#goalResumePending = true;
+		try {
+			await session.goalRuntime.resumeGoal();
+			const rollbackPaused = async (reason: string): Promise<never> => {
+				try {
+					await session.goalRuntime.pauseGoal();
+				} catch (rollbackError) {
+					throw new Error(
+						`${reason}；回滚目标为暂停状态失败：${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`,
+					);
+				}
+				throw new Error(`${reason}；目标已恢复为暂停状态。`);
+			};
+			const prompt = session.goalRuntime.buildContinuationPrompt();
+			if (!prompt) return await rollbackPaused("目标没有生成可继续的内容");
+			const started = Promise.withResolvers<{ ok: true } | { ok: false; error: string }>();
+			let dispatched = false;
+			const submission = session.promptCustomMessage(
+				{ customType: "goal-continuation", content: prompt, display: false },
+				{
+					onPromptDispatched: () => {
+						dispatched = true;
+						started.resolve({ ok: true });
+					},
+				},
+			);
+			void submission.then(
+				ok => {
+					if (!ok) started.resolve({ ok: false, error: "目标续跑请求未被接纳。" });
+					else started.resolve({ ok: true });
+				},
+				(error: unknown) => {
+					const message = error instanceof Error ? error.message : String(error);
+					if (dispatched) this.#notify("error", `目标续跑失败：${message}`);
+					started.resolve({ ok: false, error: message });
+				},
+			);
+			const outcome = await started.promise;
+			if (!outcome.ok) return await rollbackPaused(`目标续跑请求未被接纳：${outcome.error}`);
+			this.#changed();
+		} finally {
+			this.#goalResumePending = false;
+		}
 	}
 
 	async dropGoal(): Promise<void> {
@@ -1282,8 +1465,8 @@ class WorkerWorkspace implements WorkspacePort {
 	}
 	/** Installed once the runtime exists; paused messages pin their session. */
 	pausedMessagesPending: (key?: SessionKey) => number = () => 0;
-	/** Installed once the runtime exists; warns when a switch stranded old-session pauses. */
-	onSessionActivated: () => void = () => {};
+	/** Installed once the runtime exists; loads owned pauses and warns about stranded ones. */
+	onSessionActivated: () => void | Promise<void> = () => {};
 
 	constructor(
 		host: Host,
@@ -1332,10 +1515,10 @@ class WorkerWorkspace implements WorkspacePort {
 		return workspaceSessionRoot(home, cwd, presetId, presetId === this.#presetId() ? sessionDirectory : undefined);
 	}
 
-	#activateGeneration(): void {
+	async #activateGeneration(): Promise<void> {
 		this.#generation++;
 		this.#interactions.attach(this.scope());
-		this.onSessionActivated();
+		await this.onSessionActivated();
 		this.#onActivated();
 	}
 
@@ -1410,7 +1593,7 @@ class WorkerWorkspace implements WorkspacePort {
 		// A new session owns no paused entries. Pauses captured while the switch
 		// awaited stay keyed to the old session and are surfaced by
 		// onSessionActivated instead of failing this already-committed switch.
-		this.#activateGeneration();
+		await this.#activateGeneration();
 		this.#changed();
 		this.#notifyWorkspace(
 			"info",
@@ -1433,7 +1616,7 @@ class WorkerWorkspace implements WorkspacePort {
 		await this.#sidechat().cancelActive();
 		await sessions.fork(source, key.sessionId, sourceId);
 		// The fork is a new session; old-session pauses stay keyed to the source.
-		this.#activateGeneration();
+		await this.#activateGeneration();
 		this.#changed();
 		return { presetId: this.#presetId(), sessionId: this.#host.state.sessionId };
 	}
@@ -1452,7 +1635,7 @@ class WorkerWorkspace implements WorkspacePort {
 		// raced an earlier switch); the keyed view shows them after activation.
 		// Do not re-assert here: the switch has committed and must emit its
 		// generation/snapshot.
-		this.#activateGeneration();
+		await this.#activateGeneration();
 		this.#changed();
 		this.#notifyWorkspace(
 			"info",
@@ -2178,6 +2361,9 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 	);
 	workspace.pausedMessagesPending = key => runtime.pausedMessagesPending(key);
 	workspace.onSessionActivated = () => runtime.sessionActivated();
+	// Restore this session's paused queue before the first snapshot; loaded
+	// entries stay paused and require an explicit resume command.
+	await runtime.restorePausedMessages();
 	const runtimeSnapshot = (): RuntimeSnapshot => {
 		const usage = runtime.usage();
 		const compaction = runtime.compactionState();
@@ -2342,7 +2528,12 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 		// live surface keeps only the last 100 but ids stay globally addressable.
 		const localSources = new Map<number, string>();
 		for (const [index, id] of sources) if (index >= offset) localSources.set(index - offset, id);
-		completedEntries = transcriptEntriesFromMessages(messages, false, localSources).map(entry => {
+		completedEntries = transcriptEntriesFromMessages(messages, false, localSources, {
+			// Recovery identity must be computed before the display trim: a long
+			// turn's prompt may sit outside the last 100 messages, and a key based
+			// on the clipped slice would never match the full history read.
+			recovery: { messages: all, offset },
+		}).map(entry => {
 			const [base, ...rest] = entry.id.split(":");
 			return { ...entry, id: `history:${Number(base) + offset}:${rest.join(":")}` };
 		});

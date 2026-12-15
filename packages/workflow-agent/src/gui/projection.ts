@@ -7,6 +7,7 @@ import {
 	type JobSummary,
 	type RecoveryOperation,
 	type RecoveryUnknownOperation,
+	type RetryPlanWire,
 	type SessionSummary,
 	type TranscriptEntry,
 	type TranscriptImageWire,
@@ -48,7 +49,7 @@ interface ReadableContentBlock {
 	text?: unknown;
 	name?: unknown;
 	id?: unknown;
-	arguments?: { path?: unknown };
+	arguments?: { path?: unknown; file_path?: unknown; command?: unknown; url?: unknown };
 }
 
 interface ReadableMessage {
@@ -209,6 +210,22 @@ interface TurnOperations {
 	truncated: boolean;
 }
 
+/** Display-safe object of a tool call, used to name the target before a replay. */
+function operationTarget(block: ReadableContentBlock): string | undefined {
+	const args = block.arguments;
+	if (!args) return undefined;
+	for (const candidate of [args.path, args.file_path, args.command, args.url]) {
+		if (typeof candidate !== "string" || !candidate.trim()) continue;
+		// Commands and URLs can embed credentials; use the same redaction as
+		// tool results plus common query/header forms before crossing to the browser.
+		let safe = String(redact(sanitizeText(candidate)));
+		safe = safe.replace(/([?&](?:token|access_token|password|secret)=)[^&\s]+/gi, "$1[REDACTED]");
+		safe = safe.replace(/(Authorization:\s*Basic\s+)[A-Za-z0-9+/=]+/gi, "$1[REDACTED]");
+		return displayLine(safe.replace(/\r\n?|\n/g, " ↵ "), 240);
+	}
+	return undefined;
+}
+
 /**
  * A restored process-exit/fork result says the side effect was not observed.
  * An interrupted tool result is also not a completed operation, so both stay
@@ -235,7 +252,11 @@ function unknownToolOutcome(message: ReadableMessage, text: string): boolean {
  * failed assistant reply. Calls without a recorded result stay in `unknown` so
  * the browser can warn that a retry may run them again.
  */
-function turnOperations(messages: readonly AgentMessage[], endExclusive: number): TurnOperations {
+function turnOperations(
+	messages: readonly AgentMessage[],
+	endExclusive: number,
+	selected?: ReadonlySet<string>,
+): TurnOperations {
 	let start = 0;
 	for (let index = endExclusive - 1; index >= 0; index--) {
 		if (readable(messages[index]!).role === "user") {
@@ -243,7 +264,7 @@ function turnOperations(messages: readonly AgentMessage[], endExclusive: number)
 			break;
 		}
 	}
-	const calls = new Map<string, string>();
+	const calls = new Map<string, { name: string; target?: string }>();
 	const results = new Map<string, RecoveryOperation>();
 	for (let index = start; index < endExclusive; index++) {
 		const message = readable(messages[index]!);
@@ -251,36 +272,67 @@ function turnOperations(messages: readonly AgentMessage[], endExclusive: number)
 			for (const block of message.content as ReadableContentBlock[]) {
 				if (block?.type !== "toolCall" || typeof block.name !== "string") continue;
 				const callId = typeof block.id === "string" ? block.id : undefined;
-				if (callId) calls.set(callId, block.name);
+				if (callId && (!selected || selected.has(callId))) {
+					const target = operationTarget(block);
+					calls.set(callId, { name: block.name, ...(target ? { target } : {}) });
+				}
 			}
 			continue;
 		}
 		if (message.role !== "toolResult") continue;
 		const callId = typeof message.toolCallId === "string" ? message.toolCallId : undefined;
-		if (!callId) continue;
+		if (!callId || (selected && !selected.has(callId))) continue;
 		const text = textOfContent(message.content).trim();
 		if (unknownToolOutcome(message, text)) continue;
+		const call = calls.get(callId);
 		results.set(callId, {
-			name: typeof message.toolName === "string" ? message.toolName : (calls.get(callId) ?? "tool"),
+			callId,
+			name: typeof message.toolName === "string" ? message.toolName : (call?.name ?? "tool"),
 			status: message.isError === true ? "failed" : "succeeded",
+			...(call?.target ? { target: call.target } : {}),
 			...(text ? { summary: displayLine(text) } : {}),
 		});
 	}
 	const completedAll: RecoveryOperation[] = [];
 	const unknownAll: RecoveryUnknownOperation[] = [];
-	for (const [callId, name] of calls) {
+	for (const [callId, call] of calls) {
 		const result = results.get(callId);
 		if (result) completedAll.push(result);
-		else unknownAll.push({ name });
+		else
+			unknownAll.push({
+				callId,
+				name: call.name,
+				...(call.target ? { target: call.target } : {}),
+			});
 	}
 	// Unknown calls are the risky ones: include them first, then spend the
 	// remaining budget on completed operations. Both orderings stay stable.
-	const unknown = unknownAll.slice(0, MAX_RECOVERY_OPERATIONS);
-	const completed = completedAll.slice(0, Math.max(0, MAX_RECOVERY_OPERATIONS - unknown.length));
+	const limit = selected?.size ?? MAX_RECOVERY_OPERATIONS;
+	const unknown = unknownAll.slice(0, limit);
+	const completed = completedAll.slice(0, Math.max(0, limit - unknown.length));
 	return {
 		completed,
 		unknown,
 		truncated: completed.length < completedAll.length || unknown.length < unknownAll.length,
+	};
+}
+
+/** Bind safe descriptions to exactly the calls in the runtime plan, even beyond the preview limit. */
+export function describeRetryPlan(messages: readonly AgentMessage[], plan: RetryPlanWire): RetryPlanWire {
+	if (plan.mode !== "replay" || !plan.calls.length) return plan;
+	const ids = new Set(plan.calls.map(call => call.callId));
+	const { completed, unknown } = turnOperations(messages, messages.length, ids);
+	const details = new Map<string | undefined, RecoveryOperation | RecoveryUnknownOperation>();
+	for (const item of [...completed, ...unknown]) details.set(item.callId, item);
+	return {
+		...plan,
+		calls: plan.calls.map(call => {
+			const item = details.get(call.callId);
+			const lastResult = item && "status" in item
+				? item.summary || (item.status === "failed" ? "失败（未记录摘要）" : "成功")
+				: "上次结果未知，操作可能已生效";
+			return { ...call, ...(item?.target ? { target: item.target } : {}), lastResult };
+		}),
 	};
 }
 
@@ -414,6 +466,17 @@ function hasLaterInterruptedResult(messages: readonly AgentMessage[], from: numb
 	return false;
 }
 
+/** Extra context for a displayed slice of a larger transcript. */
+export interface TranscriptProjectionContext {
+	/**
+	 * Complete message list used only to compute recovery identity for the
+	 * displayed slice (`messages[0]` is `recovery.messages[offset]`). The live
+	 * surface trims to the last 100 messages for display; the failed turn must
+	 * still see its original prompt and tool batch so refresh/restart keys match.
+	 */
+	recovery?: { messages: readonly AgentMessage[]; offset: number };
+}
+
 /**
  * Projects persisted agent messages into the browser-safe transcript contract.
  * Thinking blocks and provider payloads never cross. A call can show its
@@ -423,7 +486,10 @@ export function transcriptEntriesFromMessages(
 	messages: readonly AgentMessage[],
 	searchText = false,
 	sources?: ReadonlyMap<number, string>,
+	context?: TranscriptProjectionContext,
 ): TranscriptEntry[] {
+	const recoveryMessages = context?.recovery?.messages ?? messages;
+	const recoveryOffset = context?.recovery?.offset ?? 0;
 	const outcomes = new Map<string, "succeeded" | "failed">();
 	for (const raw of messages) {
 		const message = readable(raw);
@@ -437,6 +503,7 @@ export function transcriptEntriesFromMessages(
 		const message = readable(raw);
 		const messageAt = at(message);
 		const base = `${index}`;
+		const recoveryIndex = index + recoveryOffset;
 		if (raw.role === "custom") {
 			// A chat-window dispatch is a distinct execution boundary. Keeping its
 			// id in the transcript lets file changes stay grouped per dispatch even
@@ -537,7 +604,7 @@ export function transcriptEntriesFromMessages(
 					typeof message.errorMessage === "string" && message.errorMessage.trim()
 						? message.errorMessage
 						: "模型请求失败（未返回原因）";
-				const recovery = assistantRecovery(messages, message, index);
+				const recovery = assistantRecovery(recoveryMessages, message, recoveryIndex);
 				entries.push(
 					entry(`${base}:error`, "notice", text, messageAt, {
 						error: true,
@@ -545,7 +612,7 @@ export function transcriptEntriesFromMessages(
 					}),
 				);
 			} else if (!searchText && raw.role === "assistant" && raw.stopReason === "aborted" && isUserInterruptAbort(raw)) {
-				const recovery = assistantRecovery(messages, message, index);
+				const recovery = assistantRecovery(recoveryMessages, message, recoveryIndex);
 				entries.push(
 					entry(`${base}:stopped`, "notice", "回答已停止", messageAt, {
 						...(recovery ? { recovery } : {}),
@@ -614,8 +681,8 @@ export function transcriptEntriesFromMessages(
 					...(message.isError === true ? { error: true } : {}),
 				}),
 			);
-			if (!searchText && !hasLaterInterruptedResult(messages, index)) {
-				const stopped = interruptedToolRecovery(messages, message, text, index);
+			if (!searchText && !hasLaterInterruptedResult(recoveryMessages, recoveryIndex)) {
+				const stopped = interruptedToolRecovery(recoveryMessages, message, text, recoveryIndex);
 				if (stopped)
 					entries.push(
 						entry(`${base}:stopped`, "notice", "回答已停止", messageAt, {

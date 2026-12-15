@@ -194,17 +194,24 @@ export type ModelFailureKind =
 export interface RecoveryOperation {
 	name: string;
 	status: "succeeded" | "failed";
+	/** Provider tool-call id; lets the browser bind a replay confirmation to exact calls. */
+	callId?: string;
+	/** Display-safe object the tool acted on (path or command summary). */
+	target?: string;
 	summary?: string;
 }
 
 export interface RecoveryUnknownOperation {
 	name: string;
+	callId?: string;
+	target?: string;
 }
 
 /**
  * In-place recovery metadata attached to an error/stopped transcript entry.
- * `unknown` calls have no recorded result, so a retry may execute them again;
- * the browser shows both lists before it sends a retry.
+ * Unknown calls have no recorded result; the default retry keeps every recorded
+ * result and never runs a tool again. A replay is a separate, explicit action
+ * bound to the exact failed call ids the user approved.
  */
 export interface TranscriptRecovery {
 	kind: ModelFailureKind;
@@ -223,6 +230,14 @@ export interface TranscriptRecovery {
 	truncated?: boolean;
 	/** Stable across live and restored history projections for dismissal. */
 	key?: string;
+}
+
+/** The exact batch the runtime would replay, as planned before any strip. */
+export interface RetryPlanWire {
+	retryable: boolean;
+	mode: "continue" | "replay";
+	/** Display-safe details come from the actual batch, independent of the capped transcript preview. */
+	calls: { callId: string; name: string; target?: string; lastResult?: string }[];
 }
 
 export interface TranscriptFileChange {
@@ -510,9 +525,13 @@ export interface QueuedMessage {
  * - `followUp`: 排队等待上一轮结束的后续指令。
  * Background jobs are tracked separately in `RuntimeSnapshot.jobs`.
  *
- * Paused state lives with the worker process (memory): it survives browser
- * refresh/reconnect because the server re-snapshots the same worker, but it is
- * intentionally not persisted across a worker restart.
+ * Paused state survives browser refresh/reconnect and worker restarts: the
+ * worker persists entries (text + bounded image bytes) under that session's
+ * local state directory (`state/<sessionId>/paused-messages.json`, mode 0600).
+ * Loading never runs them automatically; only an explicit resume in the owning
+ * project/preset/session can send one. Resume, discard or session deletion
+ * removes the stored copy; each session keeps at most 20 entries (32 MiB file
+ * budget, attachment image limits per message).
  */
 export interface PausedMessage {
 	id: string;
@@ -602,8 +621,12 @@ export interface RuntimeRetrySnapshot {
 export type ModelPricingStatus = "fixed" | "free" | "included" | "variable" | "unknown";
 
 /**
- * Lightweight usage strip. Context numbers are local estimates; `costUsd` is
- * absent when pricing data is missing, so a recorded 0 is never shown as free.
+ * Lightweight usage strip. Context numbers are local estimates. `pricing`
+ * describes the active model only; session cost is accumulated per call by
+ * the model that actually produced it, so switching to a free model never
+ * hides earlier spending. `costUsd` is the legacy complete-total field and is
+ * omitted while some calls are unpriced; `accumulatedCostUsd` keeps the known
+ * amount and `unpricedCalls` / `costPartial` mark missing pricing or usage.
  */
 export interface RuntimeUsageSnapshot {
 	context?: { tokens: number; contextWindow: number; percent: number; estimated: true };
@@ -612,8 +635,16 @@ export interface RuntimeUsageSnapshot {
 	cacheReadTokens: number;
 	cacheWriteTokens: number;
 	totalTokens: number;
+	/** Legacy complete estimated total; absent when any call is unpriced. */
 	costUsd?: number;
+	/** Active model's billing status. */
 	pricing: ModelPricingStatus;
+	/** Estimated USD of priced calls across the whole session, independent of the active model. */
+	accumulatedCostUsd?: number;
+	/** Calls with unknown pricing, unknown model or missing usage (excluded from accumulatedCostUsd). */
+	unpricedCalls?: number;
+	/** True when `accumulatedCostUsd` is a lower bound because some calls are unpriced. */
+	costPartial?: boolean;
 }
 
 export interface RuntimeSnapshot {
@@ -1139,7 +1170,17 @@ export type GuiCommand = GuiCommandMeta &
 		| { type: "chat.paused.resume"; target: RuntimeScope; pauseId: string }
 		| { type: "chat.paused.discard"; target: RuntimeScope; pauseId: string }
 		| { type: "chat.stop"; target: RuntimeScope }
-		| { type: "chat.retry"; target: RuntimeScope; recoveryId?: string }
+		| {
+				type: "chat.retry";
+				target: RuntimeScope;
+				recoveryId?: string;
+				/**
+				 * Explicit tool replay after the user approved this exact failed
+				 * batch. Omitted means continue: keep results, run no tool again.
+				 */
+				replay?: { callIds: string[] };
+		  }
+		| { type: "chat.retry.plan"; target: RuntimeScope; recoveryId: string }
 		| { type: "chat.compact"; target: RuntimeScope }
 		| { type: "chat.recovery.dismiss"; target: RuntimeScope; recoveryId: string }
 		| { type: "goal.read"; target: RuntimeScope }

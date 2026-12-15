@@ -119,6 +119,33 @@ function requireBoundedText(value: Record<string, unknown>, key: string, path: s
 	return raw;
 }
 
+/**
+ * Chat text is free text: line endings normalize to LF, tabs and newlines are
+ * allowed, but other C0 controls, C1 controls, and bidi overrides are not.
+ * Zero-width joiners are intentionally allowed so Chinese text and emoji
+ * sequences keep rendering correctly.
+ */
+const CHAT_UNSAFE_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u0080-\u009f\u202a-\u202e\u2066-\u2069]/;
+
+function requireChatText(
+	value: Record<string, unknown>,
+	key: string,
+	path: string,
+	maxLength: number,
+	allowEmpty: boolean,
+): string {
+	const raw = value[key];
+	if (typeof raw !== "string") fail("bad_field", `${path}.${key}`, `${key} 必须是字符串`);
+	const text = raw.replace(/\r\n?/g, "\n");
+	if (!allowEmpty && text.trim().length === 0)
+		fail("bad_field", `${path}.${key}`, `${key} 必须是非空字符串`);
+	if (text.length > maxLength) fail("bad_field", `${path}.${key}`, `${key} 超出长度上限`);
+	if (CHAT_UNSAFE_CHARS.test(text))
+		fail("bad_field", `${path}.${key}`, `${key} 包含控制字符或双向覆盖字符`);
+	value[key] = text;
+	return text;
+}
+
 function requireEnum(value: Record<string, unknown>, key: string, path: string, allowed: readonly string[]): void {
 	const raw = value[key];
 	if (typeof raw !== "string" || !allowed.includes(raw))
@@ -722,8 +749,7 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 		case "chat.submit": {
 			requireTarget(input, "runtime");
 			const imageCount = parseImageAttachments(input, "");
-			if (imageCount) requireBoundedText(input, "text", "", MAX_MESSAGE_CHARS);
-			else requireString(input, "text", "", MAX_MESSAGE_CHARS);
+			requireChatText(input, "text", "", MAX_MESSAGE_CHARS, imageCount > 0);
 			if (input.delivery !== undefined) {
 				requireEnum(input, "delivery", "", ["steer"]);
 				requireString(input, "steeringRunId", "", MAX_ID_CHARS);
@@ -747,6 +773,21 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 		case "chat.retry":
 			requireTarget(input, "runtime");
 			optionalString(input, "recoveryId", "", MAX_ID_CHARS);
+			if (input.replay !== undefined) {
+				if (!isObject(input.replay)) fail("bad_field", "replay", "重放确认必须是对象");
+				const callIds = input.replay.callIds;
+				if (!Array.isArray(callIds) || callIds.length === 0 || callIds.length > 25)
+					fail("bad_field", "replay.callIds", "重放确认必须包含 1–25 个调用编号");
+				for (const callId of callIds)
+					if (typeof callId !== "string" || callId.length === 0 || callId.length > MAX_ID_CHARS)
+						fail("bad_field", "replay.callIds", "调用编号格式无效");
+				if (new Set(callIds).size !== callIds.length)
+					fail("bad_field", "replay.callIds", "重放确认不能包含重复的调用编号");
+			}
+			break;
+		case "chat.retry.plan":
+			requireTarget(input, "runtime");
+			requireString(input, "recoveryId", "", MAX_ID_CHARS);
 			break;
 		case "chat.stop":
 		case "chat.compact":

@@ -26,6 +26,7 @@ import type {
 	PersonalMemoryView,
 	ProjectSnapshotWire,
 	ResourceSummary,
+	RetryPlanWire,
 	RuntimeCompactionSnapshot,
 	RuntimeRetrySnapshot,
 	RuntimeScope,
@@ -135,8 +136,21 @@ export interface RuntimePort {
 		steeringRunId?: string,
 		images?: ImageAttachmentWire[],
 	): Promise<{ admitted: boolean; error?: string }>;
-	/** Retry/continue the last failed reply only after an explicit user action. */
-	retry?(recoveryId?: string): Promise<{ started: boolean }>;
+	/**
+	 * Retry/continue the last failed reply only after an explicit user action.
+	 * `replayCallIds` is the separately confirmed tool replay; omitted means
+	 * continue with the recorded results and no tool execution.
+	 */
+	retry?(
+		recoveryId?: string,
+		replayCallIds?: readonly string[],
+	): Promise<{
+		started: boolean;
+		mode?: "continue" | "replay";
+		calls?: readonly { callId: string; name: string }[];
+	}>;
+	/** Exact batch the runtime would replay for this failed turn. */
+	retryPlan?(recoveryId: string): Promise<RetryPlanWire>;
 	/** Manually compact the session, refusing a duplicate while one runs. */
 	compact?(): Promise<{ started: boolean }>;
 	dismissRecovery?(entryId: string): void;
@@ -150,7 +164,7 @@ export interface RuntimePort {
 		id: string,
 	): Promise<{ status: "resumed" | "missing" | "refused"; error?: string }>;
 	/** Remove a paused message without sending it; repeated calls are no-ops. */
-	discardPausedMessage?(id: string): { status: "discarded" | "missing" };
+	discardPausedMessage?(id: string): { status: "discarded" | "missing" } | Promise<{ status: "discarded" | "missing" }>;
 	/** Stop the turn that `scope` was validated for; a session switch makes it stale. */
 	stop(scope?: RuntimeScope): Promise<void>;
 	pauseGoal(): Promise<void>;
@@ -483,7 +497,10 @@ export class GuiController {
 				return undefined;
 			case "chat.retry":
 				if (!runtime.retry) fail("unsupported", "当前运行不支持重试失败回答");
-				return { ...(await runtime.retry(command.recoveryId)) };
+				return { ...(await runtime.retry(command.recoveryId, command.replay?.callIds)) };
+			case "chat.retry.plan":
+				if (!runtime.retryPlan) fail("unsupported", "当前运行不支持查看工具重放计划");
+				return { plan: await runtime.retryPlan(command.recoveryId) };
 			case "chat.compact":
 				if (!runtime.compact) fail("unsupported", "当前运行不支持手动整理上下文");
 				return { ...(await runtime.compact()) };
@@ -513,7 +530,23 @@ export class GuiController {
 				// Publish the saved draft before removing the queued copy. Losing
 				// the browser reply now only requires a fresh snapshot.
 				const ui = await workspace.saveUi({ drafts: [{ key, text }] }, current.revision);
-				runtime.discardPausedMessage(item.id);
+				try {
+					await runtime.discardPausedMessage(item.id);
+				} catch (error) {
+					// Keep the retry from appending the same paused text twice: roll
+					// back the just-saved draft before surfacing the discard failure.
+					try {
+						await workspace.saveUi(
+							{ drafts: [{ key, text: existing === undefined ? null : existing }] },
+							ui.revision,
+						);
+					} catch (rollbackError) {
+						throw new Error(
+							`转为草稿失败（${error instanceof Error ? error.message : String(error)}），且回滚本页草稿失败（${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}）；请核对当前草稿后再重试。`,
+						);
+					}
+					throw error;
+				}
 				return { status: "drafted", ui };
 			}
 			case "chat.paused.resume": {
@@ -526,7 +559,7 @@ export class GuiController {
 			}
 			case "chat.paused.discard": {
 				if (!runtime.discardPausedMessage) fail("unsupported", "当前运行不支持丢弃已暂停消息");
-				return { status: runtime.discardPausedMessage(command.pauseId).status };
+				return { status: (await runtime.discardPausedMessage(command.pauseId)).status };
 			}
 			case "goal.read": {
 				const goal = runtime.goal();

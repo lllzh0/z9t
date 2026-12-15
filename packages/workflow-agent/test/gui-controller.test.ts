@@ -45,6 +45,7 @@ interface Calls {
 	uiSaves: { update: unknown; expectedRevision: number }[];
 	goalActions: string[];
 	retries: number;
+	retryPlans: string[];
 	compactions: number;
 	dismissedRecovery: string[];
 	changePreviews: { turn: string; path?: string }[];
@@ -59,6 +60,7 @@ function fixture(
 		withRuntime?: boolean;
 		conflict?: boolean;
 		supportsImages?: boolean;
+		discardFailure?: string;
 	} = {},
 ) {
 	const calls: Calls = {
@@ -77,6 +79,7 @@ function fixture(
 		uiSaves: [],
 		goalActions: [],
 		retries: 0,
+		retryPlans: [],
 		compactions: 0,
 		dismissedRecovery: [],
 		changePreviews: [],
@@ -304,6 +307,10 @@ function fixture(
 			calls.retries++;
 			return { started: true };
 		},
+		retryPlan: async (recoveryId: string) => {
+			calls.retryPlans.push(recoveryId);
+			return { retryable: true, mode: "replay", calls: [{ callId: "call-1", name: "read" }] };
+		},
 		compact: async () => {
 			calls.compactions++;
 			return { started: true };
@@ -325,8 +332,9 @@ function fixture(
 			paused.splice(index, 1);
 			return { status: "resumed" };
 		},
-		discardPausedMessage: id => {
+		discardPausedMessage: async id => {
 			calls.discardedPaused.push(id);
+			if (overrides.discardFailure) throw new Error(overrides.discardFailure);
 			const index = paused.findIndex(item => item.id === id);
 			if (index < 0) return { status: "missing" };
 			paused.splice(index, 1);
@@ -525,6 +533,36 @@ test("to-draft retains a paused message on a stale revision and saves it exactly
 	expect(calls.resumedPaused).toEqual([]);
 });
 
+test("to-draft rolls back the saved UI draft when discarding the paused copy fails", async () => {
+	const { controller, calls } = fixture({ discardFailure: "disk full" });
+	const result = await controller.execute(
+		command({ type: "chat.paused.draft", target: scope, pauseId: "pause-2", expectedRevision: 0 }),
+	);
+	expect(result.ok).toBe(false);
+	expect(result.message).toContain("disk full");
+	expect(calls.uiSaves).toEqual([
+		{
+			expectedRevision: 0,
+			update: {
+				drafts: [
+					{ key: { presetId: scope.presetId, sessionId: scope.sessionId, channelId: "main" }, text: "引导 S" },
+				],
+			},
+		},
+		{
+			expectedRevision: 1,
+			update: {
+				drafts: [
+					{ key: { presetId: scope.presetId, sessionId: scope.sessionId, channelId: "main" }, text: null },
+				],
+			},
+		},
+	]);
+	// The failed discard left the paused copy intact so a retry has real work
+	// and cannot append duplicated text after the rollback.
+	expect((await controller.snapshot()).runtime?.pausedMessages?.map(item => item.id)).toContain("pause-2");
+});
+
 test("paused messages are projected, resumed and discarded idempotently", async () => {
 	const { controller, calls } = fixture();
 	expect((await controller.snapshot()).runtime?.pausedMessages).toMatchObject([
@@ -687,6 +725,14 @@ test("retry, compact, recovery dismissal and goal resume route to the runtime po
 	expect((await controller.execute(command({ type: "goal.resume", target: scope }))).ok).toBe(true);
 	expect((await controller.execute(command({ type: "goal.drop", target: scope }))).ok).toBe(true);
 	expect(calls.retries).toBe(1);
+	const plan = await controller.execute(
+		command({ type: "chat.retry.plan", target: scope, recoveryId: "2:error" }),
+	);
+	expect(plan).toMatchObject({
+		ok: true,
+		data: { plan: { retryable: true, mode: "replay", calls: [{ callId: "call-1", name: "read" }] } },
+	});
+	expect(calls.retryPlans).toEqual(["2:error"]);
 	expect(calls.compactions).toBe(1);
 	expect(calls.dismissedRecovery).toEqual(["2:error"]);
 	expect(calls.goalActions).toEqual(["pause", "resume", "drop"]);

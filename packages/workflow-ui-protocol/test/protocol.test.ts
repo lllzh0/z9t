@@ -161,6 +161,36 @@ test("file commands accept bounded search and preview ranges but reject stray fi
 	);
 });
 
+test("replay confirmations are bounded to unique, non-empty call ids", () => {
+	const retry = command({ type: "chat.retry", target: runtime, recoveryId: "2:error" });
+	const ok = parseGuiCommand({ ...retry, replay: { callIds: ["call-a"] } });
+	expect(ok).toMatchObject({ type: "chat.retry", replay: { callIds: ["call-a"] } });
+	const max = Array.from({ length: 25 }, (_, index) => `call-${index}`);
+	expect(parseGuiCommand({ ...retry, replay: { callIds: max } })).toMatchObject({ replay: { callIds: max } });
+
+	expectProtocolError(() => parseGuiCommand({ ...retry, replay: {} }), "bad_field");
+	expectProtocolError(() => parseGuiCommand({ ...retry, replay: { callIds: [] } }), "bad_field");
+	expectProtocolError(
+		() => parseGuiCommand({ ...retry, replay: { callIds: Array.from({ length: 26 }, (_, index) => `c${index}`) } }),
+		"bad_field",
+	);
+	expectProtocolError(() => parseGuiCommand({ ...retry, replay: { callIds: [1] } }), "bad_field");
+	expectProtocolError(() => parseGuiCommand({ ...retry, replay: { callIds: [""] } }), "bad_field");
+	expectProtocolError(() => parseGuiCommand({ ...retry, replay: { callIds: ["x".repeat(201)] } }), "bad_field");
+	expectProtocolError(() => parseGuiCommand({ ...retry, replay: { callIds: ["a", "a"] } }), "bad_field");
+
+	const plan = command({ type: "chat.retry.plan", target: runtime, recoveryId: "2:error" });
+	expect(parseGuiCommand(plan)).toMatchObject({ type: "chat.retry.plan", recoveryId: "2:error" });
+	expectProtocolError(
+		() => parseGuiCommand(command({ type: "chat.retry.plan", target: runtime } as never)),
+		"bad_field",
+	);
+	expectProtocolError(
+		() => parseGuiCommand(command({ type: "chat.retry.plan", target: workspace, recoveryId: "x" } as never)),
+		"bad_target",
+	);
+});
+
 test("recovery dismissal needs a runtime scope and a bounded recovery id", () => {
 	const dismiss = command({ type: "chat.recovery.dismiss", target: runtime, recoveryId: "1:error" });
 	expect(parseGuiCommand(dismiss)).toMatchObject({
@@ -351,6 +381,49 @@ test("rejects empty and oversized chat text", () => {
 	expectProtocolError(() =>
 		parseGuiCommand(command({ type: "chat.submit", target: runtime, text: "x".repeat(100_001) })),
 	);
+});
+
+test("chat text normalizes line endings, rejects unsafe controls and preserves CJK/emoji", () => {
+	const raw = "任务：T1 · 示例\r\n验收条件：\r- 第一项\t备注\n\n补充要求";
+	const normalized = "任务：T1 · 示例\n验收条件：\n- 第一项\t备注\n\n补充要求";
+	expect(parseGuiCommand(command({ type: "chat.submit", target: runtime, text: raw }))).toMatchObject({
+		text: normalized,
+	});
+	const emoji = "中文 👨‍👩‍👧‍👦 与零宽连接符\u200d";
+	expect(parseGuiCommand(command({ type: "chat.submit", target: runtime, text: emoji }))).toMatchObject({ text: emoji });
+	const png = { mimeType: "image/png", data: "iVBORw0KGgo=" };
+	expect(
+		parseGuiCommand(command({ type: "chat.submit", target: runtime, text: "图片说明\r\n第二行", images: [png] })),
+	).toMatchObject({ text: "图片说明\n第二行" });
+	for (const bad of [
+		"\u0000",
+		"\u0001",
+		"\u0008",
+		"\u000b",
+		"\u000c",
+		"\u000e",
+		"\u001f",
+		"\u007f",
+		"\u0085",
+		"\u009f",
+		"\u202a",
+		"\u202e",
+		"\u2066",
+		"\u2069",
+	])
+		expectProtocolError(() =>
+			parseGuiCommand(command({ type: "chat.submit", target: runtime, text: `说明${bad}正文` })),
+		);
+	expectProtocolError(() =>
+		parseGuiCommand(command({ type: "chat.submit", target: runtime, text: "说明\u0001正文", images: [png] })),
+	);
+	expectProtocolError(() =>
+		parseGuiCommand(command({ type: "chat.submit", target: runtime, text: "说明\u202e正文", images: [png] })),
+	);
+	// Image-only messages may still omit the text body.
+	expect(parseGuiCommand(command({ type: "chat.submit", target: runtime, text: "", images: [png] }))).toMatchObject({
+		text: "",
+	});
 });
 
 test("validates session references", () => {

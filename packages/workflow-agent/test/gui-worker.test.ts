@@ -16,6 +16,7 @@ import {
 	type SideChatWorkWire,
 	type RuntimeCompactionSnapshot,
 	type TranscriptEntry,
+	type TranscriptPage,
 	type TranscriptEntryText,
 } from "@z9t/workflow-ui-protocol";
 import { guiWorkerEnvironment, GuiWorkerClient } from "../src/gui/worker-client";
@@ -151,7 +152,7 @@ test(
 );
 
 test(
-	"GUI history skips unused sessions but retains drafts and task-linked sessions",
+	"GUI history skips unused sessions but retains drafts, task-linked, pinned and archived sessions",
 	async () => {
 		const f = await fixture();
 		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, demo: true, readyTimeoutMs: HOST_TEST_TIMEOUT });
@@ -198,12 +199,42 @@ test(
 				command: { type: "linkSession", taskId, session: linkedSession },
 			});
 			expect(linked.ok, linked.message).toBe(true);
+			const pinnedEmpty = await open();
+			const pinned = await client.execute({
+				...meta(),
+				type: "sessions.organize",
+				session: pinnedEmpty,
+				action: { kind: "pin", pinned: true },
+			});
+			expect(pinned.ok, pinned.message).toBe(true);
+			const archivedEmpty = await open();
+			const archived = await client.execute({
+				...meta(),
+				type: "sessions.organize",
+				session: archivedEmpty,
+				action: { kind: "archive", archived: true },
+			});
+			expect(archived.ok, archived.message).toBe(true);
 			const current = await open();
 			const snapshot = await client.snapshot();
 			expect(snapshot.runtime?.session).toEqual(current);
 			expect(new Set(snapshot.workspace.sessions.map(row => row.key.sessionId))).toEqual(
-				new Set([draftSession.sessionId, linkedSession.sessionId]),
+				new Set([
+					draftSession.sessionId,
+					linkedSession.sessionId,
+					pinnedEmpty.sessionId,
+					archivedEmpty.sessionId,
+				]),
 			);
+			// An unused empty session stays hidden, including the active blank one.
+			expect(snapshot.workspace.sessions.some(row => row.key.sessionId === unopened.sessionId)).toBe(false);
+			expect(snapshot.workspace.sessions.some(row => row.key.sessionId === current.sessionId)).toBe(false);
+			expect(snapshot.workspace.sessions.find(row => row.key.sessionId === pinnedEmpty.sessionId)).toMatchObject({
+				pinned: true,
+			});
+			expect(
+				snapshot.workspace.sessions.find(row => row.key.sessionId === archivedEmpty.sessionId),
+			).toMatchObject({ archived: true });
 			const oldStub = await client.execute({ ...meta(), type: "sessions.read", session: unopened });
 			expect(oldStub.data?.page).toMatchObject({ entries: [] });
 			const resumed = await client.execute({ ...meta(), type: "sessions.activate", session: draftSession });
@@ -500,6 +531,71 @@ test(
 				command: { type: "cancel", taskId: secondId, reason: "重复创建" },
 			} as GuiCommand);
 			expect(cancelled.ok, cancelled.message).toBe(true);
+			const afterCancel = (await client.execute({
+				...command,
+				commandId: "worker-project-after-cancel",
+				type: "project.read",
+			} as GuiCommand)).data as { project: ProjectSnapshotWire };
+			expect(afterCancel.project.tasks.find(task => task.id === secondId)?.cancelled).toEqual({
+				reason: "重复创建",
+				at: expect.any(Number),
+			});
+			const reopenedSecond = await client.execute({
+				...command,
+				commandId: "worker-project-reopen-second",
+				type: "project.apply",
+				expectedRevision: 6,
+				command: { type: "reopen", taskId: secondId },
+			} as GuiCommand);
+			expect(reopenedSecond.ok, reopenedSecond.message).toBe(true);
+
+			// Seed an old task without versioned sign-off/evidence, then let the
+			// worker reopen it so the legacy record crosses the wire.
+			const legacyCreated = await client.execute({
+				...command,
+				commandId: "worker-project-legacy-create",
+				type: "project.apply",
+				expectedRevision: 7,
+				command: { type: "create", title: "旧版迁移任务", acceptance: ["旧条件"] },
+			} as GuiCommand);
+			expect(legacyCreated.ok, legacyCreated.message).toBe(true);
+			const legacyTaskId = (
+				legacyCreated.data?.project as ProjectSnapshotWire | undefined
+			)?.tasks.find(task => task.title === "旧版迁移任务")?.id;
+			if (!legacyTaskId) throw new Error("旧版任务没有返回 ID");
+			const legacyReview = await client.execute({
+				...command,
+				commandId: "worker-project-legacy-review",
+				type: "project.apply",
+				expectedRevision: 8,
+				command: { type: "stage", taskId: legacyTaskId, stage: "review" },
+			} as GuiCommand);
+			expect(legacyReview.ok, legacyReview.message).toBe(true);
+			const legacyAccepted = await client.execute({
+				...command,
+				commandId: "worker-project-legacy-accept",
+				type: "project.apply",
+				expectedRevision: 9,
+				command: { type: "accept", taskId: legacyTaskId, evidence: { kind: "user", summary: "旧验收" } },
+			} as GuiCommand);
+			expect(legacyAccepted.ok, legacyAccepted.message).toBe(true);
+			const store = await ProjectStore.open(home, cwd);
+			const rawProject = JSON.parse(await fs.readFile(store.file, "utf8")) as {
+				tasks: Record<string, unknown>[];
+			};
+			const rawLegacy = rawProject.tasks.find(task => task.id === legacyTaskId)!;
+			delete rawLegacy.acceptances;
+			rawLegacy.evidence = [];
+			await fs.writeFile(store.file, JSON.stringify(rawProject));
+			const legacyReopened = await client.execute({
+				...command,
+				commandId: "worker-project-legacy-reopen",
+				type: "project.apply",
+				expectedRevision: 10,
+				command: { type: "reopen", taskId: legacyTaskId },
+			} as GuiCommand);
+			expect(legacyReopened.ok, legacyReopened.message).toBe(true);
+
 			const reread = (await client.execute({
 				...command,
 				commandId: "worker-project-reread",
@@ -510,10 +606,22 @@ test(
 				{ version: 1, at: expect.any(Number), criteria: [], evidence: "macOS 通过" },
 			]);
 			expect(acceptedTask.archivedAt).toEqual(expect.any(Number));
-			expect(reread.project.tasks.find(task => task.id === secondId)?.cancelled).toEqual({
-				reason: "重复创建",
-				at: expect.any(Number),
-			});
+			const reopenedTask = reread.project.tasks.find(task => task.id === secondId)!;
+			expect(reopenedTask.cancelled).toBeUndefined();
+			expect(reopenedTask.cancellationHistory).toEqual([
+				{ reason: "重复创建", at: expect.any(Number), reopenedAt: expect.any(Number) },
+			]);
+			const legacyTask = reread.project.tasks.find(task => task.id === legacyTaskId)!;
+			expect(legacyTask.acceptances).toEqual([
+				{
+					version: 1,
+					at: expect.any(Number),
+					criteria: ["旧条件"],
+					evidence: "旧版记录，原始条件未核实",
+					legacy: true,
+					atUnknown: true,
+				},
+			]);
 
 			const modeChanged = await client.execute({
 				...command,
@@ -2468,7 +2576,7 @@ test(
 				target,
 			});
 			expect(retry.ok, retry.message).toBe(true);
-			expect(retry.data).toEqual({ started: true });
+			expect(retry.data).toEqual({ started: true, mode: "continue", calls: [] });
 			for (let n = 0; n < 300 && f.requests.length < 2; n++) await Bun.sleep(20);
 			expect(f.requests).toHaveLength(2);
 			await waitFor(
@@ -2741,3 +2849,379 @@ test("a late source-id append cannot resurrect a removed stopped card", () => {
 	expect(updated[0]?.sourceId).toBe("leaf-source");
 	expect(updated.some(entry => entry.id.endsWith(":stopped"))).toBe(false);
 });
+
+test(
+	"a failed tool batch stays unexecuted on the default continue action",
+	async () => {
+		const f = await fixture();
+		const restoreKey = await setFixtureKey();
+		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+		f.callTools([{ name: "read", arguments: { path: "missing-after-partial-write.txt" } }]);
+		f.failAfterTools(1);
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		const waitFor = async <T>(read: () => Promise<T | undefined>, message: string): Promise<T> => {
+			for (let n = 0; n < 500; n++) {
+				const value = await read();
+				if (value !== undefined) return value;
+				await Bun.sleep(20);
+			}
+			throw new Error(message);
+		};
+		try {
+			const { runtime: target } = await client.waitReady();
+			const submit = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "replay-test",
+				type: "chat.submit",
+				target,
+				text: "COUNT_FAILED_TOOL",
+			});
+			expect(submit.ok, submit.message).toBe(true);
+			const failed = await waitFor(
+				async () => (await client.snapshot()).transcript?.findLast(entry => entry.recovery),
+				"失败消息没有出现在会话记录",
+			);
+			expect(failed.recovery?.completed).toHaveLength(1);
+			const completed = failed.recovery!.completed[0]!;
+			expect(completed).toMatchObject({
+				name: "read",
+				status: "failed",
+				target: "missing-after-partial-write.txt",
+			});
+			expect(typeof completed.callId).toBe("string");
+			const callId = completed.callId!;
+			const firstRun = (await client.snapshot()).transcript?.findLast(
+				entry => entry.tool?.callId === callId && typeof entry.tool?.summary === "string",
+			);
+			expect(firstRun).toBeDefined();
+			const firstAt = firstRun!.at;
+
+			f.failAfterTools(undefined);
+			const retry = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "replay-test",
+				type: "chat.retry",
+				target,
+				recoveryId: failed.recovery!.key,
+			});
+			expect(retry.ok, retry.message).toBe(true);
+			expect(retry.data).toEqual({ started: true, mode: "continue", calls: [] });
+			await waitFor(
+				async () =>
+					(await client.snapshot()).transcript?.some(
+						entry => entry.role === "assistant" && entry.text.includes("LOCAL_PRODUCT_OK"),
+					) || undefined,
+				"继续后没有成功回复",
+			);
+			// Continue keeps the recorded failed result; no new tool execution appears.
+			const afterContinue = (await client.snapshot()).transcript?.filter(
+				entry => entry.tool?.callId === callId && typeof entry.tool?.summary === "string",
+			);
+			expect(afterContinue).toHaveLength(1);
+			expect(afterContinue![0]!.at).toBe(firstAt);
+		} finally {
+			await client.close();
+			restoreKey();
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
+	"a replay confirmation is bound to the exact failed calls and executes them once",
+	async () => {
+		const f = await fixture();
+		const restoreKey = await setFixtureKey();
+		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+		f.callTools([{ name: "read", arguments: { path: "missing-after-partial-write.txt" } }]);
+		f.failAfterTools(1);
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		const waitFor = async <T>(read: () => Promise<T | undefined>, message: string): Promise<T> => {
+			for (let n = 0; n < 500; n++) {
+				const value = await read();
+				if (value !== undefined) return value;
+				await Bun.sleep(20);
+			}
+			throw new Error(message);
+		};
+		try {
+			const { runtime: target } = await client.waitReady();
+			await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "replay-test",
+				type: "chat.submit",
+				target,
+				text: "COUNT_FAILED_TOOL",
+			});
+			const failed = await waitFor(
+				async () => (await client.snapshot()).transcript?.findLast(entry => entry.recovery),
+				"失败消息没有出现在会话记录",
+			);
+			const callId = failed.recovery!.completed[0]!.callId!;
+			const firstRun = (await client.snapshot()).transcript?.findLast(
+				entry => entry.tool?.callId === callId && typeof entry.tool?.summary === "string",
+			);
+			expect(firstRun).toBeDefined();
+			const firstAt = firstRun!.at;
+			f.failAfterTools(undefined);
+
+			const plan = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "replay-test",
+				type: "chat.retry.plan",
+				target,
+				recoveryId: failed.recovery!.key!,
+			});
+			expect(plan.ok, plan.message).toBe(true);
+			expect(plan.data).toMatchObject({
+				plan: {
+					retryable: true,
+					mode: "replay",
+					calls: [{ callId, name: "read", target: "missing-after-partial-write.txt", lastResult: expect.any(String) }],
+				},
+			});
+
+			// A replay without naming the failed turn is refused.
+			const unbound = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "replay-test",
+				type: "chat.retry",
+				target,
+				replay: { callIds: [callId] },
+			});
+			expect(unbound.ok).toBe(false);
+
+			// A confirmation that names a different call is refused without running anything.
+			const stale = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "replay-test",
+				type: "chat.retry",
+				target,
+				recoveryId: failed.recovery!.key,
+				replay: { callIds: ["not-the-approved-call"] },
+			});
+			expect(stale.ok).toBe(false);
+			expect(
+				(await client.snapshot()).transcript?.filter(
+					entry => entry.tool?.callId === callId && typeof entry.tool?.summary === "string",
+				),
+			).toHaveLength(1);
+
+			const replay = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "replay-test",
+				type: "chat.retry",
+				target,
+				recoveryId: failed.recovery!.key,
+				replay: { callIds: [callId] },
+			});
+			expect(replay.ok, replay.message).toBe(true);
+			expect(replay.data).toMatchObject({
+				started: true,
+				mode: "replay",
+				calls: [{ callId, name: "read" }],
+			});
+			await waitFor(
+				async () =>
+					(await client.snapshot()).transcript?.some(
+						entry => entry.role === "assistant" && entry.text.includes("LOCAL_PRODUCT_OK"),
+					) || undefined,
+				"重放后没有成功回复",
+			);
+			// The replayed call produced a fresh result (new timestamp); continue
+			// would have kept the original one only.
+			const replayed = await waitFor(
+				async () =>
+					(await client.snapshot()).transcript?.find(
+						entry =>
+							entry.tool?.callId === callId &&
+							entry.tool?.status !== undefined &&
+							entry.at > firstAt,
+					),
+				"重放没有产生新的工具结果",
+			);
+			expect(replayed.at).toBeGreaterThan(firstAt);
+		} finally {
+			await client.close();
+			restoreKey();
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
+	"with two failed tool batches the replay plan and execution cover only the trailing batch",
+	async () => {
+		const f = await fixture();
+		const restoreKey = await setFixtureKey();
+		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+		f.callTools([
+			{ name: "read", arguments: { path: "missing-batch-a.txt" } },
+			{ name: "read", arguments: { path: "missing-batch-b.txt" } },
+		]);
+		f.failAfterTools(2);
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		const waitFor = async <T>(read: () => Promise<T | undefined>, message: string): Promise<T> => {
+			for (let n = 0; n < 500; n++) {
+				const value = await read();
+				if (value !== undefined) return value;
+				await Bun.sleep(20);
+			}
+			throw new Error(message);
+		};
+		try {
+			const { runtime: target } = await client.waitReady();
+			await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "multi-batch-replay",
+				type: "chat.submit",
+				target,
+				text: "TWO_FAILED_BATCHES",
+			});
+			const failed = await waitFor(
+				async () => (await client.snapshot()).transcript?.findLast(entry => entry.recovery),
+				"失败消息没有出现在会话记录",
+			);
+			const completed = failed.recovery!.completed;
+			expect(completed).toHaveLength(2);
+			expect(completed.map(item => item.target)).toEqual(["missing-batch-a.txt", "missing-batch-b.txt"]);
+			const firstBatch = completed[0]!.callId!;
+			const lastBatch = completed[1]!.callId!;
+			const entries = (await client.snapshot()).transcript ?? [];
+			const firstAt = entries.find(
+				entry => entry.tool?.callId === firstBatch && typeof entry.tool?.summary === "string",
+			)!.at;
+			const lastAt = entries.find(
+				entry => entry.tool?.callId === lastBatch && typeof entry.tool?.summary === "string",
+			)!.at;
+
+			const plan = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "multi-batch-replay",
+				type: "chat.retry.plan",
+				target,
+				recoveryId: failed.recovery!.key!,
+			});
+			expect(plan.ok, plan.message).toBe(true);
+			const planned = (plan.data as { plan: { mode: string; calls: { callId: string }[] } }).plan;
+			expect(planned.mode).toBe("replay");
+			// The whole user turn had two failed batches, but the underlying tail
+			// replay only covers the last contiguous one.
+			expect(planned.calls.map(call => call.callId)).toEqual([lastBatch]);
+
+			f.failAfterTools(undefined);
+			const replay = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "multi-batch-replay",
+				type: "chat.retry",
+				target,
+				recoveryId: failed.recovery!.key,
+				replay: { callIds: planned.calls.map(call => call.callId) },
+			});
+			expect(replay.ok, replay.message).toBe(true);
+			expect(replay.data).toMatchObject({ started: true, mode: "replay" });
+			expect((replay.data as { calls: { callId: string }[] }).calls.map(call => call.callId)).toEqual([lastBatch]);
+			await waitFor(
+				async () =>
+					(await client.snapshot()).transcript?.some(
+						entry => entry.role === "assistant" && entry.text.includes("LOCAL_PRODUCT_OK"),
+					) || undefined,
+				"重放后没有成功回复",
+			);
+			const after = (await client.snapshot()).transcript ?? [];
+			const firstResults = after.filter(
+				entry => entry.tool?.callId === firstBatch && typeof entry.tool?.summary === "string",
+			);
+			const lastResults = after.filter(
+				entry => entry.tool?.callId === lastBatch && typeof entry.tool?.summary === "string",
+			);
+			// The earlier failed batch keeps its original result; only the trailing
+			// batch gained a fresh execution. (The live snapshot may still show the
+			// pre-replay row next to the fresh one until the next transcript rebuild.)
+			expect(firstResults).toHaveLength(1);
+			expect(firstResults[0]!.at).toBe(firstAt);
+			expect(lastResults.some(result => result.at > lastAt)).toBe(true);
+
+			const history = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "multi-batch-replay",
+				type: "sessions.read",
+				target: { kind: "workspace", projectId: target.projectId },
+				session: { presetId: target.presetId, sessionId: target.sessionId },
+			});
+			const persisted = ((history.data?.page as TranscriptPage | undefined)?.entries ?? []).filter(
+				entry => entry.tool?.callId === lastBatch && typeof entry.tool?.summary === "string",
+			);
+			expect(persisted).toHaveLength(1);
+			expect(persisted[0]!.at).toBeGreaterThan(lastAt);
+		} finally {
+			await client.close();
+			restoreKey();
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
+	"a 102-message failed turn keeps the same recovery key in the live transcript and full history",
+	async () => {
+		const f = await fixture();
+		const restoreKey = await setFixtureKey();
+		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+		await Bun.write(path.join(f.cwd, "probe.txt"), "probe body");
+		f.callTools(Array.from({ length: 50 }, () => ({ name: "read", arguments: { path: "probe.txt" } })));
+		f.failAfterTools(50);
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		try {
+			const { runtime: target } = await client.waitReady();
+			const submit = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "long-recovery-test",
+				type: "chat.submit",
+				target,
+				text: "ORIGINAL_LONG_REQUIREMENT",
+			});
+			expect(submit.ok, submit.message).toBe(true);
+			let liveRecovery: TranscriptEntry["recovery"] | undefined;
+			for (let n = 0; n < 1_000; n++) {
+				liveRecovery = (await client.snapshot()).transcript?.findLast(entry => entry.recovery)?.recovery;
+				if (liveRecovery) break;
+				await Bun.sleep(20);
+			}
+			expect(liveRecovery).toBeDefined();
+			expect(liveRecovery?.prompt).toBe("ORIGINAL_LONG_REQUIREMENT");
+			const history = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "long-recovery-test",
+				type: "sessions.read",
+				target: { kind: "workspace", projectId: target.projectId },
+				session: { presetId: target.presetId, sessionId: target.sessionId },
+			});
+			const page = history.data?.page as { entries: TranscriptEntry[] };
+			const historyRecovery = page.entries.findLast(entry => entry.recovery)?.recovery;
+			expect(historyRecovery?.key).toBe(liveRecovery?.key);
+			expect(historyRecovery?.prompt).toBe("ORIGINAL_LONG_REQUIREMENT");
+		} finally {
+			await client.close();
+			restoreKey();
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
