@@ -652,11 +652,27 @@ export async function handleProductCommand(
 			}
 			case "effort": {
 				const available = session.getAvailableEffortSelectors();
-				if (!args) {
-					await showProductData(ctx, "思考强度", { current: session.configuredThinkingLevel(), available });
-					break;
+				let requested = args;
+				if (!requested) {
+					const current = session.configuredThinkingLevel();
+					if (ctx.mode !== "tui" || !ctx.hasUI) {
+						await showProductData(ctx, "思考强度", { current, available });
+						break;
+					}
+					if (available.length === 0) {
+						ctx.ui.notify("当前模型没有可选的思考强度。", "info");
+						break;
+					}
+					ensureIdle();
+					const currentIndex = available.findIndex(level => level === current);
+					const picked = await ctx.ui.select(`选择思考强度 · 当前 ${current ?? "模型默认"}`, available, {
+						signal: ctx.signal,
+						initialIndex: Math.max(0, currentIndex),
+					});
+					if (picked === undefined) break;
+					requested = picked;
 				}
-				const selected = available.find(value => value === args);
+				const selected = session.getAvailableEffortSelectors().find(value => value === requested);
 				if (!selected) {
 					ctx.ui.notify(`用法：/effort [${available.join("|") || "当前模型没有可选强度"}]`, "info");
 					break;

@@ -107,6 +107,44 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform === "win32")(
+	"terminal effort picker keeps the current level on cancel and applies a chosen level to the next request",
+	async () => {
+		const f = await fixture();
+		await saveConfig(f.home, f.config);
+		const ui = openTerminal(f.home, f.cwd);
+		try {
+			await ui.ready();
+			ui.send("/effort low\r");
+			await ui.wait(() => ui.screen().includes("本会话思考强度：low"), "initial effort set");
+			ui.send("/effort\r");
+			await ui.wait(() => ui.screen().includes("high") && ui.screen().includes("max"), "effort choices displayed");
+			expect(ui.screen()).not.toContain('"available":');
+			ui.send("\x1b[B\x1b");
+			await ui.wait(() => !ui.screen().includes("选择思考强度"), "effort picker closed");
+			ui.send("CHECK_CANCELLED_EFFORT\r");
+			await ui.wait(() => f.requests.length === 1 && ui.idle(), "request after cancelling effort selection");
+			expect(f.requests[0]).toHaveProperty("reasoning_effort", "low");
+
+			ui.send("/effort\r");
+			await ui.wait(
+				() => ui.screen().includes("选择思考强度") && ui.screen().includes("max"),
+				"effort picker reopened",
+			);
+			ui.send("\x1b[B\x1b[B\r");
+			await ui.wait(() => ui.screen().includes("本会话思考强度：max"), "selected effort applied");
+			ui.send("CHECK_SELECTED_EFFORT\r");
+			await ui.wait(() => f.requests.length === 2 && ui.idle(), "request with chosen effort");
+			expect(f.requests[1]).toHaveProperty("reasoning_effort", "max");
+			await ui.quit();
+		} finally {
+			await ui.close();
+			await f.close();
+		}
+	},
+	25_000,
+);
+
+test.skipIf(process.platform === "win32")(
 	"real terminal temporarily loads a preset-excluded dollar skill and revokes it across new conversations",
 	async () => {
 		const f = await fixture();
