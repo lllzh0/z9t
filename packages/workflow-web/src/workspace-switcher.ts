@@ -1,5 +1,6 @@
 import type { SessionSummary, WorkspaceBrowseWire, WorkspaceFolderWire } from "@z9t/workflow-ui-protocol";
 import { escapeHtml as esc } from "./markdown";
+import { renderPanelDisclosure } from "./panel-shell";
 
 export function folderName(path: string): string {
 	return (
@@ -17,16 +18,18 @@ export function renderWorkspaceSwitcher(
 	locked: boolean,
 	loading: boolean,
 	feedback: string | undefined,
+	pathOpen?: boolean,
 ): string {
 	const disabled = locked || loading ? "disabled" : "";
-	return `<h2>切换工作区</h2>
-		<form id="workspace-form" class="workspace-path-form">
+	const form = `<form id="workspace-form" class="workspace-path-form">
 			<label for="workspace-path">本机目录</label>
 			<input id="workspace-path" value="${esc(value)}" placeholder="粘贴完整路径" required ${disabled} />
 			<div><button type="submit" value="open" class="primary" ${disabled}>打开工作区</button> <button type="submit" value="browse" ${disabled}>浏览目录</button></div>
-		</form>
-		${feedback ? `<p role="alert" class="notice notice-error">${esc(feedback)}</p>` : ""}
+		</form>`;
+	return `${feedback ? `<p role="alert" class="notice notice-error">${esc(feedback)}</p>` : ""}
 		${loading ? '<p role="status">正在读取或切换工作区…</p>' : ""}
+		${recent.length ? `<h3>最近工作区</h3><ul class="workspace-links">${recent.map(item => `<li><button data-workspace-open="${esc(item.path)}" ${disabled} title="${esc(item.path)}">${esc(item.name)}<small>${esc(item.path)}</small></button></li>`).join("")}</ul>` : ""}
+		${renderPanelDisclosure("workspace-path-section", "打开其他目录", form, !recent.length || !!directory || !!feedback || pathOpen)}
 		${
 			directory
 				? `<h3 class="workspace-current" title="${esc(directory.path)}">${esc(directory.path)}</h3>
@@ -34,8 +37,7 @@ export function renderWorkspaceSwitcher(
 		${directory.directories.map(item => `<li><button data-browse-workspace="${esc(item.path)}" ${disabled}>${esc(item.name)} /</button></li>`).join("")}
 		</ul>${directory.truncated ? '<p class="hint">目录条目较多，可粘贴完整路径以打开其他子目录。</p>' : ""}`
 				: ""
-		}
-		${recent.length ? `<h3>最近工作区</h3><ul class="workspace-links">${recent.map(item => `<li><button data-workspace-open="${esc(item.path)}" ${disabled} title="${esc(item.path)}">${esc(item.name)}<small>${esc(item.path)}</small></button></li>`).join("")}</ul>` : ""}`;
+		}`;
 }
 
 export interface WorkspaceSessionGroup {

@@ -5,6 +5,7 @@ import type {
 	ChangesViewWire,
 } from "@z9t/workflow-ui-protocol";
 import { escapeHtml as esc } from "./markdown";
+import { renderPanelDisclosure } from "./panel-shell";
 
 export interface ChangesPanelState {
 	view?: ChangesViewWire;
@@ -113,7 +114,7 @@ function renderRestore(restore: ChangesRestoreWire): string {
 
 export function renderChangesPanel(
 	{ view, preview, restore, loading, previewLoading, restorePending, error, feedback }: ChangesPanelState,
-	options: { readOnly?: boolean } = {},
+	options: { readOnly?: boolean; boundaryOpen?: boolean } = {},
 ): string {
 	const readOnly = options.readOnly === true;
 	const disabled = loading || previewLoading || restorePending ? "disabled" : "";
@@ -121,21 +122,25 @@ export function renderChangesPanel(
 		? `<p role="${feedback.error ? "alert" : "status"}" class="change-feedback">${esc(feedback.text)}</p>`
 		: "";
 	const errorRow = error ? `<p role="alert" class="change-feedback">${esc(error)}</p>` : "";
-	const toolbar = `<div class="change-toolbar">
-		<p class="change-boundary">${esc(view?.boundary ?? "只恢复本会话记录的直接文本写入；命令、Git、MCP、外部服务和后端副作用不在恢复范围。")}</p>
-		<button type="button" id="changes-refresh" ${disabled}>刷新</button>
-	</div>`;
-	if (restore && !preview) return `<section class="changes-panel">${toolbar}${feedbackRow}${renderRestore(restore)}</section>`;
-	if (preview) return `<section class="changes-panel">${toolbar}${feedbackRow}${errorRow}${renderPreview(preview, readOnly, !!restorePending)}</section>`;
+	const scope = renderPanelDisclosure(
+		"changes-scope",
+		"可恢复范围",
+		`<p class="change-boundary">${esc(view?.boundary ?? "只恢复本会话记录的直接文本写入；命令、Git、MCP、外部服务和后端副作用不在恢复范围。")}</p>`,
+		options.boundaryOpen,
+	);
+	if (restore && !preview) return `<section class="changes-panel">${feedbackRow}${renderRestore(restore)}</section>`;
+	if (preview)
+		return `<section class="changes-panel">${feedbackRow}${errorRow}${renderPreview(preview, readOnly, !!restorePending)}</section>`;
 	if (previewLoading)
-		return `<section class="changes-panel">${toolbar}${feedbackRow}${errorRow}<p class="empty">正在读取恢复预览…</p></section>`;
-	if (loading && !view) return `<section class="changes-panel">${toolbar}<p class="empty">正在读取文件修改记录…</p></section>`;
-	if (!view) return `<section class="changes-panel">${toolbar}${errorRow}<p class="empty">暂无记录。</p></section>`;
-	return `<section class="changes-panel">${toolbar}${feedbackRow}${errorRow}
+		return `<section class="changes-panel">${feedbackRow}${errorRow}<p class="empty">正在读取恢复预览…</p></section>`;
+	if (loading && !view) return `<section class="changes-panel"><p class="empty">正在读取文件修改记录…</p></section>`;
+	if (!view) return `<section class="changes-panel">${errorRow}<p class="empty">暂无记录。</p>${scope}</section>`;
+	return `<section class="changes-panel">${feedbackRow}${errorRow}
 		${
 			view.turns.length
 				? `<div class="change-turns">${view.turns.map(turn => renderTurn(turn, readOnly, disabled)).join("")}</div>`
 				: '<p class="empty">没有尚未恢复的文件修改。命令和其他外部影响不会出现在这里。</p>'
 		}
+		${scope}
 	</section>`;
 }

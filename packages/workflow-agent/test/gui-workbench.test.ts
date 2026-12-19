@@ -142,6 +142,11 @@ async function workbench(
 			active = this;
 			focused.push(this.id);
 		};
+	// Linkedom has no text selection API for the composer textarea.
+	Object.defineProperty(window.HTMLTextAreaElement.prototype, "setSelectionRange", {
+		value: () => {},
+		configurable: true,
+	});
 
 	runInNewContext(script, {
 		module: { exports: {} },
@@ -302,6 +307,21 @@ function replaceDraft(gui: Workbench, text: string): void {
 	gui.dispatch(textarea, "input");
 }
 
+test("project panel keeps only its own title, primary action and more actions", async () => {
+	const gui = await workbench(new Map(), snapshot, { narrow: true, trackFocus: true });
+	gui.control(true);
+	gui.select("#open-panel-project").click();
+	const panel = gui.select(".project-panel");
+	expect(panel.getAttribute("aria-modal")).toBe("true");
+	expect(gui.select("#panel-title").textContent).toBe("项目");
+	expect(panel.querySelector("[data-panel]")).toBeNull();
+	expect(panel.querySelector("header #create-task")).toBeTruthy();
+	expect(panel.querySelector(".panel-overflow #reload-project")).toBeTruthy();
+	expect(panel.textContent).not.toContain("已完成 0/0");
+	gui.select("#close-panel").click();
+	expect(gui.focused.at(-1)).toBe("open-panel-project");
+});
+
 test("the memory panel changes the project mode and reviews pending entries by id", async () => {
 	const gui = await workbench();
 	gui.control(true);
@@ -315,6 +335,8 @@ test("the memory panel changes the project mode and reviews pending entries by i
 		data: { memory: { mode: "review", revision: 2, entries: [], pending: [note] } },
 	});
 	await Bun.sleep(0);
+	expect(Boolean(gui.document.querySelector("#memory-form"))).toBe(false);
+	gui.select("#add-project-memory").click();
 	const draft = gui.select<HTMLTextAreaElement>("#memory-draft");
 	gui.dispatch(draft, "compositionstart");
 	draft.value = "本机项目记忆草稿";
@@ -383,56 +405,57 @@ test("personal memory requires a separate confirmation for the exact displayed m
 	});
 });
 
-test("the demo badge and onboarding mark the simulated model as local", async () => {
-	const gui = await workbench(new Map(), {
-		...snapshot,
-		pending: [],
-		workspace: { ...snapshot.workspace, demo: true },
-		runtime: { ...snapshot.runtime!, status: "idle" },
-	});
+test("an empty conversation removes the introductory card and redundant controls", async () => {
+	const gui = await workbench(new Map(), { ...imageSnapshot, pending: [] });
 	gui.control(true);
+	expect(gui.select(".chat > .transcript").textContent?.trim()).toBe("");
+	expect(gui.select(".topbar .brand").textContent).toBe("terminalz9t");
+	expect(gui.select(".topbar .status-open").hasAttribute("hidden")).toBe(true);
+	expect(gui.document.querySelector(".model-image-support, #open-commands, .composer #add-image")).toBeNull();
+	replaceDraft(gui, "/mo");
+	expect(gui.select('[data-slash="model"]')).toBeTruthy();
+});
+
+test("the demo badge marks the simulated model as local", async () => {
+	const gui = await workbench(new Map(), {
+		...imageSnapshot,
+		workspace: { ...imageSnapshot.workspace, demo: true },
+	});
 	expect(gui.select("#demo-badge").textContent).toContain("离线演示");
-	expect(gui.select(".onboarding").textContent).toContain("本机模拟回复");
-	expect(gui.select(".onboarding").textContent).toContain("不调用真实模型");
+	expect(gui.select("#demo-badge").getAttribute("title")).toContain("不调用真实模型");
 });
 
-test("an empty workspace explains the surfaces and starter actions only fill the composer", async () => {
-	const gui = await workbench(new Map(), {
-		...snapshot,
-		pending: [],
-		runtime: { ...snapshot.runtime!, status: "idle" },
-	});
+test("Insert File opens one picker for workspace references and local images", async () => {
+	const gui = await workbench(new Map(), { ...imageSnapshot, pending: [] }, { narrow: true });
 	gui.control(true);
-	const onboarding = gui.select(".onboarding");
-	expect(onboarding.textContent).toContain("工作区对话");
-	expect(onboarding.textContent).toContain("聊天窗");
-	expect(onboarding.textContent).toContain("项目任务");
-	expect(onboarding.textContent).toContain("/fixture");
-	expect(onboarding.textContent).toContain("手动授权");
-	const starters = onboarding.querySelectorAll("[data-starter]");
-	expect(starters).toHaveLength(2);
-	gui.select<HTMLButtonElement>('[data-starter="coding"]').click();
-	expect(gui.select<HTMLTextAreaElement>("#draft").value).toContain("先只读地了解当前目录");
+	const open = () => gui.select(".composer #insert-file");
+	expect(open().textContent?.trim()).toBe("插入文件");
+	open().click();
+	const listing = gui.commands.findLast(command => command.type === "files.list")!;
+	gui.reply({
+		commandId: listing.commandId,
+		ok: true,
+		data: {
+			listing: { path: "", entries: [{ path: "notes.md", name: "notes.md", kind: "file" }], truncated: false },
+		},
+	});
+	await Bun.sleep(0);
+	gui.select('[data-file-reference="notes.md"]').click();
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe('"notes.md" ');
+	expect(gui.document.querySelector(".project-panel")).toBeNull();
+
+	open().click();
+	const image = deferredImageFile("diagram.png", 1);
+	const input = gui.select<HTMLInputElement>(".project-panel #image-attach");
+	expect(gui.select<HTMLButtonElement>(".project-panel #add-image").disabled).toBe(false);
+	Object.defineProperty(input, "files", { value: [image.file] });
+	gui.dispatch(input, "change");
+	image.resolve();
+	await Bun.sleep(0);
+	expect(gui.document.querySelector(".project-panel")).toBeNull();
+	expect(gui.select(".composer-attachments img").getAttribute("alt")).toBe("diagram.png");
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe('"notes.md" ');
 	expect(gui.commands.some(command => command.type === "chat.submit")).toBe(false);
-});
-
-test("onboarding settings returns focus to its opener and read-only starters stay disabled", async () => {
-	const gui = await workbench(new Map(), {
-		...snapshot,
-		pending: [],
-		runtime: { ...snapshot.runtime!, status: "idle" },
-	});
-	gui.control(true);
-	gui.select("#onboarding-settings").click();
-	expect(gui.document.querySelector(".project-panel")).toBeTruthy();
-	gui.select("#close-panel").click();
-	expect(gui.focused.at(-1)).toBe("onboarding-settings");
-
-	gui.control(false);
-	const starter = gui.select<HTMLButtonElement>('[data-starter="coding"]');
-	expect(starter.disabled).toBe(true);
-	starter.click();
-	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("");
 });
 
 test("notice dismiss ids survive HTML parsing and remove the row", async () => {
@@ -1968,8 +1991,7 @@ test("a read-only tab cannot insert a side reply into the main draft until it ta
 	gui.control(false);
 	const locked = gui.select<HTMLButtonElement>("#side-insert");
 	expect(locked.disabled).toBe(true);
-	expect(gui.select<HTMLButtonElement>("#open-file-reference").disabled).toBe(true);
-	expect(gui.select<HTMLButtonElement>("#add-image").disabled).toBe(true);
+	expect(gui.select<HTMLButtonElement>("#insert-file").disabled).toBe(true);
 	gui.dispatch(locked, "click");
 	await Bun.sleep(0);
 	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("主草稿原文");
@@ -4515,8 +4537,7 @@ test("slash and skill menus stay closed and inert while the task brief choice is
 	const { gui } = await openTaskBriefChoiceForTest("/te");
 	expect(gui.select(".task-draft-choice")).not.toBeNull();
 	expect(gui.document.querySelector("[data-slash]")).toBeNull();
-	expect(gui.select<HTMLButtonElement>("#open-commands").disabled).toBe(true);
-	gui.select("#open-commands").click();
+	replaceDraft(gui, "/help");
 	await Bun.sleep(0);
 	expect(gui.document.querySelector("[data-slash]")).toBeNull();
 	gui.keydown(gui.select("#draft"), { key: "Enter" });
@@ -4769,7 +4790,7 @@ test("cancelling and archiving a task keeps it out of progress and restorable", 
 		},
 	});
 	await Bun.sleep(0);
-	expect(gui.select(".project-summary").textContent).toContain("已完成 0/0");
+	expect(gui.select("#project-capsule").textContent).toContain("已完成 0/0");
 	expect(gui.select(".session-tasks button").getAttribute("title")).toBe("已取消：重复创建");
 	gui.document.querySelector<HTMLButtonElement>("#task-group-cancelled")?.click();
 	expect(gui.select('[data-project-task="task-1"]').textContent).toContain("已取消：重复创建");
@@ -4900,6 +4921,54 @@ test("edits and clears a task next step without replacing its description", asyn
 		type: "project.apply",
 		command: { type: "update", taskId: task.id, nextStep: "", description: task.description },
 	});
+});
+
+test("the effort slider previews the model's available levels and saves the selected step on change", async () => {
+	const runtime = {
+		...imageSnapshot.runtime!,
+		model: { ...imageSnapshot.runtime!.model!, thinkingLevel: "auto" },
+		thinkingLevels: ["auto", "low", "high", "max"],
+	};
+	const gui = await workbench(new Map(), { ...imageSnapshot, runtime, pending: [] });
+	gui.control(true);
+	const slider = gui.select<HTMLInputElement>('input#thinking-level[type="range"]');
+	expect(slider.getAttribute("max")).toBe("3");
+	expect(slider.getAttribute("aria-valuetext")).toBe("自动");
+	slider.value = "2";
+	gui.dispatch(slider, "input");
+	expect(slider.getAttribute("aria-valuetext")).toBe("高");
+	expect(gui.select("#thinking-value").textContent).toBe("高");
+	expect(gui.commands.some(command => command.type === "model.select")).toBe(false);
+	gui.dispatch(slider, "change");
+	const command = gui.commands.findLast(item => item.type === "model.select")!;
+	expect(command).toMatchObject({ type: "model.select", model: { ...runtime.model, thinkingLevel: "high" } });
+	gui.emit("runtime", { ...runtime, model: { ...runtime.model, thinkingLevel: "high" } });
+	gui.reply({ commandId: command.commandId, ok: true });
+	await Bun.sleep(0);
+	expect(gui.select<HTMLInputElement>("#thinking-level").value).toBe("2");
+	gui.control(false);
+	expect(gui.select<HTMLInputElement>("#thinking-level").disabled).toBe(true);
+});
+
+test("the composer can switch from manual to automatic approval and back", async () => {
+	const runtime = { ...imageSnapshot.runtime!, status: "idle" as const };
+	const gui = await workbench(new Map(), { ...imageSnapshot, runtime });
+	gui.control(true);
+	for (const mode of ["auto", "manual"] as const) {
+		const select = gui.select<HTMLSelectElement>(".composer #permissions");
+		select.querySelector("option[selected]")?.removeAttribute("selected");
+		select.querySelector(`option[value="${mode}"]`)?.setAttribute("selected", "");
+		gui.dispatch(select, "change");
+		expect(gui.commands.filter(item => item.type === "permissions.set" && item.mode === mode)).toHaveLength(1);
+		const command = gui.commands.findLast(item => item.type === "permissions.set")!;
+		expect(command).toMatchObject({ type: "permissions.set", mode });
+		expect(gui.select<HTMLSelectElement>("#permissions").disabled).toBe(true);
+		gui.emit("runtime", { ...runtime, permissions: mode });
+		gui.reply({ commandId: command.commandId, ok: true });
+		await Bun.sleep(0);
+		expect(gui.select<HTMLSelectElement>("#permissions").value).toBe(mode);
+		expect(gui.select<HTMLSelectElement>("#permissions").disabled).toBe(false);
+	}
 });
 
 test("full access explains its effects before switching and cancel keeps the actual mode", async () => {
@@ -5125,7 +5194,7 @@ test("runtime settings show live resource states, project-rule sources and revok
 		},
 	});
 	gui.control(true);
-	expect(gui.select("#project-rules-badge").textContent).toContain("规则 · AGENTS.md");
+	expect(gui.document.querySelector("#project-rules-badge")).toBeNull();
 	gui.select("[data-panel=runtime]").click();
 	const panel = gui.select("[data-panel-view=runtime]").textContent ?? "";
 	expect(panel).toContain("授权分层");
@@ -5645,7 +5714,7 @@ test("trace refresh, failed detail and a third compare selection clear stale res
 	list(load.commandId, ["trace-1", "trace-2", "trace-3"]);
 	await Bun.sleep(0);
 
-	// A compare result appears, then a detail; a refresh must clear both.
+	// The comparison and detail each use their own view of the panel.
 	selectPair("trace-1", "trace-2");
 	gui.select("#compare-traces").click();
 	const compare = gui.commands.findLast(command => command.type === "traces.compare")!;
@@ -5655,6 +5724,9 @@ test("trace refresh, failed detail and a third compare selection clear stale res
 		data: { comparison: { left: "trace-1", right: "trace-2", diff: "COMPARE_RESULT_MARKER", truncated: false } },
 	});
 	await Bun.sleep(0);
+	expect(gui.select(".project-panel").textContent).toContain("COMPARE_RESULT_MARKER");
+	gui.select("#panel-back").click();
+	expect(gui.select(".project-panel").textContent).not.toContain("COMPARE_RESULT_MARKER");
 	gui.select('[data-trace="trace-1"]').click();
 	const read = gui.commands.findLast(command => command.type === "traces.read")!;
 	gui.reply({
@@ -5670,11 +5742,11 @@ test("trace refresh, failed detail and a third compare selection clear stale res
 		},
 	});
 	await Bun.sleep(0);
-	expect(gui.select(".project-panel").textContent).toContain("COMPARE_RESULT_MARKER");
 	expect(gui.select(".project-panel").textContent).toContain("DETAIL_MARKER");
 
 	// Refresh drops the old detail/compare/selection and invalidates in-flight
 	// replies; the late detail must not repopulate the refreshed list.
+	gui.select("#panel-back").click();
 	gui.select('[data-trace="trace-2"]').click();
 	const lateRead = gui.commands.findLast(command => command.type === "traces.read")!;
 	gui.select("#load-traces").click();
@@ -5711,6 +5783,7 @@ test("trace refresh, failed detail and a third compare selection clear stale res
 	});
 	await Bun.sleep(0);
 	expect(gui.select(".project-panel").textContent).toContain("COMPARE_THIRD_MARKER");
+	gui.select("#panel-back").click();
 	const third = gui.select<HTMLInputElement & { checked: boolean }>('[data-compare="trace-3"]');
 	third.checked = true;
 	gui.dispatch(third, "change");
@@ -5734,6 +5807,7 @@ test("trace refresh, failed detail and a third compare selection clear stale res
 	});
 	await Bun.sleep(0);
 	expect(gui.select(".project-panel").textContent).toContain("DETAIL_BEFORE_FAILURE");
+	gui.select("#panel-back").click();
 	gui.select('[data-trace="trace-2"]').click();
 	const failed = gui.commands.findLast(command => command.type === "traces.read")!;
 	gui.reply({ commandId: failed.commandId, ok: false, code: "invalid", message: "TRACE_READ_FAILED" });
@@ -5843,6 +5917,7 @@ test("file refresh reloads the open preview and marks a deleted file stale", asy
 	});
 	await Bun.sleep(0);
 	expect(gui.select(".files-preview").textContent).toContain("旧正文");
+	expect(Boolean(gui.document.querySelector(".files-entries"))).toBe(false);
 	expect(gui.select("[data-preview-more]")).toBeTruthy();
 
 	gui.select("#files-refresh").click();
@@ -5885,6 +5960,9 @@ test("file refresh reloads the open preview and marks a deleted file stale", asy
 	await Bun.sleep(0);
 	expect(gui.select(".files-preview").textContent).toContain("同名重建内容");
 	expect(gui.document.querySelector(".files-warning")).toBeNull();
+	gui.select("#panel-back").click();
+	expect(gui.document.querySelector(".files-preview")).toBeNull();
+	expect(gui.select(".files-entries").textContent).toContain("foo.md");
 });
 
 test("preview continuation refuses bytes from a different file version", async () => {
@@ -6096,8 +6174,10 @@ test("file search, pagination and relative path jump keep workspace containment"
 	await Bun.sleep(0);
 	expect(gui.select(".files-preview").textContent).toContain("报告正文");
 
-	jump.value = "../outside";
-	gui.dispatch(jump, "input");
+	gui.select("#panel-back").click();
+	const returnedJump = gui.select<HTMLInputElement>("#files-jump");
+	returnedJump.value = "../outside";
+	gui.dispatch(returnedJump, "input");
 	gui.dispatch(gui.select("#files-jump-form"), "submit");
 	const refusedPreview = gui.commands.findLast(command => command.type === "files.preview")!;
 	gui.reply({ commandId: refusedPreview.commandId, ok: false, message: "请使用当前工作区内的相对路径。" });
@@ -7746,13 +7826,13 @@ test("a blocked task card open leaves no task start intent behind", async () => 
 	).toBe(false);
 });
 
-test("menu and shortcut command paths clear a pending task start intent", async () => {
+test("picking a slash command clears a pending task start intent", async () => {
 	const { gui } = await openLinkedTaskForTest();
 	gui.select("[data-task-primary]").click();
 	await Bun.sleep(0);
 	const brief = gui.select<HTMLTextAreaElement>("#draft").value;
 	expect(brief).toContain("任务：T1 · 联调验收");
-	gui.select("#open-commands").click();
+	replaceDraft(gui, "/he");
 	await Bun.sleep(0);
 	gui.select('[data-slash="help"]').click();
 	await Bun.sleep(0);

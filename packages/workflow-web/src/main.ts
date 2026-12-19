@@ -20,7 +20,6 @@ import {
 	formatAuthorizationLayers,
 	formatPresetCapabilities,
 	formatProjectRules,
-	projectRulesStatusLabel,
 	resourceStateLabel,
 	runInputHint,
 } from "@z9t/workflow-ui-protocol";
@@ -188,8 +187,9 @@ import {
 } from "./composer-attachment-drafts";
 import { parseWorkbenchSlash, slashSuggestions, WORKBENCH_COMMANDS, type WorkbenchCommand } from "./slash-commands";
 import { HistoryImageStore } from "./image-cache";
-import { emptyWorkspaceOnboarding, projectNextStep, sideChatExplanation } from "./onboarding";
+import { projectNextStep, sideChatExplanation } from "./onboarding";
 import { backdropTarget, choosePanelLayout, type PanelLayout } from "./layout";
+import { renderPanelDisclosure, renderPanelHeader, type WorkbenchPanelHeader } from "./panel-shell";
 import { renderTranscript } from "./transcript-tools";
 import { taskDraftChoiceLabels, type TaskDraftVersion } from "./task-draft";
 
@@ -278,9 +278,38 @@ if (!root) throw new Error("缺少 #app 容器");
 const controllerId = crypto.randomUUID();
 const appRoot: HTMLElement = root;
 const permissionNotice = document.getElementById("permission-notice")!;
+const themeKey = "z9t.workbench.theme";
+const systemDark = window.matchMedia?.("(prefers-color-scheme: dark)");
+try {
+	const saved = window.localStorage?.getItem(themeKey);
+	if (saved === "light" || saved === "dark") document.documentElement.dataset.theme = saved;
+} catch {
+	// The system theme still works if the browser blocks storage.
+}
+
+function isDarkTheme(): boolean {
+	const theme = document.documentElement.dataset.theme;
+	return theme === undefined ? systemDark?.matches === true : theme === "dark";
+}
+
+function toggleTheme(): void {
+	const theme = isDarkTheme() ? "light" : "dark";
+	document.documentElement.dataset.theme = theme;
+	try {
+		window.localStorage?.setItem(themeKey, theme);
+	} catch {
+		// Keep the selected theme in the current tab.
+	}
+	updateThemeButton();
+}
+
+function updateThemeButton(): void {
+	document.getElementById("theme-toggle")?.toggleAttribute("selected", isDarkTheme());
+}
 let permissionNoticeTimer: number | undefined;
 /** Pre-decision confirmation for switching to full access; nothing is sent while set. */
 let permissionConfirm: { mode: "full"; busy?: boolean } | undefined;
+let permissionChangePending = false;
 /** Deny-with-reason drafts survive re-renders and are dropped when the request settles. */
 const denyReasonDrafts = new Map<string, string>();
 const denyReasonOpen = new Set<string>();
@@ -415,7 +444,11 @@ let control: boolean | undefined;
 let controlToken = "";
 let activePanel: PanelId | undefined;
 let sidebarOpen = false;
+let moreNavigationOpen = false;
 let panelOpener: string | undefined;
+let panelDetailOpener: string | undefined;
+const panelListScroll = new Map<string, number>();
+const panelDisclosures = new Map<string, boolean>();
 let previewOpener: string | undefined;
 /** Ordinary panels dock beside the chat only while the chat keeps a usable width. */
 let panelLayout: PanelLayout = "none";
@@ -570,6 +603,7 @@ let memoryPending = false;
 let memoryFeedback: { text: string; error?: boolean } | undefined;
 let memoryDraft = "";
 let memoryEditingId: string | undefined;
+let memoryEditorOpen = false;
 let memoryView: "project" | "personal" = "project";
 let personalMemory: PersonalMemoryView | undefined;
 let personalRequestId: string | undefined;
@@ -867,6 +901,10 @@ function receive(raw: unknown): void {
 			memoryFeedback = undefined;
 			memoryDraft = "";
 			memoryEditingId = undefined;
+			memoryEditorOpen = false;
+			panelListScroll.clear();
+			panelDisclosures.clear();
+			panelDetailOpener = undefined;
 			pendingTaskDrafts.clear();
 			taskDraftCopies.clear();
 			taskDraftChoice = undefined;
@@ -1166,11 +1204,12 @@ function clearPermissionNotice(): void {
 }
 
 /**
- * Every GUI entry point (topbar select, `/permissions full`, or a programmatic
+ * Every GUI entry point (composer select, `/permissions full`, or a programmatic
  * command) passes through here. Full access is confirmed before anything is
  * sent; cancel leaves the policy and the select exactly as they were.
  */
 function requestPermissionChange(mode: "manual" | "auto" | "full"): void {
+	if (permissionChangePending || switchingSession) return;
 	if (!state.runtime) {
 		pushNotice("warning", "当前没有可切换授权方式的运行。");
 		return;
@@ -1190,23 +1229,25 @@ function requestPermissionChange(mode: "manual" | "auto" | "full"): void {
 }
 
 async function sendPermissionCommand(mode: "manual" | "auto" | "full", confirmed: boolean): Promise<void> {
+	if (permissionChangePending) return;
 	const command = setPermissionsCommand(state, mode, context(), confirmed);
 	if (!command) {
 		pushNotice("warning", "当前会话无法切换授权方式。");
 		return;
 	}
+	permissionChangePending = true;
 	permissionConfirm = confirmed ? { mode: "full", busy: true } : undefined;
 	render();
-	if (!send(command)) {
+	try {
+		const result = await awaitCommand(command, 15_000);
+		if (!result) pushNotice("warning", "授权切换结果未确认；请在重新连接后核对输入框旁显示的实际权限。");
+	} finally {
+		permissionChangePending = false;
 		permissionConfirm = undefined;
 		render();
-		return;
+		if (document.activeElement === document.body)
+			document.getElementById("permissions")?.focus({ preventScroll: true });
 	}
-	const result = await awaitCommand(command, 15_000);
-	permissionConfirm = undefined;
-	if (!result) pushNotice("warning", "授权切换结果未确认；请在重新连接后核对顶栏显示的实际权限。");
-	render();
-	appRoot.querySelector<HTMLSelectElement>("#permissions")?.focus({ preventScroll: true });
 }
 
 function confirmFullAccessSwitch(): void {
@@ -1215,7 +1256,7 @@ function confirmFullAccessSwitch(): void {
 }
 
 function cancelPermissionConfirm(): void {
-	if (!permissionConfirm) return;
+	if (!permissionConfirm || permissionConfirm.busy) return;
 	permissionConfirm = undefined;
 	render();
 	appRoot.querySelector<HTMLSelectElement>("#permissions")?.focus({ preventScroll: true });
@@ -2788,22 +2829,6 @@ function submitQuestionForm(form: HTMLFormElement): void {
 
 const draftPausedInFlight = new Set<string>();
 
-/** Put text back in the composer without sending or re-queueing it. */
-function fillComposer(text: string): void {
-	const access = mainDraftEdit();
-	if (!access.allowed) {
-		pushMainDraftBlocked(access);
-		return;
-	}
-	draft = draft.trim() ? `${draft.replace(/\s+$/u, "")}\n\n${text}` : text;
-	draftDirty = true;
-	draftStatus = "idle";
-	if (draftKey) cacheDraft(draftKey, draft);
-	scheduleDraftSave();
-	render();
-	appRoot.querySelector<HTMLTextAreaElement>("#draft")?.focus({ preventScroll: true });
-}
-
 /** Put the failed prompt back into the editable composer without sending it. */
 function adoptRecoveryPrompt(entryId: string): void {
 	const access = mainDraftEdit();
@@ -3187,27 +3212,17 @@ function restoreToolReadingPosition(transcript: HTMLElement, position: ToolReadi
 }
 
 function liveTranscriptContent(): string {
-	if (!state.transcript.length && state.status === "open" && state.runtime && !isRunning(state))
-		return emptyWorkspaceOnboarding({
-			cwd: state.cwd,
-			approval: state.runtime.permissions,
-			demo: state.demo,
-			connected: canRead(),
-			canSend: canSend(),
-		});
-	return (
-		renderTranscript(
-			state.transcript.map(entry => displayEntry(state.session, entry)),
-			renderLiveEntry,
-			{
-				jobs: state.runtime?.jobs,
-				canOpenLogs: canSend(),
-				showTrailingChanges: !isRunning(state),
-				fileActions: canSend(),
-				workspacePath: state.cwd,
-				canRestore: canSend(),
-			},
-		) || '<p class="empty">发送第一条消息开始。</p>'
+	return renderTranscript(
+		state.transcript.map(entry => displayEntry(state.session, entry)),
+		renderLiveEntry,
+		{
+			jobs: state.runtime?.jobs,
+			canOpenLogs: canSend(),
+			showTrailingChanges: !isRunning(state),
+			fileActions: canSend(),
+			workspacePath: state.cwd,
+			canRestore: canSend(),
+		},
 	);
 }
 
@@ -3502,15 +3517,26 @@ function render(): void {
 	const previousQuestions = new Set(
 		[...appRoot.querySelectorAll<HTMLElement>("[data-question-form]")].map(form => form.dataset.questionForm),
 	);
-	const previousPanel = appRoot.querySelector<HTMLElement>(".project-panel");
-	if (previousPanel?.dataset.panelView === "project")
-		projectScroll.set(previousPanel.dataset.taskFilter ?? "", previousPanel.scrollTop);
+	const mountedPanel = appRoot.querySelector<HTMLElement>(".project-panel");
+	const previousPanel = mountedPanel?.dataset.panelProject === (state.projectId ?? "") ? mountedPanel : undefined;
+	const previousPanelId = previousPanel?.dataset.panelView;
+	const previousPanelDetail = previousPanel?.dataset.panelDetail === "true";
+	const panelDetail = activePanel ? showsPanelDetail(activePanel) : false;
+	if (previousPanel) {
+		if (previousPanelId === "project")
+			projectScroll.set(previousPanel.dataset.taskFilter ?? "", previousPanel.scrollTop);
+		else if (previousPanelId && !previousPanelDetail) panelListScroll.set(previousPanelId, previousPanel.scrollTop);
+		for (const section of previousPanel.querySelectorAll<HTMLDetailsElement>("[data-panel-disclosure]"))
+			panelDisclosures.set(section.id, section.hasAttribute("open"));
+	}
 	const panelTop =
 		activePanel === "project"
 			? projectScroll.get(selectedTask ?? "")
-			: previousPanel?.dataset.panelView === activePanel
+			: activePanel && previousPanelId === activePanel && previousPanelDetail === panelDetail
 				? previousPanel?.scrollTop
-				: undefined;
+				: activePanel && !panelDetail
+					? panelListScroll.get(activePanel)
+					: undefined;
 	const previousSideMessages = appRoot.querySelector<HTMLElement>(".side-messages");
 	const sideMessagesTop = previousSideMessages?.scrollTop ?? 0;
 	const followSideMessages = !previousSideMessages || atTranscriptEnd(previousSideMessages);
@@ -3519,8 +3545,7 @@ function render(): void {
 	const jobsTop = appRoot.querySelector(".sidebar")?.scrollTop;
 	syncPanelLayout();
 	appRoot.innerHTML = shell();
-	// Docked panels start below the real topbar, including wrapped rows at
-	// 1024-1100px where a hard-coded 56px would cover plan/permission controls.
+	// Docked panels start below all rows of the top app bar, even when it wraps.
 	const topbar = appRoot.querySelector<HTMLElement>(".topbar");
 	const workbench = appRoot.querySelector<HTMLElement>(".workbench");
 	if (topbar && workbench)
@@ -3548,6 +3573,14 @@ function render(): void {
 	}
 	const projectPanel = appRoot.querySelector(".project-panel");
 	if (projectPanel && panelTop !== undefined) projectPanel.scrollTop = panelTop;
+	if (
+		activePanel === previousPanelId &&
+		activePanel &&
+		activePanel !== "project" &&
+		panelDetail &&
+		!previousPanelDetail
+	)
+		appRoot.querySelector<HTMLElement>("#panel-back, #back-to-job-logs")?.focus({ preventScroll: true });
 	const sideMessages = appRoot.querySelector<HTMLElement>(".side-messages");
 	if (sideMessages) {
 		const sameView = previousSideMessages?.dataset.scope === sideMessages.dataset.scope;
@@ -3669,7 +3702,7 @@ function activeDrawer(): HTMLElement | undefined {
 function syncDrawerFocus(): void {
 	const drawer = activeDrawer();
 	for (const element of appRoot.querySelectorAll<HTMLElement>(
-		".topbar, .chat, .sidebar, .preview-overlay, .project-panel",
+		".topbar, .workbench-navigation, .chat, .sidebar, .preview-overlay, .project-panel",
 	)) {
 		element.inert = !!drawer && element !== drawer;
 		if (element.matches(".sidebar, .preview-overlay, .project-panel")) {
@@ -3700,9 +3733,17 @@ function closePanel(): void {
 	if (activePanel === "jobs") jobLog = undefined;
 	if (activePanel === "runtime") presetPreview = undefined;
 	fileReferenceMode = false;
+	panelDetailOpener = undefined;
 	activePanel = undefined;
 	render();
-	if (panelOpener) document.getElementById(panelOpener)?.focus({ preventScroll: true });
+	if (panelOpener) {
+		const opener = document.getElementById(panelOpener);
+		const target =
+			narrowLayout?.matches && opener?.closest(".navigation-secondary")
+				? document.getElementById("toggle-more-navigation")
+				: opener;
+		target?.focus({ preventScroll: true });
+	}
 }
 
 /** An explicit panel request replaces an open or still-loading preview. */
@@ -3712,9 +3753,11 @@ function closePreviewForPanel(): void {
 }
 
 function openWorkbenchPanel(panel: PanelId, opener?: string): void {
+	moreNavigationOpen = false;
 	cancelTaskFragmentRead();
 	closePreviewForPanel();
 	if (opener) panelOpener = opener;
+	if (panel !== activePanel) panelDetailOpener = undefined;
 	if (panel !== "runtime") presetPreview = undefined;
 	if (panel !== "files") fileReferenceMode = false;
 	activePanel = panel;
@@ -4669,32 +4712,23 @@ function shell(): string {
 		.map(renderInteraction)
 		.join("");
 	return `
-<div class="workbench" data-panel-layout="${panelLayout}" data-has-project="${state.project ? "1" : "0"}">
+<div class="workbench" data-panel-layout="${panelLayout}">
 	<header class="topbar">
-		<button type="button" id="toggle-sidebar" aria-controls="session-sidebar" aria-expanded="${sidebarOpen}">会话</button>
-		<div class="brand">z9t<span class="tag">本地工作台</span></div>
-		<div class="status status-${state.status}" role="status" aria-label="工作台 · ${replay ? "正在恢复消息" : state.status === "open" ? "已连接" : state.status === "connecting" ? "连接中" : "已断开"}" title="只表示浏览器与本机工作台之间的连接；模型请求状态见下方用量条和失败消息"><span class="status-dot" aria-hidden="true"></span><span class="status-text">工作台 · ${replay ? "正在恢复消息" : state.status === "open" ? "已连接" : state.status === "connecting" ? "连接中" : "已断开"}</span></div>
+		<div class="brand"><span class="brand-mark"><md-icon aria-hidden="true">terminal</md-icon></span>z9t</div>
+		<div class="status status-${state.status}" role="status" ${state.status === "open" && !replay ? "hidden" : ""}>${replay ? "正在恢复消息" : state.status === "open" ? "已连接" : state.status === "connecting" ? "连接中" : "工作台已断开"}</div>
 		<button type="button" id="choose-workspace" class="workspace-trigger" aria-label="切换工作区" title="${esc(state.cwd ?? "切换工作区")}" aria-expanded="${activePanel === "workspaces"}" ${canSend() && !switchingSession ? "" : "disabled"}>${esc(state.cwd ? folderName(state.cwd) : "切换工作区")} <span aria-hidden="true">▾</span></button>
-		${state.projectRules ? `<button type="button" id="project-rules-badge" class="badge" data-panel="runtime" title="${esc(formatProjectRules(state.projectRules))}" aria-label="项目规则来源">规则 · ${esc(projectRulesStatusLabel(state.projectRules))}</button>` : ""}
 		${state.project ? `<button id="project-capsule" class="project-capsule ${activePanel === "project" ? "active" : ""}" title="项目 · 已完成 ${progress.done}/${progress.total} · 关注 ${progress.focused} · 等你 ${progress.waiting}"><span class="capsule-title">项目</span><span class="capsule-detail"> · 已完成 ${progress.done}/${progress.total} · 关注 ${progress.focused} · 等你 ${progress.waiting}</span></button>` : ""}
-		<div class="panel-tabs top-tabs">${panelTabs()}</div>
 		${state.demo ? `<span class="badge demo-badge" id="demo-badge" title="当前使用本机模拟回复，不调用真实模型，也不产生费用">离线演示</span>` : ""}
 		${control === false ? `<span class="badge readonly-badge">只读</span><button id="take-control">接管控制</button>` : ""}
 		${state.resourcesEnabled ? `<span class="badge trace-recording-badge" id="trace-recording-badge" title="请求轨迹正在记录到本机会话状态目录；可在设置或轨迹面板停止"><span class="trace-recording-text">记录中 · 请求轨迹</span><span class="trace-recording-short" aria-hidden="true">记录中</span></span>` : ""}
 		<div class="controls">
 			<label class="toggle" title="${esc(planTitle)}"><input type="checkbox" id="plan-toggle" aria-label="计划模式" ${runtime?.plan ? "checked" : ""} ${runtime && canSend() && !switchingSession && !goalBlocksControls ? "" : "disabled"}/> <span class="toggle-label">计划模式</span></label>
-			<select id="permissions" aria-label="授权方式" title="${runtime ? `当前：${approvalModeLabel(runtime.permissions)}` : "授权方式"}" ${runtime && canSend() && !running && !switchingSession ? "" : "disabled"}>
-				${(["manual", "auto", "full"] as const)
-					.map(
-						mode =>
-							`<option value="${mode}" ${runtime?.permissions === mode ? "selected" : ""}>${esc(approvalModeLabel(mode))}</option>`,
-					)
-					.join("")}
-			</select>
 			${runtime?.permissions === "full" ? `<span class="badge full-access-badge" id="full-access-badge" title="命令沙箱已关闭；可读写工作区外文件并访问网络；仅本会话生效，重启后不继承">${esc(approvalModeLabel("full"))} · 仅本会话</span>` : ""}
+			<md-icon-button class="theme-button" id="theme-toggle" toggle ${isDarkTheme() ? "selected" : ""} aria-label="深色主题" title="切换浅色或深色主题"><md-icon aria-hidden="true">dark_mode</md-icon><md-icon slot="selected" aria-hidden="true">light_mode</md-icon></md-icon-button>
 		</div>
 	</header>
 	<div class="body">
+		${renderNavigation()}
 		<aside id="session-sidebar" class="sidebar${sidebarOpen ? " sidebar-open" : ""}" aria-label="会话">
 			<button type="button" id="close-sidebar">关闭会话栏</button>
 			<button id="new-session" class="primary" title="${esc(busyTitle)}" ${switchingSession || modelChangePending || running || !canSend() ? "disabled" : ""}>＋ 新会话</button>
@@ -4769,14 +4803,12 @@ function shell(): string {
 				<textarea id="draft" rows="2" aria-label="输入任务" aria-autocomplete="list" ${!state.session || mainDraftEdit({ allowUnclaimed: true }).readonly ? "readonly" : ""}
 					aria-controls="${visibleWorkbenchCommands().length ? "slash-list" : "skill-list"}"
 					placeholder="${control === false ? "只读窗口；接管控制后可输入" : "输入任务，/ 命令，$ 技能，Shift+Enter 换行"}"></textarea>
-				<input id="image-attach" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden />
 				${running && canSend() ? `<p class="run-input-hint" id="run-input-hint" role="note">${esc(runInputHint({ stop: "Esc", steer: "Ctrl/⌘+Enter", queue: "Enter" }))}</p>` : ""}
 				<div class="composer-toolbar">
 					${renderModelControls()}
+					${renderPermissionControl()}
 					<div class="composer-actions">
-						<button type="button" id="open-commands" aria-expanded="${visibleWorkbenchCommands().length > 0}" ${canSend() && !draftConflict && !taskDraftChoicePending() ? "" : "disabled"}>命令</button>
-						<button type="button" id="open-file-reference" title="从工作区选择文件，只插入相对路径" ${mainDraftEdit().allowed ? "" : "disabled"}>插入文件引用</button>
-						<button type="button" id="add-image" title="${currentModelSupportsImages() ? `添加图片附件。${COMPOSER_DRAFT_LIMIT_NOTE}` : "当前模型不支持图片输入"}" ${mainDraftEdit().allowed ? "" : "disabled"}>添加图片${composerAttachments.length ? `（${composerAttachments.length}）` : ""}</button>
+						<button type="button" id="insert-file" aria-expanded="${activePanel === "files" && fileReferenceMode}" ${mainDraftEdit().allowed ? "" : "disabled"}>插入文件</button>
 						<button type="button" id="open-history" ${state.session && canRead() && !previewCommand ? "" : "disabled"}>历史消息</button>
 						<button type="button" id="find-in-session" aria-keyshortcuts="Control+F Meta+F" ${state.session && canRead() ? "" : "disabled"}>查找本会话</button>
 						${runtime?.jobs.length ? `<button type="button" id="open-job-logs" data-panel="jobs" aria-expanded="${activePanel === "jobs"}">命令日志</button>` : ""}
@@ -5040,21 +5072,25 @@ function renderPreview(): string {
 			},
 			{ showTrailingChanges: !previewPage?.newerCursor, showChangeRestore: false },
 		) || '<p class="empty">这个会话还没有可显示的记录。</p>';
-	return `<section class="preview-overlay" aria-label="只读预览">
-		<header class="preview-head">
-			<strong>只读预览${title ? `：${esc(title)}` : ""}</strong>
-			${
-				control && resume
-					? `<button id="preview-activate" ${switchingSession || !canSend() || (crossPreset ? presetSwitchBlocked() : isRunning(state)) ? "disabled" : ""}>
-						${crossPreset ? `切换到 ${esc(presetLabel(resume.presetId))} 并继续` : "在此继续"}
-					</button>`
-					: ""
-			}
-			${searchOpen && searchSession && previewPage?.focus && searchResult?.hits.length
-				? '<button type="button" id="preview-search-next" title="回车到下一处，Shift+回车到上一处">下一处</button>'
-				: ""}
-			<button id="close-preview">${taskReadingPosition ? "返回任务" : "关闭预览"}</button>
-		</header>
+	const header = renderPanelHeader({
+		title: "只读预览",
+		titleId: "preview-title",
+		primary:
+			control && resume
+				? `<button type="button" id="preview-activate" ${switchingSession || !canSend() || (crossPreset ? presetSwitchBlocked() : isRunning(state)) ? "disabled" : ""}>${crossPreset ? `切换到 ${esc(presetLabel(resume.presetId))} 并继续` : "在此继续"}</button>`
+				: undefined,
+		close: taskReadingPosition
+			? { id: "close-preview", label: "返回任务", text: "返回任务" }
+			: { id: "close-preview", label: "关闭预览" },
+	});
+	return `<section class="preview-overlay" aria-labelledby="preview-title">
+		${header}
+		${title ? `<p class="project-summary preview-session-title" dir="auto">${esc(title)}</p>` : ""}
+		${
+			searchOpen && searchSession && previewPage?.focus && searchResult?.hits.length
+				? '<div class="project-actions"><button type="button" id="preview-search-next" title="回车到下一处，Shift+回车到上一处">下一处</button></div>'
+				: ""
+		}
 		${renderSessionTasks(previewSession)}
 		${renderFragmentForm()}
 		${renderFragmentFeedback()}
@@ -5354,23 +5390,33 @@ function runWorkbenchCommand(name: string, args = "", consume = false): void {
 	}
 }
 
-function panelTabs(inPanel = false): string {
-	const tabs: [PanelId, string][] = [
-		["project", "项目"],
-		["memory", "记忆"],
-		["sidechat", "聊天窗"],
-		["files", "文件"],
-		["changes", "变更"],
-		["sources", "研究来源"],
-		["runtime", "设置"],
-		["trace", "轨迹"],
-	];
-	return tabs
-		.map(
-			([id, label]) =>
-				`<button id="${inPanel ? "panel-tab" : "open-panel"}-${id}" class="panel-tab ${activePanel === id ? "active" : ""}" data-panel="${id}" aria-expanded="${activePanel === id}">${label}</button>`,
-		)
-		.join("");
+const primaryDestinations = [
+	["project", "项目", "lists"],
+	["files", "文件", "folder_open"],
+	["sidechat", "聊天窗", "chat_bubble"],
+	["runtime", "设置", "settings"],
+] as const;
+const secondaryDestinations = [
+	["changes", "变更", "code"],
+	["memory", "记忆", "description"],
+	["sources", "研究来源", "search"],
+	["trace", "轨迹", "history"],
+	["jobs", "日志", "terminal"],
+] as const;
+
+function destinationContent(label: string, icon: string): string {
+	return `<md-ripple></md-ripple><span class="destination-icon"><md-icon aria-hidden="true">${icon}</md-icon></span><span>${label}</span>`;
+}
+
+function renderNavigation(): string {
+	const destination = ([id, label, icon]: readonly [PanelId, string, string]) =>
+		`<button type="button" class="destination${activePanel === id ? " active" : ""}" id="open-panel-${id}" data-panel="${id}" aria-expanded="${activePanel === id}">${destinationContent(label, icon)}</button>`;
+	return `<nav class="workbench-navigation" aria-label="工作台导航">
+		<button type="button" id="toggle-sidebar" class="destination${sidebarOpen || !activePanel ? " active" : ""}" aria-controls="session-sidebar" aria-expanded="${!narrowLayout?.matches || sidebarOpen}">${destinationContent("会话", "view_sidebar")}</button>
+		${primaryDestinations.map(destination).join("")}
+		<button type="button" id="toggle-more-navigation" class="destination${moreNavigationOpen || secondaryDestinations.some(([id]) => id === activePanel) ? " active" : ""}" aria-controls="navigation-secondary" aria-expanded="${moreNavigationOpen}">${destinationContent("更多", "tune")}</button>
+		<div class="navigation-secondary" id="navigation-secondary" data-open="${moreNavigationOpen}">${secondaryDestinations.map(destination).join("")}</div>
+	</nav>`;
 }
 
 async function loadResearchList(offset = 0, append = false): Promise<void> {
@@ -5430,7 +5476,6 @@ async function loadResearchSource(
 	if (result?.ok) researchDetail = result.data?.source as ResearchSourceDetailWire | undefined;
 	else researchError = result?.message ?? "未收到来源详情，请重试。";
 	render();
-	appRoot.querySelector<HTMLElement>("#research-detail")?.scrollIntoView({ block: "nearest" });
 }
 
 function researchAcquisitionLabel(acquisition: ResearchSourceDetailWire["coverage"]["acquisition"]): string {
@@ -5455,21 +5500,14 @@ function renderResearchPanel(): string {
 		: researchLoading
 			? '<p role="status" class="task-meta">正在读取本地来源记录…</p>'
 			: "";
+	if (researchDetail) return feedback + renderResearchDetail(researchDetail);
 	const rows =
 		researchList?.sources
 			.map(source => {
-				const refs = source.reportReferences.reduce((sum, report) => sum + report.claims.length, 0);
-				const location = source.finalUrl ?? source.url ?? source.path;
-				const coverage =
-					source.coverage.totalChars === null
-						? `${source.coverage.extractedChars} 字符 / 总量未知`
-						: `${source.coverage.extractedChars} / ${source.coverage.totalChars} 字符`;
 				return `<li class="research-source">
-				<button type="button" data-research-source="${esc(source.id)}" aria-pressed="${researchDetail?.id === source.id}" ${disabled}>
+				<button type="button" id="research-row-${esc(source.id)}" data-research-source="${esc(source.id)}" ${disabled}>
 					<strong dir="auto">${esc(source.id)} · ${esc(source.title)}</strong>
-					<span class="task-meta">${esc(researchAcquisitionLabel(source.coverage.acquisition))} · ${source.read ? "已实际取得正文" : "仅搜索摘要，未取得正文"} · ${esc(coverage)}</span>
-					<span class="task-meta">显示 1–${source.range.end}${source.range.truncated ? " · 已截断" : " · 完整"}${refs ? ` · 报告引用 ${refs} 条结论` : ""}</span>
-					${location ? `<span class="task-meta" dir="auto">${esc(location.slice(0, 500))}</span>` : ""}
+					<span class="task-meta">${esc(researchAcquisitionLabel(source.coverage.acquisition))} · ${source.read ? "已取得正文" : "仅搜索摘要"}</span>
 				</button></li>`;
 			})
 			.join("") ?? "";
@@ -5480,11 +5518,7 @@ function renderResearchPanel(): string {
 			<p class="files-note">${shown ? `显示第 ${first}–${first + shown - 1} 条来源，共 ${researchList.total} 条。` : `本会话共有 ${researchList.total} 条来源。`}</p>
 			${researchList.nextOffset === undefined ? "" : `<div class="project-actions"><button type="button" data-research-more="${researchList.nextOffset}" ${disabled}>加载更早来源</button></div>`}`
 		: "";
-	const detail = researchDetail ? renderResearchDetail(researchDetail) : "";
-	return `<h2>研究来源 · 只读</h2>
-		<p class="task-meta">来源列表来自当前会话的本地记录。搜索摘要与已取得正文分开显示；报告引用来自当前会话最近 20 份报告记录，旧版本记录可能包含未写入的报告。读取不会请求模型。</p>
-		<div class="project-actions"><button type="button" id="reload-research" ${disabled}>重新读取</button></div>
-		${feedback}${list}${detail}`;
+	return `${feedback}${list}${panelSection("research-scope", "关于来源记录", '<p class="task-meta">这里显示当前会话的本地记录。报告引用来自最近 20 份报告记录，旧版本记录可能包含未写入的报告。读取不会请求模型。</p>')}`;
 }
 
 function renderResearchDetail(detail: ResearchSourceDetailWire): string {
@@ -5525,12 +5559,154 @@ function renderResearchDetail(detail: ResearchSourceDetailWire): string {
 	</section>`;
 }
 
+function showsPanelDetail(panel: PanelId): boolean {
+	switch (panel) {
+		case "files":
+			return !!filesView.preview;
+		case "sources":
+			return !!researchDetail;
+		case "trace":
+			return !!(traceDetail || traceCompareResult);
+		case "changes":
+			return !!(changesPanel.preview || changesPanel.restore || changesPanel.previewLoading);
+		case "jobs":
+			return !!jobLog;
+		case "project":
+			return !!selectedTask;
+		default:
+			return false;
+	}
+}
+
+function returnToPanelList(): void {
+	switch (activePanel) {
+		case "files":
+			fileRequest++;
+			filesView = { ...filesView, preview: undefined, loading: false, error: undefined, opened: false };
+			break;
+		case "sources":
+			researchRequest++;
+			researchDetail = undefined;
+			researchLoading = false;
+			researchError = undefined;
+			break;
+		case "trace":
+			traceDetailRequest++;
+			traceCompareRequest++;
+			traceDetail = undefined;
+			traceCompareResult = undefined;
+			break;
+		case "changes":
+			if (changesPanel.restorePending) return;
+			changesPreviewRequest++;
+			changesPanel = {
+				...changesPanel,
+				preview: undefined,
+				restore: undefined,
+				previewLoading: false,
+				error: undefined,
+			};
+			if (!changesPanel.view && !changesPanel.loading) void loadChanges();
+			break;
+		default:
+			return;
+	}
+	render();
+	const opener = panelDetailOpener ? document.getElementById(panelDetailOpener) : undefined;
+	(opener ?? document.getElementById("panel-title"))?.focus({ preventScroll: true });
+	panelDetailOpener = undefined;
+}
+
+function panelButton(id: string, label: string, disabled = false): string {
+	return `<button type="button" id="${id}" ${disabled ? "disabled" : ""}>${esc(label)}</button>`;
+}
+
+function panelHeading(panel: PanelId): WorkbenchPanelHeader {
+	const back = showsPanelDetail(panel) ? { id: "panel-back", label: "返回列表" } : undefined;
+	switch (panel) {
+		case "project": {
+			const archived = state.project?.tasks.filter(task => task.archivedAt !== undefined).length ?? 0;
+			const archive = archived
+				? `<button type="button" id="toggle-archived-tasks" aria-expanded="${showArchivedTasks}">${showArchivedTasks ? "隐藏归档" : "显示归档"} (${archived})</button>`
+				: "";
+			return {
+				title: "项目",
+				primary: `<button type="button" class="primary" id="create-task" ${projectWriteDisabled()}>＋ 新任务</button>`,
+				more: `${panelButton("reload-project", "重新读取", !canRead() || !!projectReader || projectSaving)}${archive}`,
+				back: selectedTask ? { id: "all-tasks", label: "返回全部任务" } : undefined,
+			};
+		}
+		case "memory":
+			return memoryView === "personal"
+				? { title: "记忆" }
+				: {
+						title: "记忆",
+						primary: `<button type="button" class="primary" id="add-project-memory" ${!memory || !canSend() || memoryPending ? "disabled" : ""}>＋ 添加</button>`,
+						more:
+							panelButton("reload-memory", "重新读取", !canRead() || memoryPending) +
+							(memory?.entries.length
+								? panelButton("export-project-memory", "下载 MEMORY.md", !canRead() || memoryPending)
+								: ""),
+					};
+		case "files":
+			return {
+				title: fileReferenceMode ? "插入文件" : "文件",
+				back,
+				more: panelButton("files-refresh", "刷新文件", !!filesView.loading || !canRead()),
+			};
+		case "changes":
+			return {
+				title: "变更",
+				back: back && { ...back, disabled: changesPanel.restorePending },
+				more: panelButton(
+					"changes-refresh",
+					"刷新列表",
+					!!(changesPanel.loading || changesPanel.previewLoading || changesPanel.restorePending),
+				),
+			};
+		case "sources":
+			return {
+				title: "研究来源",
+				back,
+				more: panelButton("reload-research", "重新读取", !canRead() || researchLoading),
+			};
+		case "trace":
+			return {
+				title: "轨迹",
+				back,
+				more: panelButton("load-traces", traceListLoading ? "刷新中…" : "刷新列表", !canSend() || traceListLoading),
+			};
+		case "jobs":
+			return { title: "命令日志", back: jobLog ? { id: "back-to-job-logs", label: "返回命令列表" } : undefined };
+		case "workspaces":
+			return { title: "切换工作区" };
+		case "sidechat":
+			return { title: "聊天窗" };
+		case "runtime":
+			return { title: "设置" };
+	}
+}
+
 function renderPanel(): string {
-	const label = activePanel === "sidechat" ? "聊天窗" : activePanel === "jobs" ? "命令日志" : "工作台面板";
-	return `<aside class="project-panel" aria-label="${label}" data-panel-view="${activePanel}" data-task-filter="${esc(selectedTask ?? "")}">
-		<header><div class="panel-tabs">${panelTabs(true)}</div><button id="close-panel">关闭</button></header>
-		${panelContent()}
+	if (!activePanel) return "";
+	return `<aside class="project-panel" aria-labelledby="panel-title" data-panel-view="${activePanel}" data-panel-project="${esc(state.projectId ?? "")}" data-panel-detail="${showsPanelDetail(activePanel)}" data-task-filter="${esc(selectedTask ?? "")}">
+		${renderPanelHeader(panelHeading(activePanel))}${panelContent()}
 	</aside>`;
+}
+
+function panelSection(
+	id: string,
+	title: string,
+	content: string,
+	options: { defaultOpen?: boolean; forceOpen?: boolean; status?: string } = {},
+): string {
+	return renderPanelDisclosure(
+		id,
+		title,
+		content,
+		options.forceOpen || (panelDisclosures.get(id) ?? options.defaultOpen),
+		options.status,
+	);
 }
 
 function panelContent(): string {
@@ -5551,15 +5727,32 @@ function panelContent(): string {
 				!canSend(),
 				workspaceLoading || switchingSession,
 				workspaceFeedback,
+				panelDisclosures.get("workspace-path-section"),
 			);
-		case "files":
-			return renderWorkspaceFiles(filesView, {
-				openDisabled: !canSend(),
-				referenceMode: fileReferenceMode,
-				referenceDisabled: !canSend(),
-			});
+		case "files": {
+			const editable = mainDraftEdit().allowed;
+			const supportsImages = currentModelSupportsImages();
+			const attachments = fileReferenceMode
+				? `<div class="files-actions">
+					<input id="image-attach" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
+					<button type="button" id="add-image" ${editable && supportsImages ? "" : "disabled"}>${supportsImages ? "从本机添加图片" : "添加图片（当前模型不支持）"}</button>
+				</div>`
+				: "";
+			return (
+				attachments +
+				renderWorkspaceFiles(filesView, {
+					openDisabled: !canSend(),
+					referenceMode: fileReferenceMode,
+					referenceDisabled: !editable,
+					jumpOpen: panelDisclosures.get("file-jump-section"),
+				})
+			);
+		}
 		case "changes":
-			return renderChangesPanel(changesPanel, { readOnly: !canSend() });
+			return renderChangesPanel(changesPanel, {
+				readOnly: !canSend(),
+				boundaryOpen: panelDisclosures.get("changes-scope"),
+			});
 		case "sources":
 			return renderResearchPanel();
 		case "trace":
@@ -5593,7 +5786,7 @@ function renderMemoryEntries(entries: ProjectMemoryEntry[], pending: boolean, di
 }
 
 function renderMemoryPanel(): string {
-	const tabs = `<div class="project-actions" aria-label="记忆范围">
+	const tabs = `<div class="project-actions panel-segments" aria-label="记忆范围">
 		<button data-memory-view="project" aria-pressed="${memoryView === "project"}">项目记忆</button>
 		<button data-memory-view="personal" aria-pressed="${memoryView === "personal"}" ${canSend() ? "" : 'disabled title="个人记忆与当前运行绑定，接管控制后可查看"'}>个人与人设</button>
 	</div>`;
@@ -5603,37 +5796,33 @@ function renderMemoryPanel(): string {
 }
 
 function renderProjectMemory(): string {
-	// memory.read is a project read; edits still require the control lease.
-	const readDisabled = !canRead() || memoryPending ? "disabled" : "";
 	const disabled = !canSend() || memoryPending ? "disabled" : "";
 	const feedback = memoryFeedback
 		? `<p role="${memoryFeedback.error ? "alert" : "status"}" class="task-meta">${esc(memoryFeedback.text)}</p>`
 		: "";
-	const controls = `<div class="project-actions">
-		<button id="reload-memory" ${readDisabled}>重新读取</button>
-		${memory?.entries.length ? `<button id="export-project-memory" ${readDisabled}>下载 MEMORY.md</button>` : ""}
-		${memoryPending ? '<span role="status" class="task-meta">正在读取或保存…</span>' : ""}
-	</div>${feedback}`;
-	if (!memory) return `${controls}${!canSend() ? '<p class="task-meta">只读窗口：可查看项目记忆，修改需先接管控制。</p>' : ""}`;
+	const status = `${memoryPending ? '<p role="status" class="task-meta">正在读取或保存…</p>' : ""}${feedback}`;
+	if (!memory)
+		return `${status}${!canSend() ? '<p class="task-meta">只读窗口：可查看项目记忆，修改需先接管控制。</p>' : ""}`;
 	const options = PROJECT_MEMORY_MODES.map(
 		mode => `<option value="${mode}" ${memory?.mode === mode ? "selected" : ""}>${memoryModes[mode][0]}</option>`,
 	).join("");
-	return `${controls}
-		<label for="memory-mode">写入模式</label>
-		<select id="memory-mode" ${disabled}>${options}</select>
-		<p class="task-meta">${memoryModes[memory.mode][1]} 项目记忆保存在本机。</p>
-		<form id="memory-form" class="task-form">
+	const rules = `<label for="memory-mode">写入模式</label><select id="memory-mode" ${disabled}>${options}</select>
+		<p class="task-meta">${memoryModes[memory.mode][1]} 项目记忆保存在本机。</p>`;
+	const editor =
+		memoryEditorOpen || memoryEditingId
+			? `<form id="memory-form" class="task-form">
 			<fieldset ${disabled}>
 				<label for="memory-draft">${memoryEditingId ? "编辑记忆" : "手动添加记忆"}</label>
 				<textarea id="memory-draft" rows="3" maxlength="${MAX_PROJECT_MEMORY_CHARS}" required>${esc(memoryDraft)}</textarea>
 			</fieldset>
 			<div class="project-actions"><button type="submit" ${disabled}>保存记忆</button>
-				${memoryEditingId ? `<button type="button" id="cancel-memory-edit" ${disabled}>取消编辑</button>` : ""}</div>
-		</form>
-		<h3>待审建议</h3>
-		${renderMemoryEntries(memory.pending, true, disabled)}
-		<h3>已保存</h3>
-		${renderMemoryEntries(memory.entries, false, disabled)}`;
+				<button type="button" id="cancel-memory-edit" ${disabled}>取消</button></div>
+		</form>`
+			: "";
+	return `${status}${editor}
+		${memory.pending.length ? `<h3>待审建议 · ${memory.pending.length}</h3>${renderMemoryEntries(memory.pending, true, disabled)}` : ""}
+		${memory.entries.length ? "<h3>已保存</h3>" : ""}${renderMemoryEntries(memory.entries, false, disabled)}
+		${panelSection("memory-rules", "写入规则", rules)}`;
 }
 
 function renderPersonalMemory(): string {
@@ -5662,17 +5851,17 @@ function renderPersonalMemory(): string {
 		${PERSONAL_MEMORY_KINDS.map(kind => {
 			const label = kind === "user" ? "USER.md · 跨项目的用户偏好" : "SOUL.md · 当前预设的人设";
 			const value = personalDrafts[kind]?.text ?? personalMemory?.[kind].text ?? "";
-			return `<form class="task-form" data-personal-form="${kind}">
-				<fieldset ${disabled}><label for="personal-${kind}">${label}</label>
+			const form = `<form class="task-form" data-personal-form="${kind}">
+				<fieldset ${disabled}><label for="personal-${kind}">${kind === "user" ? "用户偏好" : "人设"}</label>
 				<textarea id="personal-${kind}" data-personal-draft="${kind}" rows="4" maxlength="${MAX_PERSONAL_MEMORY_CHARS}">${esc(value)}</textarea></fieldset>
 				<div class="project-actions"><button type="submit" ${disabled}>保存 ${kind === "user" ? "用户偏好" : "人设"}</button>
 					${personalDrafts[kind] ? `<button type="button" data-personal-reset="${kind}" ${disabled}>放弃草稿</button>` : ""}</div>
 			</form>`;
+			return panelSection(`personal-section-${kind}`, label, form);
 		}).join("")}`;
 }
 
 function renderProjectPanel(): string {
-	const progress = projectProgress(state.project);
 	const tasks = orderedProjectTasks(state.project);
 	const archived = (state.project?.tasks ?? [])
 		.filter(task => task.archivedAt !== undefined)
@@ -5683,22 +5872,15 @@ function renderProjectPanel(): string {
 	const feedback = projectFeedback
 		? `<p role="${projectFeedback.error ? "alert" : "status"}" class="task-meta">${esc(projectFeedback.text)}</p>`
 		: "";
-	return `<p class="project-summary">已完成 ${progress.done}/${progress.total} · 关注 ${progress.focused} · 等你处理 ${progress.waiting}</p>
-		${nextStep ? `<p class="panel-note project-next-step"><strong>下一步</strong> ${esc(nextStep)}</p>` : '<p class="panel-note">任务卡只是记录；“开始任务”会创建或切换到关联会话并把焦点放到输入框，不会自动发送。</p>'}
-		<div class="project-actions">
-			<button id="create-task" ${projectWriteDisabled()}>＋ 新任务</button>
-			${selectedTask ? '<button id="all-tasks">全部任务</button>' : ""}
-			${archived.length ? `<button id="toggle-archived-tasks" aria-expanded="${showArchivedTasks}">${showArchivedTasks ? "隐藏归档" : "显示归档"} (${archived.length})</button>` : ""}
-			<button id="reload-project" ${!canRead() || projectReader || projectSaving ? "disabled" : ""}>重新读取</button>
-		</div>
+	return `${nextStep && !selected ? `<p class="panel-note project-next-step"><strong>下一步</strong> ${esc(nextStep)}</p>` : ""}
 		${renderFragmentFeedback()}
 		${busy}${feedback}${renderTaskForm()}
 		${
 			selected
-				? taskList([selected])
+				? taskList([selected], true)
 				: tasks.length
 					? renderTaskGroups(tasks)
-					: '<p class="empty">还没有项目任务。可以先记录需求；创建不会执行，“开始任务”会创建或切换关联会话，但不会自动发送。</p>'
+					: '<p class="empty">还没有项目任务。</p>'
 		}
 		${
 			showArchivedTasks && archived.length
@@ -5711,8 +5893,8 @@ function renderProjectPanel(): string {
 		}`;
 }
 
-function taskList(tasks: ProjectTaskWire[]): string {
-	return `<ul class="project-tasks">${tasks.map(renderProjectTask).join("")}</ul>`;
+function taskList(tasks: ProjectTaskWire[], full = false): string {
+	return `<ul class="project-tasks">${tasks.map(task => renderProjectTask(task, full)).join("")}</ul>`;
 }
 
 function renderTaskGroups(tasks: ProjectTaskWire[]): string {
@@ -5886,12 +6068,18 @@ function renderSideChatPanel(): string {
 				`<option value="${esc(group.channelId)}" ${group.channelId === sideChannelId ? "selected" : ""}>${esc(group.channelId)}${group.records ? ` · ${group.records} 条` : ""}</option>`,
 		)
 		.join("");
-	return `<p class="project-summary">来源会话 · ${state.session ? esc(current?.title ?? state.session.sessionId) : "无活动会话"}</p>
+	const contextStatus = view?.historyState === "loading" || excludedRecords > 0;
+	const preferences = `<p class="project-summary">来源会话 · ${state.session ? esc(current?.title ?? state.session.sessionId) : "无活动会话"}</p>
 		${sideChatExplanation()}
-		<div class="side-chat-settings">
+		<label class="runtime-row">说话风格 <select id="side-soul" ${soulDisabled ? "disabled" : ""}>${soulOptions}</select></label>
+		${contextStatus ? "" : contextNote}
+		<div class="side-context-actions">
+			<button type="button" id="side-context-include" ${contextDisabled || excludedRecords === 0}>带入历史</button>
+			<button type="button" id="side-context-reset" ${contextDisabled || historyRecords === 0 || excludedRecords === historyRecords}>从新上下文开始</button>
+		</div>`;
+	return `<div class="side-chat-settings">
 			<label class="runtime-row">聊天分组 <select id="side-channel" ${sideRequest ? "disabled" : ""}>${groupOptions}</select></label>
 			<button type="button" id="side-new-group" ${sideRequest ? "disabled" : ""} aria-expanded="${sideNewChannelOpen}">＋ 新分组</button>
-			<label class="runtime-row">说话风格 <select id="side-soul" ${soulDisabled ? "disabled" : ""}>${soulOptions}</select></label>
 		</div>
 		${
 			sideNewChannelOpen
@@ -5902,7 +6090,8 @@ function renderSideChatPanel(): string {
 				</form>`
 				: ""
 		}
-		${contextNote}
+		${panelSection("side-group-settings", "分组设置", preferences, { forceOpen: !!view?.soulError })}
+		${contextStatus ? contextNote : ""}
 		${
 			view?.historyState === "failed"
 				? `<p role="alert">${esc(view.historyError ?? "聊天历史未确认")}<button type="button" id="side-history-retry" ${contextDisabled ? "disabled" : ""}>重新读取</button></p>`
@@ -5910,10 +6099,6 @@ function renderSideChatPanel(): string {
 					? `<p class="hint" role="alert">${esc(view.historyError)}</p>`
 					: ""
 		}
-		<div class="side-context-actions">
-			<button type="button" id="side-context-include" ${contextDisabled || excludedRecords === 0}>带入历史</button>
-			<button type="button" id="side-context-reset" ${contextDisabled || historyRecords === 0 || excludedRecords === historyRecords}>从新上下文开始</button>
-		</div>
 		${view?.soulError ? `<p role="alert">${esc(view.soulError)}</p>` : ""}
 		${workApprovals ? `<button type="button" id="side-check-interactions">工作区有 ${workApprovals} 项待处理 · 前往查看</button>` : ""}
 		${chatApprovals.map(renderInteraction).join("")}
@@ -5957,18 +6142,15 @@ function renderStopJob(job: JobSummary): string {
 
 function renderJobs(): string {
 	const jobs = state.runtime?.jobs ?? [];
-	return `<h2>命令日志</h2>
-		${!canSend() ? '<p class="task-meta">只读窗口：日志读取和停止任务需要先接管控制。</p>' : ""}
+	return `${!canSend() ? '<p class="task-meta">只读窗口：日志读取和停止任务需要先接管控制。</p>' : ""}
 		${jobs.length ? `<div class="jobs">${jobs.toReversed().map(renderJob).join("")}</div>` : '<p class="empty">暂无命令记录。</p>'}`;
 }
 
 function renderJobLog(): string {
 	const job = state.runtime?.jobs.find(item => item.id === jobLog?.id);
 	if (!jobLog || !job) return renderJobs();
-	return `<h2>命令日志</h2>
-		<p class="job-log-command">${esc(job.command)} · ${jobStatusLabels[job.status]}${job.exitCode === undefined ? "" : ` · 退出码 ${job.exitCode}`}</p>
+	return `<p class="job-log-command">${esc(job.command)} · ${jobStatusLabels[job.status]}${job.exitCode === undefined ? "" : ` · 退出码 ${job.exitCode}`}</p>
 		<div class="task-actions">
-			<button type="button" id="back-to-job-logs">返回列表</button>
 			<button type="button" id="refresh-job-log" ${jobLog.loading || !canSend() ? "disabled" : ""}>刷新日志</button>
 			${renderStopJob(job)}
 		</div>
@@ -6024,18 +6206,34 @@ function renderModelControls(): string {
 	const title = catalog ? shortModelName(catalog) : (runtime?.model?.id ?? "选择模型");
 	const levels = runtime?.thinkingLevels ?? [];
 	const currentLevel = runtime?.model?.thinkingLevel;
+	const index = currentLevel ? levels.indexOf(currentLevel) : -1;
+	const levelLabel = currentLevel ? thinkingLabel(currentLevel) : levels.length ? "默认" : "不可调";
 	const editable = canChangeModel();
 	return `<div class="composer-model-controls" aria-label="模型设置">
 		<button type="button" id="choose-model" aria-haspopup="dialog" aria-controls="model-picker" aria-label="切换模型，当前 ${esc(title)}" title="${esc(catalog?.label ?? modelKey ?? title)}" ${editable ? "" : "disabled"}>${esc(title)} <span aria-hidden="true">▾</span></button>
-		<label class="composer-effort">思考强度
-			<select id="thinking-level" ${editable && levels.length > 1 ? "" : "disabled"}>
-				${!currentLevel || !levels.includes(currentLevel) ? `<option value="" selected disabled>${esc(currentLevel ? thinkingLabel(currentLevel) : levels.length ? "默认" : "不可调")}</option>` : ""}
-				${levels.map(level => `<option value="${esc(level)}" ${level === currentLevel ? "selected" : ""}>${esc(thinkingLabel(level))}</option>`).join("")}
-			</select>
-		</label>
-		${catalog && catalog.supportsImages === false ? '<span class="model-image-support" title="当前模型只接受文字；粘贴或选择图片会被拒绝并说明原因">不支持图片</span>' : ""}
-		${catalog?.supportsImages === true ? '<span class="model-image-support" title="当前模型支持图片输入">可附图</span>' : ""}
+		<div class="composer-effort">
+			<span id="thinking-label">思考强度</span>
+			${levels.length > 1 ? `<input id="thinking-level" type="range" min="0" max="${levels.length - 1}" step="1" value="${Math.max(index, 0)}" aria-labelledby="thinking-label" aria-valuetext="${esc(levelLabel)}" style="--effort-fill: ${(Math.max(index, 0) / (levels.length - 1)) * 100}%" ${editable ? "" : "disabled"}>` : ""}
+			<output id="thinking-value" for="thinking-level" aria-live="off">${esc(levelLabel)}</output>
+		</div>
 		${modelChangePending ? '<span role="status" class="model-setting-status">正在更新…</span>' : ""}
+	</div>`;
+}
+
+function renderPermissionControl(): string {
+	const runtime = state.runtime;
+	const disabled =
+		!runtime || !canSend() || isRunning(state) || switchingSession || permissionChangePending || !!permissionConfirm;
+	const title = isRunning(state)
+		? "回答仍在运行，停止或等待完成后可切换"
+		: !canSend()
+			? "接管控制后可切换授权方式"
+			: "切换本会话的授权方式";
+	return `<div class="composer-permissions">
+		<select id="permissions" aria-label="授权方式" title="${esc(title)}" ${disabled ? "disabled" : ""}>
+			${(["manual", "auto", "full"] as const).map(mode => `<option value="${mode}" ${runtime?.permissions === mode ? "selected" : ""}>${esc(approvalModeLabel(mode))}</option>`).join("")}
+		</select>
+		${permissionChangePending ? '<span class="model-setting-status" role="status">正在切换授权…</span>' : ""}
 	</div>`;
 }
 
@@ -6196,24 +6394,18 @@ function renderModelAccountSection(): string {
 		(!access || access.mode === "native");
 	const canRefreshAccounts =
 		canSend() && !!controlToken && !confirm && !refreshPending && (!access || access.mode === "native");
-	const reason = access?.signOutReason
-		? `<p class="hint">${esc(access.signOutReason)}</p>`
-		: "";
-	return `<div class="model-account-current">
-		<p><strong>当前模型</strong>：${esc(title)} <small>${esc(currentKey ?? "未知")}</small></p>
+	const reason = access?.signOutReason ? `<p class="hint">${esc(access.signOutReason)}</p>` : "";
+	const management = `<div class="model-account-current">
+		<p><strong>连接标识</strong>：${esc(currentKey ?? "未知")}</p>
 		<p><strong>供应商</strong>：${esc(access?.provider ?? "未知")}</p>
-		<p><strong>连接/认证</strong>：${esc(access?.authLabel ?? "正在读取认证来源…")}${access?.account ? ` · ${esc(access.account)}` : ""}</p>
 		${access?.envVar ? `<p><strong>环境变量</strong>：<code>${esc(access.envVar)}</code></p>` : ""}
-		${currentWarning}
 		${reason}
 	</div>
 	<div class="task-actions">
-		<button type="button" id="settings-model" aria-haspopup="dialog" ${canChangeModel() && !confirm ? "" : "disabled"}>切换模型</button>
-		<button type="button" id="settings-add-provider" ${canAddProvider ? "" : "disabled"}>新增供应商/登录</button>
 		<button type="button" id="settings-refresh-accounts" ${canRefreshAccounts ? "" : "disabled"}>${refreshPending ? "正在重新读取…" : "重新读取账号"}</button>
 		<button type="button" id="settings-logout-provider" ${signOutDisabled ? "disabled" : ""}>${esc(signOutLabel)}</button>
 	</div>
-	${!access || access.mode === "native" ? '<p class="hint">在终端运行 <code>z9t login</code> 或 <code>/logout</code> 后，点「重新读取账号」会让工作台读取新的凭据和模型；只刷新页面只会更新连接标签。</p>' : ""}
+	${!access || access.mode === "native" ? '<p class="hint">在终端运行 <code>z9t login</code> 或 <code>/logout</code> 后，可以在这里重新读取账号和模型。</p>' : ""}
 	<div class="model-account-alternatives">
 		<strong>其他已配置模型</strong>
 		${
@@ -6224,9 +6416,19 @@ function renderModelAccountSection(): string {
 								`<li><span>${esc(shortModelName(model))}</span> <small>${esc(model.key)}</small> <button type="button" data-account-model="${esc(model.key)}" ${canChangeModel() && !confirm ? "" : "disabled"}>切换</button></li>`,
 						)
 						.join("")}</ul>`
-				: '<p class="hint">没有其他已配置模型。新增供应商并登录后，可在模型选择器中切换。</p>'
+				: '<p class="hint">没有其他已配置模型。</p>'
 		}
+	</div>${accountTerminalHint(access)}`;
+	return `<div class="model-account-current">
+		<p><strong>当前模型</strong>：${esc(title)}</p>
+		<p class="task-meta">${esc(access?.authLabel ?? "正在读取认证来源…")}${access?.account ? ` · ${esc(access.account)}` : ""}</p>
+		${currentWarning}
 	</div>
+	<div class="task-actions">
+		<button type="button" id="settings-model" aria-haspopup="dialog" ${canChangeModel() && !confirm ? "" : "disabled"}>切换模型</button>
+		<button type="button" id="settings-add-provider" ${canAddProvider ? "" : "disabled"}>新增供应商/登录</button>
+	</div>
+	${panelSection("runtime-account-details", "连接详情和账号管理", management)}
 	${
 		confirm
 			? `<section class="trace-consent" role="alertdialog" aria-label="确认退出供应商账号">
@@ -6245,8 +6447,7 @@ function renderModelAccountSection(): string {
 			</section>`
 			: ""
 	}
-	${accountFeedback ? `<p role="${accountFeedback.error ? "alert" : "status"}">${esc(accountFeedback.text)}</p>` : ""}
-	${accountTerminalHint(access)}`;
+	${accountFeedback ? `<p role="${accountFeedback.error ? "alert" : "status"}">${esc(accountFeedback.text)}</p>` : ""}`;
 }
 
 function renderRuntimePanel(): string {
@@ -6254,13 +6455,9 @@ function renderRuntimePanel(): string {
 	const resources =
 		state.resources.map(renderResourceSummary).join("") ||
 		`<li class="empty">${state.runtime && state.projectRules?.mode === "light" ? "当前预设不加载资源" : "无资源"}</li>`;
-	return `<h2>设置</h2>
-		${!canSend() ? '<p class="task-meta">只读窗口：设置读取和修改需要先接管控制。<button type="button" data-take-control>接管控制</button></p>' : ""}
-		<section class="settings-section" aria-label="启动默认值">
-			<h3>启动默认值</h3>
-			${
-				settingsDraft
-					? `<form id="workbench-settings-form">
+	const defaults = `${
+		settingsDraft
+			? `<form id="workbench-settings-form">
 				<label class="runtime-row">默认审批方式 <select id="settings-approval" ${settingsBusy || !canSend() ? "disabled" : ""}><option value="manual" ${settingsDraft.approval === "manual" ? "selected" : ""}>${esc(approvalModeLabel("manual"))}</option><option value="auto" ${settingsDraft.approval === "auto" ? "selected" : ""}>${esc(approvalModeLabel("auto"))}</option></select></label>
 				<label class="runtime-row">每次搜索的结果上限 <input id="settings-search-limit" type="number" min="1" max="10" required value="${settingsDraft.searchLimit || ""}" ${settingsBusy || !canSend() ? "disabled" : ""} /></label>
 				<p class="hint">保存到共享配置，下次启动或切换工作区时应用。预设可覆盖默认值。</p>
@@ -6270,17 +6467,11 @@ function renderRuntimePanel(): string {
 			}
 			<button type="button" id="reload-settings" ${settingsBusy || !canSend() ? "disabled" : ""}>重新读取</button>
 			${settingsBusy ? '<p role="status">正在处理设置…</p>' : ""}
-			${settingsFeedback ? `<p role="${settingsFeedback.error ? "alert" : "status"}">${esc(settingsFeedback.text)}</p>` : ""}
-		</section>
-		<section class="settings-section" aria-label="模型/账号">
-			<h3>模型/账号</h3>
-			${renderModelAccountSection()}
-		</section>
-		<h3>当前运行</h3>
-		${
-			runtime?.codeMode === undefined
-				? ""
-				: `<label class="runtime-row">Code Mode
+			${settingsFeedback ? `<p role="${settingsFeedback.error ? "alert" : "status"}">${esc(settingsFeedback.text)}</p>` : ""}`;
+	const current = `${
+		runtime?.codeMode === undefined
+			? ""
+			: `<label class="runtime-row">Code Mode
 			<select id="code-mode-select" title="${runtime.goal?.status === "active" || runtime.goal?.status === "budget-limited" ? "持续目标进行中：先暂停或放弃目标" : ""}" ${canSend() && !isRunning(state) && !switchingSession && runtime.goal?.status !== "active" && runtime.goal?.status !== "budget-limited" ? "" : "disabled"}>
 				${Object.entries({ off: "关闭", on: "手动开启", auto: "自动使用" })
 					.map(
@@ -6306,7 +6497,7 @@ function renderRuntimePanel(): string {
 			${state.resourcesEnabled && !pending ? `<div class="task-actions"><button type="button" id="traces-stop" ${canSend() ? "" : "disabled"}>停止记录轨迹</button></div>` : ""}
 			${traceConsent ? renderTraceConsent() : ""}`;
 		})()}
-		<div class="runtime-row">计划模式：${runtime?.plan ? "开" : "关"} · 权限：${runtime ? esc(approvalModeLabel(runtime.permissions)) : "-"}（可在顶栏切换${runtime?.permissions === "full" ? "；完整授权仅本会话" : ""}）</div>
+		<div class="runtime-row">计划模式：${runtime?.plan ? "开" : "关"} · 权限：${runtime ? esc(approvalModeLabel(runtime.permissions)) : "-"}（授权可在输入框下方切换${runtime?.permissions === "full" ? "；完整授权仅本会话" : ""}）</div>
 		<div class="runtime-row">预设：<select id="preset-select" title="${esc(presetSwitchBlocked() ? (runtime?.compaction?.running ? "正在整理上下文；完成或停止后可切换" : runtime?.retry ? "正在自动重试模型请求；完成或停止后可切换" : pausedMessageCount() ? "还有已暂停消息：先「继续」或「丢弃」，再切换" : "当前会话忙，结束后可切换") : "切换会重启工作进程并载入新预设")}" ${canSend() && !switchingSession && !presetSwitchBlocked() ? "" : "disabled"}>${state.presets
 			.map(
 				item =>
@@ -6315,12 +6506,18 @@ function renderRuntimePanel(): string {
 			.join(
 				"",
 			)}</select>（${presetSwitchBlocked() ? (pausedMessageCount() ? "还有已暂停消息：先「继续」或「丢弃」，再切换" : runtime?.compaction?.running ? "正在整理上下文，结束后可切换" : runtime?.retry ? "正在自动重试，结束后可切换" : "当前会话忙，结束后可切换") : "选择后先预览能力，再确认切换"}）</div>
-		${renderPresetPreview()}
-		${renderAuthorizationSection()}
-		${renderProjectRulesSection()}
-		<h3>资源</h3>
-		<ul class="resource-list">${resources}</ul>
-		${state.resourceNotice ? `<p class="hint">${esc(state.resourceNotice)}</p>` : ""}`;
+		${renderPresetPreview()}`;
+	return `${!canSend() ? '<p class="task-meta">只读窗口：设置读取和修改需要先接管控制。<button type="button" data-take-control>接管控制</button></p>' : ""}
+		${panelSection("runtime-account", "模型与账号", renderModelAccountSection(), { defaultOpen: true, forceOpen: !!accountConfirm })}
+		${panelSection("runtime-current", "当前运行", current, { forceOpen: !!(traceConsent || presetPreview) })}
+		${panelSection("runtime-defaults", "启动默认值", defaults)}
+		${panelSection(
+			"runtime-resources",
+			"资源与项目规则",
+			`${renderAuthorizationSection()}${renderProjectRulesSection()}
+			<h3>资源</h3><ul class="resource-list">${resources}</ul>
+			${state.resourceNotice ? `<p class="hint">${esc(state.resourceNotice)}</p>` : ""}`,
+		)}`;
 }
 
 function renderTraceConsent(): string {
@@ -6342,13 +6539,16 @@ function renderTraceConsent(): string {
 
 function renderTracePanel(): string {
 	const disabled = canSend() ? "" : "disabled";
+	const readOnly = !canSend()
+		? '<p class="task-meta">只读窗口：轨迹读取需要先接管控制。<button type="button" data-take-control>接管控制</button></p>'
+		: "";
 	const list =
 		traceList
 			.map(
 				trace =>
 					`<li class="trace-row ${traceDetail?.id === trace.id ? "active" : ""}">
 						<input type="checkbox" data-compare="${esc(trace.id)}" ${compareSelection.includes(trace.id) ? "checked" : ""} ${disabled}/>
-						<button class="trace-open" data-trace="${esc(trace.id)}" ${disabled}>${esc(trace.id.slice(0, 12))} · ${esc(trace.status)} · ${new Date(trace.startedAt).toLocaleTimeString()} · ${trace.requestCount} request(s)</button>
+						<button class="trace-open" id="trace-row-${esc(trace.id)}" data-trace="${esc(trace.id)}" ${disabled}>${esc(trace.id.slice(0, 12))} · ${esc(trace.status)} · ${new Date(trace.startedAt).toLocaleTimeString()} · ${trace.requestCount} 次请求</button>
 					</li>`,
 			)
 			.join("") ||
@@ -6357,20 +6557,21 @@ function renderTracePanel(): string {
 		? `${JSON.stringify(traceDetail.requests, null, 2)}\n\n${traceDetail.notes.join("\n")}`
 		: undefined;
 	const detailClipped = detailText !== undefined && detailText.length > TRACE_DETAIL_CHAR_LIMIT;
-	const compareClipped =
-		traceCompareResult !== undefined && traceCompareResult.diff.length > TRACE_DETAIL_CHAR_LIMIT;
-	return `${!canSend() ? '<p class="task-meta">只读窗口：轨迹读取需要先接管控制。<button type="button" data-take-control>接管控制</button></p>' : ""}
-		<p class="project-summary">仅显示当前会话的最新 20 条；列表不含请求体。切换项目、预设或会话会清空已展开的详情和对比。</p>
+	const compareClipped = traceCompareResult !== undefined && traceCompareResult.diff.length > TRACE_DETAIL_CHAR_LIMIT;
+	if (traceCompareResult)
+		return `${readOnly}<h3>轨迹对比</h3><pre class="trace-detail">${esc(traceCompareResult.diff.slice(0, TRACE_DETAIL_CHAR_LIMIT))}${compareClipped ? `\n\n[比较结果按 ${TRACE_DETAIL_CHAR_LIMIT.toLocaleString()} 字符截取]` : ""}${traceCompareResult.truncated ? "\n（存在截断：比较仅覆盖保留部分）" : ""}</pre>`;
+	if (detailText !== undefined)
+		return `${readOnly}<h3>请求详情</h3><pre class="trace-detail">${esc(detailText.slice(0, TRACE_DETAIL_CHAR_LIMIT))}${detailClipped ? `\n\n[详情按 ${TRACE_DETAIL_CHAR_LIMIT.toLocaleString()} 字符截取，共 ${detailText.length.toLocaleString()} 字符；完整内容见本机轨迹文件]` : ""}</pre>
+		${traceDetail?.truncated ? '<p class="task-meta">这条记录在捕获时已截断；请求体或传输信息可能不完整。</p>' : ""}`;
+	return `${readOnly}
+		<p class="project-summary">仅显示当前会话的最新 20 条。</p>
 		<div class="task-actions">
-			<button id="load-traces" ${canSend() ? "" : "disabled"}>${traceListLoading ? "刷新中…" : "刷新列表"}</button>
 			<button id="compare-traces" ${canSend() && compareSelection.length === 2 ? "" : "disabled"}>对比选中两条</button>
 			${state.resourcesEnabled ? '<span class="badge trace-recording-badge">记录中</span>' : ""}
 			${state.resourcesEnabled && canSend() && !traceTogglePending ? '<button type="button" id="traces-stop">停止记录</button>' : ""}
 		</div>
 		<ul class="trace-list">${list}</ul>
-		${detailText !== undefined ? `<pre class="trace-detail">${esc(detailText.slice(0, TRACE_DETAIL_CHAR_LIMIT))}${detailClipped ? `\n\n[详情按 ${TRACE_DETAIL_CHAR_LIMIT.toLocaleString()} 字符截取，共 ${detailText.length.toLocaleString()} 字符；完整内容见本机轨迹文件]` : ""}</pre>` : ""}
-		${traceDetail?.truncated ? '<p class="task-meta">这条记录在捕获时已截断；请求体或传输信息可能不完整。</p>' : ""}
-		${traceCompareResult ? `<pre class="trace-detail">${esc(traceCompareResult.diff.slice(0, TRACE_DETAIL_CHAR_LIMIT))}${compareClipped ? `\n\n[比较结果按 ${TRACE_DETAIL_CHAR_LIMIT.toLocaleString()} 字符截取]` : ""}${traceCompareResult.truncated ? "\n（存在截断：比较仅覆盖保留部分）" : ""}</pre>` : ""}`;
+		${panelSection("trace-scope", "关于轨迹记录", '<p class="task-meta">列表只显示请求摘要。切换项目、预设或会话会清空详情和对比。</p>')}`;
 }
 
 function renderTaskFragments(task: ProjectTaskWire): string {
@@ -6476,7 +6677,7 @@ function renderTaskPrimary(task: ProjectTaskWire): string {
 			: unclear
 				? "请检查新会话是否已创建"
 				: "开始任务";
-	return `<div class="task-primary"><button class="primary" data-task-primary="${esc(task.id)}" ${disabled || (unclear && !linked) ? "disabled" : ""}>${label}</button></div>`;
+	return `<div class="task-primary"><button class="primary" data-task-primary="${esc(task.id)}" title="打开关联会话并准备草稿，由你发送第一条消息" ${disabled || (unclear && !linked) ? "disabled" : ""}>${label}</button></div>`;
 }
 
 function taskStatusLabel(task: ProjectTaskWire): string {
@@ -6500,7 +6701,7 @@ function taskStatusTooltip(task: ProjectTaskWire): string {
 	return status;
 }
 
-function renderProjectTask(task: ProjectTaskWire): string {
+function renderProjectTask(task: ProjectTaskWire, full: boolean): string {
 	const evidence = task.evidence.at(-1);
 	const disabled = projectWriteDisabled();
 	const done = task.stage === "done";
@@ -6514,13 +6715,12 @@ function renderProjectTask(task: ProjectTaskWire): string {
 	// A draft conflict owns the composer until resolved; offering a version
 	// switch now would write behind the conflict prompt.
 	const draftSwitchDisabled = disabled || !!draftConflict || !!draftConflictRead ? "disabled" : "";
-	return `<li class="project-task stage-${esc(projectStageClass(task.stage))}${cancelled ? " is-cancelled" : ""}${archived ? " is-archived" : ""}" data-project-task="${esc(task.id)}">
-		<div class="task-head">
+	const heading = `<div class="task-head">
 			<strong>${esc(taskLabel(task))}</strong>
 			<span class="badge">${esc(taskStatusLabel(task))}</span>
 			${task.focused && !closed && !archived ? `<span class="badge focus">关注</span>` : ""}
-		</div>
-		${task.waiting && !closed && !archived ? `<div class="task-waiting">${esc(waitingLabels[task.waiting.kind])} · ${esc(task.waiting.reason)}</div>` : ""}
+		</div>`;
+	const content = `${task.waiting && !closed && !archived ? `<div class="task-waiting">${esc(waitingLabels[task.waiting.kind])} · ${esc(task.waiting.reason)}</div>` : ""}
 		${cancelled ? `<div class="task-cancelled">已取消：${esc(cancelled.reason)} · ${esc(new Date(cancelled.at).toLocaleString())}</div>` : ""}
 		${renderCancellationHistory(task)}
 		${!closed && !archived && task.nextStep ? `<p class="task-next-step"><strong>下一步</strong> ${esc(task.nextStep)}</p>` : ""}
@@ -6566,8 +6766,11 @@ function renderProjectTask(task: ProjectTaskWire): string {
 						${extraVersions.map(version => `<button data-task="${esc(task.id)}" data-action="restore-extra-draft" data-version="${version}" ${draftSwitchDisabled}>恢复草稿第 ${version} 版（仅本页）</button>`).join("")}
 						<button data-task="${esc(task.id)}" data-action="archive" ${disabled} title="归档只从日常列表隐藏任务，不会停止仍在运行的任务" aria-label="归档 ${esc(taskLabel(task))}（仅隐藏在列表中的显示，不会停止正在运行的任务）">归档</button>`
 			}
-		</div>
-	</li>`;
+		</div>`;
+	const body = full
+		? heading + content
+		: panelSection(`task-section-${task.id}`, taskLabel(task), content, { status: taskStatusLabel(task) });
+	return `<li class="project-task stage-${esc(projectStageClass(task.stage))}${cancelled ? " is-cancelled" : ""}${archived ? " is-archived" : ""}${full ? "" : " task-list-row"}" data-project-task="${esc(task.id)}">${body}</li>`;
 }
 
 function projectStageClass(stage: ProjectTaskWire["stage"]): string {
@@ -7306,6 +7509,7 @@ async function requestMemory(command?: ProjectMemoryCommand): Promise<void> {
 	if (command?.type === "save" || command?.type === "edit") {
 		memoryDraft = "";
 		memoryEditingId = undefined;
+		memoryEditorOpen = false;
 	}
 	if (memoryEditingId && !memory.entries.some(entry => entry.id === memoryEditingId)) {
 		memoryEditingId = undefined;
@@ -7396,6 +7600,12 @@ function bindMemoryPanel(): void {
 		return;
 	}
 	appRoot.querySelector("#reload-memory")?.addEventListener("click", () => void requestMemory());
+	appRoot.querySelector("#add-project-memory")?.addEventListener("click", () => {
+		if (!memory || !canSend() || memoryPending) return;
+		memoryEditorOpen = true;
+		render();
+		appRoot.querySelector<HTMLElement>("#memory-draft")?.focus();
+	});
 	appRoot.querySelector("#export-project-memory")?.addEventListener("click", () => {
 		if (!memory?.entries.length) return;
 		const markdown =
@@ -7423,7 +7633,9 @@ function bindMemoryPanel(): void {
 	appRoot.querySelector("#cancel-memory-edit")?.addEventListener("click", () => {
 		memoryDraft = "";
 		memoryEditingId = undefined;
+		memoryEditorOpen = false;
 		render();
+		appRoot.querySelector<HTMLElement>("#add-project-memory")?.focus({ preventScroll: true });
 	});
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-memory-action]")) {
 		button.addEventListener("click", () => {
@@ -8993,19 +9205,29 @@ function bind(): void {
 		render();
 		appRoot.querySelector<HTMLElement>("#draft")?.focus({ preventScroll: true });
 	});
-	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-starter]")) {
-		button.addEventListener("click", () => {
-			if (!canSend()) return;
-			fillComposer(button.dataset.starterText ?? "");
-		});
-	}
 	appRoot.querySelector(".notice-history")?.addEventListener("toggle", event => {
 		noticeHistoryOpen = (event.currentTarget as HTMLDetailsElement).open;
 	});
 	appRoot.querySelector("#toggle-sidebar")?.addEventListener("click", () => {
+		moreNavigationOpen = false;
+		if (!narrowLayout?.matches) {
+			closePreviewForPanel();
+			if (activePanel) closePanel();
+			appRoot
+				.querySelector<HTMLElement>(".sidebar .session.active, .sidebar #new-session")
+				?.focus({ preventScroll: true });
+			return;
+		}
 		sidebarOpen = true;
 		render();
 	});
+	appRoot.querySelector("#toggle-more-navigation")?.addEventListener("click", () => {
+		moreNavigationOpen = !moreNavigationOpen;
+		render();
+		if (moreNavigationOpen)
+			document.querySelector<HTMLElement>(".navigation-secondary button")?.focus({ preventScroll: true });
+	});
+	appRoot.querySelector("#theme-toggle")?.addEventListener("input", toggleTheme);
 	appRoot.querySelector("#close-sidebar")?.addEventListener("click", closeSidebar);
 	const transcript = appRoot.querySelector<HTMLElement>(".chat > .transcript");
 	transcript?.addEventListener("scroll", () => {
@@ -9203,16 +9425,18 @@ function bind(): void {
 	});
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-panel]")) {
 		button.addEventListener("click", () => {
+			moreNavigationOpen = false;
 			const panel = button.dataset.panel as PanelId;
 			if (activePanel === panel) {
 				closePanel();
 				return;
 			}
-			openWorkbenchPanel(panel, button.closest(".project-panel") ? undefined : button.id);
+			openWorkbenchPanel(panel, button.id);
 		});
 	}
 	if (activePanel === "memory") bindMemoryPanel();
 	appRoot.querySelector("#close-panel")?.addEventListener("click", closePanel);
+	appRoot.querySelector("#panel-back")?.addEventListener("click", returnToPanelList);
 	appRoot.querySelector("#project-capsule")?.addEventListener("click", () => {
 		cancelTaskFragmentRead();
 		closePreviewForPanel();
@@ -9227,7 +9451,10 @@ function bind(): void {
 	});
 	appRoot.querySelector("#load-traces")?.addEventListener("click", () => void loadTraces());
 	appRoot.querySelector("#reload-research")?.addEventListener("click", () => void loadResearchList(0, false));
-	appRoot.querySelector("#compare-traces")?.addEventListener("click", () => void compareTraces());
+	appRoot.querySelector("#compare-traces")?.addEventListener("click", () => {
+		panelDetailOpener = "compare-traces";
+		void compareTraces();
+	});
 	for (const checkbox of appRoot.querySelectorAll<HTMLInputElement>("[data-compare]")) {
 		checkbox.addEventListener("change", () => {
 			if (!canSend()) {
@@ -9253,13 +9480,29 @@ function bind(): void {
 				render();
 				return;
 			}
+			panelDetailOpener = button.id;
 			void openTrace(button.dataset.trace ?? "");
 		});
 	}
 	appRoot.querySelector("#choose-model")?.addEventListener("click", () => openModelPicker("choose-model"));
-	appRoot.querySelector("#thinking-level")?.addEventListener("change", event => {
-		void chooseEffort((event.currentTarget as HTMLSelectElement).value);
-	});
+	const effort = appRoot.querySelector<HTMLInputElement>("#thinking-level");
+	const levels = state.runtime?.thinkingLevels;
+	if (effort && levels) {
+		effort.addEventListener("input", () => {
+			const index = Number(effort.value);
+			const level = levels[index];
+			if (level === undefined) return;
+			const label = thinkingLabel(level);
+			effort.setAttribute("aria-valuetext", label);
+			effort.style.setProperty("--effort-fill", `${(index / (levels.length - 1)) * 100}%`);
+			const value = appRoot.querySelector("#thinking-value");
+			if (value) value.textContent = label;
+		});
+		effort.addEventListener("change", () => {
+			const level = levels[Number(effort.value)];
+			if (level !== undefined) void chooseEffort(level);
+		});
+	}
 	appRoot.querySelector("#traces-toggle")?.addEventListener("change", event => {
 		if (!canSend()) {
 			pushNotice("warning", "只读窗口不能修改轨迹记录；请先接管控制。");
@@ -9612,14 +9855,6 @@ function bind(): void {
 	appRoot.querySelector("#permission-confirm-cancel")?.addEventListener("click", cancelPermissionConfirm);
 	appRoot.querySelector("#permission-confirm-yes")?.addEventListener("click", confirmFullAccessSwitch);
 	const textarea = appRoot.querySelector<HTMLTextAreaElement>("#draft");
-	appRoot.querySelector("#open-commands")?.addEventListener("click", () => {
-		const open = visibleWorkbenchCommands().length !== 0;
-		slashHelpOpen = !open;
-		slashHidden = open;
-		slashIndex = 0;
-		render();
-		appRoot.querySelector<HTMLElement>("#draft")?.focus();
-	});
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-slash]")) {
 		button.addEventListener("click", () =>
 			runWorkbenchCommand(button.dataset.slash!, "", !!parseWorkbenchSlash(draft)),
@@ -9821,20 +10056,27 @@ function bind(): void {
 		event.preventDefault();
 		if (!composing) submit();
 	});
-	appRoot.querySelector("#add-image")?.addEventListener("click", () => {
-		if (!canSend()) return;
-		if (!currentModelSupportsImages()) {
-			pushNotice("warning", "当前模型不支持图片输入；请切换支持图片的模型后再添加。");
-			return;
-		}
-		appRoot.querySelector<HTMLInputElement>("#image-attach")?.click();
-	});
-	appRoot.querySelector<HTMLInputElement>("#image-attach")?.addEventListener("change", event => {
-		const input = event.target as HTMLInputElement;
-		const files = input.files ? [...input.files] : [];
-		input.value = "";
-		void attachComposerImages(files);
-	});
+	const imagePicker = appRoot.querySelector<HTMLInputElement>("#image-attach");
+	if (imagePicker) {
+		const owner = currentComposerAttachmentKey();
+		appRoot.querySelector("#add-image")?.addEventListener("click", () => {
+			if (mainDraftEdit().allowed && currentModelSupportsImages()) imagePicker.click();
+		});
+		imagePicker.addEventListener("change", () => {
+			const files = [...(imagePicker.files ?? [])];
+			imagePicker.value = "";
+			if (
+				!files.length ||
+				!owner ||
+				owner !== currentComposerAttachmentKey() ||
+				activePanel !== "files" ||
+				!fileReferenceMode
+			)
+				return;
+			closePanel();
+			void attachComposerImages(files);
+		});
+	}
 	appRoot.querySelector("#composer")?.addEventListener("paste", event => {
 		const clipboard = (event as ClipboardEvent).clipboardData;
 		// Pass every pasted file: an unsupported or MIME-less file must produce a
@@ -9870,13 +10112,13 @@ function bind(): void {
 				composerAttachments.filter(attachment => attachment.id !== button.dataset.removeImage),
 			);
 			render();
-			appRoot.querySelector<HTMLButtonElement>("#add-image")?.focus({ preventScroll: true });
+			appRoot.querySelector<HTMLButtonElement>("#insert-file")?.focus({ preventScroll: true });
 		});
 	}
-	appRoot.querySelector("#open-file-reference")?.addEventListener("click", () => {
-		if (!canSend()) return;
+	appRoot.querySelector("#insert-file")?.addEventListener("click", () => {
+		if (!mainDraftEdit().allowed) return;
 		fileReferenceMode = true;
-		openWorkbenchPanel("files", "open-file-reference");
+		openWorkbenchPanel("files", "insert-file");
 	});
 	appRoot.querySelector("#steer-current-task")?.addEventListener("click", () => submit("steer"));
 	appRoot.querySelector("#stop")?.addEventListener("click", () => {
@@ -10121,13 +10363,14 @@ appRoot.addEventListener("click", event => {
 		event.preventDefault();
 		void previewChanges(data.changesTurn, data.changesPath);
 	} else if (data.changesPreviewCancel !== undefined) {
-		changesPanel = { ...changesPanel, preview: undefined, restore: undefined, error: undefined };
-		render();
+		returnToPanelList();
 	} else if (target.id === "changes-refresh") void loadChanges();
 	else if (data.fileReference !== undefined) insertFileReferenceIntoDraft(data.fileReference);
 	else if (data.researchMore !== undefined) void loadResearchList(Number(data.researchMore), true);
-	else if (data.researchSource !== undefined) void loadResearchSource(data.researchSource);
-	else if (data.researchContinue !== undefined) {
+	else if (data.researchSource !== undefined) {
+		panelDetailOpener = target.id;
+		void loadResearchSource(data.researchSource);
+	} else if (data.researchContinue !== undefined) {
 		const page = data.researchPage ? Number(data.researchPage) : undefined;
 		void loadResearchSource(
 			data.researchSourceId ?? researchDetail?.id ?? "",
@@ -10138,6 +10381,7 @@ appRoot.addEventListener("click", event => {
 	}
 	else if (data.filesDir !== undefined) void fileAction("files.list", data.filesDir, { query: "" });
 	else if (data.filesPreview !== undefined) {
+		if (target.closest(".project-panel")) panelDetailOpener = target.id;
 		if (data.filesLink !== undefined) void jumpToFile(data.filesPreview, { notifyFailure: true });
 		else void fileAction("files.preview", data.filesPreview);
 		if (activePanel !== "files") openWorkbenchPanel("files", target.id);
@@ -10172,6 +10416,7 @@ const onViewportChange = () => {
 	}, 80);
 };
 narrowLayout?.addEventListener("change", onViewportChange);
+systemDark?.addEventListener("change", updateThemeButton);
 window.addEventListener("resize", onViewportChange);
 
 const shortcuts = {
@@ -10201,6 +10446,23 @@ window.addEventListener("keydown", event => {
 		return;
 	}
 	if (shortcuts.escape(event) && !event.repeat) {
+		const panelMenu =
+			!previewSession && !approvalExpanded
+				? appRoot.querySelector<HTMLDetailsElement>(".panel-overflow[open]")
+				: undefined;
+		if (panelMenu) {
+			event.preventDefault();
+			panelMenu.removeAttribute("open");
+			panelMenu.querySelector<HTMLElement>("summary")?.focus();
+			return;
+		}
+		if (moreNavigationOpen) {
+			event.preventDefault();
+			moreNavigationOpen = false;
+			render();
+			document.getElementById("toggle-more-navigation")?.focus({ preventScroll: true });
+			return;
+		}
 		if (approvalExpanded) {
 			event.preventDefault();
 			const requestId = approvalExpanded;
@@ -10311,6 +10573,8 @@ window.addEventListener("keydown", event => {
 appRoot.addEventListener("click", event => {
 	const target = event.target;
 	if (!(target instanceof Element)) return;
+	if (!target.closest(".panel-overflow") || target.closest(".panel-overflow-actions button"))
+		appRoot.querySelector(".panel-overflow[open]")?.removeAttribute("open");
 	// A backdrop dismisses ordinary surfaces only. Approval decisions live in
 	// explicit buttons, so clicking outside can never count as an answer.
 	if (target.closest(".drawer-backdrop")) {

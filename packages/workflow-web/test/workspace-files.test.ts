@@ -3,12 +3,14 @@ import { renderWorkspaceFiles } from "../src/workspace-files";
 
 test("keeps preview content inert and preserves relative file actions for special characters", () => {
 	const file = 'src/a & "名字".txt';
-	const html = renderWorkspaceFiles({
+	const list = renderWorkspaceFiles({
 		listing: { path: "src", entries: [{ path: file, name: 'a & "名字".txt', kind: "file" }], truncated: false },
+	});
+	const html = renderWorkspaceFiles({
 		preview: { path: file, size: 28, content: "</pre><script>x()</script>", truncated: false },
 	});
-	expect(html).toContain('data-files-dir=""');
-	expect(html).toContain('data-files-preview="src/a &amp; &quot;名字&quot;.txt"');
+	expect(list).toContain('data-files-dir=""');
+	expect(list).toContain('data-files-preview="src/a &amp; &quot;名字&quot;.txt"');
 	expect(html).toContain('data-files-open="src/a &amp; &quot;名字&quot;.txt"');
 	expect(html).toContain("&lt;/pre&gt;&lt;script&gt;x()&lt;/script&gt;");
 	expect(html).not.toContain("<script>");
@@ -130,8 +132,10 @@ test("the relative path jump form and preview continuation remain available", ()
 			modifiedAt: 1_600_000_000_000,
 		},
 	});
-	expect(html).toContain('id="files-jump"');
-	expect(html).toContain('value="docs/我的 报告.md"');
+	const list = renderWorkspaceFiles({ jumpDraft: "docs/我的 报告.md" });
+	expect(list).toContain('id="files-jump"');
+	expect(list).toContain('value="docs/我的 报告.md"');
+	expect(html).not.toContain('id="files-jump"');
 	expect(html).toContain('data-preview-more="docs/我的 报告.md"');
 	expect(html).toContain('data-preview-offset="65536"');
 	expect(html).toContain("已读取第 1–65,536 字节，共 130,000 字节");

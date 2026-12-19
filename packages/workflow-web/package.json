@@ -11,6 +11,7 @@
 		"check": "oxlint src test && oxfmt --check src test && tsgo --noEmit"
 	},
 	"dependencies": {
+		"@material/web": "2.4.1",
 		"@z9t/workflow-ui-protocol": "workspace:*",
 		"@oh-my-pi/pi-utils": "catalog:"
 	},

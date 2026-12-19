@@ -59,12 +59,17 @@
 	text-align: start;
 	overflow-wrap: anywhere;
 }
-.files-entries button:hover,
-.files-entries button[aria-pressed="true"] {
+.files-entries button:hover {
 	background: var(--panel-2);
 }
-.files-entries button[aria-pressed="true"] {
-	border-color: var(--accent);
+.files-entries li {
+	display: flex;
+	align-items: center;
+}
+.files-entries button[data-file-reference] {
+	flex: 0 0 auto;
+	width: auto;
+	color: var(--accent);
 }
 .files-icon {
 	position: relative;
@@ -134,10 +139,6 @@
 	flex-wrap: wrap;
 	align-items: center;
 	gap: 0.4rem;
-}
-.files-filter label {
-	font-size: 0.8rem;
-	color: var(--muted);
 }
 .files-filter input {
 	flex: 1;
