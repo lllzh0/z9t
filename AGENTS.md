@@ -62,6 +62,28 @@ When authorized to create or edit a contributor-submitted PR, follow the checkli
   History: `with { type: "file" }` only copied the entry as a raw asset (workers crashed silently in compiled binaries — issues #1011, #1027), and the later literal-path + extra-entrypoint pattern required keeping spawn literals and two build scripts in sync (issue #1150). The smoke probe below is the live validation of this contract.
   Validate any new worker with the dedicated smoke probe: `omp --smoke-test` spawns the stats sync worker and the tiny-model subprocess, pings them, and exits — it's wired into `ci:test:smoke` and `scripts/install-tests/run-ci.sh` so binary, source-link, and tarball installs all exercise it. Add a sibling smoke if the new worker is on a different module graph.
 
+## GUI 开发规范
+
+### 代码架构
+
+- 建立和复用统一的 Theme、Color、Typography、Shapes 文件。浏览器工作台以 `packages/workflow-web/src/material-theme.css` 为主题入口，并从对应文件引入颜色、字体和形状变量。
+- 页面和组件通过统一变量使用颜色、字体和圆角，禁止随意硬编码这些值。
+- 优先复用 Material 3 官方组件。需要自定义组件时，遵循 Material 3 的视觉规范和交互习惯。
+- 保持 UI 组件模块化，多个页面共用的组件应统一实现。
+
+### 开发约束
+
+- 新增页面和功能必须遵循统一的 Material 3 设计系统。修改 UI 时须保持全局主题一致性。
+- 为了特殊视觉效果调整组件前，优先使用 Material 3 提供的主题变量和组件变体，避免随意覆盖默认规范。
+- Material 3 组件无法覆盖的特殊功能可使用与整体协调的自定义 UI。采用 Compose 的界面可使用自定义 Compose UI，浏览器工作台使用同一主题下的 Web 组件。
+- 完成 UI 开发后，检查浅色、深色和不同屏幕尺寸下的表现。
+
+### 开发前检查
+
+- 检查项目现有技术栈和依赖版本，确认 Material 3 兼容性。
+- 新项目先建立完整的 Material 3 主题架构，再开发具体页面。
+- 先明确页面和组件的架构，再进入页面开发。
+
 ## Central Utilities
 
 Before writing a helper, check whether one already exists — `packages/coding-agent/src/utils/`, `@oh-my-pi/pi-utils`, `@oh-my-pi/pi-tui`, and the domain modules next to your callsite. This applies to **everything**: VCS wrappers, formatting/truncation/path-display helpers, image handling, clipboard, streams, temp files, caching. The central versions carry hardening a fresh copy always loses (timeouts, output caps, non-interactive env, lock avoidance, caching, TUI sanitization).

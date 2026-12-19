@@ -1,0 +1,7 @@
+:root {
+	--md-ref-typeface-plain: Roboto, system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+	--md-sys-typescale-title-large: 500 1.375rem / 1.75rem var(--md-ref-typeface-plain);
+	--md-sys-typescale-title-medium: 500 1rem / 1.5rem var(--md-ref-typeface-plain);
+	--md-sys-typescale-body-medium: 400 0.875rem / 1.5 var(--md-ref-typeface-plain);
+	--md-sys-typescale-label-large: 500 0.875rem / 1.25rem var(--md-ref-typeface-plain);
+}

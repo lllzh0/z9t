@@ -1,4 +1,5 @@
 import { escapeHtml as esc } from "./markdown";
+import { renderPanelDisclosure } from "./panel-shell";
 
 export interface WorkspaceFileListingView {
 	path: string;
@@ -123,11 +124,19 @@ function renderPreview(
 
 export function renderWorkspaceFiles(
 	{ listing, preview, loading, error, opened, searchDraft, jumpDraft }: WorkspaceFilesView,
-	options: { openDisabled?: boolean; referenceMode?: boolean; referenceDisabled?: boolean } = {},
+	options: { openDisabled?: boolean; referenceMode?: boolean; referenceDisabled?: boolean; jumpOpen?: boolean } = {},
 ): string {
 	const disabled = loading ? "disabled" : "";
 	const openDisabled = options.openDisabled ? "disabled" : "";
 	const referenceDisabled = options.referenceDisabled ? "disabled" : "";
+	const feedback =
+		error || loading || opened
+			? `<p class="files-feedback" role="status">${error ? esc(error) : loading ? "正在处理文件操作…" : "已请求本机编辑器打开文件。"}</p>`
+			: "";
+	if (preview)
+		return `<section class="workspace-files" aria-label="文件预览" aria-busy="${!!loading}">
+		${feedback}${renderPreview(preview, disabled, openDisabled, options.referenceMode, options.referenceDisabled)}
+	</section>`;
 	const rows = listing?.entries
 		.map(entry => {
 			const name = esc(entry.name);
@@ -136,8 +145,8 @@ export function renderWorkspaceFiles(
 				options.referenceMode && !directory
 					? ` <button type="button" data-file-reference="${esc(entry.path)}" title="插入相对路径引用" ${referenceDisabled}>引用</button>`
 					: "";
-			return `<li><button type="button" data-files-${directory ? "dir" : "preview"}="${esc(entry.path)}"
-			aria-label="${directory ? "打开文件夹" : "预览文件"} ${name}" ${directory ? "" : `aria-pressed="${entry.path === preview?.path}"`} ${disabled}>
+			return `<li><button type="button" id="file-row-${esc(entry.path)}" data-files-${directory ? "dir" : "preview"}="${esc(entry.path)}"
+			aria-label="${directory ? "打开文件夹" : "预览文件"} ${name}" ${disabled}>
 			<span class="files-icon files-icon-${entry.kind}" aria-hidden="true"></span><span dir="auto">${name}</span>
 		</button>${reference}</li>`;
 		})
@@ -175,28 +184,24 @@ export function renderWorkspaceFiles(
 					? `<p class="empty">在已扫描的前 ${(scanned ?? 0).toLocaleString("zh-CN")} 项中没有可浏览的文件；目录过大，结果可能不完整。</p>`
 					: '<p class="empty">此文件夹没有可浏览的文件。</p>'
 			: "";
+	const jump = `<form class="files-filter" id="files-jump-form">
+		<input id="files-jump" aria-label="相对路径" value="${esc(jumpDraft ?? "")}" placeholder="例如 docs/报告.md" ${disabled}>
+		<button type="submit" ${disabled}>打开</button>
+	</form>`;
 	return `<section class="workspace-files" aria-label="工作区文件" aria-busy="${!!loading}">
-		${options.referenceMode ? '<p class="files-note">插入引用模式：只把所选文件的相对路径插入输入框，不会自动附带正文或其他文件。</p>' : ""}
-		<div class="files-toolbar">${breadcrumbs(listing?.path ?? "", disabled)}
-			<button type="button" id="files-refresh" ${disabled}>刷新</button>
-		</div>
+		${options.referenceMode ? '<p class="files-note">引用只插入工作区内的相对路径。</p>' : ""}
+		<div class="files-toolbar">${breadcrumbs(listing?.path ?? "", disabled)}</div>
 		<form class="files-filter" id="files-search-form" role="search">
-			<label for="files-search">文件名查找</label>
-			<input id="files-search" type="search" value="${esc(searchDraft ?? query)}" placeholder="输入名称的一部分" ${disabled}>
+			<input id="files-search" type="search" aria-label="搜索文件名" value="${esc(searchDraft ?? query)}" placeholder="搜索文件名" ${disabled}>
 			<button type="submit" ${disabled}>查找</button>
 			${query ? `<button type="button" id="files-search-clear" ${disabled}>清除</button>` : ""}
 		</form>
-		<form class="files-filter" id="files-jump-form">
-			<label for="files-jump">相对路径</label>
-			<input id="files-jump" value="${esc(jumpDraft ?? "")}" placeholder="例如 docs/报告.md" ${disabled}>
-			<button type="submit" ${disabled}>打开</button>
-		</form>
+		${feedback}
 		${rows ? `<ul class="files-entries" aria-label="文件和文件夹">${rows}</ul>` : ""}
 		${empty}
 		${rangeNote ? `<p class="files-note">${esc(rangeNote)}</p>` : ""}
 		${listing?.partial ? `<p class="files-warning" role="status">已扫描前 ${(scanned ?? 0).toLocaleString("zh-CN")} 项，目录过大，结果可能不完整；请用更具体的文件名查找或打开子目录。</p>` : ""}
 		${pageButtons}
-		${error || loading || opened ? `<p class="files-feedback" role="status">${error ? esc(error) : loading ? "正在处理文件操作…" : "已请求本机编辑器打开文件。"}</p>` : ""}
-		${preview ? renderPreview(preview, disabled, openDisabled, options.referenceMode === true, options.referenceDisabled === true) : ""}
+		${renderPanelDisclosure("file-jump-section", "跳转到路径", jump, options.jumpOpen)}
 	</section>`;
 }

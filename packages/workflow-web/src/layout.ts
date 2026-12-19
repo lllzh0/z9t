@@ -1,9 +1,10 @@
 /** Shared layout decisions for the browser workbench (kept DOM-free for tests). */
 export type PanelLayout = "none" | "dock" | "drawer";
 
-export const PANEL_WIDTH = 380;
-export const PANEL_GUTTER = 24;
-export const SIDEBAR_WIDTH = 260;
+export const NAVIGATION_WIDTH = 80;
+export const PANEL_WIDTH = 336;
+export const PANEL_GUTTER = 16;
+export const SIDEBAR_WIDTH = 232;
 /** Below this the composer and decisions stop being comfortably reachable. */
 export const MIN_CHAT_WIDTH = 360;
 
@@ -23,7 +24,7 @@ export function choosePanelLayout(input: PanelLayoutInput): PanelLayout {
 	// A narrow sidebar is also a modal drawer, so narrow is not a no-surface state.
 	if (input.narrow) return "drawer";
 	if (!input.panelOpen) return "none";
-	const remaining = input.viewportWidth - SIDEBAR_WIDTH - (PANEL_WIDTH + PANEL_GUTTER);
+	const remaining = input.viewportWidth - NAVIGATION_WIDTH - SIDEBAR_WIDTH - PANEL_WIDTH - PANEL_GUTTER;
 	return remaining >= MIN_CHAT_WIDTH ? "dock" : "drawer";
 }
 

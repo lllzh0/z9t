@@ -493,6 +493,72 @@ async function browserLeg(url: string, outDir: string, workspace: string): Promi
 			return evidence;
 		}
 
+		const activePage = cdp;
+		const applyColorScheme = async (scheme: "light" | "dark"): Promise<string> => {
+			await activePage.call("Emulation.setEmulatedMedia", {
+				features: [{ name: "prefers-color-scheme", value: scheme }],
+			});
+			await activePage.waitFor(
+				`matchMedia(${JSON.stringify(`(prefers-color-scheme: ${scheme})`)}).matches`,
+				10_000,
+				`浏览器应用${scheme}配色`,
+			);
+			return await activePage.waitFor(
+				`getComputedStyle(document.documentElement).getPropertyValue("--md-sys-color-surface").trim()`,
+				10_000,
+				`等待${scheme}主题背景生效`,
+			);
+		};
+		// Exercise the rendered code with the deployed stylesheet and actual layout.
+		const sample = renderMarkdown('~~~ts\nconst demo = "' + "x".repeat(512) + '"; // a comment\n~~~');
+		const inspectCode = async (session: CdpSession) =>
+			session.evaluate<string>(`(() => {
+			const host = document.createElement("div");
+			host.style.cssText = "position:fixed;left:0;top:0;width:240px;opacity:0;pointer-events:none";
+			host.innerHTML = ${JSON.stringify(sample)};
+			document.body.appendChild(host);
+			try {
+				const pre = host.querySelector(".code-block pre");
+				const code = pre.querySelector("code");
+				if (pre.scrollWidth <= pre.clientWidth || !["auto", "scroll"].includes(getComputedStyle(pre).overflowX)
+					|| getComputedStyle(code).whiteSpace !== "pre" || getComputedStyle(code).overflowWrap !== "normal")
+					throw new Error("长代码没有在代码框内横向滚动");
+				const colors = [".tok-keyword", ".tok-string", ".tok-comment"].map(selector =>
+					getComputedStyle(code.querySelector(selector)).color);
+				if (new Set(colors).size < 2) throw new Error("代码标记没有可区分的颜色：" + colors.join(" / "));
+				return colors.join("|");
+			} finally { host.remove(); }
+		})()`);
+		const lightBackground = await applyColorScheme("light");
+		let lightCode: string | undefined;
+		try {
+			lightCode = await inspectCode(cdp);
+		} catch (error) {
+			fail("浏览器: 浅色代码高亮和横向滚动", String(error));
+		}
+		const darkBackground = await applyColorScheme("dark");
+		try {
+			const darkCode = await inspectCode(cdp);
+			if (lightCode) {
+				if (!darkCode || lightCode === darkCode) throw new Error("代码高亮颜色未随主题变化");
+				pass("浏览器: 代码块在明暗主题下高亮且长行可滚动");
+			}
+		} catch (error) {
+			fail("浏览器: 深色代码高亮和横向滚动", String(error));
+		}
+		evidence.darkMode = Boolean(lightBackground && darkBackground && lightBackground !== darkBackground);
+		if (evidence.darkMode) pass("浏览器: 明暗模式切换", `${lightBackground} → ${darkBackground}`);
+		else fail("浏览器: 明暗模式切换", `${lightBackground} 未变化`);
+		await cdp.evaluate(`document.querySelector("#theme-toggle").shadowRoot.querySelector("button").click()`);
+		await cdp.waitFor(
+			`document.documentElement.dataset.theme === "light"
+				&& document.querySelector("#theme-toggle").shadowRoot.querySelector("button").getAttribute("aria-pressed") === "false"
+				&& getComputedStyle(document.documentElement).getPropertyValue("--md-sys-color-surface").trim() === ${JSON.stringify(lightBackground)}`,
+			5_000,
+			"手动主题覆盖系统主题",
+		);
+		pass("浏览器: 顶栏可手动切换浅色主题");
+
 		await cdp.evaluate(`(() => {
 			const original = WebSocket.prototype.send;
 			const watched = new WeakSet();
@@ -788,6 +854,9 @@ async function browserLeg(url: string, outDir: string, workspace: string): Promi
 			15_000,
 			"任务卡只汇集两个选中的片段并按原文时间排序",
 		);
+		await cdp.evaluate(
+			`document.querySelector(".task-fragments .fragment-open")?.closest(".panel-disclosure")?.setAttribute("open", "")`,
+		);
 		await cdp.evaluate(`(() => {
 			const original = WebSocket.prototype.send;
 			WebSocket.prototype.send = function(data) {
@@ -812,6 +881,9 @@ async function browserLeg(url: string, outDir: string, workspace: string): Promi
 			"关闭任务面板后迟到的原文读取不会抢回界面",
 		);
 		await cdp.evaluate(`document.querySelector("[data-panel=project]")?.click()`);
+		await cdp.evaluate(
+			`document.querySelector(".task-fragments .fragment-open")?.closest(".panel-disclosure")?.setAttribute("open", "")`,
+		);
 		await cdp.evaluate(`document.querySelector(".task-fragments .fragment-open")?.click()`);
 		await cdp.waitFor(
 			`document.querySelector(".preview-transcript .entry-focused .entry-text")?.textContent === "请用一句话确认收到。"
@@ -842,12 +914,13 @@ async function browserLeg(url: string, outDir: string, workspace: string): Promi
 		await verifyInterruptedReply(cdp);
 		await verifyProjectAcceptance(cdp, workspace);
 		await verifySessionCommands(cdp);
+		await verifyComposerSettings(cdp);
 		await verifyFullAccessConfirmation(cdp);
 
-		for (const width of [1440, 1024, 768, 390]) {
+		for (const width of [1440, 1024, 768, 390, 320]) {
 			await cdp.call("Emulation.setDeviceMetricsOverride", {
 				width,
-				height: 900,
+				height: width === 320 ? 568 : 900,
 				deviceScaleFactor: 1,
 				mobile: width < 800,
 			});
@@ -859,6 +932,19 @@ async function browserLeg(url: string, outDir: string, workspace: string): Promi
 			if (overflow) fail(`浏览器: ${width}px 无横向溢出`, `scrollWidth=${overflow}`);
 			else pass(`浏览器: ${width}px 无横向溢出`);
 		}
+		await cdp.evaluate(
+			`document.querySelector(".composer-send button.primary").scrollIntoView({ block: "nearest" })`,
+		);
+		await cdp.waitFor(
+			`(() => {
+				const send = document.querySelector(".composer-send button.primary");
+				const rect = send.getBoundingClientRect();
+				return document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2) === send;
+			})()`,
+			5_000,
+			"320px 窄屏的发送按钮可操作",
+		);
+		pass("浏览器: 320px 窄屏底部导航未挡住发送按钮");
 		await cdp.evaluate(`document.querySelector("#toggle-sidebar").click()`);
 		await cdp.waitFor(
 			`document.querySelector(".sidebar.sidebar-open")?.contains(document.activeElement)
@@ -875,59 +961,8 @@ async function browserLeg(url: string, outDir: string, workspace: string): Promi
 			"Esc 关闭抽屉并把焦点还给会话按钮",
 		);
 		pass("浏览器: 窄窗会话抽屉键盘及焦点返回");
-
-		const applyColorScheme = async (scheme: "light" | "dark"): Promise<string> => {
-			const session = cdp;
-			if (!session) throw new Error("CDP 未连接");
-			await session.call("Emulation.setEmulatedMedia", {
-				features: [{ name: "prefers-color-scheme", value: scheme }],
-			});
-			await session.waitFor(
-				`matchMedia(${JSON.stringify(`(prefers-color-scheme: ${scheme})`)}).matches`,
-				10_000,
-				`浏览器应用${scheme}配色`,
-			);
-			// Read the product background token after the media query settles.
-			// Edge headless auto-darkens the rendered root scroller (both schemes can
-			// report the same computed body color), while the CSS token remains the
-			// authoritative product theme value.
-			return await session.waitFor(
-				`getComputedStyle(document.documentElement).getPropertyValue("--bg").trim()`,
-				10_000,
-				`等待${scheme}主题背景生效`,
-			);
-		};
-		// Exercise the rendered code with the deployed stylesheet and actual layout.
-		const sample = renderMarkdown('~~~ts\nconst demo = "' + "x".repeat(512) + '"; // a comment\n~~~');
-		const inspectCode = async (session: CdpSession) =>
-			session.evaluate<string>(`(() => {
-			const host = document.createElement("div");
-			host.style.cssText = "position:fixed;left:-1000px;width:240px";
-			host.innerHTML = ${JSON.stringify(sample)};
-			document.body.appendChild(host);
-			try {
-				const pre = host.querySelector(".code-block pre");
-				const code = pre.querySelector("code");
-				if (pre.scrollWidth <= pre.clientWidth || !["auto", "scroll"].includes(getComputedStyle(pre).overflowX)
-					|| getComputedStyle(code).whiteSpace !== "pre" || getComputedStyle(code).overflowWrap !== "normal")
-					throw new Error("长代码没有在代码框内横向滚动");
-				const colors = [".tok-keyword", ".tok-string", ".tok-comment"].map(selector =>
-					getComputedStyle(code.querySelector(selector)).color);
-				if (new Set(colors).size < 2) throw new Error("代码标记没有可区分的颜色");
-				return colors.join("|");
-			} finally { host.remove(); }
-		})()`);
-		const lightBackground = await applyColorScheme("light");
-		const lightCode = await inspectCode(cdp);
-		const darkBackground = await applyColorScheme("dark");
-		const darkCode = await inspectCode(cdp);
-		if (!lightCode || !darkCode || lightCode === darkCode) throw new Error("代码高亮颜色未随主题变化");
-		pass("浏览器: 代码块在明暗主题下高亮且长行可滚动");
-		evidence.darkMode = Boolean(lightBackground && darkBackground && lightBackground !== darkBackground);
-		if (evidence.darkMode) pass("浏览器: 明暗模式切换", `${lightBackground} → ${darkBackground}`);
-		else fail("浏览器: 明暗模式切换", `${lightBackground} 未变化`);
-
 		await cdp.call("Emulation.clearDeviceMetricsOverride");
+
 		await cdp.call("Emulation.setEmulatedMedia", { features: [] });
 		await Bun.sleep(200);
 		const screenshot = await cdp.call<{ data: string }>("Page.captureScreenshot", { format: "png" });
@@ -1150,6 +1185,58 @@ async function verifySearchHighlights(cdp: CdpSession): Promise<void> {
 	await closeSearch();
 	await cdp.waitFor(`!document.querySelector(".chat > .transcript mark")`, 15_000, "关闭查找后清除原位高亮");
 	pass("浏览器: 当前会话可见命中原位高亮且保留活动会话和草稿");
+}
+
+async function verifyComposerSettings(cdp: CdpSession): Promise<void> {
+	const slider = '.composer input[type="range"]#thinking-level';
+	await cdp.waitFor(`document.querySelector(${JSON.stringify(`${slider}:enabled`)})`, 15_000, "可调整思考强度");
+	const step = await cdp.evaluate<{ key: string; code: number; value: number }>(`(() => {
+		const effort = document.querySelector(${JSON.stringify(slider)});
+		window.composerMark = window.e2eSent.length;
+		effort.focus();
+		return Number(effort.value) < Number(effort.max)
+			? { key: "ArrowRight", code: 39, value: Number(effort.value) + 1 }
+			: { key: "ArrowLeft", code: 37, value: Number(effort.value) - 1 };
+	})()`);
+	if (!step) throw new Error("无法读取思考强度滑块的当前档位");
+	for (const type of ["rawKeyDown", "keyUp"])
+		await cdp.call("Input.dispatchKeyEvent", {
+			type,
+			key: step.key,
+			code: step.key,
+			windowsVirtualKeyCode: step.code,
+		});
+	await cdp.waitFor(
+		`(() => {
+			const sent = window.e2eSent.slice(window.composerMark).filter(entry => entry.command.type === "model.select");
+			const effort = document.querySelector(${JSON.stringify(slider)});
+			return sent.length === 1 && !effort?.disabled && Number(effort?.value) === ${step.value}
+				&& window.e2eResults.some(result => result.commandId === sent[0].command.commandId && result.ok);
+		})()`,
+		15_000,
+		"方向键切换到相邻的思考档位并收到回执",
+	);
+	pass("浏览器: 用方向键调节思考强度，已保存到会话");
+
+	for (const mode of ["auto", "manual"] as const) {
+		await cdp.evaluate(`(() => {
+			window.composerMark = window.e2eSent.length;
+			const select = document.querySelector(".composer #permissions");
+			select.value = ${JSON.stringify(mode)};
+			select.dispatchEvent(new Event("change", { bubbles: true }));
+		})()`);
+		await cdp.waitFor(
+			`(() => {
+				const sent = window.e2eSent.slice(window.composerMark).filter(entry => entry.command.type === "permissions.set");
+				const select = document.querySelector(".composer #permissions");
+				return sent.length === 1 && !select?.disabled && select?.value === ${JSON.stringify(mode)}
+					&& window.e2eResults.some(result => result.commandId === sent[0].command.commandId && result.ok);
+			})()`,
+			15_000,
+			`授权切换回执 ${mode}`,
+		);
+	}
+	pass("浏览器: 手动、自动授权可来回切换，每次只提交一次");
 }
 
 async function verifyFullAccessConfirmation(cdp: CdpSession): Promise<void> {
@@ -1518,6 +1605,7 @@ async function verifySideChat(cdp: CdpSession): Promise<void> {
 		);
 	const soulGroup = "e2e";
 	await switchGroup(soulGroup);
+	await cdp.evaluate(`document.querySelector("#side-group-settings:not([open]) summary")?.click()`);
 	await expectStyle("default", "另一聊天分组使用默认风格");
 	await cdp.evaluate(`(() => {
 		const style = document.querySelector("#side-soul");
@@ -1545,6 +1633,7 @@ async function verifyTracePanel(cdp: CdpSession): Promise<void> {
 		"轨迹验收使用新的独立会话",
 	);
 	await cdp.evaluate(`document.querySelector("[data-panel=runtime]").click()`);
+	await cdp.evaluate(`document.querySelector("#runtime-current:not([open]) summary")?.click()`);
 	await cdp.waitFor(`document.querySelector("#traces-toggle:not(:disabled)")`, 15_000, "轨迹开关可用");
 	if ((await cdp.evaluate<boolean>(`document.querySelector("#traces-toggle").checked`)) !== false)
 		throw new Error("新实例默认开启了轨迹记录");
@@ -1575,6 +1664,7 @@ async function verifyTracePanel(cdp: CdpSession): Promise<void> {
 		);
 	}
 	await cdp.evaluate(`document.querySelector("[data-panel=trace]").click()`);
+	await cdp.evaluate(`document.querySelector("#panel-more").click()`);
 	await cdp.evaluate(`document.querySelector("#load-traces").click()`);
 	await cdp.waitFor(`document.querySelectorAll("[data-trace]").length === 2`, 15_000, "读取两次请求轨迹");
 	const list = await cdp.evaluate<string>(`document.querySelector(".trace-list").textContent`);
@@ -1585,6 +1675,7 @@ async function verifyTracePanel(cdp: CdpSession): Promise<void> {
 		15_000,
 		"点开较新的轨迹后显示请求正文",
 	);
+	await cdp.evaluate(`document.querySelector("#panel-back").click()`);
 	for (const index of [0, 1]) {
 		await cdp.evaluate(`document.querySelectorAll("[data-compare]")[${index}].click()`);
 	}
@@ -1604,6 +1695,7 @@ const codePrompt = "GUI fixture: combine selected files";
 
 async function verifyCodeMode(cdp: CdpSession): Promise<void> {
 	await cdp.evaluate(`document.querySelector("[data-panel=runtime]").click()`);
+	await cdp.evaluate(`document.querySelector("#runtime-current:not([open]) summary")?.click()`);
 	await cdp.waitFor(`document.querySelector("#code-mode-select")?.value === "off"`, 15_000, "Code Mode 默认关闭");
 	const setMode = async (mode: "auto" | "off") => {
 		await cdp.evaluate(`(() => {
@@ -1734,6 +1826,8 @@ async function verifyProjectAcceptance(cdp: CdpSession, workspace: string): Prom
 	const taskId = await cdp.evaluate<string>(`(${card})?.dataset.projectTask`);
 	const taskLink = `document.querySelector('.chat [data-task-view="${taskId}"]')`;
 	const taskPrimary = `(${card})?.querySelector("[data-task-primary]")`;
+	const expandCard = `(${card})?.querySelector(".panel-disclosure:not([open]) summary")?.click()`;
+	await cdp.evaluate(expandCard);
 	await cdp.evaluate(`${taskPrimary}.click()`);
 	await cdp.waitFor(
 		`${active} && ${active} !== ${JSON.stringify(original)} && ${taskLink}
@@ -1772,6 +1866,7 @@ async function verifyProjectAcceptance(cdp: CdpSession, workspace: string): Prom
 	await cdp.waitFor(`${active} && ${active} !== ${JSON.stringify(taskSession)}`, 15_000, "离开任务会话");
 	await cdp.evaluate(`document.querySelector("#project-capsule").click()`);
 	await cdp.waitFor(`${taskPrimary}?.textContent.includes("继续任务")`, 15_000, "任务卡保留已关联会话");
+	await cdp.evaluate(expandCard);
 	await cdp.evaluate(`${taskPrimary}.click()`);
 	await cdp.waitFor(
 		`${active} === ${JSON.stringify(taskSession)} && ${taskLink} && !document.querySelector(".project-panel")
@@ -1782,6 +1877,7 @@ async function verifyProjectAcceptance(cdp: CdpSession, workspace: string): Prom
 	pass("浏览器: 从任务卡开会话、审批文件差异并恢复原会话");
 	await cdp.evaluate(`${taskLink}.click()`);
 	await cdp.evaluate(`document.querySelector("#all-tasks").click()`);
+	await cdp.evaluate(expandCard);
 	const review = `(${card})?.querySelector('[data-action="review"]:not(:disabled)')`;
 	await cdp.waitFor(review, 15_000, "任务可以送审");
 	await cdp.evaluate(`${review}.click()`);

@@ -3,7 +3,6 @@
 	gap: 0.8rem;
 }
 
-.change-toolbar,
 .change-turn > header,
 .change-preview > header {
 	display: grid;

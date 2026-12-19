@@ -127,8 +127,9 @@ const CONTENT_TYPES: Record<string, string> = {
  * never be framed by another site.
  */
 const SECURITY_HEADERS: Record<string, string> = {
+	// Bun inlines the bundled Material Symbols font into the local CSS.
 	"content-security-policy":
-		"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws://127.0.0.1:*; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+		"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self' ws://127.0.0.1:*; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
 	"x-content-type-options": "nosniff",
 	"referrer-policy": "no-referrer",
 };

@@ -1,0 +1,30 @@
+@import "./material-colors.css";
+@import "./material-typography.css";
+@import "./material-shapes.css";
+
+@font-face {
+	font-family: "Material Symbols Rounded";
+	src: url("./material-symbols-rounded.woff2") format("woff2");
+	font-weight: 400;
+	font-display: block;
+}
+
+:root {
+	--md-sys-motion-duration-short: 150ms;
+	--md-sys-motion-easing-standard: cubic-bezier(0.2, 0, 0, 1);
+	--md-icon-font: "Material Symbols Rounded";
+}
+
+md-icon:not(:defined) {
+	font-family: var(--md-icon-font);
+	font-feature-settings: "liga";
+}
+
+@media (prefers-reduced-motion: reduce) {
+	:root {
+		--md-sys-motion-duration-short: 0ms;
+	}
+	md-ripple {
+		display: none;
+	}
+}
