@@ -80,7 +80,8 @@ const commands: SlashCommand[] = [
 	{ name: "login", description: "登录模型供应商（复用 OMP /login）", argumentHint: "[provider]", allowArgs: true },
 	{ name: "logout", description: "退出已登录的模型供应商", argumentHint: "[provider]", allowArgs: true },
 	{ name: "effort", description: "查看或设置本会话思考强度", argumentHint: "[强度]", allowArgs: true },
-	{ name: "retry", aliases: ["redo", "continue"], description: "重试或继续上一轮失败、中断的回答" },
+	{ name: "retry", aliases: ["continue"], description: "重新请求模型，继续上一轮失败、中断的回答" },
+	{ name: "redo", description: "确认后按 /retry 重新请求模型，不重做文件修改" },
 	{ name: "undo", description: "撤销最近一轮未恢复的文件工具修改，保留聊天" },
 	{ name: "diff", description: "查看项目差异及未覆盖文件", argumentHint: "[本地基准]", allowArgs: true },
 	{ name: "review", description: "对项目差异进行有请求上限的只读审查", argumentHint: "[本地基准]", allowArgs: true },
@@ -682,11 +683,37 @@ export async function handleProductCommand(
 				ctx.ui.notify(`本会话思考强度：${session.configuredThinkingLevel()}`, "info");
 				break;
 			}
-			case "retry":
+			case "redo":
+			case "retry": {
 				ensureIdle();
-				if (!(await session.retry({ skipCustomTypes: ["file-undo"] })))
-					ctx.ui.notify("没有可重试的失败或中断回答。", "info");
+				const options = { skipCustomTypes: ["file-undo"] };
+				if (command.name === "redo") {
+					if (!session.retryPlan(options).retryable) {
+						ctx.ui.notify("/redo 不重做文件修改。当前没有可重试的失败或中断回答。", "info");
+						break;
+					}
+					if (!ctx.hasUI || ctx.mode !== "tui") {
+						ctx.ui.notify("/redo 需要在终端确认。若要重新请求模型，请使用 /retry。", "info");
+						break;
+					}
+					const id = state.sessionId;
+					const leaf = session.sessionManager.getLeafId();
+					const choice = await ctx.ui.select(
+						"/redo 将重新请求模型，可能产生费用。\n继续上一轮回答，不重做文件修改。是否继续？",
+						["取消", "确认重试"],
+						{ signal: ctx.signal },
+					);
+					if (choice !== "确认重试") {
+						ctx.ui.notify("已取消重试，未发送请求。", "info");
+						break;
+					}
+					ensureIdle();
+					if (state.sessionId !== id || session.sessionManager.getLeafId() !== leaf)
+						throw new Error("会话已变化，未发送请求。请重新确认要重试的回答。");
+				}
+				if (!(await session.retry(options))) ctx.ui.notify("没有可重试的失败或中断回答。", "info");
 				break;
+			}
 			case "fresh":
 				ensureIdle();
 				session.freshSession();

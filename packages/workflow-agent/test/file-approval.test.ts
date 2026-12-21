@@ -181,7 +181,11 @@ test(
 			const target = path.join(f.cwd, "report.md");
 			const claims = [{ text: "declined", sourceIds: [source.id] }];
 			f.policy.setApprover(async () => "deny");
-			await expect(f.run("write_report", { path: target, claims })).rejects.toThrow(/拒绝/);
+			expect(await f.run("write_report", { path: target, claims })).toMatchObject({
+				isError: true,
+				details: { deniedBeforeExecution: true },
+				content: [{ type: "text", text: expect.stringContaining("拒绝") }],
+			});
 			expect(await Bun.file(target).exists()).toBe(false);
 			expect(f.state.research.reportReferences(source.id)).toEqual([]);
 

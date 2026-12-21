@@ -41,11 +41,12 @@ function revisionOf(ids: readonly string[]): string {
 	return digest(ids.join("\n"));
 }
 
-function fileWire(plan: ChangeFilePlan, cwd: string): ChangeFileWire {
+function fileWire(plan: ChangeFilePlan, cwd: string, unchanged: boolean): ChangeFileWire {
 	return {
 		path: plan.path,
 		relativePath: displayWorkspacePath(cwd, plan.path),
 		action: plan.action,
+		...(unchanged ? { unchanged: true } : {}),
 		changes: plan.changes,
 		firstAt: plan.firstAt,
 		lastAt: plan.lastAt,
@@ -58,9 +59,9 @@ function counts(files: readonly ChangeFileWire[]): {
 	recreateCount: number;
 } {
 	return {
-		deleteCount: files.filter(file => file.action === "delete").length,
-		overwriteCount: files.filter(file => file.action === "overwrite").length,
-		recreateCount: files.filter(file => file.action === "recreate").length,
+		deleteCount: files.filter(file => !file.unchanged && file.action === "delete").length,
+		overwriteCount: files.filter(file => !file.unchanged && file.action === "overwrite").length,
+		recreateCount: files.filter(file => !file.unchanged && file.action === "recreate").length,
 	};
 }
 
@@ -88,6 +89,7 @@ export function changesView(
 					lastAt: file.lastAt,
 				},
 				cwd,
+				file.unchanged === true,
 			),
 		);
 		return {
@@ -119,8 +121,8 @@ export function changesPreview(
 	const files: ChangeFileWire[] = [];
 	let usedBytes = 0;
 	for (const plan of plans) {
-		const file = fileWire(plan, cwd);
 		const changes = groups.get(plan.path) ?? [];
+		const file = fileWire(plan, cwd, changes[0]!.before === changes.at(-1)!.after);
 		const showDiff = files.length < MAX_PREVIEW_FILES && usedBytes < MAX_PREVIEW_DIFF_BYTES;
 		if (showDiff) {
 			const preview = turnFilePreview(changes);

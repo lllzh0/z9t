@@ -42,6 +42,7 @@ const options = JSON.parse(process.argv[2]) as {
 	inputSource?: "interactive" | "extension";
 	command?: string;
 	commands?: string[];
+	confirmRedo?: boolean;
 	promptAfterCommands?: string;
 	promptsBefore?: string[];
 	resumeSelection?: string;
@@ -148,15 +149,16 @@ try {
 				},
 			});
 		}
-		// A human-facing surface is required to raise full access. These scenarios
-		// use /permissions full as setup; this stub stands in for the confirmation
-		// dialog while the product-level refusal of headless hosts stays intact.
+		// Opt in to interactive confirmations only for tests that require one.
 		if (
+			options.confirmRedo ||
 			options.resumeScenario === "busy" ||
 			(options.commands ?? []).some(command => /^\/permissions\s+full\b/.test(command.trim()))
 		) {
 			const permissionUI: ExtensionUIContext = Object.create(ui);
 			permissionUI.confirm = async () => true;
+			if (options.confirmRedo)
+				permissionUI.select = async (_title, choices) => choices.find(choice => choice === "确认重试");
 			await initializeExtensions(host.session, {
 				uiContext: permissionUI,
 				mode: "tui",

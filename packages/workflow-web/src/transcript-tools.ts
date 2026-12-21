@@ -112,7 +112,7 @@ function renderRow(items: ToolItem[], counts: Map<string, number>, controls: Job
 		? [...counts].map(([label, count]) => `${label} ${count} 次`).join(" · ")
 		: [
 				Object.hasOwn(actionLabels, name) ? actionLabels[name] : name,
-				outcome ? statusLabels[outcome] : "结果尚未显示",
+				tool?.deniedBeforeExecution ? "拒绝，未执行" : outcome ? statusLabels[outcome] : "结果尚未显示",
 				exit,
 				liveJob?.failureSummary || tool?.summary,
 				recorded?.command ?? tool?.path ?? item.first.tool?.path,
@@ -335,7 +335,7 @@ export function renderTranscript(
 					// A failed write/edit can still have changed the file before the
 					// tool reported an error. The journal may hold the snapshot, but the
 					// transcript has no verified per-file result.
-					if (entry.tool.status === "failed" || entry.error) {
+					if ((entry.tool.status === "failed" || entry.error) && !entry.tool.deniedBeforeExecution) {
 						context.unverified++;
 						contextId ??= entry.id;
 						if (entry.tool.path) context.unverifiedPaths.push(entry.tool.path);

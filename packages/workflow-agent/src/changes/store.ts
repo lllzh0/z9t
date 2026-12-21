@@ -35,6 +35,8 @@ export interface PendingChangeFile {
 	created: boolean;
 	/** The path did not exist after its last recorded change in this turn. */
 	deleted: boolean;
+	/** First and last snapshots match, including absent on both sides. */
+	unchanged?: true;
 }
 
 export interface PendingTurnChanges {
@@ -54,6 +56,7 @@ interface PendingGroupRow {
 	last_at: string;
 	created: number;
 	deleted: number;
+	unchanged: number;
 }
 
 const CHANGE_SELECT = `SELECT c.id, c.turn, c.path, b.content AS before, a.content AS after, c.mode, c.at, c.restored
@@ -207,14 +210,17 @@ export class JournalStore {
 	pendingTurns(): PendingTurnChanges[] {
 		const rows = this.#db
 			.query<PendingGroupRow, []>(`SELECT g.turn, g.path, g.changes, g.first_seq, g.first_at, g.last_at,
-				(SELECT c.before_hash IS NULL FROM changes c WHERE c.seq = g.first_seq) AS created,
-				(SELECT c.after_hash IS NULL FROM changes c WHERE c.seq = g.last_seq) AS deleted
+				initial.before_hash IS NULL AS created, final.after_hash IS NULL AS deleted,
+				initial.before_hash IS final.after_hash AS unchanged
 			FROM (
-				SELECT turn, path, COUNT(*) AS changes, MIN(seq) AS first_seq, MAX(seq) AS last_seq,
+				SELECT turn, path, COUNT(*) AS changes, MAX(MAX(seq)) OVER (PARTITION BY turn) AS last_turn_seq,
+					MIN(seq) AS first_seq, MAX(seq) AS last_seq,
 					MIN(at) AS first_at, MAX(at) AS last_at
 				FROM changes WHERE restored = 0 GROUP BY turn, path
 			) g
-			ORDER BY g.first_seq`)
+			JOIN changes initial ON initial.seq = g.first_seq
+			JOIN changes final ON final.seq = g.last_seq
+			ORDER BY g.last_turn_seq, g.first_seq`)
 			.all();
 		const turns = new Map<string, PendingTurnChanges>();
 		for (const row of rows) {
@@ -233,6 +239,7 @@ export class JournalStore {
 				lastAt: row.last_at,
 				created: row.created === 1,
 				deleted: row.deleted === 1,
+				...(row.unchanged === 1 ? { unchanged: true } : {}),
 			});
 		}
 		return [...turns.values()];

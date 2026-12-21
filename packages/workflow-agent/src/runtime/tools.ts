@@ -21,6 +21,7 @@ import type { Change } from "../changes/journal";
 import { digest, redact } from "../storage";
 import { changePreview } from "../changes/preview";
 import { contained } from "../policy/paths";
+import { ApprovalDeniedError } from "../policy/policy";
 import { resourceDisabled } from "./resources";
 import { toolDescriptions } from "./tool-prompts";
 import { productUIFromExtensionContext } from "../control/interactions";
@@ -67,7 +68,20 @@ export function withResourceSwitch(tool: ToolDefinition, state: RunState): ToolD
 			if (resourceDisabled(state.config, `tool:${tool.name}`) && !state.toolAccess?.allows(tool.name, args[1]))
 				throw new Error(`工具已由用户关闭：${tool.name}；可通过 request_tool 申请临时使用。`);
 			const sessionId = state.sessionId;
-			const output = await tool.execute(...args);
+			// The agent loop drops details on thrown errors. Only these direct file
+			// tools have a single approval before their first possible write.
+			let output: AgentToolResult<unknown>;
+			try {
+				output = await tool.execute(...args);
+			} catch (error) {
+				if (
+					error instanceof ApprovalDeniedError &&
+					error.tool === tool.name &&
+					["write", "edit", "write_report"].includes(tool.name)
+				)
+					return { ...result(error.message), isError: true, details: { deniedBeforeExecution: true } };
+				throw error;
+			}
 			state.toolAccess?.recordJob(sessionId, tool.name, output);
 			return output;
 		},

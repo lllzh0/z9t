@@ -1093,6 +1093,111 @@ macPresetTest(
 );
 
 test.skipIf(process.platform === "win32")(
+	"/redo leaves the failed turn and files alone until an explicit retry is chosen",
+	async () => {
+		const f = await fixture();
+		await saveConfig(f.home, f.config);
+		const file = Bun.file(path.join(f.cwd, "check.txt"));
+		await Bun.write(file, "original");
+		f.failModel(401, "failed once");
+		const ui = openTerminal(f.home, f.cwd);
+		try {
+			await ui.ready();
+			ui.send("RETRY_TEST\r");
+			await ui.wait(() => ui.idle() && ui.screen().includes("failed once"), "failed model turn");
+			f.recoverModel();
+			for (const cancel of ["\r", "\x1b"]) {
+				ui.send("/redo\r");
+				await ui.wait(() => ui.screen().includes("确认重试") || f.requests.length > 1, "redo dialog");
+				expect(f.requests).toHaveLength(1);
+				expect(ui.screen()).toContain("重新请求模型");
+				expect(ui.screen()).toContain("文件");
+				ui.send(cancel);
+				await ui.wait(() => !ui.screen().includes("确认重试"), "redo cancelled");
+				expect(f.requests).toHaveLength(1);
+				expect(await file.text()).toBe("original");
+			}
+			ui.send("/redo\r");
+			await ui.wait(() => ui.screen().includes("确认重试"), "retry offered again");
+			ui.send("\x1b[B\r");
+			await ui.wait(() => ui.idle() && ui.screen().includes("LOCAL_PRODUCT_OK"), "confirmed retry");
+			expect(f.requests).toHaveLength(2);
+			expect(f.requests[1]!.messages.filter(message => message.role === "user")).toHaveLength(1);
+			ui.send("/redo\r");
+			await ui.wait(() => ui.screen().includes("没有可重试"), "no more failed turn");
+			expect(ui.screen()).not.toContain("确认重试");
+			expect(f.requests).toHaveLength(2);
+		} finally {
+			await ui.close();
+			await f.close();
+		}
+	},
+	45_000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"F2 distinguishes identical same-minute sessions and previews before switching",
+	async () => {
+		const f = await fixture();
+		try {
+			f.respond(() => ({ text: `REPLY_${f.requests.length}` }));
+			const modified = new Date(2026, 5, 2, 10, 30);
+			for (let i = 0; i < 2; i++) {
+				const saved = await f.run();
+				expect(saved.code, saved.stderr).toBe(0);
+				await fs.utimes(saved.result.sessionFile, modified, modified);
+			}
+			const ui = openTerminal(f.home, f.cwd);
+			try {
+				await ui.ready();
+				ui.send("PRODUCT_HISTORY\r");
+				await ui.wait(() => ui.idle() && ui.screen().includes("REPLY_3"), "fresh reply");
+				expect(ui.screen()).not.toContain("已载入历史");
+				const ids = f.requestHeaders.map(header => header.sessionId!.slice(-8));
+				expect(ui.screen()).toContain(ids[2]!);
+				ui.send("\x1bOQ");
+				await ui.wait(
+					() => ui.screen().includes("会话 · 当前工作区") && ui.screen().includes("Esc 返回"),
+					"session picker",
+				);
+				const rows = ui
+					.screen()
+					.split("\n")
+					.filter(row => row.includes("PRODUCT_HISTORY") && row.includes("2 条消息"));
+				expect(rows, ui.screen()).toHaveLength(2);
+				const times = rows.map(row => row.match(/\d{4}-\d\d-\d\d \d\d:\d\d/)?.[0]);
+				expect(times[0]).toBeDefined();
+				expect(times[1]).toBe(times[0]);
+				expect(rows.join("\n")).toContain(ids[0]!);
+				expect(rows.join("\n")).toContain(ids[1]!);
+				expect(ui.screen()).toContain(ids[2]!);
+				ui.send(ids[0]! + "\t");
+				await ui.wait(() => ui.screen().includes("REPLY_1"), "read-only preview");
+				expect(ui.screen()).not.toContain("REPLY_2");
+				expect(ui.screen()).toContain("会话 · 当前工作区");
+				ui.send("\r");
+				await ui.wait(
+					() => ui.idle() && ui.screen().includes("已载入历史") && ui.screen().includes("REPLY_1"),
+					"selected history",
+				);
+				expect(ui.screen()).toContain(`会话 #${ids[0]}`);
+				expect(f.requests).toHaveLength(3);
+				ui.send("/new\r");
+				await ui.wait(() => ui.screen().includes("已开始空白会话") && ui.idle(), "new session");
+				ui.send("NEW_TURN\r");
+				await ui.wait(() => ui.screen().includes("REPLY_4") && ui.idle(), "reply after /new");
+				expect(ui.screen()).not.toContain("已载入历史");
+			} finally {
+				await ui.close();
+			}
+		} finally {
+			await f.close();
+		}
+	},
+	45_000,
+);
+
+test.skipIf(process.platform === "win32")(
 	"cold --resume paints the saved transcript once and the next request carries it",
 	async () => {
 		const f = await fixture();

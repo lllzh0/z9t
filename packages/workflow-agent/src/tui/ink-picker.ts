@@ -10,6 +10,8 @@ export interface InkChoice {
 	description?: string;
 	/** Longer explanation shown for the highlighted choice only. */
 	detail?: string;
+	/** Load a read-only excerpt only when the user presses Tab. */
+	preview?: () => Promise<string>;
 }
 
 export interface InkPickerOptions {
@@ -17,6 +19,7 @@ export interface InkPickerOptions {
 	notice?: string;
 	/** Choice value highlighted on open, used to keep a failed choice in place. */
 	initialValue?: string;
+	requestRender?: () => void;
 }
 
 /** A keyboard-only overlay: its draft is separate from the conversation editor. */
@@ -24,6 +27,7 @@ export class InkPicker implements Component, Focusable {
 	readonly #input = new Input();
 	readonly #options: InkPickerOptions;
 	#selected = 0;
+	#preview?: { choice: InkChoice; text: string };
 	constructor(
 		readonly title: string,
 		readonly choices: readonly InkChoice[],
@@ -55,14 +59,32 @@ export class InkPicker implements Component, Focusable {
 			),
 		);
 	}
+	async #showPreview(choice: InkChoice): Promise<void> {
+		if (!choice.preview || choice === this.#preview?.choice) return;
+		const preview = { choice, text: "正在读取预览…" };
+		this.#preview = preview;
+		try {
+			preview.text = await choice.preview();
+		} catch {
+			preview.text = "无法读取预览，请重新打开列表。";
+		}
+		if (preview === this.#preview) this.#options.requestRender?.();
+	}
 	handleInput(data: string): void {
 		if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) {
+			this.#preview = undefined;
 			this.done(undefined);
 			return;
 		}
 		const items = this.#matches();
+		const choice = items[this.#selected];
+		if (matchesKey(data, "tab") && choice?.preview) {
+			void this.#showPreview(choice);
+			return;
+		}
+		this.#preview = undefined;
 		if (matchesKey(data, "enter")) {
-			if (items[this.#selected]) this.done(items[this.#selected]!.value);
+			if (choice) this.done(choice.value);
 			return;
 		}
 		if (matchesKey(data, "up")) this.#selected = Math.max(0, this.#selected - 1);
@@ -90,7 +112,8 @@ export class InkPicker implements Component, Focusable {
 				choice: index,
 			});
 		}
-		const detail = matches[selected]?.detail;
+		const choice = matches[selected];
+		const detail = choice && this.#preview?.choice === choice ? this.#preview.text : choice?.detail;
 		const detailLines = detail ? detail.split("\n").slice(0, 3) : [];
 		const notice = this.#options.notice;
 		const count = Math.max(1, this.height() - 7 - detailLines.length - (notice ? 1 : 0));

@@ -28,6 +28,16 @@ export type ApprovalDecision = "once" | "session" | "deny";
 export type Approval = ApprovalDecision | { decision: "deny"; reason: string };
 export type Approver = (request: Request, signal?: AbortSignal) => Promise<Approval>;
 
+/** A definitive denial from authorize(), before the tool may perform the requested operation. */
+export class ApprovalDeniedError extends Error {
+	constructor(
+		readonly tool: string,
+		message: string,
+	) {
+		super(message);
+	}
+}
+
 /** Collapses the answer shape once so every call site agrees on the decision. */
 export function approvalDecision(answer: Approval | "allow"): ApprovalDecision | "allow" {
 	return typeof answer === "string" ? answer : answer.decision;
@@ -237,7 +247,7 @@ export class Policy {
 			...(review ? { review: redact(review) as ReviewResult } : {}),
 		});
 		if (this.audit.length > 200) this.audit.shift();
-		if (outcome === "deny") throw new Error(approvalDenialMessage(decision));
+		if (outcome === "deny") throw new ApprovalDeniedError(request.tool, approvalDenialMessage(decision));
 		if (outcome === "session") this.#grants.add(key);
 	}
 }

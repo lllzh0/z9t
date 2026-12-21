@@ -1840,26 +1840,38 @@ function clearTaskStartIntent(taskId?: string, projectId?: string): void {
 	taskStartIntent = undefined;
 }
 
-/** Consumes the intent for this send; anything not matching is not a task start. */
-function consumeTaskStartIntent(
-	key: DraftKeyWire | undefined,
-	projectId: string | undefined,
-	text: string,
-): string | undefined {
+/** The composer and submit must agree on which task, if any, this draft starts. */
+function boundTaskStart(): TaskStartIntent | undefined {
 	const intent = taskStartIntent;
-	if (!intent) return undefined;
-	if (!key || !projectId || intent.projectId !== projectId || !sameDraftKey(intent.key, key)) {
-		// A send into another project or draft target invalidates the old start.
-		taskStartIntent = undefined;
+	const visible = taskDraftVisibleForCurrentDraft();
+	if (
+		!intent ||
+		visible?.version !== "brief" ||
+		visible.taskId !== intent.taskId ||
+		intent.projectId !== visible.projectId ||
+		!sameDraftKey(intent.key, visible.key)
+	)
 		return undefined;
-	}
-	taskStartIntent = undefined;
-	// Quoting a title in a question is not submission of the prepared brief.
-	if (text.trimStart().split("\n", 1)[0]?.trimEnd() !== intent.briefMarker) return undefined;
 	const task = state.project?.tasks.find(item => item.id === intent.taskId);
 	if (!task || task.stage !== "queued" || task.cancelled || task.archivedAt !== undefined) return undefined;
-	if (!task.sessions.some(link => sameSession(link, key))) return undefined;
-	return task.id;
+	return task.sessions.some(link => sameSession(link, intent.key)) ? intent : undefined;
+}
+
+function taskStartForDraft(intent: TaskStartIntent | undefined): string | undefined {
+	// Quoting a title in a question is not submission of the prepared brief.
+	return intent && draft.trimStart().split("\n", 1)[0]?.trimEnd() === intent.briefMarker ? intent.taskId : undefined;
+}
+
+function updateTaskStartHint(): void {
+	const hint = document.getElementById("task-start-hint");
+	if (!hint) return;
+	const intent = boundTaskStart();
+	hint.hidden = !intent;
+	if (!intent) return;
+	const text = taskStartForDraft(intent)
+		? "任务说明待发送，发送后开始执行。"
+		: "首行任务标题已改，发送不会更新任务状态。";
+	if (hint.textContent !== text) hint.textContent = text;
 }
 
 /** The editable brief shown when a task is opened before its first message. */
@@ -1991,6 +2003,9 @@ function taskDraftVisibleForCurrentDraft():
  * Otherwise later edits would be written into the wrong slot.
  */
 function alignTaskDraftVisibleToText(text: string): void {
+	// The locked server preview is provisional. Keep the local copy's identity
+	// until resolveDraftConflict applies the version the user chose.
+	if (draftConflict) return;
 	const visible = taskDraftVisible;
 	if (
 		!visible ||
@@ -2449,6 +2464,7 @@ function refreshDraftAfterSaveConflict(key: DraftKeyWire, projectId = draftProje
 
 function scheduleDraftSave(): void {
 	if (draftDirty) rememberTaskDraftEdit(draft);
+	updateTaskStartHint();
 	if (draftProjectId !== state.projectId) {
 		if (draftDirty && draftKey) cacheDraft(draftKey, draft, undefined, draftProjectId);
 		return;
@@ -2676,8 +2692,8 @@ function submit(delivery?: "steer"): void {
 	}
 	// Any send consumes the prepared start intent; only a normal (non-steer)
 	// message may bind the task id to the submission.
-	const startedTaskId = consumeTaskStartIntent(draftKey, state.projectId, text);
-	const taskId = delivery === undefined ? startedTaskId : undefined;
+	const taskId = delivery === undefined ? taskStartForDraft(boundTaskStart()) : undefined;
+	clearTaskStartIntent();
 	if (send(command)) {
 		submitPending = {
 			commandId: command.commandId,
@@ -3771,7 +3787,12 @@ function openWorkbenchPanel(panel: PanelId, opener?: string): void {
 	if (panel === "memory") refreshMemoryPanel();
 	if (panel === "runtime" && !settings) void readOrSaveSettings();
 	if (panel === "files" && !filesView.listing && !filesView.loading) void fileAction("files.list");
-	if (panel === "changes" && !changesPanel.view && !changesPanel.loading) void loadChanges();
+	if (panel === "changes" && !changesPanel.restorePending) {
+		// Reopening the list must not revive an old confirmation or hide newer writes.
+		changesPreviewRequest++;
+		changesPanel = { view: changesPanel.view, feedback: changesPanel.feedback };
+		void loadChanges();
+	}
 	if (panel === "sources" && !researchList && !researchLoading) void loadResearchList();
 	render();
 	appRoot.querySelector<HTMLElement>("#close-panel")?.focus({ preventScroll: true });
@@ -4233,15 +4254,24 @@ async function loadChanges(): Promise<void> {
 	render();
 }
 
-async function previewChanges(turn: string, path?: string): Promise<void> {
+async function previewChanges(mode: "diff" | "restore", turn: string, path?: string): Promise<void> {
 	const projectId = state.projectId;
-	if (!projectId || !canRead() || switchingSession) return;
+	if (!projectId || !canRead() || switchingSession || changesPanel.restorePending) return;
+	if (mode === "restore" && !canSend()) return;
 	const request = ++changesPreviewRequest;
 	if (activePanel !== "changes") {
 		activePanel = "changes";
 		panelOpener = undefined;
 	}
-	changesPanel = { ...changesPanel, previewLoading: true, preview: undefined, restore: undefined, error: undefined };
+	changesPanel = {
+		...changesPanel,
+		previewMode: mode,
+		previewLoading: true,
+		preview: undefined,
+		restore: undefined,
+		error: undefined,
+		feedback: undefined,
+	};
 	render();
 	const result = await awaitCommand(
 		manualCommand(
@@ -4262,7 +4292,7 @@ async function restoreChangeSelection(turn: string, path?: string): Promise<void
 	const projectId = state.projectId;
 	const preview = changesPanel.preview;
 	if (!projectId || !canSend() || switchingSession || !preview || preview.turn !== turn) return;
-	if (path !== undefined && preview.path !== path) return;
+	if (changesPanel.previewMode !== "restore" || changesPanel.restorePending || preview.path !== path) return;
 	changesPanel = { ...changesPanel, restorePending: true, error: undefined, feedback: undefined };
 	render();
 	const result = await awaitCommand(
@@ -4289,7 +4319,7 @@ async function restoreChangeSelection(turn: string, path?: string): Promise<void
 			: payload && "files" in payload
 				? (payload as ChangesRestoreWire)
 				: undefined;
-	changesPanel = { ...changesPanel, restorePending: false, preview: undefined };
+	changesPanel = { ...changesPanel, restorePending: false, preview: undefined, previewMode: undefined };
 	if (report) {
 		changesPanel.restore = report;
 		changesPanel.feedback = report.complete
@@ -4817,6 +4847,7 @@ function shell(): string {
 				<textarea id="draft" rows="2" aria-label="输入任务" aria-autocomplete="list" ${!state.session || mainDraftEdit({ allowUnclaimed: true }).readonly ? "readonly" : ""}
 					aria-controls="${visibleWorkbenchCommands().length ? "slash-list" : "skill-list"}"
 					placeholder="${control === false ? "只读窗口；接管控制后可输入" : "输入任务，/ 命令，$ 技能，Shift+Enter 换行"}"></textarea>
+				${taskStartIntent && !running && !submitPending && mainDraftEdit().allowed ? '<p class="run-input-hint" id="task-start-hint" role="status" hidden></p>' : ""}
 				${running && canSend() ? `<p class="run-input-hint" id="run-input-hint" role="note">${esc(runningInputHint())}</p>` : ""}
 				<div class="composer-toolbar">
 					${renderModelControls()}
@@ -5615,6 +5646,7 @@ function returnToPanelList(): void {
 			changesPanel = {
 				...changesPanel,
 				preview: undefined,
+				previewMode: undefined,
 				restore: undefined,
 				previewLoading: false,
 				error: undefined,
@@ -5915,6 +5947,7 @@ function renderTaskGroups(tasks: ProjectTaskWire[]): string {
 		waiting: [],
 		focused: [],
 		active: [],
+		unsent: [],
 		queued: [],
 		done: [],
 		cancelled: [],
@@ -5928,14 +5961,17 @@ function renderTaskGroups(tasks: ProjectTaskWire[]): string {
 					? "waiting"
 					: task.focused
 						? "focused"
-						: task.stage;
+						: task.stage === "queued" && task.sessions.length
+							? "unsent"
+							: task.stage;
 		groups[group]!.push(task);
 	}
 	const labels: [string, string][] = [
 		["waiting", "待我处理"],
 		["focused", "关注中"],
 		["active", "进行中"],
-		["queued", "排队"],
+		["unsent", "待发送"],
+		["queued", "待开始"],
 		["done", "已完成"],
 		["cancelled", "已取消"],
 	];
@@ -6685,16 +6721,15 @@ function renderTaskPrimary(task: ProjectTaskWire): string {
 	const blocked = linked && linked.presetId === state.session?.presetId ? isRunning(state) : presetSwitchBlocked();
 	const disabled =
 		!canSend() || switchingSession || taskStartPending || blocked || (!linked && projectWriteDisabled());
-	const label = linked
-		? task.stage === "queued"
-			? "打开待发送任务"
-			: "继续任务"
-		: retry
-			? "重试关联会话"
-			: unclear
-				? "请检查新会话是否已创建"
-				: "开始任务";
-	return `<div class="task-primary"><button class="primary" data-task-primary="${esc(task.id)}" title="打开关联会话并准备草稿，由你发送第一条消息" ${disabled || (unclear && !linked) ? "disabled" : ""}>${label}</button></div>`;
+	const label =
+		linked && task.stage !== "queued"
+			? "打开关联会话"
+			: !linked && retry
+				? "重试关联会话"
+				: !linked && unclear
+					? "请检查新会话是否已创建"
+					: "打开会话并准备说明";
+	return `<div class="task-primary"><button class="primary" data-task-primary="${esc(task.id)}" ${disabled || (unclear && !linked) ? "disabled" : ""}>${label}</button></div>`;
 }
 
 function taskStatusLabel(task: ProjectTaskWire): string {
@@ -6703,7 +6738,7 @@ function taskStatusLabel(task: ProjectTaskWire): string {
 	if (task.stage === "done") return "已完成";
 	if (task.stage === "review") return "待验收";
 	if (task.stage === "active") return "执行中";
-	return task.sessions.length ? "待发送" : "排队";
+	return task.sessions.length ? "待发送" : "待开始";
 }
 
 /** Chip tooltips need the same distinctions as the card badge, including why. */
@@ -6714,7 +6749,7 @@ function taskStatusTooltip(task: ProjectTaskWire): string {
 	// A waiting reason explains why the task is stuck and takes precedence over
 	// the generic 待发送/待验收 state.
 	if (task.waiting) return `${status} · ${waitingLabels[task.waiting.kind]}：${task.waiting.reason}`;
-	if (status === "待发送") return `${status}：已关联会话，等待发送第一条消息`;
+	if (status === "待发送") return `${status}：已关联会话，等待发送任务说明`;
 	return status;
 }
 
@@ -6741,7 +6776,7 @@ function renderProjectTask(task: ProjectTaskWire, full: boolean): string {
 		${cancelled ? `<div class="task-cancelled">已取消：${esc(cancelled.reason)} · ${esc(new Date(cancelled.at).toLocaleString())}</div>` : ""}
 		${renderCancellationHistory(task)}
 		${!closed && !archived && task.nextStep ? `<p class="task-next-step"><strong>下一步</strong> ${esc(task.nextStep)}</p>` : ""}
-		${!closed && !archived && task.sessions.length && task.stage === "queued" ? `<p class="task-meta">已关联会话，任务说明待发送。开始任务并发送对应说明后才会显示为执行中。</p>` : ""}
+		${!closed && !archived && task.stage === "queued" ? `<p class="task-meta">${task.sessions.length ? "已关联会话。" : ""}任务不会自动开始，请在会话中确认并发送任务说明。</p>` : ""}
 		${renderTaskPrimary(task)}
 		${task.description ? `<p class="task-description">${esc(task.description)}</p>` : ""}
 		${task.acceptance.length ? renderAcceptance(task) : ""}
@@ -6769,7 +6804,7 @@ function renderProjectTask(task: ProjectTaskWire, full: boolean): string {
 							<button data-task="${esc(task.id)}" data-action="waiting" ${disabled}>${task.waiting ? "修改等待原因" : "设置等待"}</button>
 							${task.waiting ? `<button data-task="${esc(task.id)}" data-action="clear-waiting" ${disabled}>结束等待</button>` : ""}
 							${task.stage !== "active" ? `<button data-task="${esc(task.id)}" data-action="active" ${disabled}>${task.stage === "review" ? "退回修改" : "仅标为进行中"}</button>` : ""}
-							${task.stage === "active" ? `<button data-task="${esc(task.id)}" data-action="queued" ${disabled}>放回排队</button>` : ""}
+							${task.stage === "active" ? `<button data-task="${esc(task.id)}" data-action="queued" ${disabled}>标为${task.sessions.length ? "待发送" : "待开始"}</button>` : ""}
 							${task.stage !== "review" ? `<button data-task="${esc(task.id)}" data-action="review" ${disabled}>送审</button>` : ""}
 							<button data-task="${esc(task.id)}" data-action="accept" ${disabled}>验收</button>
 							<button data-task="${esc(task.id)}" data-action="cancel" ${disabled}>取消任务</button>`
@@ -6884,6 +6919,8 @@ async function applyProject(command: ProjectApplyCommandWire, form?: TaskForm): 
 
 function projectApplyFeedback(command: ProjectApplyCommandWire): string {
 	switch (command.type) {
+		case "create":
+			return "任务已保存，不会自动开始。请打开会话并发送任务说明。";
 		case "accept":
 			return "已验收，验收条件与依据已按版本保存";
 		case "cancel":
@@ -6895,7 +6932,7 @@ function projectApplyFeedback(command: ProjectApplyCommandWire): string {
 		case "reopen":
 			return "已重新打开；之前的验收记录仍保留";
 		case "startSession":
-			return "已关联会话并准备任务说明；发送第一条消息后才算开始";
+			return "已关联会话，请确认并发送任务说明。";
 		default:
 			return "任务已更新";
 	}
@@ -9923,6 +9960,7 @@ function bind(): void {
 	};
 	textarea?.addEventListener("select", rememberSelection);
 	textarea?.addEventListener("blur", rememberSelection);
+	updateTaskStartHint();
 	textarea?.addEventListener("input", () => {
 		// Some browsers deliver one more input event to the replaced element.
 		if (!appRoot.contains(textarea)) return;
@@ -10424,10 +10462,10 @@ appRoot.addEventListener("click", event => {
 		void restoreChangeSelection(data.changesRestoreTurn, data.changesRestorePath);
 	} else if (data.changesPreviewTurn !== undefined) {
 		event.preventDefault();
-		void previewChanges(data.changesPreviewTurn, data.changesFilePath);
+		void previewChanges("diff", data.changesPreviewTurn, data.changesFilePath);
 	} else if (data.changesTurn !== undefined) {
 		event.preventDefault();
-		void previewChanges(data.changesTurn, data.changesPath);
+		void previewChanges("restore", data.changesTurn, data.changesPath);
 	} else if (data.changesPreviewCancel !== undefined) {
 		returnToPanelList();
 	} else if (target.id === "changes-refresh") void loadChanges();

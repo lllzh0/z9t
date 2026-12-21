@@ -12,7 +12,7 @@ import type { Request } from "../src/policy/policy";
 import { InkApproval } from "../src/tui/ink-approval";
 import { InkLayout } from "../src/tui/ink-layout";
 import { InkPicker } from "../src/tui/ink-picker";
-import { approvalHint, historyHeader, taskStatus } from "../src/tui/ink-shell";
+import { approvalHint, historyHeader, sessionIdWidth, taskStatus } from "../src/tui/ink-shell";
 import { formatApprovalBody } from "../src/tui/operation-preview";
 import { productCommandCatalog, showProductData } from "../src/tui/commands";
 import { temporaryMcpMenu } from "../src/tui/resource-access";
@@ -43,6 +43,31 @@ test("picker filters by description, clamps selection after search and cancels w
 	expect(selected).toEqual(["model"]);
 	picker.handleInput("\x1b");
 	expect(selected).toEqual(["model", undefined]);
+});
+
+test("Tab preview follows its session when reads finish out of order and never picks it", async () => {
+	const pending = Promise.withResolvers<string>();
+	const selected: (string | undefined)[] = [];
+	const picker = new InkPicker(
+		"会话",
+		[
+			{ value: "a", label: "同名", preview: () => pending.promise },
+			{ value: "b", label: "同名", preview: async () => "second reply" },
+		],
+		value => selected.push(value),
+		() => 16,
+	);
+	picker.handleInput("\t");
+	picker.handleInput("\x1b[B");
+	picker.handleInput("\t");
+	pending.resolve("first reply");
+	await Bun.sleep(0);
+	const screen = picker.render(40).join("\n");
+	expect(screen).toContain("second reply");
+	expect(screen).not.toContain("first reply");
+	expect(selected).toEqual([]);
+	picker.handleInput("\r");
+	expect(selected).toEqual(["b"]);
 });
 
 test("picker keeps keyboard selection visible in a short terminal and bounds Chinese labels", () => {
@@ -673,9 +698,16 @@ test("handoff bundles are unique, TTL-bound, report discarded keys and keep othe
 	}
 });
 
+test("session labels stay distinct even if the last eight digits collide with the current session", () => {
+	const ids = ["01a29113-1111-0000-1111-0000af123456", "01a29113-2222-0000-1111-0000af123456"];
+	const width = sessionIdWidth(ids);
+	expect(new Set(ids.map(id => id.slice(-width))).size).toBe(2);
+});
+
 test("a resumed first screen summarizes the loaded history instead of claiming a blank chat", () => {
 	const empty = historyHeader({
 		messages: [],
+		restored: false,
 		sessionId: "abcd1234",
 		cwd: "/work/project",
 		permission: "手动授权",
@@ -687,6 +719,7 @@ test("a resumed first screen summarizes the loaded history instead of claiming a
 			{ role: "assistant", content: [{ type: "text", text: "完成" }] },
 			{ role: "user", content: "再检查一遍" },
 		],
+		restored: true,
 		sessionId: "abcd1234",
 		sessionName: "登录修复",
 		presetId: "bare",
@@ -695,7 +728,7 @@ test("a resumed first screen summarizes the loaded history instead of claiming a
 	});
 	expect(text).toContain("已载入历史 · 3 条消息 · 2 轮对话");
 	expect(text).toContain("原任务：修复登录入口 并补充测试");
-	expect(text).toContain("会话 登录修复 · 预设 bare · 目录 /work/project");
+	expect(text).toContain("会话 #abcd1234 登录修复 · 预设 bare · 目录 /work/project");
 	expect(text).toContain("权限 手动授权");
 	expect(text).toContain("/new");
 	expect(text).toContain("/resume");

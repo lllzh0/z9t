@@ -56,12 +56,61 @@ test("the restore confirmation is destructive and names deletion, overwrite and 
 		recreateCount: 0,
 		boundary: "只恢复直接写入。",
 	};
-	const rendered = renderChangesPanel({ preview });
+	const rendered = renderChangesPanel({ preview, previewMode: "restore" });
+	expect(rendered).toContain("将删除新建文件");
+	expect(rendered).toContain("将覆盖");
 	expect(rendered).toContain('class="danger"');
 	expect(rendered).toContain("确认恢复 2 个文件：删除 1、覆盖 1、重建 0");
 	expect(rendered).not.toContain('class="primary"');
 	expect(rendered).toContain("删除、覆盖或重建");
 	expect(rendered).not.toContain("<img");
+});
+
+test("a diff shows the recorded change, including deletions and net-zero turns, without a restore action", () => {
+	const rendered = renderChangesPanel({
+		previewMode: "diff",
+		preview: {
+			revision: "rev",
+			turn: "turn",
+			firstAt: invalidTime,
+			lastAt: invalidTime,
+			changes: 4,
+			files: [
+				{ ...file("delete", "new.txt"), diff: "+added" },
+				{ ...file("recreate", "gone.txt"), diff: "-removed" },
+				{ ...file("delete", "temporary.txt"), unchanged: true },
+			],
+			deleteCount: 1,
+			overwriteCount: 0,
+			recreateCount: 1,
+			boundary: "只恢复直接写入。",
+		},
+	});
+	expect(rendered).toMatch(/新增<\/span>\s*<code[^>]*>new.txt/);
+	expect(rendered).toMatch(/删除<\/span>\s*<code[^>]*>gone.txt/);
+	expect(rendered).toMatch(/无变化<\/span>\s*<code[^>]*>temporary.txt/);
+	expect(rendered).not.toContain("data-changes-restore-turn");
+});
+
+test("a turn back at its starting state only closes its records without claiming a deletion", () => {
+	const rendered = renderChangesPanel({
+		previewMode: "restore",
+		preview: {
+			revision: "rev",
+			turn: "turn",
+			firstAt: invalidTime,
+			lastAt: invalidTime,
+			changes: 2,
+			files: [{ ...file("delete", "temp.txt"), unchanged: true }],
+			deleteCount: 0,
+			overwriteCount: 0,
+			recreateCount: 0,
+			boundary: "只恢复直接写入。",
+		},
+	});
+	expect(rendered).toContain("不会改动文件");
+	expect(rendered).not.toContain("确认恢复 1 个文件");
+	expect(rendered).not.toContain("将删除");
 });
 
 test("restore results separate files that needed no change", () => {
@@ -87,5 +136,6 @@ test("restore results separate files that needed no change", () => {
 	const rendered = renderChangesPanel({ restore });
 	expect(rendered).toContain("已恢复 0 个文件，1 个无需恢复。");
 	expect(rendered).toContain("无需恢复 · 已处于本轮开始时的状态");
+	expect(rendered).not.toContain('data-action="delete"');
 	expect(rendered).not.toContain("已恢复 · 无需恢复");
 });

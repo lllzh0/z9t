@@ -1,7 +1,9 @@
 import * as path from "node:path";
 import type { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { cfgComposerShape, cfgStatusLinePreset } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { loadSessionMessagesReadOnly } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { matchesKey, Text, truncateToWidth, type Component } from "@oh-my-pi/pi-tui";
+import { TRUNCATE_LENGTHS } from "@oh-my-pi/pi-tui/render/render-utils";
 import { theme } from "@oh-my-pi/pi-tui/theme";
 import { appKey, editorKey, interruptKey } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
 import { formatKeyHint } from "@oh-my-pi/pi-tui/app-keybindings";
@@ -13,6 +15,7 @@ import { formatSessionTime, sessionDisplayTitle } from "../runtime/session-organ
 import { collectProductDiff } from "../review/diff";
 import { permissionLabel } from "./permissions";
 import { INK_KEYS } from "./guidance";
+import { formatPreviewText } from "./operation-preview";
 import { InkQueue } from "./ink-queue";
 import { InkLayout } from "./ink-layout";
 import { InkPicker, type InkChoice } from "./ink-picker";
@@ -67,11 +70,20 @@ export function approvalHint(detail: boolean): string {
 
 export interface HistorySummaryInput {
 	messages: readonly { role: string; content?: unknown }[];
+	restored: boolean;
 	sessionId: string;
 	sessionName?: string;
 	presetId?: string;
 	cwd: string;
 	permission: string;
+}
+
+/** Time-ordered IDs share a prefix. Widen the suffix only on a collision. */
+export function sessionIdWidth(ids: readonly string[]): number {
+	const unique = [...new Set(ids)];
+	let width = 8;
+	while (new Set(unique.map(id => id.slice(-width))).size < unique.length) width++;
+	return width;
 }
 
 function messageText(content: unknown): string {
@@ -89,9 +101,19 @@ function messageText(content: unknown): string {
 		.join(" ");
 }
 
-/** First screen of a restored session: what is loaded, what the next request
- *  already carries, and where the user is. Keeps "start from a task" only for
- *  genuinely empty conversations. */
+/** Read only the requested transcript, without taking a writer lock or resolving images. */
+async function sessionPreview(info: ProductSessionInfo): Promise<string> {
+	const messages = await loadSessionMessagesReadOnly(info.path, { hydrateImages: false });
+	const excerpt = (role: "user" | "assistant") => {
+		const message = messages.findLast(item => item.role === role);
+		if (!message || message.role !== role) return "";
+		const text = messageText(message.content).replace(/\s+/g, " ").trim();
+		return truncateToWidth(formatPreviewText(text), TRUNCATE_LENGTHS.LINE);
+	};
+	return [`最近提问：${excerpt("user") || "无文字"}`, `最近回复：${excerpt("assistant") || "无文字"}`].join("\n");
+}
+
+/** Only a transcript already present on entry counts as restored history. */
 export function historyHeader(input: HistorySummaryInput): string | undefined {
 	if (!input.messages.length) return undefined;
 	const turns = input.messages.filter(message => message.role === "user").length;
@@ -99,9 +121,9 @@ export function historyHeader(input: HistorySummaryInput): string | undefined {
 		.filter(message => message.role === "user")
 		.map(message => messageText(message.content).replace(/\s+/g, " ").trim())
 		.find(text => text.length > 0);
-	const label = input.sessionName?.trim() || input.sessionId.slice(0, 8);
+	const label = [`#${input.sessionId}`, input.sessionName?.trim()].filter(Boolean).join(" ");
 	return [
-		`已载入历史 · ${input.messages.length} 条消息 · ${turns} 轮对话${task ? ` · 原任务：${task.slice(0, 80)}${task.length > 80 ? "…" : ""}` : ""}`,
+		`${input.restored ? "已载入历史" : "当前会话"} · ${input.messages.length} 条消息 · ${turns} 轮对话${task ? ` · 原任务：${task.slice(0, 80)}${task.length > 80 ? "…" : ""}` : ""}`,
 		`会话 ${label} · 预设 ${input.presetId ?? "legacy"} · 目录 ${input.cwd}`,
 		`权限 ${input.permission} · 输入新任务继续；/new 另开空白会话 · /resume 查看历史`,
 	].join("\n");
@@ -114,6 +136,8 @@ export class InkShell {
 	readonly #queue: InkQueue;
 	readonly #header = new HistoryHeaderLine(() => this.#headerText());
 	#sessions: ProductSessionInfo[] = [];
+	#idWidth = 8;
+	#restored = false;
 	#removeInput?: () => void;
 	#busy = false;
 	#disposed = false;
@@ -126,7 +150,7 @@ export class InkShell {
 		});
 		this.#layout = new InkLayout(() => ({
 			workspace: `${path.basename(state.cwd)}${state.preset ? ` · ${state.preset.id}` : ""}`,
-			session: mode.sessionName ?? state.sessionId.slice(0, 8),
+			session: [`#${this.#shortId()}`, mode.sessionName].filter(Boolean).join(" "),
 			model: mode.session.model?.name ?? "模型未连接",
 			status: taskStatus({
 				approval:
@@ -143,13 +167,24 @@ export class InkShell {
 			fullAccess: state.policy.approvalMode === "full",
 			runHint: this.#activeHint(),
 			trace: state.traces?.enabled === true,
-			sessions: this.#sessions.map(info => `${info.pinned ? "置顶 · " : ""}${sessionDisplayTitle(info)}`),
+			sessions: this.#sessions.slice(0, 3).map(info => this.#sessionLabel(info)),
 			skills: (state.skillAccess?.effectiveSkills() ?? state.resources.skills).map(skill => skill.name),
 			tools: mode.session.getActiveToolNames().length,
 			queueSummary: this.#queue.summary(),
 		}));
 	}
 
+	#shortId(id = this.mode.session.sessionManager.getSessionId()): string {
+		return id.slice(-this.#idWidth);
+	}
+	#sessionLabel(info: ProductSessionInfo): string {
+		return `#${this.#shortId(info.id)} ${info.pinned ? "置顶 · " : ""}${sessionDisplayTitle(info)}`;
+	}
+	#setSessions(sessions: ProductSessionInfo[]): void {
+		const current = this.mode.session.sessionManager.getSessionId();
+		this.#sessions = sessions.filter(info => info.id !== current);
+		this.#idWidth = sessionIdWidth([current, ...this.#sessions.map(info => info.id)]);
+	}
 	/** Same wording on the placeholder, the layout and the persistent line below. */
 	#runHintText(): string {
 		return runInputHint({
@@ -170,21 +205,25 @@ export class InkShell {
 		return (
 			historyHeader({
 				messages: this.mode.session.messages,
-				sessionId: this.state.sessionId,
+				restored: this.#restored,
+				sessionId: this.#shortId(),
 				sessionName: this.mode.sessionName,
 				presetId: this.state.preset?.id,
 				cwd: this.state.cwd,
 				permission,
-			}) ?? "从一个任务开始\n描述要修改的代码或需要研究的问题。\n\nCtrl+P 查看操作 · $ 选择技能"
+			}) ??
+			`从一个任务开始\n描述要修改的代码或需要研究的问题。\n\n${formatKeyHint(INK_KEYS.palette)} 查看操作 · $ 选择技能 · /hotkeys 快捷键`
 		);
 	}
-	/** Session switches and cold resumes replace the transcript; the header that
-	 *  says whether anything was loaded is dynamic, so a repaint is enough. */
+	/** The native session switches before the product state is rebound. */
 	refreshHeader(): void {
+		this.#restored = this.mode.session.messages.length > 0;
+		this.#setSessions(this.#sessions);
 		if (!this.#disposed) this.mode.updatePendingMessagesDisplay();
 		if (!this.#disposed) this.mode.ui.requestRender();
 	}
 	async start(): Promise<void> {
+		this.#restored = this.mode.session.messages.length > 0;
 		this.mode.queueControls = this.#queue;
 		cfgComposerShape.override(this.mode.settings, "rule");
 		cfgStatusLinePreset.override(this.mode.settings, "compact");
@@ -234,7 +273,7 @@ export class InkShell {
 		try {
 			// The controller already applies archived/empty/pin rules and ordering;
 			// re-sorting here would silently undo the shared pinned-first rule.
-			this.#sessions = (await this.state.sessions?.list({ archived: mode })) ?? [];
+			this.#setSessions((await this.state.sessions?.list({ archived: mode })) ?? []);
 		} catch (error) {
 			if (!this.#disposed)
 				this.mode.showWarning(`读取会话列表失败：${error instanceof Error ? error.message : String(error)}`);
@@ -263,7 +302,11 @@ export class InkShell {
 
 	#choose(title: string, items: readonly InkChoice[], initialValue?: string): Promise<string | undefined> {
 		return this.#overlay<string | undefined>(
-			done => new InkPicker(title, items, done, () => inkPickerHeight(this.mode.ui.terminal.rows), { initialValue }),
+			done =>
+				new InkPicker(title, items, done, () => inkPickerHeight(this.mode.ui.terminal.rows), {
+					initialValue,
+					requestRender: () => this.mode.ui.requestRender(),
+				}),
 		);
 	}
 	async #document(title: string, body: string): Promise<void> {
@@ -326,13 +369,14 @@ export class InkShell {
 								: ((await this.state.sessions?.list({ archived: "only" })) ?? []).length;
 						const toggleLabel =
 							archiveMode === "only" ? "返回未归档会话" : "查看已归档会话";
-						id = await this.#choose("会话 · 当前工作区", [
+						id = await this.#choose(`会话 · 当前工作区 · 当前 #${this.#shortId()} · Tab 预览`, [
 							...(archiveMode === "only"
 								? []
 								: [{ value: "new", label: "+ 新建会话", description: "保存当前聊天与草稿" }]),
 							...this.#sessions.map(info => ({
 								value: info.id,
-								label: `${info.pinned ? "置顶 · " : ""}${sessionDisplayTitle(info)}`,
+								label: this.#sessionLabel(info),
+								preview: () => sessionPreview(info),
 								description: `${info.archived ? "已归档 · " : ""}${info.messageCount} 条消息 · ${formatSessionTime(info.modified)}`,
 							})),
 							{

@@ -37,6 +37,37 @@ test(
 );
 
 test(
+	"only a confirmed pre-write denial suppresses the missing-record warning, even with identical error text",
+	async () => {
+		const f = await toolFixture();
+		try {
+			f.policy.setApprover(async () => ({ decision: "deny", reason: "保留原文件" }));
+			const output = await f.run("write", { path: "denied.txt", content: "never written" });
+			expect(output.isError).toBe(true);
+			expect(await Bun.file(`${f.cwd}/denied.txt`).exists()).toBe(false);
+			const denied = {
+				role: "toolResult" as const,
+				toolName: "write",
+				toolCallId: "denied",
+				timestamp: 1,
+				...output,
+				isError: true,
+			};
+			const entries = transcriptEntriesFromMessages([denied]);
+			const rendered = renderTranscript(entries, entry => entry.text);
+			expect(rendered).toContain("拒绝，未执行");
+			expect(rendered).toContain("保留原文件");
+			expect(rendered).not.toContain("未核实");
+			const unknown = transcriptEntriesFromMessages([{ ...denied, details: {} }]);
+			expect(renderTranscript(unknown, entry => entry.text)).toContain("未核实：1 项");
+		} finally {
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
 	"a journal closed while a write finishes does not turn the successful write into an error",
 	async () => {
 		const f = await toolFixture();

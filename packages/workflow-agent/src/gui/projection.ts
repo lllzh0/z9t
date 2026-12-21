@@ -632,6 +632,7 @@ export function transcriptEntriesFromMessages(
 						path?: unknown;
 						diff?: unknown;
 						fileChange?: unknown;
+						deniedBeforeExecution?: unknown;
 				  }
 				| undefined;
 			const calls = toolName === CODE_RUN_TOOL ? details?.calls : undefined;
@@ -643,6 +644,8 @@ export function transcriptEntriesFromMessages(
 			const write = toolName === "write" || toolName === "edit" || toolName === "write_report";
 			const path = write ? (details?.resolvedPath ?? details?.path) : undefined;
 			const fileChange = write && message.isError !== true ? projectFileChange(details?.fileChange) : undefined;
+			const deniedBeforeExecution =
+				write && message.isError === true && details?.deniedBeforeExecution === true && !details.fileChange;
 			const diff =
 				toolName === "edit" && typeof details?.diff === "string" ? String(redact(details.diff)).trim() : "";
 			const body = script
@@ -676,6 +679,7 @@ export function transcriptEntriesFromMessages(
 						...(summary ? { summary } : {}),
 						...(typeof path === "string" ? { path: displayLine(path, 500) } : {}),
 						...(fileChange ? { fileChange } : {}),
+						...(deniedBeforeExecution ? { deniedBeforeExecution: true as const } : {}),
 						...(command ? { job: command } : {}),
 					},
 					...(message.isError === true ? { error: true } : {}),

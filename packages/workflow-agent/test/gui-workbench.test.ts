@@ -3364,7 +3364,41 @@ async function openTaskBriefChoiceForTest(existing: string) {
 	return { gui, project, task, ui };
 }
 
-test("starts a task from its card, prepares an editable brief, and never submits a message", async () => {
+test("saving a title-only task separates it from linked drafts and does not queue any work", async () => {
+	const linked = { ...projectTask, stage: "queued" as const, focused: false, waiting: undefined, sessions: [session] };
+	const { gui, project } = await openLinkedTaskForTest(linked);
+	gui.select("#create-task").click();
+	const title = gui.select<HTMLInputElement>("#task-form-title");
+	title.value = "核对文档";
+	gui.dispatch(title, "input");
+	gui.dispatch(gui.select("#task-form"), "submit");
+	const create = gui.commands.at(-1)!;
+	expect(create).toMatchObject({ type: "project.apply", command: { type: "create", title: "核对文档" } });
+	const task = {
+		...linked,
+		id: "task-2",
+		number: 2,
+		title: "核对文档",
+		sessions: [],
+		description: "",
+		acceptance: [],
+	};
+	gui.reply({
+		ok: true,
+		commandId: create.commandId,
+		data: { project: { ...project, revision: 2, tasks: [linked, task] } },
+	});
+	await Bun.sleep(0);
+	const panel = gui.select(".project-panel");
+	expect(panel.textContent).toContain("不会自动开始");
+	expect(panel.textContent).not.toContain("排队");
+	expect(panel.querySelector('[data-project-task="task-2"] summary')?.textContent).toContain("待开始");
+	expect(panel.querySelector('[data-project-task="task-1"] summary')?.textContent).toContain("待发送");
+	expect(gui.select('[data-task-primary="task-2"]').textContent).toContain("准备说明");
+	expect(gui.commands.some(c => c.type === "sessions.new" || c.type === "chat.submit")).toBe(false);
+});
+
+test("opening a task from its card prepares an editable brief and never submits a message", async () => {
 	const task = {
 		...projectTask,
 		stage: "queued" as const,
@@ -3420,6 +3454,7 @@ test("starts a task from its card, prepares an editable brief, and never submits
 	expect(draftValue).toContain("确认大文件读取路径");
 	expect(draftValue).toContain("先核对 768K 原文");
 	expect(draftValue).toContain("重新连接后重放消息");
+	expect(gui.select("#task-start-hint").textContent).toContain("发送后开始执行");
 	expect(gui.commands.some(c => c.type === "chat.submit")).toBe(false);
 	gui.runTimer(500);
 	await Bun.sleep(0);
@@ -4270,6 +4305,33 @@ test("a draft conflict disables task draft switching until it is resolved", asyn
 	expect(gui.commands.some(command => command.type === "chat.submit")).toBe(false);
 });
 
+test("a conflicting draft with the same heading cannot impersonate the local task brief", async () => {
+	for (const choice of ["local", "server"]) {
+		const { gui } = await openLinkedTaskForTest();
+		gui.select("[data-task-primary]").click();
+		const local = gui.select<HTMLTextAreaElement>("#draft").value;
+		const server = `${local}\n来自另一窗口`;
+		gui.emit("ui", {
+			v: 1,
+			revision: 2,
+			view: {},
+			drafts: [{ key: { ...session, channelId: "main" }, text: server, updatedAt: 2 }],
+			updatedAt: 2,
+		});
+		expect(gui.document.querySelector("#task-start-hint:not([hidden])")).toBeNull();
+		gui.select(`[data-draft-conflict="${choice}"]`).click();
+		await Bun.sleep(0);
+		expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe(choice === "local" ? local : server);
+		const hint = gui.document.querySelector("#task-start-hint:not([hidden])");
+		expect(!!hint).toBe(choice === "local");
+		gui.dispatch(gui.select("#composer"), "submit");
+		const submit = gui.commands.findLast(command => command.type === "chat.submit")!;
+		gui.reply({ ok: true, commandId: submit.commandId });
+		await Bun.sleep(0);
+		expect(gui.commands.some(c => c.type === "project.apply" && c.command.type === "stage")).toBe(choice === "local");
+	}
+});
+
 test("resolving a draft conflict preserves both task draft copies", async () => {
 	const personal = "原草稿A";
 	const task = {
@@ -4324,8 +4386,8 @@ test("resolving a draft conflict preserves both task draft copies", async () => 
 		await Bun.sleep(0);
 		const edited = `${savedBrief}\n未保存第三段`;
 		replaceDraft(gui, edited);
-		// Another window makes the server draft equal the personal copy, so the
-		// conflict's server side aligns taskDraftVisible to personal.
+		// Another window saves the personal copy. Adopting it must restore its
+		// identity without replacing the local task brief.
 		gui.emit("ui", {
 			v: 1,
 			revision: 3,
@@ -4843,9 +4905,7 @@ test("the first accepted message moves a linked task from 待发送 to 执行中
 	if (initial) gui.reply({ commandId: initial.commandId, ok: true, data: { project } });
 	gui.select("#project-capsule").click();
 	expect(gui.select('[data-project-task="task-1"] .badge').textContent).toBe("待发送");
-	expect(gui.select(".session-tasks button").getAttribute("title")).toBe(
-		"待发送：已关联会话，等待发送第一条消息",
-	);
+	expect(gui.select(".session-tasks button").getAttribute("title")).toBe("待发送：已关联会话，等待发送任务说明");
 	// Open the pending task first; its brief is what binds the submission.
 	gui.document.querySelector<HTMLButtonElement>("#task-group-queued")?.click();
 	gui.select("[data-task-primary]").click();
@@ -5004,10 +5064,11 @@ test("continues a titled linked session with a valid activation command and keep
 		nextStep: "标注边界题",
 	});
 	expect(gui.document.querySelectorAll("[data-task-session]")).toHaveLength(2);
-	expect(gui.select("[data-task-primary]").textContent).toBe("继续任务");
+	expect(gui.select("[data-task-primary]").textContent).toContain("关联会话");
 	gui.select("[data-task-primary]").click();
 	await Bun.sleep(0);
 	expect(parseGuiCommand(gui.commands.at(-1))).toMatchObject({ type: "sessions.activate", session: latest });
+	expect(gui.commands.some(item => item.type === "chat.submit")).toBe(false);
 	expect(gui.commands.some(item => item.type === "sessions.read" && item.session.sessionId === latest.sessionId)).toBe(
 		false,
 	);
@@ -7081,16 +7142,15 @@ test("the changes panel previews start-to-end actions and reports a partial rest
 	});
 	await Bun.sleep(0);
 	expect(gui.select(".changes-panel").textContent).toContain("a.txt");
-	expect(gui.select(".changes-panel").textContent).toContain("覆盖");
+	expect(gui.select(".change-file .change-action").textContent).toBe("修改");
 	expect(gui.select(".changes-panel").textContent).toContain("2 次记录");
 	expect(gui.select(".changes-panel").textContent).toContain("命令不在范围");
 
 	gui.select('[data-changes-preview-turn="turn-1"]').click();
 	const preview = gui.commands.findLast(command => command.type === "changes.preview")!;
 	expect(preview).toMatchObject({ type: "changes.preview", target: workspaceTarget, turn: "turn-1" });
-	gui.reply({
-		commandId: preview.commandId,
-		ok: true,
+	const previewResult = {
+		ok: true as const,
 		data: {
 			preview: {
 				revision: "rev-1",
@@ -7115,7 +7175,16 @@ test("the changes panel previews start-to-end actions and reports a partial rest
 				],
 			},
 		},
-	});
+	};
+	gui.reply({ commandId: preview.commandId, ...previewResult });
+	await Bun.sleep(0);
+	expect(gui.select(".change-preview .change-diff[open]").textContent).toContain("+latest");
+	expect(gui.document.querySelector("[data-changes-restore-turn]")).toBeNull();
+	gui.select("[data-changes-preview-cancel]").click();
+	gui.select('.change-actions [data-changes-turn="turn-1"]').click();
+	const restorePreview = gui.commands.findLast(command => command.type === "changes.preview")!;
+	expect(restorePreview.commandId).not.toBe(preview.commandId);
+	gui.reply({ commandId: restorePreview.commandId, ...previewResult });
 	await Bun.sleep(0);
 	expect(gui.select(".change-preview").textContent).toContain("恢复预览");
 	expect(gui.select(".change-preview").textContent).toContain("-original");
@@ -7207,7 +7276,7 @@ test("a read-only window can view changes but cannot restore them", async () => 
 		},
 	});
 	await Bun.sleep(0);
-	const disabled = gui.select<HTMLButtonElement>('[data-changes-preview-turn="turn-1"][disabled]');
+	const disabled = gui.select<HTMLButtonElement>('[data-changes-turn="turn-1"][disabled]');
 	expect(disabled.getAttribute("title")).toContain("接管控制");
 	gui.select('[data-changes-preview-turn="turn-1"]:not([disabled])').click();
 	const preview = gui.commands.findLast(command => command.type === "changes.preview")!;
@@ -7239,8 +7308,13 @@ test("a read-only window can view changes but cannot restore them", async () => 
 		},
 	});
 	await Bun.sleep(0);
-	expect(gui.select<HTMLButtonElement>("[data-changes-restore-turn]").disabled).toBe(true);
+	expect(gui.select(".change-preview").textContent).toContain("只读");
+	expect(gui.document.querySelector("[data-changes-restore-turn]")).toBeNull();
 	expect(gui.commands.some(command => command.type === "changes.restore")).toBe(false);
+	gui.select("#close-panel").click();
+	gui.select("#open-panel-changes").click();
+	expect(gui.document.querySelector(".change-preview")).toBeNull();
+	expect(gui.commands.filter(command => command.type === "changes.list")).toHaveLength(2);
 });
 
 test("a live-appended history image button requests exactly one attachment and paints loading", async () => {
@@ -7513,6 +7587,24 @@ test("ordinary chat leaves linked tasks queued and an explicit task start activa
 	expect(gui.select('[data-project-task="task-b"] .badge').textContent).toBe("待发送");
 });
 
+test("the start hint follows the selected task brief and stops promising execution after the heading changes", async () => {
+	const { gui } = await openTaskBriefChoiceForTest("原稿");
+	const hint = () => gui.document.querySelector("#task-start-hint:not([hidden])")?.textContent;
+	expect(hint()).toBeUndefined();
+	gui.select('[data-task-draft-choice="prepared"]').click();
+	const brief = gui.select<HTMLTextAreaElement>("#draft").value;
+	replaceDraft(gui, `${brief}\n补充说明`);
+	expect(hint()).toContain("发送后开始执行");
+	replaceDraft(gui, `仅供讨论\n${brief}`);
+	expect(hint()).not.toContain("发送后开始执行");
+	expect(hint()).toContain("不会更新任务状态");
+	replaceDraft(gui, brief);
+	expect(hint()).toContain("发送后开始执行");
+	replaceDraft(gui, "");
+	replaceDraft(gui, brief);
+	expect(hint()).toBeUndefined();
+});
+
 test("keeping the existing draft does not bind the queued task as started", async () => {
 	const existing = "保留我自己的原稿";
 	const ui: WorkspaceUiStateWire = {
@@ -7529,6 +7621,7 @@ test("keeping the existing draft does not bind the queued task as started", asyn
 	gui.select('[data-task-draft-choice="existing"]').click();
 	await Bun.sleep(0);
 	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe(existing);
+	expect(gui.document.querySelector("#task-start-hint:not([hidden])")).toBeNull();
 	gui.dispatch(gui.select("#composer"), "submit");
 	await Bun.sleep(0);
 	const submit = gui.commands.findLast(command => command.type === "chat.submit")!;

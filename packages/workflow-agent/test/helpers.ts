@@ -287,6 +287,7 @@ export async function fixture(homeInsideWorkspace = false) {
 				inputSource?: "interactive" | "extension";
 				command?: string;
 				commands?: string[];
+				confirmRedo?: boolean;
 				promptAfterCommands?: string;
 				promptsBefore?: string[];
 				resumeSelection?: string;

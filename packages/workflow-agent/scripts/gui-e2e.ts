@@ -1916,6 +1916,7 @@ async function verifyProjectAcceptance(cdp: CdpSession, workspace: string): Prom
 			&& !document.querySelector(".project-panel")
 			&& document.querySelector("#draft")?.value.includes(${JSON.stringify(title)})
 			&& document.querySelector("#draft")?.value.includes(${JSON.stringify(criterion)})
+			&& document.querySelector("#task-start-hint:not([hidden])")
 			&& !document.querySelector(".chat .role-user")`,
 		30_000,
 		"开始任务创建并关联空白会话",
@@ -1945,10 +1946,36 @@ async function verifyProjectAcceptance(cdp: CdpSession, workspace: string): Prom
 		"批准后任务会话完成写入",
 	);
 	if ((await fs.readFile(output, "utf8")) !== taskApproval.content) throw new Error("任务写入内容与审批差异不一致");
+	await cdp.evaluate(`document.querySelector("#open-panel-changes").click()`);
+	await cdp.waitFor(
+		`document.querySelector(".change-turn .change-action")?.textContent === "新增"
+			&& document.querySelector(".change-turn code")?.textContent.includes(${JSON.stringify(taskApproval.file)})`,
+		15_000,
+		"任务刚写入的文件标为新增",
+	);
+	await cdp.evaluate(`document.querySelector(".change-turn header [data-changes-preview-turn]").click()`);
+	await cdp.waitFor(
+		`document.querySelector(".change-preview details[open] pre")?.innerText.includes(${JSON.stringify(`+${taskApproval.content}`)})
+			&& !document.querySelector("[data-changes-restore-turn]")`,
+		15_000,
+		"本轮只读差异直接展示新增内容且没有恢复按钮",
+	);
+	await cdp.evaluate(`document.querySelector("[data-changes-preview-cancel]").click()`);
+	await cdp.evaluate(`document.querySelector(".change-turn header [data-changes-turn]").click()`);
+	await cdp.waitFor(
+		`document.querySelector(".change-preview .change-action")?.textContent.includes("将删除新建文件")
+			&& document.querySelector("[data-changes-restore-turn]:enabled")`,
+		15_000,
+		"恢复预览明确告知将删除新建文件",
+	);
+	await cdp.evaluate(`document.querySelector("[data-changes-preview-cancel]").click()`);
+	await cdp.evaluate(`document.querySelector("#close-panel").click()`);
+	if ((await Bun.file(output).text()) !== taskApproval.content) throw new Error("取消恢复后任务文件发生变化");
+	pass("浏览器: 区分本轮新增与恢复删除，只读预览并取消恢复不改文件");
 	await cdp.evaluate(`document.querySelector("#new-session").click()`);
 	await cdp.waitFor(`${active} && ${active} !== ${JSON.stringify(taskSession)}`, 15_000, "离开任务会话");
 	await cdp.evaluate(`document.querySelector("#project-capsule").click()`);
-	await cdp.waitFor(`${taskPrimary}?.textContent.includes("继续任务")`, 15_000, "任务卡保留已关联会话");
+	await cdp.waitFor(`${taskPrimary}?.textContent.includes("打开关联会话")`, 15_000, "任务卡保留已关联会话");
 	await cdp.evaluate(expandCard);
 	await cdp.evaluate(`${taskPrimary}.click()`);
 	await cdp.waitFor(
@@ -2206,6 +2233,12 @@ async function verifyToolApprovals(
 			stepTimeout,
 			"等待文件工具结果",
 		);
+		if (
+			example.decision === "deny" &&
+			(result.type !== "transcript.append" ||
+				!result.payload.entries.some(item => item.tool?.name === "write" && item.tool.deniedBeforeExecution))
+		)
+			throw new Error("明确拒绝写入后，工具结果没有标明未执行");
 		await client.waitEvent(
 			entry => entry.seq > result.seq && entry.type === "runtime" && entry.payload.status === "idle",
 		);

@@ -16,6 +16,19 @@ function hooks(cwd: string, idle?: () => void) {
 	};
 }
 
+test("the last listed turn matches terminal undo even when writes interleave", async () => {
+	const f = await toolFixture();
+	try {
+		for (const turn of ["a", "b", "a"]) {
+			f.state.turn = turn;
+			await f.run("write", { path: `${turn}.txt`, content: Bun.randomUUIDv7() });
+		}
+		expect(changesView(f.state.journal, f.cwd).turns.at(-1)?.turn).toBe("a");
+	} finally {
+		await f.close();
+	}
+});
+
 test(
 	"a file created then edited keeps one start-to-end entry and deletes on restore",
 	async () => {
@@ -247,8 +260,10 @@ test(
 			expect(await Bun.file(target).exists()).toBe(false);
 
 			const view = changesView(f.state.journal, cwd);
-			expect(view.turns[0]?.files[0]).toMatchObject({ relativePath: "ephemeral.txt", action: "delete" });
+			expect(view.turns[0]?.files[0]).toMatchObject({ relativePath: "ephemeral.txt", unchanged: true });
 			const preview = changesPreview(f.state.journal, turn, cwd);
+			expect(preview.files[0]?.unchanged).toBe(true);
+			expect(preview.deleteCount).toBe(0);
 			const report = await restoreChanges(
 				f.state.journal,
 				{ turn, revision: preview.revision, confirmed: true },

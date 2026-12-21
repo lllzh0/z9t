@@ -1,5 +1,7 @@
 .changes-panel {
 	display: grid;
+	grid-template-columns: minmax(0, 1fr);
+	overflow-wrap: anywhere;
 	gap: 0.8rem;
 }
 
@@ -50,6 +52,11 @@
 	gap: 0.45rem;
 }
 
+.change-actions button {
+	max-width: 100%;
+	white-space: normal;
+}
+
 .change-actions button.danger {
 	background: var(--danger);
 	border-color: var(--danger);
@@ -58,6 +65,7 @@
 
 .change-files {
 	display: grid;
+	grid-template-columns: minmax(0, 1fr);
 	gap: 0.45rem;
 	margin: 0;
 	padding: 0;
@@ -80,7 +88,7 @@
 	overflow-wrap: anywhere;
 }
 
-.change-file-head button {
+.change-file-head .change-actions {
 	margin-left: auto;
 }
 
@@ -93,6 +101,11 @@
 	white-space: nowrap;
 }
 
+.change-action[data-kind="added"] {
+	color: var(--ok);
+}
+
+.change-action[data-kind="deleted"],
 .change-action[data-action="delete"] {
 	color: var(--danger);
 }

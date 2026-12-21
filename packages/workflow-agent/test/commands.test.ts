@@ -850,6 +850,26 @@ test(
 	HOST_TEST_TIMEOUT,
 );
 
+test(
+	"/redo without an interactive confirmation cannot send another request",
+	async () => {
+		const f = await fixture();
+		try {
+			f.failModel(401, "fixture failed once");
+			const first = await f.run();
+			expect(first.code, first.stderr).toBe(0);
+			f.recoverModel();
+			const second = await f.run({ resume: first.result.sessionFile, action: "commands", commands: ["/redo"] });
+			expect(second.code, second.stderr).toBe(0);
+			expect(f.requests).toHaveLength(1);
+			expect(second.result.notifications.join(" ")).toContain("/retry");
+		} finally {
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
 for (const command of ["/retry", "/redo", "/continue"])
 	test(
 		`${command} resumes the failed turn without inserting another user prompt`,
@@ -861,7 +881,12 @@ for (const command of ["/retry", "/redo", "/continue"])
 				expect(first.code, first.stderr).toBe(0);
 				expect(first.result.messages.at(-1).stopReason).toBe("error");
 				f.recoverModel();
-				const second = await f.run({ resume: first.result.sessionFile, action: "commands", commands: [command] });
+				const second = await f.run({
+					resume: first.result.sessionFile,
+					action: "commands",
+					commands: [command],
+					confirmRedo: command === "/redo",
+				});
 				expect(second.code, second.stderr).toBe(0);
 				expect(second.result.messages.at(-1).content).toContainEqual({ type: "text", text: "LOCAL_PRODUCT_OK" });
 				expect(second.result.messages.filter((message: { role: string }) => message.role === "user")).toHaveLength(
@@ -986,6 +1011,7 @@ test(
 				approve: true,
 				action: "commands",
 				commands: ["/redo"],
+				confirmRedo: true,
 			});
 			expect(third.code, third.stderr).toBe(0);
 			expect(await Bun.file(path.join(f.cwd, "round.txt")).text()).toBe("third attempt");
@@ -1141,6 +1167,7 @@ for (const resumed of [false, true])
 					action: "commands",
 					approve: true,
 					commands: resumed ? ["/redo"] : ["/undo", "/retry"],
+					confirmRedo: resumed,
 				});
 				expect(retry.code, retry.stderr).toBe(0);
 				expect(retry.result.messages.at(-1).content).toContainEqual({ type: "text", text: "LOCAL_PRODUCT_OK" });

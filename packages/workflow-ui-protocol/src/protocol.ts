@@ -300,6 +300,8 @@ export interface TranscriptEntry {
 		summary?: string;
 		path?: string;
 		fileChange?: TranscriptFileChange;
+		/** A direct file tool was denied before execution. Missing on older or uncertain failures. */
+		deniedBeforeExecution?: true;
 		job?: Pick<JobSummary, "id" | "command" | "status" | "exitCode">;
 	};
 	truncated?: boolean;
@@ -1015,6 +1017,8 @@ export type RestoreActionWire = "delete" | "overwrite" | "recreate";
 export interface ChangeFileWire {
 	path: string;
 	relativePath?: string;
+	/** The final recorded state equals the initial state, so restore will not write this path. */
+	unchanged?: true;
 	action: RestoreActionWire;
 	/** Recorded direct writes to this path in the turn. */
 	changes: number;
