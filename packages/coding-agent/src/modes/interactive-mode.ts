@@ -1199,6 +1199,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	ui: TUI;
 	chatContainer: TranscriptContainer;
 	pendingMessagesContainer: Container;
+	queueControls?: InteractiveModeContext["queueControls"];
 	/** Judge-batch and automatic-download progress rows above the working line. */
 	progressHudContainer: Container;
 	statusContainer: Container;

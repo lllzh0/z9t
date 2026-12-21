@@ -1549,6 +1549,7 @@ async function verifySideChat(cdp: CdpSession): Promise<void> {
 
 	await cdp.evaluate(`(() => {
 		document.querySelector("[data-panel=sidechat]").click();
+		document.querySelector("#side-discussion:checked")?.click();
 		const side = document.querySelector("#side-input");
 		side.value = "GUI fixture: dispatch from chat";
 		side.dispatchEvent(new Event("input", { bubbles: true }));
@@ -1559,6 +1560,16 @@ async function verifySideChat(cdp: CdpSession): Promise<void> {
 		"聊天派单发送按钮可用",
 	);
 	await cdp.evaluate(`document.querySelector("#side-form").requestSubmit()`);
+	const dispatchSelector = '.project-panel .interaction [data-value="sidechat-dispatch"]';
+	await cdp.waitFor(
+		`(() => {
+			const text = document.querySelector(${JSON.stringify(dispatchSelector)})?.closest(".interaction")?.innerText;
+			return text?.includes("Write dual-window-fixture.txt") && text.includes("workspace") && text.includes("手动授权");
+		})()`,
+		15_000,
+		"派单前可核对任务、目录和授权",
+	);
+	await cdp.evaluate(`document.querySelector(${JSON.stringify(dispatchSelector)}).click()`);
 	await cdp.waitFor(
 		`[...document.querySelectorAll(".project-panel .file-approval")].some(node =>
 			node.querySelector(".approval-target")?.textContent.includes("dual-window-fixture.txt") &&
@@ -1730,6 +1741,75 @@ async function verifyCodeMode(cdp: CdpSession): Promise<void> {
 	pass("浏览器: Code Mode 默认关闭、按会话打开和展示实际子调用");
 }
 
+async function verifyRunViewport(cdp: CdpSession, stage: "回答" | "审批" | "覆盖"): Promise<void> {
+	try {
+		for (const [width, height] of [
+			[390, 844],
+			[1024, 600],
+			[1280, 720],
+			[844, 390],
+		] as const) {
+			await cdp.call("Emulation.setDeviceMetricsOverride", {
+				width,
+				height,
+				deviceScaleFactor: 1,
+				mobile: width < 800,
+			});
+			await cdp.evaluate(
+				`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))`,
+			);
+			const failures = await cdp.evaluate<string[]>(`(() => {
+				const errors = [];
+				function visible(node) {
+					const rect = node.getBoundingClientRect();
+					return rect.width > 0 && rect.height > 0 && rect.top >= 0 && rect.bottom <= innerHeight
+						&& node.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+				}
+				const stop = document.querySelector("#stop:enabled");
+				if (!stop || !visible(stop)) errors.push("停止按钮不可点");
+				const transcript = document.querySelector(".chat > .transcript");
+				if (transcript.clientHeight < 80 || !visible(transcript)) errors.push("无法回看对话");
+				if (${stage === "回答"}) return errors;
+				const card = document.querySelector("#interactions .file-approval");
+				const body = card.querySelector(".interaction-body");
+				if (card.querySelectorAll(".approval-target").length !== 1) errors.push("审批目标重复");
+				const more = card.querySelector(".approval-diff + details");
+				if (more) more.open = true;
+				for (const text of ${JSON.stringify(
+					stage === "覆盖" ? [`-${taskApproval.content}`, "+修改 1", "+修改 50"] : [`+${taskApproval.content}`],
+				)}) {
+					const line = [...card.querySelectorAll(".approval-diff span")].find(node => node.textContent === text);
+					if (line) body.scrollTop += line.getBoundingClientRect().top - body.getBoundingClientRect().top;
+					if (!line || !visible(line)) errors.push("差异不可读 " + text);
+				}
+				return errors;
+			})()`);
+			if (failures?.length) fail(`浏览器: ${width}×${height} ${stage}`, failures.join("、"));
+			else pass(`浏览器: ${width}×${height} ${stage}时能读到内容和点击停止`);
+		}
+		if (stage === "覆盖") {
+			const center = await cdp.evaluate<{ x: number; y: number }>(`(() => {
+				const rect = document.querySelector("#stop:enabled").getBoundingClientRect();
+				return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+			})()`);
+			if (!center) throw new Error("找不到停止按钮");
+			const prior = await cdp.evaluate<number>(
+				`window.e2eSent.filter(item => item.command.type === "chat.stop").length`,
+			);
+			for (const type of ["mousePressed", "mouseReleased"])
+				await cdp.call("Input.dispatchMouseEvent", { type, ...center, button: "left", clickCount: 1 });
+			await cdp.waitFor(
+				`window.e2eSent.filter(item => item.command.type === "chat.stop").length === ${(prior ?? 0) + 1}
+					&& !document.querySelector("#interactions, #stop") && !!document.querySelector(".session.active :is(.status-stopped,.status-idle)")`,
+				15_000,
+				"横屏点击停止后结束审批",
+			);
+		}
+	} finally {
+		await cdp.call("Emulation.clearDeviceMetricsOverride");
+	}
+}
+
 async function verifyInterruptedReply(cdp: CdpSession): Promise<void> {
 	const bodyCount = `Array.from(document.querySelectorAll(".chat .role-assistant .entry-text"))
 		.filter(entry => entry.textContent.trim() === ${JSON.stringify(stoppedText)}).length`;
@@ -1747,6 +1827,7 @@ async function verifyInterruptedReply(cdp: CdpSession): Promise<void> {
 		15_000,
 		"长回答输出时已清除发送草稿，正文可见且可以停止",
 	);
+	await verifyRunViewport(cdp, "回答");
 	await cdp.evaluate(`document.querySelector("#reply-jump").click()`);
 	await cdp.waitFor(
 		`document.activeElement?.matches(".chat > .transcript > .role-assistant")
@@ -1798,7 +1879,8 @@ async function verifyInterruptedReply(cdp: CdpSession): Promise<void> {
 
 const taskApproval = {
 	prompt: "GUI fixture: write from a project task",
-	file: "workbench-output.txt",
+	overwrite: "GUI fixture: overwrite the task output",
+	file: "需要在批准之前核对完整路径和写入内容的项目验收记录-workbench-output.txt",
 	content: "verified task output",
 };
 
@@ -1851,6 +1933,7 @@ async function verifyProjectAcceptance(cdp: CdpSession, workspace: string): Prom
 		15_000,
 		"任务会话显示待批准的文件和实际差异",
 	);
+	await verifyRunViewport(cdp, "审批");
 	const output = path.join(workspace, taskApproval.file);
 	if (await Bun.file(output).exists()) throw new Error("批准前已经写入任务文件");
 	await cdp.evaluate(`${preview}.querySelector("[data-decision=once]").click()`);
@@ -1899,6 +1982,12 @@ async function verifyProjectAcceptance(cdp: CdpSession, workspace: string): Prom
 	await cdp.waitFor(`(${card})?.textContent.includes("回归用例通过")`, 15_000, "已保存人工验收依据");
 	await cdp.evaluate(`document.querySelector("#close-panel").click()`);
 	pass("浏览器: 保存验收条件、送审、人工验收并回看证据");
+	await setDraftWithReceipt(cdp, taskApproval.overwrite);
+	await cdp.evaluate(`document.querySelector("#composer").requestSubmit()`);
+	await cdp.waitFor(`${preview}?.querySelector(".approval-diff-remove")`, 15_000, "显示覆盖文件的删除行");
+	await verifyRunViewport(cdp, "覆盖");
+	if ((await Bun.file(output).text()) !== taskApproval.content) throw new Error("停止审批后仍覆盖了任务文件");
+	pass("浏览器: 横屏点击停止取消覆盖并保留原文");
 }
 
 interface WorkbenchInstance {
@@ -2814,6 +2903,12 @@ try {
 			};
 		if (text?.includes("GUI fixture: side chat only")) return { text: "LOCAL_GUI_SIDE_REPLY" };
 		if (text?.includes("GUI fixture: continue chat while waiting")) return { text: "CHAT_DURING_WORK" };
+		if (text?.includes(taskApproval.overwrite)) {
+			const content = Array.from({ length: 50 }, (_, index) => `修改 ${index + 1}`).join("\n");
+			return request.messages.at(-1)?.role === "tool"
+				? { text: "TOOL_RETURNED" }
+				: { call: { name: "write", arguments: { path: taskApproval.file, content } } };
+		}
 		if (text?.includes(taskApproval.prompt))
 			return request.messages.at(-1)?.role === "tool"
 				? { text: "TASK_CLOSEOUT_OK" }

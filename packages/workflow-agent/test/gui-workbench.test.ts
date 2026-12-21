@@ -1053,7 +1053,7 @@ test("stopped messages render a paused section with explicit continue, draft and
 	gui.control(true);
 	const section = gui.select(".paused-queue");
 	expect(section.textContent).toContain("已暂停 · 待你决定 · 2");
-	expect(section.textContent).toContain("排队等待上一轮结束");
+	expect(section.textContent).toContain("后续已暂停");
 	expect(section.textContent).toContain("引导未送达");
 	// Background jobs stay in their own list, never in the paused list.
 	expect(section.textContent).not.toContain(job.command);
@@ -1223,7 +1223,7 @@ test("file approval shows readable changes, labels incomplete previews, and keep
 	expect(card.querySelector(".approval-diff-remove")?.textContent).toBe("-const oldValue = 1;");
 	expect(card.querySelector(".approval-diff-add")?.textContent).toBe("+const newValue = '<b>原样显示</b>';");
 	expect(card.querySelector("b")).toBeNull();
-	const details = gui.select(".approval-details");
+	const details = gui.select(".approval-details:not(.approval-target)");
 	expect(details.hasAttribute("open")).toBe(false);
 	expect(details.textContent).toContain("最后可见的一行");
 	details.setAttribute("open", "");
@@ -1231,7 +1231,7 @@ test("file approval shows readable changes, labels incomplete previews, and keep
 	scrollable(".approval-details .approval-diff").scrollTop = 72;
 	scrollable(".interactions").scrollTop = 48;
 	gui.emit("notice", { level: "info", message: "后台任务继续" });
-	expect(gui.select(".approval-details").hasAttribute("open")).toBe(true);
+	expect(gui.select(".approval-details:not(.approval-target)").hasAttribute("open")).toBe(true);
 	expect(scrollable(".approval-details .approval-diff").scrollTop).toBe(72);
 	expect(scrollable(".interactions").scrollTop).toBe(48);
 });
@@ -1950,6 +1950,7 @@ test("a failed side question can be retried and a successful reply preserves the
 	gui.dispatch(side, "input");
 	const submit = () => gui.dispatch(gui.select("#side-form"), "submit");
 	submit();
+	expect(gui.commands.at(-1)).toMatchObject({ type: "sidechat.submit", allowDispatch: false });
 	gui.reply({ commandId: gui.commands.at(-1)!.commandId, ok: false, message: "模型暂时不可用" });
 	await Bun.sleep(0);
 	expect(gui.select<HTMLTextAreaElement>("#side-input").value).toBe("保留这个问题");
@@ -2016,6 +2017,33 @@ test("a read-only tab cannot insert a side reply into the main draft until it ta
 	expect(gui.commands.filter(command => command.type === "ui.save")).toHaveLength(savesBefore);
 });
 
+test("side dispatch review can be cancelled and viewing active work only focuses the main stop control", async () => {
+	const gui = await workbench(new Map(), snapshot, { narrow: true });
+	gui.control(true);
+	gui.select("#open-panel-sidechat").click();
+	gui.emit("interaction", {
+		requestId: "proposal",
+		scope,
+		kind: "question",
+		sideChannelId: "main",
+		title: "派单",
+		detail: "写入 <b>文件</b>",
+		options: [{ value: "sidechat-dispatch", label: "确认派单" }],
+		createdAt: 2,
+	});
+	const card = gui.select(".project-panel #interaction-proposal");
+	expect(card.textContent).toContain("<b>文件</b>");
+	expect(card.querySelector(".free-answer")).toBeNull();
+	gui.select(".project-panel [data-answer=cancel]").click();
+	expect(gui.answers[0]).toMatchObject({ requestId: "proposal", answer: { kind: "question", status: "cancelled" } });
+	gui.emit("interaction.settled", { requestId: "proposal" });
+	gui.emit("runtime", { ...snapshot.runtime!, chatWorkRunning: true });
+	gui.select("#side-view-work").click();
+	expect(gui.document.querySelector("#side-form")).toBeNull();
+	expect(gui.focused.at(-1)).toBe("stop");
+	expect(gui.commands.some(command => command.type === "sidechat.stop" || command.type === "chat.stop")).toBe(false);
+});
+
 test("chat window keeps accepting messages during work and reconciles one escaped result in its own channel", async () => {
 	const gui = await workbench();
 	gui.control(true);
@@ -2036,12 +2064,19 @@ test("chat window keeps accepting messages during work and reconciles one escape
 			ok: true,
 			data: { sidechat: { channelId: "main", replyText, at: 1, scope, work: submitted } },
 		});
-	reply(sendSide("请整理计划"), "这件事交给工作区。", work);
+	const discussion = gui.select<HTMLInputElement & { checked: boolean }>("#side-discussion");
+	discussion.checked = false;
+	gui.dispatch(discussion, "change");
+	const dispatch = sendSide("请整理计划");
+	expect(gui.commands.find(command => command.commandId === dispatch)).toMatchObject({ allowDispatch: true });
+	reply(dispatch, "这件事交给工作区。", work);
 	await Bun.sleep(0);
 	expect(gui.select(".side-messages").textContent).toContain("排队中");
 	expect(gui.select(".side-messages").textContent).toContain("派单 #work1");
 	expect(gui.select(".side-work-id").getAttribute("title")).toContain("work-1");
-	reply(sendSide("另外想聊聊"), "可以继续聊。");
+	const followup = sendSide("另外想聊聊");
+	expect(gui.commands.find(command => command.commandId === followup)).toMatchObject({ allowDispatch: false });
+	reply(followup, "可以继续聊。");
 	await Bun.sleep(0);
 	expect(gui.select(".side-messages").textContent).toContain("可以继续聊。");
 
@@ -2695,6 +2730,76 @@ function replySideHistory(
 		},
 	});
 }
+
+test("the narrow More menu dismisses on outside focus and typing without eating the click", async () => {
+	const gui = await workbench(new Map(), snapshot, { narrow: true });
+	gui.control(true);
+	for (const event of ["focusin", "input", "click"]) {
+		gui.select("#toggle-more-navigation").click();
+		expect(gui.select("#navigation-secondary").dataset.open).toBe("true");
+		gui.dispatch(gui.select("#draft"), event);
+		expect(gui.select("#navigation-secondary").dataset.open).toBe("false");
+		expect(gui.select("#toggle-more-navigation").getAttribute("aria-expanded")).toBe("false");
+	}
+	gui.select("#toggle-more-navigation").click();
+	gui.select("#open-panel-changes").click();
+	expect(gui.select(".project-panel").dataset.panelView).toBe("changes");
+});
+
+test("when a side dispatch owns the runtime, both keyboard shortcuts explain the unsent draft", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	gui.emit("runtime", { ...snapshot.runtime!, chatWorkRunning: true });
+	const draft = gui.select<HTMLTextAreaElement>("#draft");
+	draft.value = "请核对";
+	gui.dispatch(draft, "input");
+	for (const ctrlKey of [false, true]) gui.keydown(draft, { key: "Enter", ctrlKey });
+	expect(gui.commands.some(c => c.type === "chat.submit")).toBe(false);
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("请核对");
+	expect(gui.select("#run-input-hint").textContent).toContain("未排队");
+	expect(gui.select("#run-input-hint").textContent).not.toContain("Enter");
+	expect(gui.select("#run-status #stop")).toBeTruthy();
+});
+
+test("queued guidance and follow-ups expose separate counts and pause by id", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	gui.emit("runtime", {
+		...snapshot.runtime!,
+		queuedMessages: [
+			{ id: "a", text: "复核", delivery: "steer" },
+			{ id: "b", text: "复核" },
+		],
+	});
+	expect(gui.select(".message-queue strong").textContent).toContain("引导 1 · 后续 1");
+	expect(gui.select('[data-pause-queued="b"]').textContent).toContain("撤回并保留");
+	expect(gui.select('[data-remove-queued="b"]').textContent).toContain("丢弃");
+	gui.select('[data-pause-queued="b"]').click();
+	expect(gui.commands.at(-1)).toMatchObject({ type: "chat.queue.pause", queueId: "b", target: scope });
+});
+
+test("terminal input mode steers on Enter and queues on Ctrl+Q only while running", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	gui.emit("runtime", { ...snapshot.runtime!, steeringRunId: "test-run" });
+	gui.select("#open-panel-runtime").click();
+	const mode = gui.select<HTMLInputElement & { checked: boolean }>("#terminal-keys");
+	mode.checked = true;
+	gui.dispatch(mode, "change");
+	gui.select("#close-panel").click();
+	expect(gui.select("#run-input-hint").textContent).toContain("Ctrl+Q");
+	for (const steer of [true, false]) {
+		const draft = gui.select<HTMLTextAreaElement>("#draft");
+		const text = steer ? "先读" : "结束后总结";
+		draft.value = text;
+		gui.dispatch(draft, "input");
+		gui.keydown(draft, steer ? { key: "Enter" } : { key: "q", ctrlKey: true });
+		const sent = gui.commands.findLast(c => c.type === "chat.submit")!;
+		expect(sent.text).toBe(text);
+		expect(sent.delivery).toBe(steer ? "steer" : undefined);
+		gui.reply({ commandId: sent.commandId, ok: true, data: { admitted: true } });
+	}
+});
 
 test("the running workbench can steer without changing regular queued sends", async () => {
 	const gui = await workbench();
@@ -5114,6 +5219,7 @@ test("manual approvals are labeled as manual and an empty denial reason is not s
 test("the run-input hint stays visible while running and survives typing", async () => {
 	const gui = await workbench();
 	gui.control(true);
+	gui.emit("runtime", { ...snapshot.runtime!, steeringRunId: "active" });
 	const hint = () => gui.select("#run-input-hint").textContent ?? "";
 	expect(hint()).toContain("停止（立即中止）");
 	expect(hint()).toContain("引导（下一次可接收步骤）");
@@ -5378,8 +5484,8 @@ test("long approvals keep their controls outside a bounded body and expand in pl
 	// live outside the scroll region so they cannot be pushed away by 80 lines.
 	const body = gui.select<HTMLElement & { scrollTop: number }>("#interaction-body-approval-long");
 	expect(body.getAttribute("tabindex")).toBe("0");
-	expect(long.querySelector(".interaction-pinned")?.textContent).toContain("/fixture/long.ts");
-	expect(long.querySelector(".interaction-scroll")?.textContent).toContain("查看其余");
+	expect(long.querySelector(".approval-target")?.textContent).toContain("/fixture/long.ts");
+	expect(long.querySelector(".approval-details:not(.approval-target) summary")?.textContent).toContain("查看其余");
 	expect(long.querySelector(".interaction-actions")?.querySelectorAll("[data-decision]")).toHaveLength(3);
 	expect(long.querySelector(".interaction-body [data-decision]")).toBeNull();
 	expect(second.querySelector(".interaction-actions")?.querySelectorAll("[data-decision]")).toHaveLength(3);

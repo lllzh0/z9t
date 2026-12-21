@@ -423,6 +423,13 @@ button.primary:hover:not(:disabled) {
 	flex-direction: column;
 	min-width: 0;
 	min-height: 0;
+	/* Stacked decisions, notices and drafts may exceed a short viewport. */
+	overflow-y: auto;
+	overscroll-behavior-y: contain;
+	scroll-padding-top: 4rem;
+}
+.chat > .transcript {
+	flex: 1 0 clamp(6rem, 22%, 12rem);
 }
 .transcript {
 	flex: 1;
@@ -664,12 +671,16 @@ button.primary:hover:not(:disabled) {
 	margin: 0.25rem;
 }
 .run-status {
+	position: sticky;
+	top: 0;
+	z-index: 2;
+	flex-shrink: 0;
 	display: flex;
 	flex-wrap: wrap;
 	align-items: center;
 	gap: 0.25rem 0.65rem;
 	padding: 0.45rem 1.25rem;
-	border-top: 1px solid var(--border);
+	border-bottom: 1px solid var(--border);
 	background: var(--panel);
 	color: var(--muted);
 	font-size: 0.85rem;
@@ -685,7 +696,12 @@ button.primary:hover:not(:disabled) {
 .run-status button {
 	padding: 0.15rem 0.45rem;
 }
-.run-status:not([hidden]) + .runtime-strip,
+#stop {
+	min-height: 32px;
+	margin-inline-start: auto;
+	padding-inline: 0.85rem;
+	color: var(--danger);
+}
 .runtime-strip + .composer {
 	border-top: 0;
 }
@@ -792,15 +808,13 @@ button.primary:hover:not(:disabled) {
 	display: none;
 }
 .interactions {
-	padding: 0.75rem 1.25rem;
+	padding: 0.5rem 1.25rem;
 	display: flex;
 	flex-direction: column;
 	gap: 0.5rem;
 	border-top: 1px solid var(--border);
 	background: var(--panel-2);
-	/* A long approval must never grow this strip enough to push the composer
-	   and its stop button out of the viewport. The cards scroll inside it. */
-	max-height: min(52vh, 36rem);
+	max-height: min(45dvh, 32rem);
 	overflow-y: auto;
 	overscroll-behavior: contain;
 	flex-shrink: 0;
@@ -814,6 +828,10 @@ button.primary:hover:not(:disabled) {
 	flex-direction: column;
 	min-height: 0;
 }
+.interactions > .interaction {
+	/* Several pending decisions must not collapse one another's previews. */
+	flex-shrink: 0;
+}
 .interaction.is-locked {
 	border-color: var(--border);
 }
@@ -821,20 +839,10 @@ button.primary:hover:not(:disabled) {
    decision row below it and the global stop button remain reachable. */
 .interaction-body {
 	min-height: 0;
-	max-height: min(30vh, 18rem);
+	max-height: min(24dvh, 18rem);
 	overflow: auto;
 	overflow-x: hidden;
 	border-radius: 6px;
-}
-.interaction-pinned {
-	position: sticky;
-	top: 0;
-	z-index: 1;
-	background: var(--panel);
-	padding-bottom: 0.2rem;
-}
-.interaction-scroll {
-	min-width: 0;
 }
 .interaction-body:focus-visible {
 	outline: 2px solid var(--accent);
@@ -927,8 +935,6 @@ button.primary:hover:not(:disabled) {
 	color: var(--warn);
 }
 .interaction pre.approval-diff {
-	max-height: 12rem;
-	overflow: auto;
 	padding: 0.5rem 0.65rem;
 	border: 1px solid var(--border);
 	border-radius: 6px;
@@ -2140,11 +2146,6 @@ button.primary:hover:not(:disabled) {
 		grid-template-columns: minmax(0, 1fr);
 		grid-template-rows: minmax(0, 1fr) auto;
 	}
-	.chat {
-		/* Stacked decisions and a long draft can exceed a short viewport. */
-		overflow-y: auto;
-		overscroll-behavior-y: contain;
-	}
 	.workbench-navigation {
 		position: relative;
 		grid-row: 2;
@@ -2229,10 +2230,6 @@ button.primary:hover:not(:disabled) {
 	.composer-actions button {
 		min-height: 32px;
 	}
-	.interactions {
-		max-height: min(34dvh, 18rem);
-		overflow: auto;
-	}
 }
 
 @media (max-width: 23rem), (max-width: 48rem) and (max-height: 32rem) {
@@ -2257,12 +2254,37 @@ button.primary:hover:not(:disabled) {
 	}
 }
 
-@media (max-width: 48rem) and (max-height: 32rem) {
+@media (max-width: 48rem), (max-height: 48rem) {
 	.runtime-strip-row {
 		flex-wrap: nowrap;
 		overflow-x: auto;
 		white-space: nowrap;
 		scrollbar-width: thin;
+	}
+	.chat:has(#stop) .composer-model-controls {
+		display: none;
+	}
+	.chat:has(#stop) .composer {
+		max-height: 12rem;
+		overflow: auto;
+	}
+	.chat:has(#stop) #draft {
+		min-height: calc(1lh + 1rem + 2px);
+		flex-shrink: 0;
+	}
+	.chat:has(#stop) .notices {
+		max-height: 6rem;
+	}
+}
+@media (max-height: 32rem) {
+	.chat > .transcript,
+	.run-status,
+	.interactions,
+	.interaction {
+		padding-block: 4px;
+	}
+	.interaction-actions button {
+		padding-inline: 0.45rem;
 	}
 }
 

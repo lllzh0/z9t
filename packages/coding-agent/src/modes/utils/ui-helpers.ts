@@ -1197,6 +1197,12 @@ export class UiHelpers {
 
 	updatePendingMessagesDisplay(): void {
 		this.ctx.pendingMessagesContainer.disposeChildren();
+		if (this.ctx.queueControls) {
+			const band = this.ctx.queueControls.render();
+			if (band) this.ctx.pendingMessagesContainer.addChild(band);
+			this.ctx.ui.requestComponentRender(this.ctx.pendingMessagesContainer);
+			return;
+		}
 		const queuedMessages = this.ctx.viewSession.getQueuedMessages() as QueuedMessages;
 
 		const steeringMessages = [...queuedMessages.steering];
@@ -1280,6 +1286,7 @@ export class UiHelpers {
 				propagateErrors: true,
 				queueOnly: true,
 				images: message.images,
+				queueChipText: message.skillRecovery?.text,
 				onPromptQueued: onQueued,
 			})
 		) {
@@ -1501,7 +1508,13 @@ export class UiHelpers {
 			// is not sent as a literal prompt after compaction.
 			let promptPromise: Promise<unknown>;
 			if (first.skillRecovery || isKnownSkillCommand(this.ctx, first.text)) {
-				const built = await buildSkillCommandPrompt(this.ctx, first.text, first.mode, first.images);
+				const built = await buildSkillCommandPrompt(
+					this.ctx,
+					first.text,
+					first.mode,
+					first.images,
+					first.skillRecovery?.text,
+				);
 				if (!built && first.skillRecovery) throw new Error("技能已不可用，未发送内部命令。");
 				firstSkillPending = !!first.skillRecovery;
 				promptPromise = built

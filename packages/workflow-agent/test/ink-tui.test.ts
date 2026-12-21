@@ -70,7 +70,6 @@ test("workspace layout hides the rail at narrow widths and strips control codes 
 		sessions: ["旧会话"],
 		skills: ["brainstorming"],
 		tools: 7,
-		queued: 0,
 	}));
 	for (const columns of [120, 80, 32]) {
 		const viewport = { columns, rows: 24 };
@@ -94,7 +93,6 @@ test("running tasks keep the stop/steer/queue hint visible in the layout rail an
 		sessions: [],
 		skills: [],
 		tools: 3,
-		queued: 0,
 	};
 	const layout = new InkLayout(() => ({
 		...base,
@@ -359,7 +357,6 @@ test("an open approval replaces the Esc-stop status and hint", () => {
 		sessions: [],
 		skills: [],
 		tools: 3,
-		queued: 0,
 		runHint: approvalHint(false),
 	}));
 	const viewport = { columns: 60, rows: 14 };

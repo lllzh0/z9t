@@ -3,12 +3,16 @@ import * as path from "node:path";
 import type { RuntimeScope, SideChatWorkWire } from "@z9t/workflow-ui-protocol";
 import { atomicJson, digest, readJson, redact } from "../storage";
 
-export interface ChatWorkInput {
-	id: string;
+export interface ChatWorkAssignment {
 	scope: RuntimeScope;
 	channelId: string;
 	task: string;
-	original: string;
+	mode: "plan" | "execute";
+	approvalMode: "manual" | "auto";
+}
+
+export interface ChatWorkInput extends ChatWorkAssignment {
+	id: string;
 	onStarted(): void;
 }
 
@@ -106,7 +110,8 @@ export class ChatWorkQueue {
 		return records.filter(record => record !== undefined).sort((a, b) => a.at - b.at);
 	}
 
-	async enqueue(scope: RuntimeScope, channelId: string, task: string, original: string): Promise<SideChatWorkWire> {
+	async enqueue(assignment: ChatWorkAssignment): Promise<SideChatWorkWire> {
+		const { scope, channelId } = assignment;
 		if (!sameChatScope(scope, this.#scope())) throw new Error("聊天来源已变化，任务未派发。");
 		if (this.#active.size >= 8) throw new Error("后台排队已满，请等前面的任务完成。");
 		const initial: SideChatWorkWire = { id: Bun.randomUUIDv7(), status: "queued", channelId, at: Date.now() };
@@ -131,7 +136,7 @@ export class ChatWorkQueue {
 		this.#tail = this.#tail
 			.then(async () => {
 				try {
-					await this.#process(scope, task, original, initial, file);
+					await this.#process(assignment, initial, file);
 				} finally {
 					this.#active.delete(initial.id);
 				}
@@ -140,17 +145,15 @@ export class ChatWorkQueue {
 		return initial;
 	}
 
-	async #process(scope: RuntimeScope, task: string, original: string, initial: SideChatWorkWire, file: string) {
+	async #process(assignment: ChatWorkAssignment, initial: SideChatWorkWire, file: string) {
+		const { scope } = assignment;
 		let outcome: ChatWorkOutcome = { status: "interrupted" };
 		let startedWrite: Promise<void> | undefined;
 		if (sameChatScope(scope, this.#scope())) {
 			try {
 				outcome = await this.#run({
+					...assignment,
 					id: initial.id,
-					scope,
-					channelId: initial.channelId,
-					task,
-					original,
 					onStarted: () => {
 						startedWrite ??= atomicJson(file, { ...initial, status: "running" }).catch(() => {});
 					},

@@ -23,7 +23,9 @@ import { setSessionArchived, setSessionPinned } from "@oh-my-pi/pi-coding-agent/
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import {
+	approvalModeLabel,
 	MAX_INTERACTION_DETAIL_CHARS,
+	SIDE_CHAT_DISPATCH,
 	steeringAuthorizationNotice,
 	latestRecoveryEntry,
 	type ImageAttachmentWire,
@@ -895,7 +897,15 @@ export class WorkerRuntime implements RuntimePort {
 		}
 	}
 
-	async runChatWork({ id, scope, channelId, task, original, onStarted }: ChatWorkInput): Promise<ChatWorkOutcome> {
+	async runChatWork({
+		id,
+		scope,
+		channelId,
+		task,
+		mode,
+		approvalMode,
+		onStarted,
+	}: ChatWorkInput): Promise<ChatWorkOutcome> {
 		const { state, session } = this.#host;
 		const current = () =>
 			sameChatScope(scope, this.scope()) && !state.sessions?.closed && !state.sessions?.busy && !state.handoff?.busy;
@@ -913,7 +923,14 @@ export class WorkerRuntime implements RuntimePort {
 		)
 			await Bun.sleep(150);
 		if (!current()) return { status: "interrupted" };
-		if (state.policy.approvalMode === "full" || session.getGoalModeState()?.enabled) return { status: "failed" };
+		// A queued proposal was reviewed under a specific policy. Never start it under a new one.
+		if (
+			state.policy.mode !== mode ||
+			state.policy.approvalMode !== approvalMode ||
+			state.light ||
+			session.getGoalModeState()?.enabled
+		)
+			return { status: "failed" };
 		assertSurfaceAccepting(state);
 		state.sessions?.assertSubmissionAllowed();
 		this.#chatWorkRunning = true;
@@ -925,7 +942,7 @@ export class WorkerRuntime implements RuntimePort {
 				answer = event.messages.findLast((message): message is AssistantMessage => message.role === "assistant");
 		});
 		try {
-			state.policy.setUserTask(original);
+			state.policy.setUserTask(task);
 			const accepted = await chatWorkOrigin.run(channelId, () =>
 				session.promptCustomMessage(
 					{
@@ -963,6 +980,34 @@ export class WorkerRuntime implements RuntimePort {
 			const queued = this.#queued.get(message);
 			return queued ? [queued.view] : [];
 		});
+	}
+
+	async pauseQueuedMessage(id: string): Promise<boolean> {
+		const scope = this.scope();
+		const session = this.#host.session;
+		for (const message of [...session.agent.peekSteeringQueue(), ...session.agent.peekFollowUpQueue()]) {
+			const queued = this.#queued.get(message);
+			if (queued?.view.id !== id) continue;
+			const queue = queued.view.delivery === "steer" ? "steer" : "followUp";
+			const entry = session.takeQueuedMessage(message, queue === "steer" ? "steering" : "followUp");
+			if (!entry) return false;
+			this.#paused.push({
+				id: crypto.randomUUID(),
+				text: entry.text,
+				images: entry.images,
+				queue,
+				pausedAt: Date.now(),
+				sessionKey: pauseScopeKey(scope),
+			});
+			this.#changed();
+			try {
+				await this.#persistPausedScopeWithRetry(scope);
+			} catch {
+				this.#notify("warning", "暂停消息仅保留在本次运行中，未能写入本地存储。");
+			}
+			return true;
+		}
+		return false;
 	}
 
 	removeQueuedMessage(id: string): boolean {
@@ -1324,6 +1369,7 @@ export class WorkerRuntime implements RuntimePort {
 	}
 
 	setPlan(plan: boolean): void {
+		if (this.#chatWorkRunning) throw new Error("派单正在执行，请先停止或等待完成再切换计划模式。");
 		// A goal owns the objective across turns; switching the plan boundary
 		// mid-goal would let it silently bypass the read-only contract.
 		const goal = this.#host.session.getGoalModeState();
@@ -1401,8 +1447,8 @@ export class WorkerRuntime implements RuntimePort {
 		return { enabled: traces.enabled, ...(warning ? { warning } : {}) };
 	}
 
-	sidechatSubmit(channelId: string, prompt: string): Promise<SideChatReplyWire> {
-		return this.#sidechat.submit(this.#scope(), channelId, prompt);
+	sidechatSubmit(channelId: string, prompt: string, allowDispatch: boolean): Promise<SideChatReplyWire> {
+		return this.#sidechat.submit(this.#scope(), channelId, prompt, AbortSignal.timeout(115_000), allowDispatch);
 	}
 
 	sidechatWork(channelId: string) {
@@ -2315,24 +2361,51 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 			});
 			return undefined;
 		});
+	const chatDispatchMode = () => {
+		const mode = host.state.policy.approvalMode;
+		if (!host.state.light && mode !== "full" && !host.session.getGoalModeState()?.enabled) return mode;
+	};
 	const sidechat = new SideChatService({
 		session: host.session as unknown as SideChatSession,
 		scope: () => workspace.scope(),
 		dir: projectStore.dir,
-		persona: async ({ scope, text, history, signal, soul }) => {
+		persona: async ({ scope, text, history, signal, soul, allowDispatch }) => {
 			const binding = chatModel();
 			const { assistant, replyText, task } = await runChatPersona(binding, {
 				text,
 				history: history as readonly Message[],
 				soul,
 				authorizedPersonal: await chatPersonalMemory(scope.presetId, binding, soul),
-				dispatch:
-					!host.state.light &&
-					host.state.policy.approvalMode !== "full" &&
-					!host.session.getGoalModeState()?.enabled,
+				dispatch: allowDispatch && !!chatDispatchMode(),
 				signal,
 			});
 			return { replyText, assistantMessage: assistant, task };
+		},
+		confirmWork: async ({ scope, channelId, task, signal }) => {
+			const mode = chatDispatchMode();
+			const policyMode = host.state.policy.mode;
+			if (!mode || !sameChatScope(scope, workspace.scope())) return;
+			const answer = await interactions.request(
+				{
+					kind: "question",
+					sideChannelId: channelId,
+					title: "将这条任务交给工作区？",
+					detail: [
+						`工作目录：${host.state.cwd}`,
+						`当前授权：${approvalModeLabel(mode)}（${policyMode === "plan" ? "计划模式，只读" : mode === "auto" ? "普通操作可自动执行" : "有副作用的操作需逐项批准"}）`,
+						`目标会话：${scope.presetId} · ${scope.sessionId}`,
+						"仅派发下方任务。聊天回复停止后，已派出的工作会继续。",
+						"",
+						task,
+					].join("\n"),
+					options: [{ value: SIDE_CHAT_DISPATCH, label: "确认派单" }],
+				},
+				signal,
+			);
+			if (answer?.kind !== "question" || answer.status !== "answered" || answer.value !== SIDE_CHAT_DISPATCH) return;
+			if (chatDispatchMode() !== mode || host.state.policy.mode !== policyMode)
+				throw new Error("授权或运行模式已变化，未派单。请重新核对。");
+			return { approvalMode: mode, mode: policyMode };
 		},
 		runWork: input => runtime.runChatWork(input),
 		formatWork: async ({ scope, channelId, receipt }) => {
@@ -2687,7 +2760,7 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 				const result: CommandResult = await controller.execute(message.command);
 				channel.send({ type: "result", id: message.id, result });
 				if (
-					message.command.type === "permissions.set" ||
+					(message.command.type === "permissions.set" && result.ok) ||
 					message.command.type === "mode.setPlan" ||
 					message.command.type === "model.select" ||
 					message.command.type === "chat.stop" ||

@@ -611,6 +611,16 @@ describe("AgentSession queued steer delivery", () => {
 	});
 
 	describe("removeQueuedMessage", () => {
+		it("takes the selected duplicate only once, even if the picker outlives its queue entry", async () => {
+			const { session } = await createSession([]);
+			const first: AgentMessage = { role: "user", content: "same", timestamp: 1 };
+			const second: AgentMessage = { ...first, timestamp: 2 };
+			session.agent.replaceQueues([], [first, second]);
+			expect(session.takeQueuedMessage(second, "followUp")).toMatchObject({ text: "same" });
+			expect(session.takeQueuedMessage(second, "followUp")).toBeUndefined();
+			expect(session.agent.peekFollowUpQueue()).toEqual([first]);
+		});
+
 		for (const kind of ["prompt", "skill"] as const) {
 			it(`claims concurrent ${kind} companions atomically in one-at-a-time mode`, async () => {
 				const { session, mock } = await createSession([{ content: ["initial"] }, { content: ["kept B"] }]);

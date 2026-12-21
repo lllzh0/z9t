@@ -332,6 +332,10 @@ export class InputController {
 	}
 
 	#abortStreamingTurn(): void {
+		if (this.ctx.queueControls) {
+			this.restoreQueuedMessagesToEditor({ abort: true });
+			return;
+		}
 		this.#markUserInterrupt();
 		void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL });
 	}
@@ -518,6 +522,10 @@ export class InputController {
 			if (!this.ctx.focusedAgentId) {
 				const viewSession = this.ctx.viewSession;
 				let aborted = false;
+				if (this.ctx.queueControls && (viewSession.isCompacting || viewSession.isRetrying)) {
+					this.#withdrawQueuedMessages(true);
+					this.ctx.updatePendingMessagesDisplay();
+				}
 				if (viewSession.isCompacting) {
 					safeAbort("compaction", () => viewSession.abortCompaction());
 					aborted = true;
@@ -1697,6 +1705,7 @@ export class InputController {
 	}
 
 	handleDequeue(): void {
+		if (this.ctx.queueControls) return this.ctx.queueControls.edit();
 		const popped = this.#popLastQueuedMessage();
 		if (!popped) {
 			this.ctx.showStatus("No queued messages to restore");
@@ -1779,6 +1788,7 @@ export class InputController {
 			const dispatched = await invokeSkillCommandFromText(this.ctx, text, streamingBehavior, {
 				images: draftImages,
 				imageLinks: draftImageLinks,
+				queueChipText: recovery?.text,
 				optimistic: true,
 				propagateErrors: true,
 				onDispatchDropped: recovery ? restoreDraft : undefined,
@@ -2069,11 +2079,14 @@ export class InputController {
 		}
 	}
 
-	restoreQueuedMessagesToEditor(options?: { abort?: boolean; currentText?: string }): number {
+	#withdrawQueuedMessages(forInterrupt?: boolean): {
+		steering: RestoredQueuedMessage[];
+		followUp: RestoredQueuedMessage[];
+	} {
 		this.ctx.locallySubmittedUserSignatures.clear();
 		// On Esc (abort) drop non-user internal steers so the post-abort drain can't
 		// auto-resume; plain Alt+Up dequeue preserves them for the continuing stream.
-		const { steering, followUp } = this.ctx.session.clearQueue({ forInterrupt: options?.abort });
+		const { steering, followUp } = this.ctx.session.clearQueue({ forInterrupt });
 		// Messages typed while compacting live in `compactionQueuedMessages`, not the
 		// agent queue `clearQueue()` drains — but the pending bar shows the same
 		// "Alt+Up to edit" hint for them (ui-helpers `updatePendingMessagesDisplay`).
@@ -2085,13 +2098,20 @@ export class InputController {
 			return { ...entry, text: entry.skillRecovery.text };
 		});
 		this.ctx.compactionQueuedMessages = [];
-		const allQueued = [
-			...steering,
-			...compactionQueued.filter(e => e.mode === "steer").map(e => ({ text: e.text, images: e.images })),
-			...followUp,
-			...compactionQueued.filter(e => e.mode === "followUp").map(e => ({ text: e.text, images: e.images })),
-		];
-		const restored = this.#restoreEntriesToEditor(allQueued, options?.currentText);
+		for (const entry of compactionQueued) {
+			(entry.mode === "steer" ? steering : followUp).push({ text: entry.text, images: entry.images });
+		}
+		if (forInterrupt) this.ctx.queueControls?.pause(steering, followUp);
+		return { steering, followUp };
+	}
+
+	restoreQueuedMessagesToEditor(options?: { abort?: boolean; currentText?: string }): number {
+		const { steering, followUp } = this.#withdrawQueuedMessages(options?.abort);
+		const parked = options?.abort && this.ctx.queueControls;
+		const restored = parked
+			? steering.length + followUp.length
+			: this.#restoreEntriesToEditor([...steering, ...followUp], options?.currentText);
+		if (parked) this.ctx.updatePendingMessagesDisplay();
 		if (options?.abort) {
 			this.#markUserInterrupt();
 			void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL });

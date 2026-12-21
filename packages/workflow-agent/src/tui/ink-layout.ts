@@ -1,7 +1,10 @@
 import { truncateToWidth, visibleWidth, type ViewportSize } from "@oh-my-pi/pi-tui";
 import type { ComposerFrameDecoration, ComposerFrameInsets } from "@oh-my-pi/pi-tui/prompt/composer";
 import { theme } from "@oh-my-pi/pi-tui/theme";
+import { formatKeyHint } from "@oh-my-pi/pi-tui/app-keybindings";
+import { editorKey } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { INK_KEYS } from "./guidance";
 
 export interface InkSnapshot {
 	workspace: string;
@@ -13,7 +16,7 @@ export interface InkSnapshot {
 	sessions: readonly string[];
 	skills: readonly string[];
 	tools: number;
-	queued: number;
+	queueSummary?: string;
 	/** Present only while a task is running; explains stop/steer/queue effects. */
 	runHint?: string;
 	/** Marks the authorization rail so full access stays visibly different. */
@@ -36,7 +39,7 @@ export class InkLayout implements ComposerFrameDecoration {
 					theme.fg(
 						"accent",
 						clean(
-							` z9t / 墨线 · ${state.status}${state.queued ? ` · 排队 ${state.queued}` : ""}   ${state.workspace} / ${state.model}`,
+							` z9t / 墨线 · ${state.status}${state.queueSummary ? ` · ${state.queueSummary}` : ""}   ${state.workspace} / ${state.model}`,
 							viewport.columns,
 						),
 					),
@@ -49,19 +52,19 @@ export class InkLayout implements ComposerFrameDecoration {
 			"工作区",
 			` ${state.workspace}`,
 			"",
-			"F2  会话",
+			`${formatKeyHint(INK_KEYS.sessions)}  会话`,
 			`› ${state.session}`,
 			...state.sessions.slice(0, 3).map(name => `  ${name}`),
 			"",
-			"F3  资源与工具",
+			`${formatKeyHint(INK_KEYS.resources)}  资源与工具`,
 			`  ${state.tools} 个工具可用`,
 			"",
 			"$   技能",
 			...state.skills.slice(0, 3).map(name => `  $${name}`),
 			...(state.skills.length ? [] : ["  暂无启用技能"]),
 			"",
-			"Ctrl+P  操作面板",
-			"Ctrl+O  执行记录",
+			`${formatKeyHint(INK_KEYS.palette)}  操作面板`,
+			`${editorKey("app.tools.expand")}  执行记录`,
 			"",
 			state.permission,
 			...(state.runHint ? ["", "运行中补充", state.runHint] : []),

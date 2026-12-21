@@ -28,6 +28,7 @@ export class QueuedMessagesBand extends Container {
 		groups: readonly QueuedMessageGroup[],
 		dequeueKey: KeyId,
 		private readonly onEdit: () => void,
+		editLabel?: string,
 	) {
 		super();
 		this.addChild(new Spacer(1));
@@ -40,9 +41,13 @@ export class QueuedMessagesBand extends Container {
 			}
 		}
 		this.addChild(
-			new TruncatedText(theme.fg("dim", `  ${theme.tree.hook} ${formatKeyHint(dequeueKey)} to edit`), 1, 0),
+			new TruncatedText(
+				theme.fg("dim", `  ${theme.tree.hook} ${formatKeyHint(dequeueKey)} ${editLabel ?? "to edit"}`),
+				1,
+				0,
+			),
 		);
-		const editTitle = `Edit  ${formatTooltipKey(dequeueKey)}`;
+		const editTitle = `${editLabel ?? "Edit"}  ${formatTooltipKey(dequeueKey)}`;
 
 		const count = groups.reduce((sum, group) => sum + group.messages.length, 0);
 		const pills: NativeNode[] = [];
@@ -75,7 +80,7 @@ export class QueuedMessagesBand extends Container {
 							title: editTitle,
 							actions: { click: "queue.edit" },
 						},
-						[kbd(dequeueKey), text("Edit")],
+						[kbd(dequeueKey), text(editLabel ?? "Edit")],
 						"edit",
 					),
 				);

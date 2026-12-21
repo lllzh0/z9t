@@ -235,6 +235,12 @@ test("paused message resume and discard need a runtime scope and a bounded id", 
 	expectProtocolError(() => parseGuiCommand({ ...resume, pauseId: "x".repeat(201) }), "bad_field");
 });
 
+test("sidechat dispatch opt-in cannot be a truthy string and older chat requests still parse", () => {
+	const submit = command({ type: "sidechat.submit", target: runtime, channelId: "main", prompt: "帮我整理" });
+	expect(parseGuiCommand(submit)).toMatchObject({ type: "sidechat.submit" });
+	expectProtocolError(() => parseGuiCommand({ ...submit, allowDispatch: "false" }), "bad_field");
+});
+
 test("sidechat history and context need a runtime scope and a channel id", () => {
 	const history = command({ type: "sidechat.history", target: runtime, channelId: "main" });
 	expect(parseGuiCommand(history)).toMatchObject({ type: "sidechat.history", channelId: "main" });

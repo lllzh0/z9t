@@ -3,7 +3,8 @@ import type { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactiv
 import { cfgComposerShape, cfgStatusLinePreset } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { matchesKey, Text, truncateToWidth, type Component } from "@oh-my-pi/pi-tui";
 import { theme } from "@oh-my-pi/pi-tui/theme";
-import { appKey, editorKey } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
+import { appKey, editorKey, interruptKey } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
+import { formatKeyHint } from "@oh-my-pi/pi-tui/app-keybindings";
 import { isNativeRendering } from "@oh-my-pi/pi-tui/native/state";
 import { runInputHint } from "@z9t/workflow-ui-protocol";
 import type { RunState } from "../runtime/state";
@@ -11,6 +12,8 @@ import type { ProductSessionInfo, SessionArchiveMode } from "../runtime/sessions
 import { formatSessionTime, sessionDisplayTitle } from "../runtime/session-organization";
 import { collectProductDiff } from "../review/diff";
 import { permissionLabel } from "./permissions";
+import { INK_KEYS } from "./guidance";
+import { InkQueue } from "./ink-queue";
 import { InkLayout } from "./ink-layout";
 import { InkPicker, type InkChoice } from "./ink-picker";
 import { InkDocument } from "./ink-document";
@@ -108,6 +111,7 @@ export function historyHeader(input: HistorySummaryInput): string | undefined {
 export class InkShell {
 	readonly #lifetime = new AbortController();
 	readonly #layout: InkLayout;
+	readonly #queue: InkQueue;
 	readonly #header = new HistoryHeaderLine(() => this.#headerText());
 	#sessions: ProductSessionInfo[] = [];
 	#removeInput?: () => void;
@@ -117,6 +121,9 @@ export class InkShell {
 		readonly mode: InteractiveMode,
 		readonly state: RunState,
 	) {
+		this.#queue = new InkQueue(mode, () => {
+			if (!this.#busy && !this.#disposed) void this.#run("queue");
+		});
 		this.#layout = new InkLayout(() => ({
 			workspace: `${path.basename(state.cwd)}${state.preset ? ` · ${state.preset.id}` : ""}`,
 			session: mode.sessionName ?? state.sessionId.slice(0, 8),
@@ -139,16 +146,16 @@ export class InkShell {
 			sessions: this.#sessions.map(info => `${info.pinned ? "置顶 · " : ""}${sessionDisplayTitle(info)}`),
 			skills: (state.skillAccess?.effectiveSkills() ?? state.resources.skills).map(skill => skill.name),
 			tools: mode.session.getActiveToolNames().length,
-			queued: mode.session.queuedMessageCount,
+			queueSummary: this.#queue.summary(),
 		}));
 	}
 
 	/** Same wording on the placeholder, the layout and the persistent line below. */
 	#runHintText(): string {
 		return runInputHint({
-			stop: "Esc",
-			steer: editorKey("tui.input.submit") ?? "Enter",
-			queue: appKey(this.mode.keybindings, "app.message.followUp") ?? "Ctrl+Q",
+			stop: interruptKey(),
+			steer: editorKey("tui.input.submit"),
+			queue: appKey(this.mode.keybindings, "app.message.followUp"),
 		});
 	}
 
@@ -174,9 +181,11 @@ export class InkShell {
 	/** Session switches and cold resumes replace the transcript; the header that
 	 *  says whether anything was loaded is dynamic, so a repaint is enough. */
 	refreshHeader(): void {
+		if (!this.#disposed) this.mode.updatePendingMessagesDisplay();
 		if (!this.#disposed) this.mode.ui.requestRender();
 	}
 	async start(): Promise<void> {
+		this.mode.queueControls = this.#queue;
 		cfgComposerShape.override(this.mode.settings, "rule");
 		cfgStatusLinePreset.override(this.mode.settings, "compact");
 		this.mode.syncComposerShape();
@@ -188,7 +197,13 @@ export class InkShell {
 		this.mode.composer.setPreferences({ quiet: true });
 		this.mode.composer.setHeaderExtras([this.#header], []);
 		if (!isNativeRendering()) this.mode.composer.setFrameDecoration(this.#layout);
-		this.mode.hookWidgetContainerBelow.addChild(new Text("Ctrl+P 操作  F2 会话  F3 资源  / 命令  $ 技能", 0, 0));
+		this.mode.hookWidgetContainerBelow.addChild(
+			new Text(
+				`${formatKeyHint(INK_KEYS.palette)} 操作  ${formatKeyHint(INK_KEYS.sessions)} 会话  ${formatKeyHint(INK_KEYS.resources)} 资源  / 命令  $ 技能`,
+				0,
+				0,
+			),
+		);
 		this.mode.hookWidgetContainerBelow.addChild(
 			new RunInputHintLine(() => this.#activeHint()),
 		);
@@ -202,11 +217,11 @@ export class InkShell {
 				this.mode.ui.getFocused() !== this.mode.editor
 			)
 				return;
-			const action = matchesKey(data, "ctrl+p")
+			const action = matchesKey(data, INK_KEYS.palette)
 				? "palette"
-				: matchesKey(data, "f2")
+				: matchesKey(data, INK_KEYS.sessions)
 					? "sessions"
-					: matchesKey(data, "f3")
+					: matchesKey(data, INK_KEYS.resources)
 						? "resources"
 						: undefined;
 			if (!action) return;
@@ -228,6 +243,7 @@ export class InkShell {
 	}
 	dispose(): void {
 		this.#disposed = true;
+		this.mode.queueControls = undefined;
 		this.#lifetime.abort();
 		this.#removeInput?.();
 	}
@@ -281,7 +297,7 @@ export class InkShell {
 					{
 						value: "execution",
 						label: this.mode.toolOutputExpanded ? "折叠执行记录" : "展开执行记录",
-						description: "Ctrl+O",
+						description: appKey(this.mode.keybindings, "app.tools.expand"),
 					},
 					{ value: "trace", label: "模型请求轨迹", description: "查看 / 对比本地记录" },
 					{ value: "model", label: "模型连接", description: "选择或切换本会话模型" },
@@ -292,6 +308,7 @@ export class InkShell {
 					},
 					{ value: "plan", label: "切换计划 / 执行", description: "计划模式只读" },
 					{ value: "sidebar", label: this.#layout.sidebar ? "收起侧栏" : "展开侧栏" },
+					{ value: "queue", label: "管理待发消息", description: "撤回、编辑或恢复" },
 					{ value: "stop", label: "停止当前回答", description: "保留聊天 · Esc" },
 				]);
 			if (!action || this.#disposed) return;
@@ -377,6 +394,9 @@ export class InkShell {
 					break;
 				case "sidebar":
 					this.#layout.sidebar = !this.#layout.sidebar;
+					break;
+				case "queue":
+					await this.#queue.manage((title, items) => this.#choose(title, items));
 					break;
 				case "stop":
 					// Use the same queue recovery and user-interrupt reason as Esc.

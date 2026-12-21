@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Interactive shells can retrieve a single pending message without disturbing other queued messages or their attachments.
 - Preserve the session cost estimate through context compaction and restore the original skill draft when dispatch fails.
 - Clear placeholder tool results for calls that never ran when pruning a failed response, keeping results from tools that did run ([#7932](https://github.com/can1357/oh-my-pi/issues/7932)).
 

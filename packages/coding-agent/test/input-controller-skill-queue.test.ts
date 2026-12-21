@@ -7,7 +7,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -25,6 +25,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { Container } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
+import { ONE_PIXEL_PNG } from "./helpers/skill-image-vision";
 
 type StubEditor = {
 	setText: (text: string) => void;
@@ -161,6 +162,14 @@ function createStubInputControllerContext(opts: {
 	};
 }
 
+// The session can resize or re-encode images before enqueueing them.
+function queuedSkillImage(message: AgentMessage): ImageContent {
+	if (message.role !== "custom" || !Array.isArray(message.content)) throw new Error("Expected a queued skill");
+	const image = message.content.find(part => part.type === "image");
+	if (!image?.data) throw new Error("Missing queued skill image");
+	return image;
+}
+
 describe("InputController skill queue chip metadata", () => {
 	let tempDir: TempDir;
 	let skillCommands: Map<string, Skill>;
@@ -174,6 +183,39 @@ describe("InputController skill queue chip metadata", () => {
 	afterEach(() => {
 		tempDir.removeSync();
 		vi.restoreAllMocks();
+	});
+
+	it("editing an extension-translated skill restores the typed invocation and its image together", async () => {
+		const fixture = await createRealSession();
+		const { session } = fixture;
+		session.agent.state.isStreaming = true;
+		try {
+			const { ctx, editor } = createStubInputControllerContext({ skillCommands, isStreaming: true });
+			Object.assign(ctx.session, {
+				promptCustomMessage: session.promptCustomMessage.bind(session),
+				extensionRunner: {
+					hasHandlers: () => true,
+					emitInput: async () => ({
+						text: "/skill:test-skill inspect [Image #1]",
+						onSkillDispatchFailure: () => true,
+					}),
+				},
+			});
+			const image: ImageContent = { type: "image", data: ONE_PIXEL_PNG, mimeType: "image/png" };
+			const text = "$test-skill  inspect [Image #1]";
+			editor.setText(text);
+			editor.pendingImages = [image];
+			await new InputController(ctx).handleFollowUp();
+			const queued = session.agent.peekFollowUpQueue().at(-1)!;
+			const attachment = queuedSkillImage(queued);
+			expect(session.takeQueuedMessage(queued, "followUp")).toEqual({ text, images: [attachment] });
+			expect(session.agent.hasQueuedMessages()).toBe(false);
+		} finally {
+			session.agent.state.isStreaming = false;
+			await session.dispose();
+			fixture.authStorage.close();
+			fixture.tempDir.removeSync();
+		}
 	});
 
 	it("passes slash-form queueChipText for streaming skill steers", async () => {
@@ -521,6 +563,39 @@ describe("compaction skill re-invocation", () => {
 		expect(prompt).not.toHaveBeenCalled();
 		expect(steer).not.toHaveBeenCalled();
 		expect(followUp).not.toHaveBeenCalled();
+	});
+
+	it("interrupting after compaction restores both translated skill drafts in their original syntax", async () => {
+		const fixture = await createRealSession();
+		const { session } = fixture;
+		session.agent.state.isStreaming = true;
+		try {
+			const { ctx } = createCompactionDrainContext([
+				{
+					text: "/skill:test-skill one",
+					mode: "steer",
+					skillRecovery: { text: "$test-skill one", reject: () => true },
+				},
+				{
+					text: "/skill:test-skill two [Image #1]",
+					mode: "followUp",
+					images: [{ type: "image", data: ONE_PIXEL_PNG, mimeType: "image/png" }],
+					skillRecovery: { text: "$test-skill two [Image #1]", reject: () => true },
+				},
+			]);
+			ctx.session = session;
+			await new UiHelpers(ctx).flushCompactionQueue();
+			const attachment = queuedSkillImage(session.agent.peekFollowUpQueue()[0]);
+			expect(session.clearQueue({ forInterrupt: true })).toEqual({
+				steering: [{ text: "$test-skill one" }],
+				followUp: [{ text: "$test-skill two [Image #1]", images: [attachment] }],
+			});
+		} finally {
+			session.agent.state.isStreaming = false;
+			await session.dispose();
+			fixture.authStorage.close();
+			fixture.tempDir.removeSync();
+		}
 	});
 
 	it("queues retry-drained skills without appending them to session history", async () => {

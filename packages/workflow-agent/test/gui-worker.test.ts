@@ -121,10 +121,16 @@ test(
 				});
 			// A programmatic switch without the pre-decision confirmation is refused
 			// and leaves the displayed/runtime permission untouched.
+			const updates: string[] = [];
+			const unsubscribe = client.onEvent(event => {
+				if (event.type === "runtime") updates.push(event.payload.permissions);
+			});
 			const refused = await setFull();
 			expect(refused.ok).toBe(false);
 			expect(refused.message).toContain("确认");
 			expect((await client.snapshot()).runtime?.permissions).toBe("auto");
+			unsubscribe();
+			expect(updates).toEqual([]);
 
 			const full = await setFull(true);
 			expect(full.ok, full.message).toBe(true);
@@ -777,8 +783,23 @@ test(
 			expect(steeringRunId).toBeTruthy();
 			expect((await submit(followUp)).ok).toBe(true);
 			expect((await submit("WITHDRAW_GUIDANCE", steeringRunId)).ok).toBe(true);
+			expect((await submit("PAUSE_GUIDANCE", steeringRunId)).ok).toBe(true);
 			expect((await submit(guidance, steeringRunId)).ok).toBe(true);
 			const queued = (await client.snapshot()).runtime?.queuedMessages;
+			const pause = queued?.find(message => message.text === "PAUSE_GUIDANCE");
+			if (!pause) throw new Error("引导消息未进入待发队列");
+			const paused = await client.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "steer-test",
+				type: "chat.queue.pause",
+				target,
+				queueId: pause.id,
+			});
+			expect(paused.ok).toBe(true);
+			expect((await client.snapshot()).runtime?.pausedMessages).toMatchObject([
+				{ text: "PAUSE_GUIDANCE", queue: "steer" },
+			]);
 			const withdrawn = queued?.find(message => message.text === "WITHDRAW_GUIDANCE");
 			expect(withdrawn).toBeDefined();
 			expect(
@@ -1255,6 +1276,7 @@ test(
 				prompt: "先测试一条没有个性化的聊天。",
 			});
 			expect(neutral.ok, neutral.message).toBe(true);
+			expect(f.requests.at(-1)?.tools?.some(tool => tool.function.name === "dispatch_to_main") ?? false).toBe(false);
 			expect(JSON.stringify(f.requests.at(-1)?.messages ?? [])).not.toMatch(/SYNTHETIC_CHAT|SYNTHETIC_WORK_RULE/);
 			const style = await client.execute({
 				...base,
@@ -1292,6 +1314,57 @@ test(
 			expect(custom.ok, custom.message).toBe(true);
 			expect(JSON.stringify(f.requests.at(-1)?.messages ?? [])).toContain("SYNTHETIC_CHAT_SOUL");
 			expect(JSON.stringify(f.requests.at(-1)?.messages ?? [])).not.toContain("chat_soul");
+			const propose = (commandId: string) =>
+				client.execute({
+					...base,
+					commandId,
+					type: "sidechat.submit",
+					channelId: "personal",
+					allowDispatch: true,
+					prompt: "只留在聊天窗的私人开场。请让后台创建文件。",
+				});
+			const nextInteraction = async () => {
+				for (let attempt = 0; attempt < 150; attempt++) {
+					const pending = (await client.snapshot()).pending[0];
+					if (pending) return pending;
+					await Bun.sleep(25);
+				}
+				throw new Error("未等到派单确认或文件审批");
+			};
+			const cancelled = propose("cancelled");
+			const review = await nextInteraction();
+			expect(review).toMatchObject({ kind: "question", sideChannelId: "personal" });
+			expect(review.detail).toContain("新建 approved.txt，写入 approved");
+			expect(review.detail).toContain(f.cwd);
+			expect(review.detail).toContain("手动授权");
+			expect(review.detail).toContain(runtime.sessionId);
+			client.answerInteraction(review.requestId, runtime, { kind: "question", status: "cancelled" });
+			expect((await cancelled).data?.sidechat).not.toHaveProperty("work");
+			expect((await client.snapshot()).pending).toEqual([]);
+			expect(f.requests.some(request => JSON.stringify(request.messages).includes("来自聊天窗的后台任务"))).toBe(
+				false,
+			);
+			const setPlan = (plan: boolean) =>
+				client.execute({
+					...base,
+					commandId: Bun.randomUUIDv7(),
+					type: "mode.setPlan",
+					plan,
+				});
+			expect((await setPlan(true)).ok).toBe(true);
+			const changed = propose("changed-policy");
+			const planned = await nextInteraction();
+			expect(planned.detail).toContain("计划模式");
+			expect((await setPlan(false)).ok).toBe(true);
+			client.answerInteraction(planned.requestId, runtime, {
+				kind: "question",
+				status: "answered",
+				value: "sidechat-dispatch",
+			});
+			expect((await changed).ok).toBe(false);
+			expect(f.requests.some(request => JSON.stringify(request.messages).includes("来自聊天窗的后台任务"))).toBe(
+				false,
+			);
 			const beforeTeam = f.requests.length;
 			const team = await client.execute({
 				...base,
@@ -1301,13 +1374,19 @@ test(
 			});
 			expect(team.ok, team.message).toBe(true);
 			expect(f.requests).toHaveLength(beforeTeam);
-			const first = await client.execute({
-				...base,
-				commandId: "first",
-				type: "sidechat.submit",
-				channelId: "personal",
-				prompt: "只留在聊天窗的私人开场。请让后台创建文件。",
+			const dispatch = propose("first");
+			const confirmation = await Promise.race([
+				nextInteraction(),
+				dispatch.then(result => {
+					throw new Error(`未确认派单便已返回 ${JSON.stringify(result)}`);
+				}),
+			]);
+			client.answerInteraction(confirmation.requestId, runtime, {
+				kind: "question",
+				status: "answered",
+				value: "sidechat-dispatch",
 			});
+			const first = await dispatch;
 			expect(first.ok, first.message).toBe(true);
 			const dispatchRequests = f.requests
 				.slice(beforeTeam)
@@ -1324,11 +1403,7 @@ test(
 			expect(neutralDraft).not.toMatch(/chat_soul|SYNTHETIC_CHAT|SYNTHETIC_STYLED_HISTORY/);
 			const work = (first.data as { sidechat: SideChatReplyWire }).sidechat.work;
 			expect(work?.status).toBe("queued");
-			let approval = (await client.snapshot()).pending[0];
-			for (let attempt = 0; !approval && attempt < 150; attempt++) {
-				await Bun.sleep(25);
-				approval = (await client.snapshot()).pending[0];
-			}
+			const approval = await nextInteraction();
 			expect(approval).toMatchObject({ kind: "approval", sideChannelId: "personal" });
 			const file = Bun.file(path.join(f.cwd, "approved.txt"));
 			expect(await file.exists()).toBe(false);

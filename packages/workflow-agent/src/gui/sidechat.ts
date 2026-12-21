@@ -8,6 +8,7 @@ import {
 	ChatWorkQueue,
 	chatGroupKey,
 	sameChatScope,
+	type ChatWorkAssignment,
 	type ChatWorkDelivery,
 	type ChatWorkInput,
 	type ChatWorkOutcome,
@@ -15,11 +16,16 @@ import {
 
 export interface SideChatPersonaInput {
 	scope: RuntimeScope;
+	allowDispatch: boolean;
 	text: string;
 	history: readonly unknown[];
 	signal: AbortSignal;
 	soul: ChatSoul;
 }
+
+type ConfirmChatWork = (
+	input: Pick<ChatWorkAssignment, "scope" | "channelId" | "task"> & { signal: AbortSignal },
+) => Promise<Pick<ChatWorkAssignment, "mode" | "approvalMode"> | undefined>;
 
 export interface SideChatPersonaReply {
 	replyText: string;
@@ -161,6 +167,7 @@ export class SideChatService {
 	readonly #scope: () => RuntimeScope;
 	readonly #dir: string;
 	readonly #persona?: (input: SideChatPersonaInput) => Promise<SideChatPersonaReply>;
+	readonly #confirmWork?: ConfirmChatWork;
 	readonly #work: ChatWorkQueue;
 	#channels = new Map<string, ChannelState>();
 	#active?: { channelKey: string; scope: RuntimeScope; controller: AbortController; settled: Promise<void> };
@@ -174,6 +181,7 @@ export class SideChatService {
 		scope: () => RuntimeScope;
 		dir: string;
 		persona?: (input: SideChatPersonaInput) => Promise<SideChatPersonaReply>;
+		confirmWork?: ConfirmChatWork;
 		runWork?: (input: ChatWorkInput) => Promise<ChatWorkOutcome>;
 		formatWork?: (input: ChatWorkDelivery) => Promise<string>;
 	}) {
@@ -181,6 +189,7 @@ export class SideChatService {
 		this.#scope = options.scope;
 		this.#dir = options.dir;
 		this.#persona = options.persona;
+		this.#confirmWork = options.confirmWork;
 		this.#work = new ChatWorkQueue({
 			dir: options.dir,
 			scope: options.scope,
@@ -529,6 +538,7 @@ export class SideChatService {
 		channelId: string,
 		prompt: string,
 		signal?: AbortSignal,
+		allowDispatch = false,
 	): Promise<SideChatReplyWire> {
 		if (!sameChatScope(scope, this.#scope())) throw scopeError("旁问来源已变化；请重新打开侧聊");
 		const text = prompt.trim();
@@ -559,6 +569,7 @@ export class SideChatService {
 			const result: SideChatPersonaReply = this.#persona
 				? await this.#persona({
 						scope,
+						allowDispatch,
 						text,
 						history,
 						soul: await this.soul(scope, channelId),
@@ -573,18 +584,35 @@ export class SideChatService {
 					});
 			controller.signal.throwIfAborted();
 			if (!sameChatScope(scope, this.#scope())) throw scopeError("聊天来源已变化，请重新打开聊天窗。");
-			const work = result.task ? await this.#work.enqueue(scope, channelId, result.task, text) : undefined;
-			const replyText = result.replyText || (work ? "我已把这件事交给后台。" : "");
-			channel.history.push({ role: "user", content: text, timestamp: Date.now() });
-			if (result.replyText) channel.history.push(result.assistantMessage);
+			// Opting in only allows a proposal. No model reply can authorize work.
+			const task = result.task;
+			const authorization =
+				task && allowDispatch
+					? await this.#confirmWork?.({ scope, channelId, task, signal: controller.signal })
+					: undefined;
+			controller.signal.throwIfAborted();
+			const work =
+				task && authorization ? await this.#work.enqueue({ scope, channelId, task, ...authorization }) : undefined;
+			const replyText = task
+				? work
+					? "已交给工作区，进度见派单记录。"
+					: "未派单，工作区没有收到这条任务。"
+				: result.replyText;
+			// Retain provider metadata for replay, but replace any premature model
+			// claim that a proposed task was already started.
+			const assistantMessage =
+				task && result.assistantMessage && typeof result.assistantMessage === "object"
+					? { ...result.assistantMessage, content: [{ type: "text", text: replyText }] }
+					: result.assistantMessage;
 			const record: SideChatRecord = {
 				channelId,
 				scope,
 				prompt: text,
 				replyText,
 				at: Date.now(),
-				...(result.replyText ? { assistantMessage: result.assistantMessage } : {}),
+				assistantMessage,
 			};
+			channel.history.push({ role: "user", content: text, timestamp: record.at }, assistantMessage);
 			await this.#appendRecord(record);
 			return {
 				channelId,

@@ -9297,10 +9297,14 @@ export class AgentSession implements SettingsScope {
 	/**
 	 * {@link removeQueuedMessage}, returning the removed message as editor-restorable
 	 * content (its chip text and images); undefined when nothing matched.
+	 * Pickers pass the original object so a stale selection cannot take an identical replacement.
 	 */
-	takeQueuedMessage(text: string, queue: "steering" | "followUp"): RestoredQueuedMessage | undefined {
+	takeQueuedMessage(target: string | AgentMessage, queue: "steering" | "followUp"): RestoredQueuedMessage | undefined {
 		const selected = queue === "steering" ? this.agent.peekSteeringQueue() : this.agent.peekFollowUpQueue();
-		const index = this.#findQueuedUserMessage(selected, text);
+		const index =
+			typeof target === "string"
+				? this.#findQueuedUserMessage(selected, target)
+				: selected.findIndex(message => message === target && isUserAuthoredQueuedMessage(message));
 		if (index < 0) return undefined;
 
 		const removed = selected[index];

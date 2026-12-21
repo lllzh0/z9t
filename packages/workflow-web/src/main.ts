@@ -4,6 +4,7 @@ import {
 	APPROVAL_RISK_LABELS,
 	approvalModeLabel,
 	CHAT_SOULS,
+	SIDE_CHAT_DISPATCH,
 	formatApprovalTimeout,
 	fullAccessConfirmation,
 	isChatSoul,
@@ -229,6 +230,7 @@ type SideChatItem =
 	| { role: "work"; work: SideChatWorkWire };
 
 interface SideChatView {
+	allowDispatch?: boolean;
 	draft: string;
 	items: SideChatItem[];
 	error?: string;
@@ -278,9 +280,12 @@ if (!root) throw new Error("缺少 #app 容器");
 const controllerId = crypto.randomUUID();
 const appRoot: HTMLElement = root;
 const permissionNotice = document.getElementById("permission-notice")!;
+const terminalKeysKey = "z9t.workbench.terminalKeys";
+let terminalKeys = false;
 const themeKey = "z9t.workbench.theme";
 const systemDark = window.matchMedia?.("(prefers-color-scheme: dark)");
 try {
+	terminalKeys = window.localStorage?.getItem(terminalKeysKey) === "true";
 	const saved = window.localStorage?.getItem(themeKey);
 	if (saved === "light" || saved === "dark") document.documentElement.dataset.theme = saved;
 } catch {
@@ -4661,14 +4666,22 @@ function noticeScopeLabel(item: Notice): string {
 	return `${project} · ${conversation}`;
 }
 
+function runningInputHint(): string {
+	if (state.runtime?.chatWorkRunning) return "正在处理聊天派单，主任务暂不接收消息。草稿未排队，按 Esc 可停止派单。";
+	const queue = terminalKeys ? "Ctrl+Q" : "Enter";
+	if (!state.runtime?.steeringRunId) return `Esc 停止 · ${queue} 排队（当前任务结束后） · 当前步骤暂不接收引导`;
+	return runInputHint({ stop: "Esc", steer: terminalKeys ? "Enter" : "Ctrl/⌘+Enter", queue });
+}
+
 function shell(): string {
 	const runtime = state.runtime;
 	const running = isRunning(state);
-	const goalBlocksControls =
-		runtime?.goal?.status === "active" || runtime?.goal?.status === "budget-limited";
-	const planTitle = goalBlocksControls
-		? "持续目标进行中：计划模式已锁定；先在下方暂停或放弃目标"
-		: "";
+	const goalBlocksControls = runtime?.goal?.status === "active" || runtime?.goal?.status === "budget-limited";
+	const planTitle = runtime?.chatWorkRunning
+		? "请先停止派单或等待完成再切换计划模式"
+		: goalBlocksControls
+			? "持续目标进行中：计划模式已锁定；先在下方暂停或放弃目标"
+			: "";
 	const busyTitle = running
 		? runtime?.compaction?.running
 			? "正在整理上下文；完成或停止后可切换"
@@ -4722,7 +4735,7 @@ function shell(): string {
 		${control === false ? `<span class="badge readonly-badge">只读</span><button id="take-control">接管控制</button>` : ""}
 		${state.resourcesEnabled ? `<span class="badge trace-recording-badge" id="trace-recording-badge" title="请求轨迹正在记录到本机会话状态目录；可在设置或轨迹面板停止"><span class="trace-recording-text">记录中 · 请求轨迹</span><span class="trace-recording-short" aria-hidden="true">记录中</span></span>` : ""}
 		<div class="controls">
-			<label class="toggle" title="${esc(planTitle)}"><input type="checkbox" id="plan-toggle" aria-label="计划模式" ${runtime?.plan ? "checked" : ""} ${runtime && canSend() && !switchingSession && !goalBlocksControls ? "" : "disabled"}/> <span class="toggle-label">计划模式</span></label>
+			<label class="toggle" title="${esc(planTitle)}"><input type="checkbox" id="plan-toggle" aria-label="计划模式" ${runtime?.plan ? "checked" : ""} ${runtime && canSend() && !switchingSession && !runtime.chatWorkRunning && !goalBlocksControls ? "" : "disabled"}/> <span class="toggle-label">计划模式</span></label>
 			${runtime?.permissions === "full" ? `<span class="badge full-access-badge" id="full-access-badge" title="命令沙箱已关闭；可读写工作区外文件并访问网络；仅本会话生效，重启后不继承">${esc(approvalModeLabel("full"))} · 仅本会话</span>` : ""}
 			<md-icon-button class="theme-button" id="theme-toggle" toggle ${isDarkTheme() ? "selected" : ""} aria-label="深色主题" title="切换浅色或深色主题"><md-icon aria-hidden="true">dark_mode</md-icon><md-icon slot="selected" aria-hidden="true">light_mode</md-icon></md-icon-button>
 		</div>
@@ -4744,6 +4757,14 @@ function shell(): string {
 			${renderWorkspaceGroups(state.recentWorkspaces, state.cwd, openWorkspaceGroups, workspaceSessionGroups, !canSend() || switchingSession || presetSwitchBlocked())}
 		</aside>
 		<main class="chat" aria-label="工作区">
+			<div class="run-status" id="run-status" hidden>
+				<span id="reply-status" role="status"></span>
+				<span id="reply-elapsed" hidden></span>
+				<span id="reply-note" hidden></span>
+				<button type="button" id="reply-jump" hidden></button>
+				<button type="button" id="running-jobs" hidden></button>
+				${running ? `<button type="button" id="stop" aria-keyshortcuts="Escape" ${canSend() ? "" : "disabled"}>停止</button>` : ""}
+			</div>
 			${renderPresetSwitchReview()}
 			${renderPresetSwitchStatus()}
 			${control === false ? `<p class="readonly-note" role="note">只读窗口：可查阅当前项目的会话历史、搜索、文件预览和项目/记忆；输入、审批和修改需先<button type="button" data-take-control>接管控制</button>。</p>` : ""}
@@ -4759,8 +4780,8 @@ function shell(): string {
 			${
 				runtime?.queuedMessages?.length
 					? `<section class="message-queue" aria-label="待发送消息">
-				<strong>待发送 · ${runtime.queuedMessages.length}</strong>
-				<ul>${runtime.queuedMessages.map(item => `<li><span>${item.delivery === "steer" ? "引导 · " : ""}${esc(item.text)}</span><button type="button" data-remove-queued="${esc(item.id)}" ${canSend() ? "" : "disabled"}>撤回</button></li>`).join("")}</ul>
+				<strong>引导 ${runtime.queuedMessages.filter(item => item.delivery === "steer").length} · 后续 ${runtime.queuedMessages.filter(item => !item.delivery).length}</strong>
+				<ul>${runtime.queuedMessages.map(item => `<li><span>${item.delivery === "steer" ? "引导 · " : "后续 · "}${esc(item.text)}</span><button type="button" data-pause-queued="${esc(item.id)}" ${canSend() ? "" : "disabled"}>撤回并保留</button><button type="button" data-remove-queued="${esc(item.id)}" ${canSend() ? "" : "disabled"}>丢弃</button></li>`).join("")}</ul>
 			</section>`
 					: ""
 			}
@@ -4772,7 +4793,7 @@ function shell(): string {
 				<ul>${runtime.pausedMessages
 					.map(
 						item => `<li data-paused-id="${esc(item.id)}">
-					<div class="paused-content"><span class="paused-label">${item.queue === "steer" ? "引导未送达" : "排队等待上一轮结束"}</span><span class="paused-text">${esc(item.text)}</span>${item.imageCount ? `<span>含 ${item.imageCount} 张图片，继续会保留图片。文字草稿不支持图片。</span>` : ""}</div>
+					<div class="paused-content"><span class="paused-label">${item.queue === "steer" ? "引导未送达" : "后续已暂停"}</span><span class="paused-text">${esc(item.text)}</span>${item.imageCount ? `<span>含 ${item.imageCount} 张图片，继续会保留图片。文字草稿不支持图片。</span>` : ""}</div>
 					<div class="paused-actions"><button type="button" data-resume-paused="${esc(item.id)}" ${canSend() ? "" : "disabled"}>继续</button><button type="button" data-draft-paused="${esc(item.id)}" ${canSend() && !item.imageCount && !taskDraftChoicePending() && !draftConflict && !draftConflictRead && !draftNeedsServer ? "" : "disabled"}>转为草稿</button><button type="button" data-discard-paused="${esc(item.id)}" ${canSend() ? "" : "disabled"}>丢弃</button></div>
 				</li>`,
 					)
@@ -4785,13 +4806,6 @@ function shell(): string {
 			</section>`
 					: ""
 			}
-			<div class="run-status" id="run-status" hidden>
-				<span id="reply-status" role="status"></span>
-				<span id="reply-elapsed" hidden></span>
-				<span id="reply-note" hidden></span>
-				<button type="button" id="reply-jump" hidden></button>
-				<button type="button" id="running-jobs" hidden></button>
-			</div>
 			${renderRuntimeStrip()}
 			<form class="composer" id="composer">
 				${renderWorkbenchCommands()}
@@ -4803,7 +4817,7 @@ function shell(): string {
 				<textarea id="draft" rows="2" aria-label="输入任务" aria-autocomplete="list" ${!state.session || mainDraftEdit({ allowUnclaimed: true }).readonly ? "readonly" : ""}
 					aria-controls="${visibleWorkbenchCommands().length ? "slash-list" : "skill-list"}"
 					placeholder="${control === false ? "只读窗口；接管控制后可输入" : "输入任务，/ 命令，$ 技能，Shift+Enter 换行"}"></textarea>
-				${running && canSend() ? `<p class="run-input-hint" id="run-input-hint" role="note">${esc(runInputHint({ stop: "Esc", steer: "Ctrl/⌘+Enter", queue: "Enter" }))}</p>` : ""}
+				${running && canSend() ? `<p class="run-input-hint" id="run-input-hint" role="note">${esc(runningInputHint())}</p>` : ""}
 				<div class="composer-toolbar">
 					${renderModelControls()}
 					${renderPermissionControl()}
@@ -4817,8 +4831,7 @@ function shell(): string {
 					</div>
 					<div class="composer-send">
 						<span class="draft-status">${draftConflict ? "请先处理草稿冲突" : control !== true && draftDirty ? "草稿仅保存在本标签页（未接管）" : draftStatus === "saved" ? "草稿已保存" : draftStatus === "saving" ? "保存中…" : draftStatus === "failed" ? "草稿尚未保存" : ""}</span>
-						${running ? `<button type="button" id="stop" aria-keyshortcuts="Escape" ${canSend() ? "" : "disabled"}>停止</button>` : ""}
-						${running && runtime?.steeringRunId && !runtime.chatWorkRunning ? `<button type="button" id="steer-current-task" aria-keyshortcuts="Control+Enter Meta+Enter" title="在当前任务的下一次可接收时机应用这条消息" ${canSend() && !unconfirmedSubmit() && !submitPending && !switchingSession && !modelChangePending && !draftConflict && !taskDraftChoicePending() ? "" : "disabled"}>引导当前任务</button>` : ""}
+						${running && runtime?.steeringRunId && !runtime.chatWorkRunning ? `<button type="button" id="steer-current-task" aria-keyshortcuts="${terminalKeys ? "Enter" : "Control+Enter Meta+Enter"}" title="在当前任务的下一次可接收时机应用这条消息" ${canSend() && !unconfirmedSubmit() && !submitPending && !switchingSession && !modelChangePending && !draftConflict && !taskDraftChoicePending() ? "" : "disabled"}>引导当前任务</button>` : ""}
 						<button type="submit" class="primary" ${runtime && canSend() && !unconfirmedSubmit() && !submitPending && !switchingSession && !modelChangePending && !runtime.chatWorkRunning && !draftConflict && !taskDraftChoicePending() ? "" : "disabled"}>${submitPending ? "发送中…" : runtime?.chatWorkRunning ? "正在处理聊天派单" : running ? "排队发送" : "发送"}</button>
 					</div>
 				</div>
@@ -6105,6 +6118,9 @@ function renderSideChatPanel(): string {
 		<div class="side-messages" data-scope="${esc(sideChatKey() ?? "")}" role="region" aria-label="聊天窗消息">${messages}</div>
 		${view?.error ? `<p role="alert">${esc(view.error)}</p>` : ""}
 		<form class="side-form" id="side-form">
+			<label class="toggle"><input type="checkbox" id="side-discussion" ${view?.allowDispatch ? "" : "checked"} ${!view || !canSend() || busy ? "disabled" : ""}>仅讨论</label>
+			<span class="task-meta">${view?.allowDispatch ? "本条可申请派单，核对并确认后才会交给工作区。停止回复不会停止已派出的任务。" : "不会派单。取消勾选可为下一条消息申请工作区执行。"}</span>
+			${state.runtime?.chatWorkRunning ? '<button type="button" id="side-view-work">查看或停止工作区派单</button>' : ""}
 			<textarea id="side-input" rows="2" aria-label="聊天消息" placeholder="输入聊天消息"></textarea>
 			<div class="task-actions">
 				<button type="submit" class="primary" ${view && canSend() && !sideRequest && !switchingSession && !view.soulWrite?.pending && view.historyState !== "loading" ? "" : "disabled"}>${busy ? "等回复…" : view?.historyState === "loading" ? "读取历史…" : "发送"}</button>
@@ -6497,6 +6513,7 @@ function renderRuntimePanel(): string {
 			${state.resourcesEnabled && !pending ? `<div class="task-actions"><button type="button" id="traces-stop" ${canSend() ? "" : "disabled"}>停止记录轨迹</button></div>` : ""}
 			${traceConsent ? renderTraceConsent() : ""}`;
 		})()}
+		<label class="runtime-row"><input type="checkbox" id="terminal-keys" ${terminalKeys ? "checked" : ""}> 使用终端默认快捷键（运行中 Enter 引导，Ctrl+Q 排队，仅此浏览器）</label>
 		<div class="runtime-row">计划模式：${runtime?.plan ? "开" : "关"} · 权限：${runtime ? esc(approvalModeLabel(runtime.permissions)) : "-"}（授权可在输入框下方切换${runtime?.permissions === "full" ? "；完整授权仅本会话" : ""}）</div>
 		<div class="runtime-row">预设：<select id="preset-select" title="${esc(presetSwitchBlocked() ? (runtime?.compaction?.running ? "正在整理上下文；完成或停止后可切换" : runtime?.retry ? "正在自动重试模型请求；完成或停止后可切换" : pausedMessageCount() ? "还有已暂停消息：先「继续」或「丢弃」，再切换" : "当前会话忙，结束后可切换") : "切换会重启工作进程并载入新预设")}" ${canSend() && !switchingSession && !presetSwitchBlocked() ? "" : "disabled"}>${state.presets
 			.map(
@@ -7277,14 +7294,25 @@ function renderApprovalDiff(lines: string[], id: string): string {
 	return `<pre class="approval-diff" id="${esc(id)}">${text}</pre>`;
 }
 
-function renderFileApprovalHead(preview: FileApprovalPreview): string {
+function renderFileApprovalHead(preview: FileApprovalPreview, id: string, tool?: string, cwd?: string): string {
 	const operation = {
 		create: "创建文件",
 		overwrite: "覆盖文件",
 		replace: preview.replaceAll ? "替换全部匹配片段" : "替换一个匹配片段",
 	}[preview.operation];
-	return `<h3>允许${operation}？</h3>
-		<p class="approval-target"><code>${esc(preview.target)}</code></p>`;
+	const root = (cwd ?? state.cwd)?.replace(/[\\/]+$/, "");
+	const name =
+		root && (preview.target.startsWith(root + "/") || preview.target.startsWith(root + "\\"))
+			? preview.target.slice(root.length + 1)
+			: preview.target;
+	const target =
+		name && name !== preview.target
+			? `<details class="approval-details approval-target" id="${esc(id)}-path">
+			<summary>完整路径 · <code>${esc(name)}</code></summary>
+			<code>${esc(preview.target)}</code>
+		</details>`
+			: `<p class="approval-target"><code>${esc(preview.target)}</code></p>`;
+	return `<h3>允许${operation}？${tool ? ` · ${esc(tool)}` : ""}</h3>${target}`;
 }
 
 function renderFileApprovalBody(preview: FileApprovalPreview, id: string): string {
@@ -7315,10 +7343,6 @@ function renderFileApprovalBody(preview: FileApprovalPreview, id: string): strin
  * Explains what will happen and why the user was asked. The exact target (the
  * complete command) is never replaced by the 2,000-character `detail`
  * summary; full parameters stay in a collapsed detail.
- *
- * The pinned head keeps the operation and (for a single-line target) the path
- * visible while the body scrolls; command bodies and long parameters go in
- * the scroll region.
  */
 function renderApprovalSummaryHead(summary: ApprovalSummary): string {
 	const kind = APPROVAL_KIND_LABELS[summary.kind];
@@ -7329,16 +7353,16 @@ function renderApprovalSummaryHead(summary: ApprovalSummary): string {
 	return `<p class="approval-action">操作：<strong>${esc(summary.tool)}</strong> · ${esc(kind)}</p>${target}`;
 }
 
-function renderApprovalSummaryBody(summary: ApprovalSummary, requestId: string, includeParameters: boolean): string {
+function renderApprovalSummaryBody(summary: ApprovalSummary, requestId: string, hasPreview: boolean): string {
 	const review = summary.review.manual
 		? "手动授权模式：没有运行自动审核，所以需要你确认。"
 		: `自动审核判定为风险${APPROVAL_RISK_LABELS[summary.review.risk]}：${summary.review.reason}`;
 	const target =
-		summary.kind === "execute" || summary.target.includes("\n")
+		!hasPreview && (summary.kind === "execute" || summary.target.includes("\n"))
 			? `<pre class="approval-command" id="approval-command-${esc(requestId)}">${esc(summary.target)}</pre>`
 			: "";
 	const parameters =
-		includeParameters && summary.parameters && Object.keys(summary.parameters).length
+		summary.parameters && Object.keys(summary.parameters).length
 			? `<details class="approval-details" id="approval-params-${esc(requestId)}">
 				<summary>完整参数（JSON；敏感值已遮盖，过大时省略）</summary>
 				<pre>${esc(JSON.stringify(summary.parameters, null, 2))}</pre>
@@ -7379,25 +7403,20 @@ function renderInteraction(pending: WorkbenchState["pending"][number]): string {
 				<pre>${esc(pending.detail)}</pre>
 			</details>`
 			: "";
-	const pinned = `${
-		filePreview ? renderFileApprovalHead(filePreview) : `<h3>${esc(pending.title)}</h3>`
-	}${summary ? renderApprovalSummaryHead(summary) : ""}`;
-	const scroll = `${
-		filePreview
-			? `${renderFileApprovalBody(filePreview, detailId)}${
-					summary ? renderApprovalSummaryBody(summary, pending.requestId, true) : ""
-				}`
-			: summary
-				? renderApprovalSummaryBody(summary, pending.requestId, true)
-				: pending.detail
-					? `<pre>${esc(pending.detail)}</pre>`
-					: ""
-	}${exactTarget}`;
+	const head = filePreview
+		? renderFileApprovalHead(filePreview, detailId, summary?.tool, summary?.cwd)
+		: `<h3>${esc(pending.title)}</h3>${summary ? renderApprovalSummaryHead(summary) : ""}`;
+	const detail = summary
+		? renderApprovalSummaryBody(summary, pending.requestId, Boolean(filePreview))
+		: !filePreview && pending.detail
+			? `<pre>${esc(pending.detail)}</pre>`
+			: "";
+	const scroll = `${filePreview ? renderFileApprovalBody(filePreview, detailId) : ""}${detail}${exactTarget}`;
 	const request = `data-request="${esc(pending.requestId)}"`;
 	const target = `id="interaction-${esc(pending.requestId)}" tabindex="-1"`;
-	// The pinned head keeps the operation/target visible; only the diff,
-	// command body and parameters scroll. The decision row stays outside.
-	const body = `<div class="interaction-body" id="interaction-body-${esc(pending.requestId)}" tabindex="0" aria-label="待处理详情"><div class="interaction-pinned">${pinned}</div><div class="interaction-scroll">${scroll}</div></div>`;
+	// A wrapped target can exceed the entire preview height. Keep it in the
+	// same scroll flow as the diff, with the decisions outside the body.
+	const body = `<div class="interaction-body" id="interaction-body-${esc(pending.requestId)}" tabindex="0" aria-label="待处理详情">${head}${scroll}</div>`;
 	const lockedNote = locked
 		? `<p class="interaction-locked" role="note">只读窗口：审批和回答需要控制权。<button type="button" data-take-control>接管控制</button></p>`
 		: "";
@@ -7416,10 +7435,14 @@ function renderInteraction(pending: WorkbenchState["pending"][number]): string {
 		// filtered below); the answer is sent as an interaction answer frame,
 		// never as a chat message and never twice.
 		return `<div class="interaction${locked ? " is-locked" : ""}" ${target}>${body}${lockedNote}${pendingNote}<div class="interaction-actions">${options}
-			<form class="free-answer-form" data-question-form="${esc(pending.requestId)}">
+			${
+				pending.sideChannelId && pending.options?.some(option => option.value === SIDE_CHAT_DISPATCH)
+					? ""
+					: `<form class="free-answer-form" data-question-form="${esc(pending.requestId)}">
 				<input id="answer-${esc(pending.requestId)}" class="free-answer" ${request} value="${esc(answerDrafts.get(pending.requestId) ?? "")}" ${disabled} aria-label="输入自己的回答" autocomplete="off" placeholder="或输入自己的回答" />
 				<button type="submit" class="primary" ${disabled}>${answerPending ? "已提交…" : "回答"}</button>
-			</form>
+			</form>`
+			}
 			<button type="button" data-answer="cancel" ${request} ${disabled}>取消</button></div></div>`;
 	}
 	const disabled = locked || answerPending ? "disabled" : "";
@@ -8106,12 +8129,14 @@ async function sendSideChat(text: string): Promise<void> {
 	// history read so its response cannot overwrite this turn.
 	view.historyToken = (view.historyToken ?? 0) + 1;
 	const request = { scope, channelId: sideChannelId, view, stopping: false };
+	const allowDispatch = view.allowDispatch === true;
+	view.allowDispatch = false;
 	sideRequest = request;
 	view.error = undefined;
 	render();
 	const result = await awaitCommand(
 		manualCommand(
-			{ type: "sidechat.submit", target: scope, channelId: request.channelId, prompt: text },
+			{ type: "sidechat.submit", target: scope, channelId: request.channelId, prompt: text, allowDispatch },
 			"sidechat-",
 		),
 		120_000,
@@ -9558,6 +9583,16 @@ function bind(): void {
 			});
 		});
 	}
+	appRoot.querySelector("#side-discussion")?.addEventListener("change", event => {
+		const view = sideChatView();
+		if (!view || sideRequest || !canSend()) return;
+		view.allowDispatch = !(event.currentTarget as HTMLInputElement).checked;
+		render();
+	});
+	appRoot.querySelector("#side-view-work")?.addEventListener("click", () => {
+		closePanel();
+		document.getElementById("stop")?.focus();
+	});
 	appRoot.querySelector("#side-form")?.addEventListener("submit", event => {
 		event.preventDefault();
 		if (composing) return;
@@ -9800,6 +9835,15 @@ function bind(): void {
 		const command = setPlanCommand(state, (event.target as HTMLInputElement).checked, context());
 		if (command) send(command);
 	});
+	appRoot.querySelector("#terminal-keys")?.addEventListener("change", event => {
+		terminalKeys = (event.currentTarget as HTMLInputElement).checked;
+		try {
+			window.localStorage?.setItem(terminalKeysKey, String(terminalKeys));
+		} catch {
+			// Keep the preference for this tab if browser storage is unavailable.
+		}
+		render();
+	});
 	appRoot.querySelector("#preset-select")?.addEventListener("change", event => {
 		const select = event.currentTarget as HTMLSelectElement;
 		const target = select.value;
@@ -9916,6 +9960,19 @@ function bind(): void {
 	});
 	textarea?.addEventListener("keydown", event => {
 		if (event.isComposing || composing || event.keyCode === 229) return;
+		if (
+			terminalKeys &&
+			isRunning(state) &&
+			event.ctrlKey &&
+			!event.metaKey &&
+			!event.altKey &&
+			!event.shiftKey &&
+			event.key.toLowerCase() === "q"
+		) {
+			event.preventDefault();
+			if (!event.repeat && !parseWorkbenchSlash(draft)) submit();
+			return;
+		}
 		if (event.key === "Enter" && !event.shiftKey && (event.ctrlKey || event.metaKey) && isRunning(state)) {
 			event.preventDefault();
 			submit("steer");
@@ -9964,6 +10021,7 @@ function bind(): void {
 		} else if (event.key === "Enter" && !event.shiftKey) {
 			event.preventDefault();
 			if (skills.length) selectSkill(Math.min(skillIndex, skills.length - 1));
+			else if (terminalKeys && isRunning(state) && !parseWorkbenchSlash(draft)) submit("steer");
 			else submit();
 		}
 	});
@@ -10126,6 +10184,14 @@ function bind(): void {
 		const command = stopCommand(state, context());
 		if (command) send(command);
 	});
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-pause-queued]")) {
+		button.addEventListener("click", () => {
+			const queueId = button.dataset.pauseQueued;
+			const target = state.runtime?.scope;
+			if (queueId && target && canSend())
+				send(manualCommand({ type: "chat.queue.pause", target, queueId }, "pause-"));
+		});
+	}
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-remove-queued]")) {
 		button.addEventListener("click", () => {
 			const queueId = button.dataset.removeQueued;
@@ -10429,6 +10495,18 @@ const shortcuts = {
 	escape: (event: KeyboardEvent) =>
 		event.key === "Escape" && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey,
 };
+
+// Dismiss without replacing the target of a pointer or input event.
+function dismissNavigation(event: Event): void {
+	if (!moreNavigationOpen || !(event.target instanceof Element)) return;
+	if (event.target.closest("#toggle-more-navigation, #navigation-secondary")) return;
+	moreNavigationOpen = false;
+	const toggle = document.getElementById("toggle-more-navigation");
+	toggle?.setAttribute("aria-expanded", "false");
+	if (!secondaryDestinations.some(([id]) => id === activePanel)) toggle?.classList.remove("active");
+	document.getElementById("navigation-secondary")?.setAttribute("data-open", "false");
+}
+for (const type of ["pointerdown", "focusin", "click", "input"]) document.addEventListener(type, dismissNavigation);
 
 window.addEventListener("keydown", event => {
 	if (modelPicker.visible || event.defaultPrevented || event.isComposing || composing || event.keyCode === 229) return;

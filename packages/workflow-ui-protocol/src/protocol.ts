@@ -929,6 +929,9 @@ export interface TraceCompareWire {
 	truncated: boolean;
 }
 
+/** A one-shot answer to the worker's frozen proposal, never a general permission grant. */
+export const SIDE_CHAT_DISPATCH = "sidechat-dispatch";
+
 export interface SideChatWorkWire {
 	id: string;
 	channelId: string;
@@ -1165,6 +1168,7 @@ export type GuiCommand = GuiCommandMeta &
 				| { delivery?: undefined }
 				| { delivery: "steer"; steeringRunId: string }
 		  ))
+		| { type: "chat.queue.pause"; target: RuntimeScope; queueId: string }
 		| { type: "chat.queue.remove"; target: RuntimeScope; queueId: string }
 		| { type: "chat.paused.draft"; target: RuntimeScope; pauseId: string; expectedRevision: number }
 		| { type: "chat.paused.resume"; target: RuntimeScope; pauseId: string }
@@ -1193,7 +1197,7 @@ export type GuiCommand = GuiCommandMeta &
 		| { type: "mode.setCode"; target: RuntimeScope; mode: CodeMode }
 		| { type: "permissions.set"; target: RuntimeScope; mode: ApprovalMode; confirmed?: boolean }
 		| { type: "traces.setEnabled"; target: RuntimeScope; enabled: boolean }
-		| { type: "sidechat.submit"; target: RuntimeScope; channelId: string; prompt: string }
+		| { type: "sidechat.submit"; target: RuntimeScope; channelId: string; prompt: string; allowDispatch?: boolean }
 		| { type: "sidechat.stop"; target: RuntimeScope; channelId: string }
 		| { type: "sidechat.work"; target: RuntimeScope; channelId: string }
 		| { type: "sidechat.history"; target: RuntimeScope; channelId: string }

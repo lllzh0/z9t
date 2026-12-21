@@ -4,6 +4,7 @@
 
 ### Added
 
+- Terminal applications can customize the queue edit hint.
 - Editors can save and restore the caret in expanded drafts, including multiline pastes and collapsed reference chips.
 
 - Added optional workspace frame decoration with docked input while preserving transcript scrollback and click targets.

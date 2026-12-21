@@ -756,6 +756,7 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 			}
 			break;
 		}
+		case "chat.queue.pause":
 		case "chat.queue.remove":
 			requireTarget(input, "runtime");
 			requireString(input, "queueId", "", MAX_ID_CHARS);
@@ -858,6 +859,7 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 			requireTarget(input, "runtime");
 			requireString(input, "channelId", "", MAX_ID_CHARS);
 			requireString(input, "prompt", "", MAX_PROMPT_CHARS);
+			optionalBoolean(input, "allowDispatch", "");
 			break;
 		case "sidechat.stop":
 		case "sidechat.work":

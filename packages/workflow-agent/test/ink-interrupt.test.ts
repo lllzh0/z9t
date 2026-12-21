@@ -7,7 +7,7 @@ import { fixture, HOST_TEST_TIMEOUT } from "./helpers";
 
 for (const control of ["escape", "palette"] as const)
 	test.skipIf(process.platform === "win32")(
-		`${control} stop restores queued input beside the draft without sending another model request`,
+		`${control} stop keeps steer and follow-up separate from the draft without sending another model request`,
 		async () => {
 			const f = await fixture();
 			f.stallChild();
@@ -54,7 +54,23 @@ for (const control of ["escape", "palette"] as const)
 				send("STALL_CHILD\r");
 				await wait(() => f.requests.length === 1 && screen().includes("执行中"), "stream");
 				send("QUEUED_TASK\x11");
-				await wait(() => screen().includes("排队 1"), "queued");
+				await wait(() => screen().includes("后续 1"), "queued");
+				send("STEER_NOW\r");
+				const header = () => terminal.getViewport()[0] ?? "";
+				await wait(() => header().includes("引导 1，后续 1"), "separate counts");
+				const pick = async (choice: string) => {
+					send("\x1b[1;3A");
+					await wait(() => screen().includes("管理待发消息"), "dequeue");
+					send(choice + "\r");
+				};
+				if (control === "palette") {
+					await pick("编辑 后续");
+					await wait(() => screen().includes("› QUEUED_TASK") && header().includes("引导 1，后续 0"), "edit");
+					send("_EDITED\x11");
+					await wait(() => header().includes("引导 1，后续 1"), "requeue");
+					await pick("撤回 引导");
+					await wait(() => header().includes("引导 0，后续 1") && screen().includes("暂存引导"), "withdraw");
+				}
 				send("UNSENT_DRAFT");
 				await wait(() => screen().includes("› UNSENT_DRAFT"), "draft");
 				// The run effect hint must stay visible after text replaces the placeholder.
@@ -72,9 +88,29 @@ for (const control of ["escape", "palette"] as const)
 				// Allow the aborted turn's maintenance/queue drain to settle.
 				await Bun.sleep(250);
 				expect(f.requests).toHaveLength(1);
-				expect(screen()).toContain("› QUEUED_TASK");
-				expect(screen()).toContain("UNSENT_DRAFT");
-				expect(screen()).not.toContain("排队 1");
+				expect(screen()).toContain("› UNSENT_DRAFT");
+				expect(screen()).toContain("暂存引导");
+				expect(screen()).toContain("暂存后续");
+				expect(screen()).not.toContain("After yield");
+				await pick("恢复 引导");
+				await wait(() => screen().includes("已有草稿"), "protect draft");
+				expect(screen()).toContain("› UNSENT_DRAFT");
+				send("\x15");
+				await wait(() => !screen().includes("› UNSENT_DRAFT"), "clear draft");
+				if (control === "escape") {
+					send("/new\r");
+					await wait(() => screen().includes("已开始空白会话"), "new session");
+					expect(screen()).not.toContain("STEER_NOW");
+					expect(screen()).not.toContain("QUEUED_TASK");
+					send(`/resume ${f.requestHeaders[0]!.sessionId}\r`);
+					await wait(() => screen().includes("暂存后续"), "resume");
+				}
+				const follow = control === "palette";
+				await pick(follow ? "恢复 后续" : "恢复 引导");
+				await wait(() => screen().includes(follow ? "› QUEUED_TASK_EDITED" : "› STEER_NOW"), "restore one");
+				expect(screen()).toContain(follow ? "暂存引导" : "暂存后续");
+				expect(screen()).not.toContain(follow ? "暂存后续" : "暂存引导");
+				expect(f.requests).toHaveLength(1);
 			} finally {
 				child.kill();
 				await child.exited;

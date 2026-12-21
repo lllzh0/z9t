@@ -33,6 +33,8 @@ type SkillPromptOptions = {
 
 interface InvokeSkillCommandOptions {
 	propagateErrors?: boolean;
+	/** Keep the user-facing invocation editable when an input hook translated it to /skill:. */
+	queueChipText?: string;
 	/** Preflight dropped this skill before it could start or enter a queue. */
 	onDispatchDropped?: () => void;
 	queueOnly?: boolean;
@@ -67,6 +69,7 @@ export async function buildSkillCommandPrompt(
 	text: string,
 	streamingBehavior: "steer" | "followUp",
 	images?: ImageContent[],
+	queueChipText = text,
 ): Promise<BuiltSkillCommandPrompt | undefined> {
 	const parsed = parseSkillInvocation(text);
 	if (!parsed) return undefined;
@@ -85,7 +88,7 @@ export async function buildSkillCommandPrompt(
 			details: built.details,
 			attribution: "user",
 		},
-		options: { streamingBehavior, queueChipText: text },
+		options: { streamingBehavior, queueChipText },
 	};
 }
 
@@ -98,7 +101,13 @@ export async function invokeSkillCommandFromText(
 ): Promise<boolean> {
 	let optimistic = false;
 	try {
-		const built = await buildSkillCommandPrompt(ctx, text, streamingBehavior, options?.images);
+		const built = await buildSkillCommandPrompt(
+			ctx,
+			text,
+			streamingBehavior,
+			options?.images,
+			options?.queueChipText,
+		);
 		if (!built) return false;
 		const promptOptions = options?.queueOnly
 			? { ...built.options, queueOnly: true, onPromptQueued: options.onPromptQueued }

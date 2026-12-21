@@ -23,7 +23,7 @@ import type { CompactOptions, PlanReviewChoice, PlanReviewRequestedEvent } from 
 import type { Skill } from "../extensibility/skills";
 import type { MCPManager } from "../mcp";
 import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
-import type { AgentSession } from "../session/agent-session";
+import type { AgentSession, RestoredQueuedMessage } from "../session/agent-session";
 import type { CompactMode } from "../session/compact-modes";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import type { HistoryStorage } from "../session/history-storage";
@@ -138,6 +138,12 @@ export interface InteractiveModeContext {
 	ui: TUI;
 	chatContainer: TranscriptContainer;
 	pendingMessagesContainer: Container;
+	/** Embedded hosts may keep unsent messages separately instead of merging them into the draft. */
+	queueControls?: {
+		pause(steering: RestoredQueuedMessage[], followUp: RestoredQueuedMessage[]): void;
+		edit(): void;
+		render(): Component | undefined;
+	};
 	statusContainer: Container;
 	/** Whether the status/working row rendered lines in the latest frame; the band composer's editor top gap collapses only then. */
 	readonly statusRowOccupied: boolean;

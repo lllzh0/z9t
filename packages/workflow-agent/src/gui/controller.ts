@@ -155,6 +155,7 @@ export interface RuntimePort {
 	compact?(): Promise<{ started: boolean }>;
 	dismissRecovery?(entryId: string): void;
 	queuedMessages?(): NonNullable<RuntimeSnapshot["queuedMessages"]>;
+	pauseQueuedMessage?(id: string): Promise<boolean>;
 	removeQueuedMessage?(id: string): boolean;
 	pausedMessages?(): NonNullable<RuntimeSnapshot["pausedMessages"]>;
 	/** True while the last stop could not confirm the main turn stopped. */
@@ -175,7 +176,7 @@ export interface RuntimePort {
 	setPermissions(mode: ApprovalMode, options?: { confirmed?: boolean }): Promise<string | undefined>;
 	selectModel(model: ModelSelection): Promise<void>;
 	setTracesEnabled(enabled: boolean): Promise<{ enabled: boolean; warning?: string }>;
-	sidechatSubmit(channelId: string, prompt: string): Promise<SideChatReplyWire>;
+	sidechatSubmit(channelId: string, prompt: string, allowDispatch: boolean): Promise<SideChatReplyWire>;
 	sidechatStop(channelId: string): Promise<void>;
 	sidechatWork?(channelId: string): Promise<SideChatWorkWire[]>;
 	sidechatHistory?(channelId: string): Promise<SideChatHistoryWire>;
@@ -508,6 +509,10 @@ export class GuiController {
 				if (!runtime.dismissRecovery) fail("unsupported", "当前运行不支持忽略失败恢复");
 				runtime.dismissRecovery(command.recoveryId);
 				return { dismissed: true };
+			case "chat.queue.pause":
+				if (!runtime.pauseQueuedMessage) fail("unsupported", "当前运行不支持暂停排队消息");
+				if (!(await runtime.pauseQueuedMessage(command.queueId))) fail("refused", "这条消息已开始发送或已撤回。");
+				return undefined;
 			case "chat.queue.remove":
 				if (!runtime.removeQueuedMessage) fail("unsupported", "当前运行不支持撤回排队消息");
 				if (!runtime.removeQueuedMessage(command.queueId)) fail("refused", "这条消息已开始发送或已撤回。");
@@ -598,7 +603,13 @@ export class GuiController {
 				// the browser just changed; a failure leaves the old state in place.
 				return { traces: await runtime.setTracesEnabled(command.enabled) };
 			case "sidechat.submit":
-				return { sidechat: await runtime.sidechatSubmit(command.channelId, command.prompt) };
+				return {
+					sidechat: await runtime.sidechatSubmit(
+						command.channelId,
+						command.prompt,
+						command.allowDispatch === true,
+					),
+				};
 			case "sidechat.work": {
 				const [sidechatWork, sidechatSoul] = await Promise.all([
 					runtime.sidechatWork?.(command.channelId),

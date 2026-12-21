@@ -208,6 +208,32 @@ test("an empty prompt and concurrent submits are rejected before inference", asy
 	}
 });
 
+test("side chat ignores unsolicited dispatches and cancellation cannot enqueue model-proposed work", async () => {
+	const { dir, session, cleanup } = await fixture();
+	const proposals: string[] = [];
+	const service = new SideChatService({
+		session,
+		scope: () => scope,
+		dir,
+		persona: async ({ text }) => ({ task: text, replyText: "已开始", assistantMessage: {} }),
+		confirmWork: async ({ task }) => {
+			proposals.push(task);
+			return undefined;
+		},
+	});
+	try {
+		await service.submit(scope, "main", "旧版请求");
+		await service.submit(scope, "main", "仅讨论", undefined, false);
+		expect(await service.work(scope, "main")).toEqual([]);
+		const cancelled = await service.submit(scope, "main", "派单申请", undefined, true);
+		expect(proposals).toEqual(["派单申请"]);
+		expect(cancelled.replyText).not.toContain("已开始");
+		expect(await service.work(scope, "main")).toEqual([]);
+	} finally {
+		await cleanup();
+	}
+});
+
 test("chat can keep talking while dispatched work runs and its result stays in the originating channel", async () => {
 	const { dir, session, cleanup } = await fixture();
 	const started = Promise.withResolvers<void>();
@@ -223,9 +249,10 @@ test("chat can keep talking while dispatched work runs and its result stays in t
 			assistantMessage: { role: "assistant" },
 			...(text === "帮我查构建" ? { task: "查构建" } : {}),
 		}),
-		runWork: async ({ id, task, original, onStarted }) => {
+		confirmWork: async () => ({ mode: "execute", approvalMode: "manual" }),
+		runWork: async ({ id, task, mode, approvalMode, onStarted }) => {
 			runId = id;
-			expect([task, original]).toEqual(["查构建", "帮我查构建"]);
+			expect([task, mode, approvalMode]).toEqual(["查构建", "execute", "manual"]);
 			onStarted();
 			started.resolve();
 			return finish.promise;
@@ -237,7 +264,7 @@ test("chat can keep talking while dispatched work runs and its result stays in t
 		},
 	});
 	try {
-		const first = await service.submit(scope, "personal", "帮我查构建");
+		const first = await service.submit(scope, "personal", "帮我查构建", undefined, true);
 		expect(first.work?.status).toBe("queued");
 		await started.promise;
 		expect(runId).toBe(first.work!.id);
@@ -276,7 +303,7 @@ test("permanent delete purges only that session's records, souls and work receip
 			scope: () => scope,
 			run: async () => ({ status: "completed" as const }),
 		});
-		await queue.enqueue(scope, "work-only", "执行任务", "原始请求");
+		await queue.enqueue({ scope, channelId: "work-only", task: "执行任务", mode: "execute", approvalMode: "manual" });
 		for (let attempt = 0; attempt < 100; attempt++) {
 			if ((await queue.list(scope, "work-only"))[0]?.status === "completed") break;
 			await Bun.sleep(5);
