@@ -1,5 +1,5 @@
 import { replaceTabs } from "@oh-my-pi/pi-tui";
-import { PREVIEW_LIMITS, shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
+import { expandKeyHint, PREVIEW_LIMITS, shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
 import { truncateMiddle } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import { formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { Job } from "../processes/supervisor";
@@ -24,7 +24,7 @@ export function formatCommandOutput(text: string, expanded = false): string {
 		maxHeadLines: expanded ? PREVIEW_LIMITS.OUTPUT_EXPANDED : 2,
 		maxHeadBytes: expanded ? 2_000 : 500,
 	});
-	return `${preview.content}${preview.truncated ? `\n…预览已截断；${expanded ? "可用 job_output 按游标读取保留日志。" : "Ctrl+O 展开更多输出。"}` : ""}`;
+	return `${preview.content}${preview.truncated ? `\n…预览已截断；${expanded ? "可用 job_output 按游标读取保留日志。" : `${expandKeyHint()} 展开更多输出。`}` : ""}`;
 }
 
 /** Display only: never changes model-facing output, job state, or the original log cursor. */

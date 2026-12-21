@@ -375,6 +375,18 @@ button.primary:hover:not(:disabled) {
 .empty {
 	color: var(--muted);
 }
+.session-start {
+	margin: auto;
+	text-align: center;
+	overflow-wrap: anywhere;
+}
+.session-start p {
+	margin: 0 0 0.65rem;
+}
+.session-start .task-actions {
+	justify-content: center;
+	align-items: center;
+}
 .demo-badge {
 	background: color-mix(in srgb, var(--accent) 14%, var(--panel-2));
 	border-color: var(--accent);

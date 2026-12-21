@@ -1211,6 +1211,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	omfgContainer: Container;
 	cleanseContainer: Container;
 	errorBannerContainer: Container;
+	/** Embedded hosts may supply next steps without changing the provider's original error. */
+	pinnedErrorHint?: (message: string) => string;
 	modelCycleContainer: Container;
 	deferredCommandContainer: Container;
 	/** The docked `/changelog`-style command report, just above the editor; Esc clears it. */
@@ -7490,7 +7492,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	showPinnedError(message: string): void {
 		this.#hidePlanReview();
 		this.errorBannerContainer.clear();
-		this.errorBannerContainer.addChild(new ErrorBannerComponent(message, () => this.clearPinnedError()));
+		this.errorBannerContainer.addChild(
+			new ErrorBannerComponent(message, () => this.clearPinnedError(), this.pinnedErrorHint?.(message)),
+		);
 		this.ui.requestRender();
 	}
 

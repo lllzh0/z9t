@@ -40,6 +40,7 @@ class FakeClient {
 	waitReadyError?: Error;
 	/** Blocks waitReady until released; lets tests hold a swap in flight. */
 	waitGate?: Promise<void>;
+	reviewGate?: Promise<void>;
 	reportedSnapshot = snapshot;
 	closed = false;
 	projectId = "project-1";
@@ -75,6 +76,7 @@ class FakeClient {
 
 	async execute(command: GuiCommand): Promise<CommandResult> {
 		this.commands.push(command);
+		if (command.type === "project.review") await this.reviewGate;
 		return { commandId: command.commandId, ok: true, data: { echoed: command.type } };
 	}
 
@@ -287,6 +289,33 @@ test("selecting the active preset succeeds without spawning a replacement", asyn
 	await supervisor.close();
 });
 
+test("a review keeps the current worker alive until it finishes", async () => {
+	const { supervisor, clients } = supervise();
+	const gate = Promise.withResolvers<void>();
+	try {
+		const { runtime } = await supervisor.waitReady();
+		const [first] = clients();
+		first.reviewGate = gate.promise;
+		const pending = supervisor.execute({
+			v: 1,
+			commandId: "review",
+			controllerId: "controller-1",
+			type: "project.review",
+			target: runtime,
+			snapshotId: "snapshot",
+			confirmed: true,
+		});
+		await expect(supervisor.execute(selectCommand("busy", "alpha"))).rejects.toThrow(/仍在运行/);
+		expect(first.closed).toBe(false);
+		gate.resolve();
+		expect((await pending).ok).toBe(true);
+		expect((await supervisor.execute(selectCommand("done", "alpha"))).ok).toBe(true);
+	} finally {
+		gate.resolve();
+		await supervisor.close();
+	}
+});
+
 test("switching presets leaves a live answer running in its original worker", async () => {
 	const { supervisor, clients } = supervise();
 	try {
@@ -338,6 +367,17 @@ test("a preset select while a swap is already in flight is rejected instead of q
 
 	const pending = supervisor.execute(selectCommand("p1", "alpha"));
 	await Bun.sleep(10);
+	await expect(
+		supervisor.execute({
+			v: 1,
+			commandId: "late-review",
+			controllerId: "controller-1",
+			type: "project.review",
+			target: FakeClient.instances[0]!.scope.runtime,
+			snapshotId: "snapshot",
+			confirmed: true,
+		}),
+	).rejects.toThrow(/正在切换预设/);
 	await expect(supervisor.execute(selectCommand("p2", "beta"))).rejects.toThrow(/正在重启或切换预设/);
 	gate.resolve();
 	const result = await pending;

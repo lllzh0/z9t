@@ -115,6 +115,11 @@ test("GUI history reads the same pin/archive metadata and hides unused stubs", a
 		expect(sessions[1]).toMatchObject({ archived: true, title: "归档会话" });
 		expect(sessions.some(session => session.key.sessionId === unused)).toBe(false);
 
+		const reviewed = await seed([]);
+		await Bun.write(path.join(root, "state", reviewed, "review-usage.json"), JSON.stringify({ reviews: 1 }));
+		const withReview = await listSessions({ sessionDir, blobRoots: [], scope }, "chat");
+		expect(withReview.find(session => session.key.sessionId === reviewed)?.title).toBe("代码审查");
+
 		// Pinning the unused session makes it visible with the shared fallback.
 		await fs.writeFile(path.join(agentDir, "session-pins.json"), JSON.stringify([pinned, unused]));
 		const withPinnedEmpty = await listSessions({ sessionDir, blobRoots: [], scope }, "chat");
@@ -192,6 +197,23 @@ test("history search does not match the generated title of a session that was ne
 		const root = { sessionDir: seeded.sessionDir, blobRoots: [] };
 		const search = new SessionSearch();
 		expect((await search.search([{ root, presetId: "default" }], "no messages")).hits).toEqual([]);
+	} finally {
+		await cleanup(seeded);
+	}
+});
+
+test("workspace history finds terminal short IDs and full IDs, while in-session search only finds messages", async () => {
+	const seeded = await seedSession(() => [userMessage("查找测试", 1), assistantMessage("回答", 2)]);
+	try {
+		const root = { sessionDir: seeded.sessionDir, blobRoots: [] };
+		const roots = [{ root, presetId: "default" }];
+		const search = new SessionSearch();
+		const key = { presetId: "default", sessionId: seeded.sessionId };
+		for (const query of [seeded.sessionId, `#${seeded.sessionId.slice(-8)}`]) {
+			const result = await search.search(roots, query);
+			expect(result.hits.map(hit => hit.session)).toEqual([key]);
+			expect((await search.search(roots, query, undefined, key)).hits).toHaveLength(0);
+		}
 	} finally {
 		await cleanup(seeded);
 	}

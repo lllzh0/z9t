@@ -3,7 +3,7 @@ export const MODEL_LOGIN_REQUIRED_EXIT = 42;
 
 export class ModelLoginRequiredError extends Error {
 	constructor() {
-		super("未配置可用模型。请打开终端界面或浏览器工作台登录供应商。--demo 可离线试用。");
+		super("未配置可用模型。请运行 z9t login 或打开浏览器工作台登录供应商。--demo 可离线试用。");
 	}
 }
 

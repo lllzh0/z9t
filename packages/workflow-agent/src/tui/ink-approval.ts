@@ -26,10 +26,18 @@ function targetRows(label: string, value: string, width: number): string[] {
 	if (visibleWidth(clean) <= available) return [prefix + clean];
 	// A wide character can straddle the line boundary. Reserve one cell only
 	// when necessary so a path that fits exactly still appears in full.
-	let text = truncateMiddleToWidth(clean, available * 2);
+	const fit = (cells: number) => {
+		const size = visibleWidth(clean);
+		if (label === "命令" || size <= cells) return truncateMiddleToWidth(clean, cells);
+		// A long workspace prefix must leave room for both the parent and filename.
+		const start = Math.floor((cells - 1) / 4);
+		const end = cells - start - 1;
+		return `${sliceByColumn(clean, 0, start, true)}…${sliceByColumn(clean, size - end, end, true)}`;
+	};
+	let text = fit(available * 2);
 	let head = sliceByColumn(text, 0, available, true);
 	if (visibleWidth(text.slice(head.length)) > available) {
-		text = truncateMiddleToWidth(clean, available * 2 - 1);
+		text = fit(available * 2 - 1);
 		head = sliceByColumn(text, 0, available, true);
 	}
 	return [prefix + head, " ".repeat(prefixWidth) + text.slice(head.length)];
@@ -67,6 +75,11 @@ export class InkApproval implements Component, Focusable {
 	#facts(width: number): string[] {
 		const facts = approvalFacts(this.request);
 		const clean = (value: string) => sanitizeText(value).replace(/\s+/g, " ");
+		// Wrap between facts so the diff coverage statement stays together.
+		const parts = ["影响", ...clean(facts.impact).split(" · ")];
+		let split = parts.length;
+		while (split > 2 && visibleWidth(parts.slice(0, split).join(" · ")) > width) split--;
+		const impact = [parts.slice(0, split).join(" · "), parts.slice(split).join(" · ")].filter(Boolean);
 		return [
 			theme.fg(
 				"accent",
@@ -76,7 +89,7 @@ export class InkApproval implements Component, Focusable {
 				),
 			),
 			...targetRows(facts.targetLabel, facts.target, width),
-			truncateToWidth(`影响 · ${clean(facts.impact)}`, width),
+			...impact.map(line => truncateMiddleToWidth(line, width)),
 			theme.fg("dim", truncateToWidth(`审核 · ${clean(facts.review)}`, width)),
 		];
 	}
@@ -147,19 +160,24 @@ export class InkApproval implements Component, Focusable {
 					.map(line =>
 						line.startsWith("+") ? theme.fg("success", line) : line.startsWith("-") ? theme.fg("error", line) : line,
 					),
-				theme.fg("dim", truncateToWidth("↑↓ / PgUp PgDn / End 滚动 · Esc 返回审批（仍未批准）", w)),
+				theme.fg("dim", truncateToWidth("↑↓ / PgUp PgDn / End 滚动 · Esc 返回审批", w)),
 				theme.fg("dim", truncateToWidth(`第 ${this.#total ? start + 1 : 0}–${end}/${this.#total} 行`, w)),
 			];
 		}
+		const current = APPROVAL_CHOICES[this.#selected]!;
+		const compact = APPROVAL_CHOICES.some(choice => visibleWidth(`› ${choice.label} · ${choice.description}`) > w);
+		const enter = current.value === "review" ? "查看详情" : "确认";
+		const divider = height > facts.length + APPROVAL_CHOICES.length + (compact ? 2 : 1);
 		return [
 			...facts,
-			theme.fg("dim", "─".repeat(w)),
+			...(divider ? [theme.fg("dim", "─".repeat(w))] : []),
 			...APPROVAL_CHOICES.map((choice, index) => {
 				const selected = index === this.#selected;
-				const label = `${selected ? "›" : " "} ${choice.label}${choice.description ? ` · ${choice.description}` : ""}`;
+				const label = `${selected ? "›" : " "} ${choice.label}${compact ? "" : ` · ${choice.description}`}`;
 				return theme.fg(selected ? "accent" : "dim", truncateToWidth(label, w));
 			}),
-			theme.fg("dim", truncateToWidth("Esc 拒绝本次（不停止任务） · ↑↓ 选择 · Enter 查看详情/确认", w)),
+			...(compact ? [theme.fg("accent", truncateToWidth(`说明 · ${current.description}`, w))] : []),
+			theme.fg("dim", truncateToWidth(`↑↓ 选择 · Enter ${enter} · Esc 拒绝本次（不停止任务）`, w)),
 		];
 	}
 }

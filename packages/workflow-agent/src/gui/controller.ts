@@ -115,6 +115,7 @@ export interface RuntimePort {
 	status(): RuntimeStatus;
 	steeringRunId?(): string | undefined;
 	chatWorkRunning?(): boolean;
+	reviewRunning?(): boolean;
 	outcome?(): SessionOutcome | undefined;
 	model(): ModelSelection | undefined;
 	supportsImages?(): boolean;
@@ -153,6 +154,9 @@ export interface RuntimePort {
 	retryPlan?(recoveryId: string): Promise<RetryPlanWire>;
 	/** Manually compact the session, refusing a duplicate while one runs. */
 	compact?(): Promise<{ started: boolean }>;
+	projectDiff?(): Promise<unknown>;
+	reviewProject?(snapshotId: string): Promise<unknown>;
+	cancelReview?(): void;
 	dismissRecovery?(entryId: string): void;
 	queuedMessages?(): NonNullable<RuntimeSnapshot["queuedMessages"]>;
 	pauseQueuedMessage?(id: string): Promise<boolean>;
@@ -259,6 +263,7 @@ export class GuiController {
 							status: runtime.status(),
 							steeringRunId: runtime.steeringRunId?.(),
 							chatWorkRunning: runtime.chatWorkRunning?.(),
+							reviewRunning: runtime.reviewRunning?.(),
 							outcome: runtime.outcome?.(),
 							...(runtime.model() ? { model: runtime.model() } : {}),
 							...(runtime.thinkingLevels ? { thinkingLevels: runtime.thinkingLevels() } : {}),
@@ -493,6 +498,16 @@ export class GuiController {
 				if (!receipt.admitted) fail("refused", receipt.error ?? "消息未被接纳；草稿已保留");
 				return { admitted: true };
 			}
+			case "project.diff":
+				if (!runtime.projectDiff) fail("unsupported", "当前运行不支持查看项目差异");
+				return { diff: await runtime.projectDiff() };
+			case "project.review":
+				if (!runtime.reviewProject || !command.confirmed) fail("refused", "请先打开工作区差异并确认审查");
+				return { review: await runtime.reviewProject(command.snapshotId) };
+			case "project.review.cancel":
+				if (!runtime.cancelReview) fail("unsupported", "无法取消审查");
+				runtime.cancelReview();
+				return undefined;
 			case "chat.stop":
 				await runtime.stop(command.target);
 				return undefined;

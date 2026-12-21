@@ -7,6 +7,7 @@ import {
 	loadSessionOrganization,
 	orderSessions,
 	sessionAgentDirectory,
+	withReviewTitle,
 } from "../runtime/session-organization";
 import { presetId } from "./presets";
 import { contained } from "../policy/paths";
@@ -58,17 +59,18 @@ export async function presetHistory(
 				((manifest.preset as { id?: string } | undefined)?.id ?? "legacy") !== id
 			)
 				continue;
+			const history = await withReviewTitle(info, home);
 			const pinned = organization.pinned.has(info.id);
 			const archived = organization.archived.has(info.id);
 			// Same visibility rule as the browser: archived sessions only appear when
 			// asked for, and unused stubs need an explicit pin/archive or a local draft.
 			if (
 				(archived && !options.includeArchived) ||
-				(isUnusedSession(info) && !pinned && !archived && !options.hasDraft?.(info.id))
+				(isUnusedSession(history) && !pinned && !archived && !options.hasDraft?.(info.id))
 			)
 				continue;
 			result.push({
-				...info,
+				...history,
 				preset: id,
 				...(pinned ? { pinned: true } : {}),
 				...(archived ? { archived: true } : {}),

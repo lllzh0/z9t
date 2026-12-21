@@ -17,9 +17,10 @@ export function permissionLabel(mode: ApprovalMode): string {
 export function updateProductStatus(state: RunState, ctx: Pick<ExtensionContext, "ui">): void {
 	const authorization = authorizationSnapshot(state);
 	const rules = projectRulesSnapshot(state);
+	const model = state.models ? ` · 模型连接 ${state.models.current().key}` : "";
 	ctx.ui.setStatus(
 		"my-agent",
-		`z9t${state.preset ? ` · 预设 ${state.preset.id}` : ""} · ${state.light ? "轻量 · " : ""}${state.policy.mode === "plan" ? "计划" : "执行"} · ${permissionLabel(state.policy.approvalMode)} · 工具 ${authorization.activeTools.length} · 临时 ${authorization.temporaryGrants.length} · 许可 ${authorization.operationGrants} · 规则 ${projectRulesStatusLabel(rules)}${state.models ? ` · ${state.models.current().key}` : ""}`,
+		`z9t${state.preset ? ` · 预设 ${state.preset.id}` : ""} · ${state.light ? "轻量 · " : ""}${state.policy.mode === "plan" ? "计划" : "执行"} · ${permissionLabel(state.policy.approvalMode)}${model} · 工具 ${authorization.activeTools.length} · 临时 ${authorization.temporaryGrants.length} · 许可 ${authorization.operationGrants} · 规则 ${projectRulesStatusLabel(rules)}`,
 	);
 }
 

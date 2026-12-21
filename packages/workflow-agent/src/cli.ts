@@ -15,6 +15,7 @@ import { runProductInputLoop } from "./tui/input-loop";
 import { initializeProductInput } from "./tui/startup-input";
 import { createSkillAutocompleteProvider } from "./tui/skill-input";
 import { InkShell } from "./tui/ink-shell";
+import { modelErrorHint } from "./tui/guidance";
 import { SessionDrafts } from "./tui/session-drafts";
 import { cleanupExpiredHandoffBundles, type HandoffImport } from "./tui/handoff-draft";
 import { diagnosticReport, nativeCredentialStatus, saveDiagnosticReport } from "./diagnostics/report";
@@ -286,6 +287,7 @@ async function run(): Promise<void> {
 			host.mcpManager,
 			host.eventBus,
 		);
+		mode.pinnedErrorHint = message => modelErrorHint(message, host.state.models?.mode);
 		const drafts = new SessionDrafts(
 			() => mode.editor,
 			() => host.session.sessionManager.getSessionId(),

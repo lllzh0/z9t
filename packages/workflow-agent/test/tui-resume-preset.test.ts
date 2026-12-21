@@ -25,7 +25,7 @@ test("reopening a session in the current named preset resumes in-process and kee
 		const target = {
 			id: "target-id",
 			path: "/tmp/target.jsonl",
-			title: "A",
+			title: "项目 A",
 			firstMessage: "",
 			messageCount: 1,
 			modified: new Date(),
@@ -61,6 +61,9 @@ test("reopening a session in the current named preset resumes in-process and kee
 			mode: "tui",
 			signal: undefined,
 			ui: {
+				async custom() {
+					return undefined;
+				},
 				notify: (message: string) => notifications.push(message),
 				setStatus() {},
 			},
@@ -69,6 +72,10 @@ test("reopening a session in the current named preset resumes in-process and kee
 		expect(transitions).toEqual([]);
 		expect(resumed).toEqual(["/tmp/target.jsonl"]);
 		expect(notifications.join("\n")).toContain("旧会话已恢复");
+		await resumeFromCommand(state, ctx, "项目 A", () => {});
+		expect(resumed).toHaveLength(1);
+		await resumeFromCommand(state, ctx, "#arget-id", () => {});
+		expect(resumed).toEqual([target.path, target.path]);
 	} finally {
 		await fs.rm(home, { recursive: true, force: true });
 	}

@@ -309,6 +309,15 @@ test("rejects unknown commands instead of guessing", () => {
 	);
 });
 
+test("worktree reads and review confirmation bind a runtime and the inspected patch", () => {
+	expect(parseGuiCommand(command({ type: "project.diff", target: runtime })).type).toBe("project.diff");
+	const review = command({ type: "project.review", target: runtime, snapshotId: "patch", confirmed: true });
+	expect(parseGuiCommand(review)).toEqual(review);
+	expectProtocolError(() => parseGuiCommand({ ...review, confirmed: false }), "bad_field");
+	expectProtocolError(() => parseGuiCommand({ ...review, snapshotId: "" }), "bad_field");
+	expect(() => parseGuiCommand({ ...review, target: workspace })).toThrow();
+});
+
 test("change list, preview and restore stay workspace-scoped and restore needs an explicit confirmation", () => {
 	const list = command({ type: "changes.list", target: workspace });
 	expect(parseGuiCommand(list).type).toBe("changes.list");

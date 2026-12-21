@@ -31,6 +31,60 @@ import { fixture, HOST_TEST_TIMEOUT } from "./helpers";
 import { insertFileReference } from "../../workflow-web/src/attachments";
 
 test(
+	"Git review checks the inspected patch again before making any model request",
+	async () => {
+		const f = await fixture();
+		const restoreKey = await setFixtureKey();
+		try {
+			await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+			expect(await Bun.spawn(["git", "init", "-b", "main"], { cwd: f.cwd, stdout: "ignore" }).exited).toBe(0);
+			const file = path.join(f.cwd, "local.ts");
+			await Bun.write(file, "before\n");
+			f.respond(() => ({ text: "READ_ONLY_REVIEW", delayMs: 400 }));
+			const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+			try {
+				const { runtime: target } = await client.waitReady();
+				const base = { v: GUI_PROTOCOL_VERSION, controllerId: "git-test", target } as const;
+				const inspect = () => client.execute({ ...base, type: "project.diff", commandId: Bun.randomUUIDv7() });
+				const review = (snapshotId: string) =>
+					client.execute({
+						...base,
+						type: "project.review",
+						confirmed: true,
+						commandId: Bun.randomUUIDv7(),
+						snapshotId,
+					});
+				const initial = await inspect();
+				expect(initial.ok, initial.message).toBe(true);
+				const diff = initial.data?.diff as { id: string; patch: string };
+				expect(diff.patch).toContain("before");
+				await Bun.write(file, "after\n");
+				const stale = await review(diff.id);
+				expect(stale.ok).toBe(false);
+				expect(stale.message).toContain("重新查看");
+				expect(f.requests).toHaveLength(0);
+				const current = (await inspect()).data?.diff as { id: string };
+				const pending = review(current.id);
+				for (let i = 0; i < 100 && !f.requests.length; i++) await Bun.sleep(15);
+				const reviewing = (await client.snapshot()).runtime?.reviewRunning;
+				const result = await pending;
+				expect(reviewing).toBe(true);
+				expect((await client.snapshot()).runtime?.reviewRunning).toBe(false);
+				expect(result.ok, result.message).toBe(true);
+				expect(result.data?.review).toMatchObject({ output: "READ_ONLY_REVIEW" });
+				expect(await Bun.file(file).text()).toBe("after\n");
+			} finally {
+				await client.close();
+			}
+		} finally {
+			restoreKey();
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
 	"workbench path references never inject the selected file or an unrelated prefix into the model request",
 	async () => {
 		const f = await fixture();

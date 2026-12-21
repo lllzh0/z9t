@@ -169,6 +169,7 @@ import {
 	type WorkspaceSessionGroup,
 } from "./workspace-switcher";
 import { renderWorkspaceFiles, type WorkspaceFilePreviewView, type WorkspaceFilesView } from "./workspace-files";
+import { type GitInspection, renderGitInspection } from "./git-review";
 import { renderChangesPanel, type ChangesPanelState } from "./changes-panel";
 import {
 	composerAttachmentsSummary,
@@ -188,7 +189,7 @@ import {
 } from "./composer-attachment-drafts";
 import { parseWorkbenchSlash, slashSuggestions, WORKBENCH_COMMANDS, type WorkbenchCommand } from "./slash-commands";
 import { HistoryImageStore } from "./image-cache";
-import { projectNextStep, sideChatExplanation } from "./onboarding";
+import { projectNextStep, renderSessionStart, sessionStarters, sideChatExplanation } from "./onboarding";
 import { backdropTarget, choosePanelLayout, type PanelLayout } from "./layout";
 import { renderPanelDisclosure, renderPanelHeader, type WorkbenchPanelHeader } from "./panel-shell";
 import { renderTranscript } from "./transcript-tools";
@@ -375,6 +376,8 @@ let fileRequest = 0;
 let changesPanel: ChangesPanelState = {};
 let changesRequest = 0;
 let changesPreviewRequest = 0;
+let gitInspection: GitInspection = {};
+let showGitDiff = false;
 let fileReferenceMode = false;
 let composerAttachments: ComposerAttachment[] = [];
 let composerAttachmentsDraftKey: string | undefined;
@@ -841,6 +844,16 @@ function receive(raw: unknown): void {
 		if (accountConfirm && (modelChanged || next.modelAccess?.key !== state.modelAccess?.key)) {
 			accountConfirm = undefined;
 			accountFeedback = { text: "模型连接或预设已变化，退出确认已取消。", error: true };
+		}
+		if (
+			next.runtime?.scope.generation !== state.runtime?.scope.generation ||
+			next.projectId !== state.projectId ||
+			next.epoch !== state.epoch ||
+			next.runtime?.scope.sessionId !== state.runtime?.scope.sessionId ||
+			next.runtime?.scope.presetId !== state.runtime?.scope.presetId
+		) {
+			gitInspection = {};
+			showGitDiff = false;
 		}
 		const memoryContextChanged =
 			next.runtime?.scope.generation !== state.runtime?.scope.generation ||
@@ -2465,6 +2478,9 @@ function refreshDraftAfterSaveConflict(key: DraftKeyWire, projectId = draftProje
 function scheduleDraftSave(): void {
 	if (draftDirty) rememberTaskDraftEdit(draft);
 	updateTaskStartHint();
+	if (!state.transcript.length)
+		for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-starter]"))
+			button.disabled = !canFillStarter();
 	if (draftProjectId !== state.projectId) {
 		if (draftDirty && draftKey) cacheDraft(draftKey, draft, undefined, draftProjectId);
 		return;
@@ -2677,7 +2693,15 @@ function submit(delivery?: "steer"): void {
 		);
 		return;
 	}
-	if (submitPending || switchingSession || modelChangePending || state.runtime?.chatWorkRunning || !canSend()) return;
+	if (
+		submitPending ||
+		switchingSession ||
+		modelChangePending ||
+		state.runtime?.reviewRunning ||
+		state.runtime?.chatWorkRunning ||
+		!canSend()
+	)
+		return;
 	const command = submitCommand(
 		state,
 		text,
@@ -3232,7 +3256,28 @@ function restoreToolReadingPosition(transcript: HTMLElement, position: ToolReadi
 	}
 }
 
+function canFillStarter(): boolean {
+	return (
+		!!state.session &&
+		!!draftKey &&
+		draftProjectId === state.projectId &&
+		sameDraftKey(draftKey, mainDraftKey(state.session)) &&
+		state.runtime?.status === "idle" &&
+		!state.transcript.length &&
+		!draft &&
+		!composerAttachments.length &&
+		!submitPending &&
+		!unconfirmedSubmit() &&
+		!uiReader &&
+		!permissionConfirm &&
+		!permissionChangePending &&
+		mainDraftEdit().allowed
+	);
+}
+
 function liveTranscriptContent(): string {
+	if (state.session && state.runtime?.status === "idle" && !state.transcript.length && !readerCommand)
+		return renderSessionStart(state.cwd, state.runtime, canFillStarter());
 	return renderTranscript(
 		state.transcript.map(entry => displayEntry(state.session, entry)),
 		renderLiveEntry,
@@ -3773,7 +3818,7 @@ function closePreviewForPanel(): void {
 	closePreview();
 }
 
-function openWorkbenchPanel(panel: PanelId, opener?: string): void {
+function openWorkbenchPanel(panel: PanelId, opener?: string, previewLatest = false): void {
 	moreNavigationOpen = false;
 	cancelTaskFragmentRead();
 	closePreviewForPanel();
@@ -3791,7 +3836,7 @@ function openWorkbenchPanel(panel: PanelId, opener?: string): void {
 		// Reopening the list must not revive an old confirmation or hide newer writes.
 		changesPreviewRequest++;
 		changesPanel = { view: changesPanel.view, feedback: changesPanel.feedback };
-		void loadChanges();
+		void loadChanges(previewLatest);
 	}
 	if (panel === "sources" && !researchList && !researchLoading) void loadResearchList();
 	render();
@@ -4238,7 +4283,52 @@ async function jumpToFile(raw: string, options: { notifyFailure?: boolean } = {}
 	render();
 }
 
-async function loadChanges(): Promise<void> {
+async function inspectGit(action: "diff" | "review" | "cancel"): Promise<void> {
+	const target = state.runtime?.scope;
+	if (!target || !canSend() || switchingSession || changesPanel.restorePending) return;
+	const view = gitInspection;
+	if (action === "cancel") {
+		if (view.pending !== "review" && !state.runtime?.reviewRunning) return;
+		const cancelled = await awaitCommand(manualCommand({ type: "project.review.cancel", target }));
+		if (view === gitInspection && !cancelled?.ok) {
+			view.error = cancelled?.message ?? "取消请求未确认。";
+			render();
+		}
+		return;
+	}
+	if (
+		view.pending ||
+		(action === "review" && (view.review || state.runtime?.reviewRunning || !view.diff?.patch || isRunning(state)))
+	)
+		return;
+	showGitDiff = true;
+	view.pending = action;
+	view.error = undefined;
+	view.review = undefined;
+	if (action === "diff") view.diff = undefined;
+	render();
+	const command =
+		action === "diff"
+			? manualCommand({ type: "project.diff", target })
+			: manualCommand({ type: "project.review", target, snapshotId: view.diff?.id, confirmed: true });
+	const result = await awaitCommand(command, 120_000);
+	if (view !== gitInspection) return;
+	view.pending = undefined;
+	if (!result?.ok) view.error = result?.message ?? "未收到结果，请核实当前任务状态。";
+	else if (action === "diff") view.diff = result.data?.diff as GitInspection["diff"];
+	else view.review = result.data?.review as GitInspection["review"];
+	render();
+}
+
+function openGitDiff(review: boolean): void {
+	if (changesPanel.restorePending || !canSend()) return;
+	showGitDiff = true;
+	openWorkbenchPanel("changes", "draft");
+	if (!gitInspection.pending && !(review && gitInspection.review)) void inspectGit("diff");
+}
+
+async function loadChanges(previewLatest = false): Promise<void> {
+	const previewRequest = changesPreviewRequest;
 	const projectId = state.projectId;
 	if (!projectId || !canRead() || switchingSession) return;
 	const request = ++changesRequest;
@@ -4250,7 +4340,21 @@ async function loadChanges(): Promise<void> {
 	if (request !== changesRequest || projectId !== state.projectId) return;
 	changesPanel = { ...changesPanel, loading: false };
 	if (!result?.ok) changesPanel.error = result?.message ?? "未收到文件修改记录。";
-	else changesPanel.view = result.data?.changes as ChangesViewWire | undefined;
+	else {
+		changesPanel.view = result.data?.changes as ChangesViewWire | undefined;
+		const latest = changesPanel.view?.turns.at(-1);
+		if (
+			previewLatest &&
+			latest &&
+			activePanel === "changes" &&
+			!showGitDiff &&
+			previewRequest === changesPreviewRequest &&
+			canSend()
+		) {
+			await previewChanges("restore", latest.turn);
+			return;
+		}
+	}
 	render();
 }
 
@@ -4258,6 +4362,7 @@ async function previewChanges(mode: "diff" | "restore", turn: string, path?: str
 	const projectId = state.projectId;
 	if (!projectId || !canRead() || switchingSession || changesPanel.restorePending) return;
 	if (mode === "restore" && !canSend()) return;
+	showGitDiff = false;
 	const request = ++changesPreviewRequest;
 	if (activePanel !== "changes") {
 		activePanel = "changes";
@@ -4847,6 +4952,7 @@ function shell(): string {
 				<textarea id="draft" rows="2" aria-label="输入任务" aria-autocomplete="list" ${!state.session || mainDraftEdit({ allowUnclaimed: true }).readonly ? "readonly" : ""}
 					aria-controls="${visibleWorkbenchCommands().length ? "slash-list" : "skill-list"}"
 					placeholder="${control === false ? "只读窗口；接管控制后可输入" : "输入任务，/ 命令，$ 技能，Shift+Enter 换行"}"></textarea>
+				${runtime?.reviewRunning ? `<div class="run-input-hint" role="status">正在只读审查，草稿暂不发送。${canSend() ? '<button type="button" id="stop-review">取消审查</button>' : ""}</div>` : ""}
 				${taskStartIntent && !running && !submitPending && mainDraftEdit().allowed ? '<p class="run-input-hint" id="task-start-hint" role="status" hidden></p>' : ""}
 				${running && canSend() ? `<p class="run-input-hint" id="run-input-hint" role="note">${esc(runningInputHint())}</p>` : ""}
 				<div class="composer-toolbar">
@@ -4863,7 +4969,7 @@ function shell(): string {
 					<div class="composer-send">
 						<span class="draft-status">${draftConflict ? "请先处理草稿冲突" : control !== true && draftDirty ? "草稿仅保存在本标签页（未接管）" : draftStatus === "saved" ? "草稿已保存" : draftStatus === "saving" ? "保存中…" : draftStatus === "failed" ? "草稿尚未保存" : ""}</span>
 						${running && runtime?.steeringRunId && !runtime.chatWorkRunning ? `<button type="button" id="steer-current-task" aria-keyshortcuts="${terminalKeys ? "Enter" : "Control+Enter Meta+Enter"}" title="在当前任务的下一次可接收时机应用这条消息" ${canSend() && !unconfirmedSubmit() && !submitPending && !switchingSession && !modelChangePending && !draftConflict && !taskDraftChoicePending() ? "" : "disabled"}>引导当前任务</button>` : ""}
-						<button type="submit" class="primary" ${runtime && canSend() && !unconfirmedSubmit() && !submitPending && !switchingSession && !modelChangePending && !runtime.chatWorkRunning && !draftConflict && !taskDraftChoicePending() ? "" : "disabled"}>${submitPending ? "发送中…" : runtime?.chatWorkRunning ? "正在处理聊天派单" : running ? "排队发送" : "发送"}</button>
+						<button type="submit" class="primary" ${runtime && canSend() && !unconfirmedSubmit() && !submitPending && !switchingSession && !modelChangePending && !runtime.reviewRunning && !runtime.chatWorkRunning && !draftConflict && !taskDraftChoicePending() ? "" : "disabled"}>${submitPending ? "发送中…" : runtime?.reviewRunning ? "审查中" : runtime?.chatWorkRunning ? "正在处理聊天派单" : running ? "排队发送" : "发送"}</button>
 					</div>
 				</div>
 			</form>
@@ -5274,7 +5380,15 @@ function runWorkbenchCommand(name: string, args = "", consume = false): void {
 	}
 	const item = WORKBENCH_COMMANDS.find(command => command.name === name);
 	if (!item) {
-		pushNotice("warning", `工作台没有 /${name} 命令。输入 /help 查看可用命令。`);
+		const hint =
+			name === "retry" || name === "redo"
+				? "请在失败或中断的回答下查看重试选项。重试会重新请求模型。"
+				: name === "login" || name === "logout"
+					? "请打开设置中的模型连接，或在终端管理登录。"
+					: name === "hotkeys"
+						? "输入 /help 查看命令。设置中可切换终端快捷键。"
+						: "输入 /help 查看可用命令。";
+		pushNotice("warning", `工作台没有 /${name} 命令。${hint}`);
 		return;
 	}
 	const usage = () => pushNotice("warning", `用法 /${item.name}${"argument" in item ? ` ${item.argument}` : ""}`);
@@ -5344,6 +5458,7 @@ function runWorkbenchCommand(name: string, args = "", consume = false): void {
 			break;
 		case "find":
 			finish();
+			if (args && state.session) updateSearch(args, state.session);
 			findInSession();
 			break;
 		case "model": {
@@ -5397,11 +5512,25 @@ function runWorkbenchCommand(name: string, args = "", consume = false): void {
 		case "code-mode":
 		case "permissions":
 			if (!args) {
+				if (isRunning(state)) {
+					pushNotice("warning", "回答仍在运行，请先停止或等待完成再切换设置。");
+					break;
+				}
+				if (item.name === "code-mode" && state.runtime?.codeMode === undefined) {
+					pushNotice("warning", "当前会话不支持 Code Mode。");
+					break;
+				}
 				finish();
-				openWorkbenchPanel("runtime", "draft");
-				appRoot
-					.querySelector<HTMLElement>(item.name === "code-mode" ? "#code-mode-select" : "#permissions")
-					?.focus();
+				if (item.name === "code-mode") {
+					openWorkbenchPanel("runtime", "draft");
+					document.getElementById("runtime-current")?.setAttribute("open", "");
+					const select = appRoot.querySelector<HTMLSelectElement>("#code-mode-select");
+					if (select?.disabled) pushNotice("warning", select.title || "当前无法切换 Code Mode。");
+					else select?.focus();
+				} else {
+					render();
+					document.getElementById("permissions")?.focus();
+				}
 			} else if (item.name === "code-mode") {
 				if (args !== "off" && args !== "on" && args !== "auto") return usage();
 				dispatch(setCodeModeCommand(state, args, context()));
@@ -5414,6 +5543,19 @@ function runWorkbenchCommand(name: string, args = "", consume = false): void {
 			break;
 		case "stop":
 			dispatch(isRunning(state) ? stopCommand(state, context()) : undefined);
+			break;
+		case "diff":
+		case "review":
+		case "undo":
+			if (switchingSession || !canSend() || changesPanel.restorePending) {
+				pushNotice("warning", "请先取得控制权并等待会话切换或文件恢复完成。");
+				break;
+			}
+			finish();
+			if (item.name === "undo") {
+				showGitDiff = false;
+				openWorkbenchPanel("changes", "draft", true);
+			} else openGitDiff(item.name === "review");
 			break;
 		case "trace":
 			finish();
@@ -5612,7 +5754,7 @@ function showsPanelDetail(panel: PanelId): boolean {
 		case "trace":
 			return !!(traceDetail || traceCompareResult);
 		case "changes":
-			return !!(changesPanel.preview || changesPanel.restore || changesPanel.previewLoading);
+			return showGitDiff || !!(changesPanel.preview || changesPanel.restore || changesPanel.previewLoading);
 		case "jobs":
 			return !!jobLog;
 		case "project":
@@ -5642,6 +5784,7 @@ function returnToPanelList(): void {
 			break;
 		case "changes":
 			if (changesPanel.restorePending) return;
+			showGitDiff = false;
 			changesPreviewRequest++;
 			changesPanel = {
 				...changesPanel,
@@ -5701,13 +5844,15 @@ function panelHeading(panel: PanelId): WorkbenchPanelHeader {
 			};
 		case "changes":
 			return {
-				title: "变更",
+				title: showGitDiff ? "Git 工作区差异" : "变更",
 				back: back && { ...back, disabled: changesPanel.restorePending },
-				more: panelButton(
-					"changes-refresh",
-					"刷新列表",
-					!!(changesPanel.loading || changesPanel.previewLoading || changesPanel.restorePending),
-				),
+				more: showGitDiff
+					? undefined
+					: panelButton(
+							"changes-refresh",
+							"刷新列表",
+							!!(changesPanel.loading || changesPanel.previewLoading || changesPanel.restorePending),
+						),
 			};
 		case "sources":
 			return {
@@ -5794,10 +5939,22 @@ function panelContent(): string {
 			);
 		}
 		case "changes":
-			return renderChangesPanel(changesPanel, {
-				readOnly: !canSend(),
-				boundaryOpen: panelDisclosures.get("changes-scope"),
-			});
+			if (showGitDiff)
+				return renderGitInspection(
+					gitInspection,
+					state.runtime?.model?.id ?? "当前模型",
+					canSend() && !state.runtime?.reviewRunning && !isRunning(state) && !switchingSession,
+					canSend(),
+				);
+			return (
+				(changesPanel.preview || changesPanel.restore || changesPanel.previewLoading
+					? ""
+					: `<div class="task-actions"><strong>本会话</strong><button type="button" id="open-git-diff" ${canSend() ? "" : 'disabled title="接管后可查看"'}>${gitInspection.pending === "review" ? "查看正在进行的审查" : "查看 Git 工作区差异"}</button></div>`) +
+				renderChangesPanel(changesPanel, {
+					readOnly: !canSend(),
+					boundaryOpen: panelDisclosures.get("changes-scope"),
+				})
+			);
 		case "sources":
 			return renderResearchPanel();
 		case "trace":
@@ -8464,6 +8621,7 @@ function presetSwitchBlocked(): boolean {
 	const runtime = state.runtime;
 	return !!(
 		presetSwitchUnknown ||
+		runtime?.reviewRunning ||
 		submitPending ||
 		modelChangePending ||
 		sideRequest ||
@@ -9936,6 +10094,19 @@ function bind(): void {
 	appRoot.querySelector("#permission-confirm-cancel")?.addEventListener("click", cancelPermissionConfirm);
 	appRoot.querySelector("#permission-confirm-yes")?.addEventListener("click", confirmFullAccessSwitch);
 	const textarea = appRoot.querySelector<HTMLTextAreaElement>("#draft");
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-starter]")) {
+		button.addEventListener("click", () => {
+			if (!textarea || !appRoot.contains(button) || composing || !canFillStarter()) return;
+			const starter = sessionStarters.find(item => item.id === button.dataset.starter);
+			if (!starter) return;
+			draft = starter.text;
+			draftDirty = true;
+			textarea.value = draft;
+			scheduleDraftSave();
+			textarea.focus();
+			textarea.setSelectionRange(draft.length, draft.length);
+		});
+	}
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-slash]")) {
 		button.addEventListener("click", () =>
 			runWorkbenchCommand(button.dataset.slash!, "", !!parseWorkbenchSlash(draft)),
@@ -10469,6 +10640,13 @@ appRoot.addEventListener("click", event => {
 	} else if (data.changesPreviewCancel !== undefined) {
 		returnToPanelList();
 	} else if (target.id === "changes-refresh") void loadChanges();
+	else if (target.id === "open-git-diff") {
+		showGitDiff = true;
+		if (gitInspection.pending || gitInspection.review) render();
+		else void inspectGit("diff");
+	} else if (target.id === "refresh-git-diff") void inspectGit("diff");
+	else if (target.id === "review-confirm") void inspectGit("review");
+	else if (target.id === "review-cancel" || target.id === "stop-review") void inspectGit("cancel");
 	else if (data.fileReference !== undefined) insertFileReferenceIntoDraft(data.fileReference);
 	else if (data.researchMore !== undefined) void loadResearchList(Number(data.researchMore), true);
 	else if (data.researchSource !== undefined) {
@@ -10592,6 +10770,11 @@ window.addEventListener("keydown", event => {
 		if (permissionConfirm) {
 			event.preventDefault();
 			cancelPermissionConfirm();
+			return;
+		}
+		if (event.target === document.getElementById("permissions")) {
+			event.preventDefault();
+			document.getElementById("draft")?.focus();
 			return;
 		}
 		if (sessionMenu && !sessionOrganizationPending) {

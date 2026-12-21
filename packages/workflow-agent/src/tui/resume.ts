@@ -31,7 +31,7 @@ export async function resumeFromCommand(
 	if (!controller) throw new Error("会话恢复尚未初始化。");
 	const words = args.trim().split(/\s+/).filter(Boolean);
 	const includeArchived = words.includes("--archived");
-	const query = words.find(word => word !== "--archived") ?? "";
+	const query = words.filter(word => word !== "--archived").join(" ");
 	// Keep the flag consistent with F2: --archived shows the archived view only.
 	const mode = includeArchived ? "only" : "hide";
 	const hasDraft = (sessionId: string): boolean => state.sessionDrafts?.hasDraft(sessionId) === true;
@@ -62,7 +62,7 @@ export async function resumeFromCommand(
 		}
 		return result;
 	};
-	const sessions = await collect(mode, includeArchived);
+	let sessions = await collect(mode, includeArchived);
 	// An explicit ID is a deliberate lookup: it may name a session that the
 	// default picker hides (archived, unused, or outside the current filters).
 	const lookupSessions = await collect("show", true);
@@ -77,11 +77,22 @@ export async function resumeFromCommand(
 		const exact = lookupSessions.filter(session => session.id === query);
 		const matches = exact.length
 			? exact
-			: lookupSessions.filter(session => session.id.toLowerCase().startsWith(query.toLowerCase()));
-		if (!matches.length) throw new Error("当前工作区没有找到这个旧会话；使用 /resume 查看列表。");
-		if (matches.length > 1) throw new Error("会话 ID 前缀对应多个会话，请输入更完整的 ID。");
-		selected = matches[0].path;
-	} else {
+			: lookupSessions.filter(session =>
+					query.startsWith("#")
+						? query.length >= 9 && session.id.toLowerCase().endsWith(query.slice(1).toLowerCase())
+						: session.id.toLowerCase().startsWith(query.toLowerCase()),
+				);
+		if (matches.length > 1) throw new Error("会话编号对应多个会话，请输入更完整的 ID。");
+		selected = matches[0]?.path;
+		if (!selected) {
+			// A title search must not silently switch even when it has only one hit.
+			sessions = sessions.filter(session =>
+				sessionDisplayTitle(session).toLowerCase().includes(query.toLowerCase()),
+			);
+			if (!sessions.length) throw new Error("当前工作区没有找到这个旧会话，使用 /resume 查看列表。");
+		}
+	}
+	if (!selected) {
 		if (!sessions.length) {
 			ctx.ui.notify("当前工作区没有可恢复的旧会话。", "info");
 			return;

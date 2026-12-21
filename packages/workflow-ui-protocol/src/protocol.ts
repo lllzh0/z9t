@@ -655,6 +655,7 @@ export interface RuntimeSnapshot {
 	status: RuntimeStatus;
 	steeringRunId?: string;
 	chatWorkRunning?: boolean;
+	reviewRunning?: boolean;
 	activity?: RuntimeActivity;
 	model?: ModelSelection;
 	thinkingLevels?: string[];
@@ -1177,6 +1178,9 @@ export type GuiCommand = GuiCommandMeta &
 		| { type: "chat.paused.draft"; target: RuntimeScope; pauseId: string; expectedRevision: number }
 		| { type: "chat.paused.resume"; target: RuntimeScope; pauseId: string }
 		| { type: "chat.paused.discard"; target: RuntimeScope; pauseId: string }
+		| { type: "project.diff"; target: RuntimeScope }
+		| { type: "project.review"; target: RuntimeScope; confirmed: true; snapshotId: string }
+		| { type: "project.review.cancel"; target: RuntimeScope }
 		| { type: "chat.stop"; target: RuntimeScope }
 		| {
 				type: "chat.retry";

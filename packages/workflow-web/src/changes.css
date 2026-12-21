@@ -119,7 +119,12 @@
 	color: var(--muted);
 }
 
-.change-diff pre {
+#git-diff .review-output {
+	white-space: pre-wrap;
+}
+
+.change-diff pre,
+#git-diff pre {
 	max-height: 18rem;
 	margin: 0.35rem 0 0;
 	padding: 0.45rem 0.6rem;

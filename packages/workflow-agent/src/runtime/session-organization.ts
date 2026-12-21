@@ -5,6 +5,8 @@ import {
 	loadPinnedSessionIds,
 } from "@oh-my-pi/pi-coding-agent/session/session-pins";
 import { productAgentDir } from "../config/paths";
+import { readJson } from "../storage";
+import { sessionStateDirectory } from "./session-state";
 
 /** Preset-scoped metadata directory that stores pin/archive/title state. */
 export function sessionAgentDirectory(home: string, presetId: string): string {
@@ -39,6 +41,23 @@ export function sessionDisplayTitle(info: Pick<SessionInfo, "title" | "firstMess
 	if (title) return title;
 	const first = info.firstMessage === "(no messages)" ? "" : info.firstMessage.trim();
 	return first.slice(0, 120) || EMPTY_SESSION_TITLE;
+}
+
+/** A read-only review is saved outside the main transcript. Keep it reachable after switching sessions. */
+export async function withReviewTitle(info: SessionInfo, home: string): Promise<SessionInfo> {
+	if (!isUnusedSession(info)) return info;
+	const usage = await readJson(path.join(sessionStateDirectory(home, info.id), "review-usage.json")).catch(
+		() => undefined,
+	);
+	if (
+		usage &&
+		typeof usage === "object" &&
+		"reviews" in usage &&
+		typeof usage.reviews === "number" &&
+		usage.reviews > 0
+	)
+		return { ...info, title: "代码审查" };
+	return info;
 }
 
 /** True for a 0-turn session with no title or first prompt worth resuming. */

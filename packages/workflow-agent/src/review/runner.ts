@@ -72,7 +72,7 @@ export class ProductReview {
 	cancel(): void {
 		this.#controller?.abort();
 	}
-	run(base?: string, signal?: AbortSignal): Promise<ProductReviewResult> {
+	run(base?: string, signal?: AbortSignal, expectedSnapshotId?: string): Promise<ProductReviewResult> {
 		this.#state.liveResources?.assertSubmissionAllowed();
 		this.assertSubmissionAllowed();
 		const state = this.#state;
@@ -97,16 +97,22 @@ export class ProductReview {
 			throw new Error("会话、目标或后台任务仍在运行；停止后再审查。");
 		this.#controller = new AbortController();
 		const operation = AbortSignal.any([this.#controller.signal, ...(signal ? [signal] : [])]);
-		this.#pending = this.#run(base, operation).finally(() => {
+		this.#pending = this.#run(base, operation, expectedSnapshotId).finally(() => {
 			this.#controller = undefined;
 			this.#pending = undefined;
 		});
 		return this.#pending;
 	}
-	async #run(base: string | undefined, signal: AbortSignal): Promise<ProductReviewResult> {
+	async #run(
+		base: string | undefined,
+		signal: AbortSignal,
+		expectedSnapshotId?: string,
+	): Promise<ProductReviewResult> {
 		const state = this.#state;
 		const started = Date.now();
 		const snapshot = await collectProductDiff(state, base, signal);
+		if (expectedSnapshotId !== undefined && snapshot.id !== expectedSnapshotId)
+			throw new Error("工作区差异已变化，请重新查看后再确认审查。");
 		if (!snapshot.files.length)
 			return {
 				snapshot,

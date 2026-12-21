@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { TUI, visibleWidth } from "@oh-my-pi/pi-tui";
+import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/sdk";
 import { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
@@ -10,6 +11,7 @@ import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 import { changePreview } from "../src/changes/preview";
 import type { Request } from "../src/policy/policy";
 import { InkApproval } from "../src/tui/ink-approval";
+import { modelErrorHint, productHotkeys } from "../src/tui/guidance";
 import { InkLayout } from "../src/tui/ink-layout";
 import { InkPicker } from "../src/tui/ink-picker";
 import { approvalHint, historyHeader, sessionIdWidth, taskStatus } from "../src/tui/ink-shell";
@@ -22,6 +24,27 @@ import { productExtension } from "../src/tui/extension";
 import { SessionDrafts } from "../src/tui/session-drafts";
 
 beforeAll(() => initTheme());
+
+test("model recovery suggests the applicable connection fix, wait or network check", () => {
+	expect(modelErrorHint("401 unauthorized", "native")).toContain("/login");
+	expect(modelErrorHint("401 unauthorized", "connections")).not.toContain("/login");
+	expect(modelErrorHint("429 too many requests", "native")).toContain("限流");
+	expect(modelErrorHint("socket closed", "native")).toContain("网络");
+	expect(modelErrorHint("ETIMEDOUT", "native")).toContain("超时");
+	expect(modelErrorHint("429 too many requests", "native")).not.toContain("/login");
+});
+
+test("the Chinese shortcuts page follows reassigned keys and omits disabled bindings", () => {
+	const keys = KeybindingsManager.inMemory({
+		"app.message.followUp": "f9",
+		"app.message.dequeue": "f10",
+		"app.tools.expand": [],
+	});
+	const text = productHotkeys(keys);
+	expect(text).toMatch(/F9.*排队/);
+	expect(text).toMatch(/F10.*待发消息/);
+	expect(text).not.toContain("展开或折叠执行记录");
+});
 
 test("picker filters by description, clamps selection after search and cancels without choosing", () => {
 	const selected: (string | undefined)[] = [];
@@ -269,6 +292,34 @@ test("approval header keeps action, exact target and impact visible at 60x14, 80
 			expect(rendered.length).toBeLessThanOrEqual(rows - 2);
 			expect(done).toEqual([]);
 		}
+	}
+});
+
+test("55x16 approvals show the parent directory, full impact and selected grant before deciding", () => {
+	for (const folder of ["订单与用户管理", "会员与权限管理"]) {
+		const suffix = `${folder}/非常长的目标文件名-用户权限设置-Test-002.md`;
+		const target = `/work/${"repeated-prefix/".repeat(12)}${suffix}`;
+		const request = { ...approvalRequest(changePreview(target, null, "hello")), target };
+		const decisions: (string | undefined)[] = [];
+		const ink = approvalScreen(request, 53, 16, value => decisions.push(value));
+		for (const hint of [
+			"仍不批准",
+			"本次操作完成后失效",
+			"开始处理下一条消息（含引导）前有效",
+			"只拒绝本次，不停止任务",
+		]) {
+			const rows = ink.render(53).map(row => Bun.stripANSI(row));
+			expect(rows.every(row => visibleWidth(row) <= 53)).toBe(true);
+			expect(rows.length).toBeLessThanOrEqual(14);
+			expect(rows.join("").replace(/\s+/g, "")).toContain(suffix);
+			expect(rows.join("\n")).toContain("差异完整");
+			expect(rows.some(row => !row.includes("›") && row.includes(hint))).toBe(true);
+			expect(rows.at(-1)).toContain("Esc 拒绝本次");
+			expect(rows.at(-1)).toContain("Enter");
+			expect(rows.at(-1)).not.toContain("…");
+			ink.handleInput("\x1b[B");
+		}
+		expect(decisions).toEqual([]);
 	}
 });
 

@@ -19,6 +19,7 @@ import {
 	loadSessionOrganization,
 	orderSessions,
 	sessionAgentDirectory,
+	withReviewTitle,
 } from "./session-organization";
 import type { RunState } from "./state";
 import { closeSessionRuntime, openSessionRuntime, sessionStateDirectory, type SessionRuntime } from "./session-state";
@@ -133,7 +134,7 @@ export class ProductSessions {
 				try {
 					if (info.id === state.sessionId || !contained(sessionDir, await fs.realpath(info.path))) return;
 					await this.#manifest(info);
-					return info;
+					return await withReviewTitle(info, state.home);
 				} catch {
 					return;
 				}

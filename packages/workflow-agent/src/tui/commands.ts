@@ -14,6 +14,7 @@ import undoneMessage from "../prompts/files-undone.md" with { type: "text" };
 import { mcpMenu } from "./mcp-menu";
 import { authorizationStatusText, selectPermissions, updateProductStatus } from "./permissions";
 import { selectModel } from "./model";
+import { findFromCommand } from "./find";
 import { resumeFromCommand } from "./resume";
 import { collectProductDiff } from "../review/diff";
 import { reviewFromCommand } from "./review";
@@ -27,6 +28,7 @@ import { setSessionArchived, setSessionPinned } from "@oh-my-pi/pi-coding-agent/
 import { toolsFromCommand } from "./tool-access";
 import { skillsFromCommand, showResourceDocument, temporaryMcpMenu } from "./resource-access";
 import { showProductDocument } from "./product-document";
+import { productHotkeys } from "./guidance";
 import { PROJECT_MEMORY_TOOL } from "../runtime/tool-catalog";
 import {
 	findProjectTasks,
@@ -145,7 +147,13 @@ const commands: SlashCommand[] = [
 		argumentHint: "[info|rename <标题>|archive [on|off]|pin [on|off]]",
 		allowArgs: true,
 	},
-	{ name: "resume", description: "恢复当前工作区的旧会话", argumentHint: "[会话ID]", allowArgs: true },
+	{ name: "find", description: "查找当前会话的消息", argumentHint: "[关键词]", allowArgs: true },
+	{
+		name: "resume",
+		description: "按标题查找，或用编号恢复旧会话",
+		argumentHint: "[标题|会话ID|#短编号]",
+		allowArgs: true,
+	},
 	{ name: "new", description: "保存旧会话并开始空白会话，重置授权" },
 	{ name: "hotkeys", description: "查看快捷键" },
 	{ name: "quit", aliases: ["q"], description: "退出并保存会话" },
@@ -457,7 +465,15 @@ export async function handleProductCommand(
 	}
 	const command = commands.find(command => command.name === name || command.aliases?.includes(name));
 	if (!command) {
-		ctx.ui.notify("此命令尚未接入产品入口；使用 /help 查看支持的命令。", "info");
+		const hint =
+			name === "stop"
+				? "按 Esc 停止当前回答。"
+				: name === "history"
+					? "用 /find 查找当前会话，或按 F2 查看其他会话。"
+					: ["pin", "archive", "rename"].includes(name)
+						? `请使用 /session ${name} 管理当前会话。`
+						: "此命令尚未接入产品入口，使用 /help 查看支持的命令。";
+		ctx.ui.notify(hint, "info");
 		return { handled: true };
 	}
 	const usage = () => {
@@ -506,7 +522,7 @@ export async function handleProductCommand(
 		}
 		return;
 	}
-	if (["quit", "hotkeys"].includes(command.name)) return;
+	if (command.name === "quit") return;
 	if (command.name === "compact") {
 		if (/^(?:remote|snapcompact)(?:\s|$)/i.test(args)) return usage();
 		// Explicitly use OMP's summarization path rather than remote/bitmap modes.
@@ -558,6 +574,9 @@ export async function handleProductCommand(
 			case "model":
 				await selectModel(state, ctx, args);
 				break;
+			case "find":
+				await findFromCommand(session, ctx, args);
+				break;
 			case "resume":
 				await resumeFromCommand(state, ctx, args, ensureIdle);
 				break;
@@ -578,6 +597,9 @@ export async function handleProductCommand(
 				ctx.ui.notify(transition, result.refreshFailed ? "warning" : "info");
 				break;
 			}
+			case "hotkeys":
+				await showProductData(ctx, "快捷键 · /help 查看命令", productHotkeys());
+				break;
 			case "help":
 				await showProductData(
 					ctx,

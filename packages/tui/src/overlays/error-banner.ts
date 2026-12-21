@@ -25,14 +25,16 @@ const MAX_BANNER_ROWS = 4;
  */
 export class ErrorBannerComponent extends Container {
 	readonly #message: string;
+	readonly #hint: string | undefined;
 	readonly #onDismiss: (() => void) | undefined;
 	/** Natively the strip shows the headline; Details unfolds the whole message in place. */
 	#expanded = false;
 	#native: NativeNode | undefined;
 
-	constructor(message: string, onDismiss?: () => void) {
+	constructor(message: string, onDismiss?: () => void, hint?: string) {
 		super();
 		this.#message = plainText(message).trim();
+		this.#hint = hint;
 		this.#onDismiss = onDismiss;
 		this.addChild(new Spacer(1));
 		this.addChild(new DynamicBorder(str => theme.fg("error", str)));
@@ -48,7 +50,7 @@ export class ErrorBannerComponent extends Container {
 				0,
 			),
 		);
-		this.addChild(new Text(theme.fg("dim", "Dismissed when you send your next message."), 1, 0));
+		this.addChild(new Text(theme.fg("dim", hint ?? "Dismissed when you send your next message."), 1, 0));
 		this.addChild(new DynamicBorder(str => theme.fg("error", str)));
 	}
 
@@ -69,6 +71,7 @@ export class ErrorBannerComponent extends Container {
 			? text([span(this.#message, "error")], { wrap: "word", grow: 1 })
 			: text([span(headline, "error")], { truncate: "end", lines: 1, grow: 1, title: this.#message });
 		const children: NativeNode[] = [message];
+		if (this.#hint) children.push(text([span(this.#hint, "dim")], { wrap: "word", grow: 1 }));
 		if (multiline || headline.length > 80) {
 			children.push(actionButton(this.#expanded ? "Less" : "Details", "details"));
 		}

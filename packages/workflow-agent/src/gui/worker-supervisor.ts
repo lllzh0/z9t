@@ -213,6 +213,7 @@ export class GuiWorkerSupervisor implements GuiWorkerHandle {
 			command.type !== "sessions.new" &&
 			command.type !== "sessions.fork" &&
 			command.type !== "sessions.organize" &&
+			command.type !== "project.review" &&
 			command.type !== "model.select" &&
 			command.type !== "sidechat.submit"
 		)
@@ -263,6 +264,7 @@ export class GuiWorkerSupervisor implements GuiWorkerHandle {
 			pending.length ||
 			(runtime &&
 				(runtime.status !== "idle" ||
+					runtime.reviewRunning ||
 					runtime.chatWorkRunning ||
 					runtime.queuedMessages?.length ||
 					runtime.goal?.status === "active" ||

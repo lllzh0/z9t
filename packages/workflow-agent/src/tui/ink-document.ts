@@ -6,11 +6,14 @@ import { sanitizeText } from "@oh-my-pi/pi-utils";
 export class InkDocument implements Component {
 	#offset = 0;
 	#total = 0;
+	#highlighted?: { width: number; rows: string[] };
 	constructor(
 		readonly title: string,
 		readonly body: string,
 		readonly height: () => number,
 		readonly close: () => void,
+		/** Range in the sanitized display text, after expanding tabs. */
+		readonly highlight?: { start: number; end: number },
 	) {}
 	handleInput(data: string): void {
 		if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) {
@@ -26,12 +29,28 @@ export class InkDocument implements Component {
 		if (matchesKey(data, "end")) this.#offset = this.#total;
 		this.#offset = Math.max(0, Math.min(this.#offset, Math.max(0, this.#total - page)));
 	}
-	render(width: number): string[] {
-		const rows = sanitizeText(this.body)
-			.replaceAll("\t", "    ")
+	#rows(width: number, page: number): string[] {
+		if (this.#highlighted?.width === width) return this.#highlighted.rows;
+		const wrap = (text: string) => text.split("\n").flatMap(line => wrapTextWithAnsi(line, Math.max(1, width)));
+		const body = sanitizeText(this.body).replaceAll("\t", "    ");
+		if (!this.highlight) return wrap(body);
+		const { start, end } = this.highlight;
+		const before = body.slice(0, start);
+		// Count visual rows only on opening or reflow. Scrolling must not
+		// re-wrap a long reply or jump back to the selected occurrence.
+		this.#offset = wrap(before).length - 1 - Math.floor(page / 2);
+		const match = body
+			.slice(start, end)
 			.split("\n")
-			.flatMap(line => wrapTextWithAnsi(line, Math.max(1, width)));
+			.map(line => theme.inverse(line))
+			.join("\n");
+		const rows = wrap(before + match + body.slice(end));
+		this.#highlighted = { width, rows };
+		return rows;
+	}
+	render(width: number): string[] {
 		const page = Math.max(1, this.height() - 4);
+		const rows = this.#rows(width, page);
 		this.#total = rows.length;
 		this.#offset = Math.max(0, Math.min(this.#offset, Math.max(0, rows.length - page)));
 		return [

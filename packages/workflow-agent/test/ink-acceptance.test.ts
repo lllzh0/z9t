@@ -107,6 +107,55 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform === "win32")(
+	"terminal /find opens the exact occurrence in a long message and searches only the current conversation",
+	async () => {
+		const f = await fixture();
+		await saveConfig(f.home, f.config);
+		f.respond(() => ({ text: "回答 单元.a" }));
+		const ui = openTerminal(f.home, f.cwd, [], { cols: 74, rows: 22 });
+		try {
+			await ui.ready();
+			const message = `首行 单元XA\n${"长".repeat(8500)}\n前段 单元.A\n${"正文\n".repeat(40)}末段 单元.a`;
+			ui.send(`\x1b[200~${message}\x1b[201~\r`);
+			await ui.wait(
+				() => f.requests.length === 1 && ui.idle() && ui.screen().includes("回答 单元.a"),
+				"long prompt",
+			);
+			ui.send("/find 单元.a\r");
+			await ui.wait(() => ui.screen().includes("1/3"), "open first search result");
+			expect(ui.screen()).toContain("回答 单元.a");
+			ui.send("\x1b[C");
+			await ui.wait(() => ui.screen().includes("2/3") && ui.screen().includes("前段 单元.A"), "long user message");
+			expect(ui.screen()).not.toContain("首行");
+			ui.send("\x1b[C");
+			await ui.wait(() => ui.screen().includes("3/3") && ui.screen().includes("末段 单元.a"), "next occurrence");
+			ui.send("\x1b[H");
+			await ui.wait(() => ui.screen().includes("首行 单元XA"), "read from the beginning of the matched message");
+			ui.send("\x1b[D");
+			await ui.wait(() => ui.screen().includes("2/3") && ui.screen().includes("前段 单元.A"), "previous occurrence");
+			ui.send("\x1b");
+			await ui.wait(() => ui.idle() && !ui.screen().includes("2/3"), "return from search");
+			ui.send("/find\r");
+			await ui.wait(() => ui.screen().includes("查找当前会话"), "prompt for a query");
+			ui.send("前段\r");
+			await ui.wait(() => ui.screen().includes("1/1") && ui.screen().includes("前段 单元.A"), "interactive search");
+			ui.send("\x1b");
+			await ui.wait(() => ui.idle() && !ui.screen().includes("1/1"), "dismiss interactive search");
+			ui.send("/new\r");
+			await ui.wait(() => ui.screen().includes("已开始空白会话") && ui.idle(), "switch to a new conversation");
+			ui.send("/find 单元.a\r");
+			await ui.wait(() => ui.screen().includes("当前会话没有找到"), "no results from previous conversation");
+			expect(f.requests).toHaveLength(1);
+			await ui.quit();
+		} finally {
+			await ui.close();
+			await f.close();
+		}
+	},
+	35_000,
+);
+
+test.skipIf(process.platform === "win32")(
 	"terminal effort picker keeps the current level on cancel and applies a chosen level to the next request",
 	async () => {
 		const f = await fixture();
@@ -428,6 +477,37 @@ test.skipIf(process.platform === "win32")(
 		}
 	},
 	60_000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"55x16 terminal keeps the selected approval scope and rejection key visible",
+	async () => {
+		const f = await fixture();
+		await saveConfig(f.home, f.config);
+		const target = "research/订单与用户管理/非常长的目标文件名-用户权限设置-Test-002.md";
+		await fs.mkdir(path.dirname(path.join(f.cwd, target)), { recursive: true });
+		f.callTools([{ name: "write", arguments: { path: target, content: "hello" } }]);
+		const ui = openTerminal(f.home, f.cwd, [], { cols: 55, rows: 16 });
+		try {
+			await ui.ready();
+			ui.send("CHECK_SMALL_APPROVAL\r");
+			await ui.wait(() => ui.screen().includes("Esc 拒绝本次"), "approval");
+			expect(ui.screen().replace(/\s+/g, "")).toContain(target);
+			expect(ui.screen()).toContain("差异完整");
+			ui.send("\x1b[B\x1b[B");
+			await ui.wait(() => ui.screen().includes("› 直到下一条消息"), "selected grant");
+			expect(ui.screen()).toContain("开始处理下一条消息（含引导）前有效");
+			expect(ui.screen()).toContain("Enter 确认");
+			expect(ui.screen()).toContain("Esc 拒绝本次");
+			ui.send("\x1b");
+			await ui.wait(() => f.requests.length === 2 && ui.idle(), "denied");
+			expect(await Bun.file(path.join(f.cwd, target)).exists()).toBe(false);
+		} finally {
+			await ui.close();
+			await f.close();
+		}
+	},
+	30_000,
 );
 
 test.skipIf(process.platform === "win32")(
@@ -816,10 +896,10 @@ macPresetTest(
 			const bId = f.requestHeaders[2]!.sessionId!;
 			expect(bId).not.toBe(aId);
 			ui.send(`/resume ${aId}\r`);
-			await ui.wait(() => ui.screen().includes("预设 a ·") && ui.idle(), "same terminal A resumed");
-			expect(ui.screen()).toContain("手动授权");
-			expect(ui.screen()).toContain("计划");
-			expect(ui.screen()).toContain("· review");
+			await ui.wait(
+				() => ui.screen().includes("z9t · 预设 a · 计划 · 手动授权 · 模型连接 review") && ui.idle(),
+				"same terminal A resumed with its model connection and manual approval",
+			);
 			ui.send("MAC_A_RESUME\r");
 			await ui.wait(() => f.requests.length === 4 && ui.idle(), "resumed A turn");
 			await ui.capture("mac-same-terminal-a-resumed");
@@ -1105,6 +1185,10 @@ test.skipIf(process.platform === "win32")(
 			await ui.ready();
 			ui.send("RETRY_TEST\r");
 			await ui.wait(() => ui.idle() && ui.screen().includes("failed once"), "failed model turn");
+			expect(ui.screen()).toContain("认证");
+			expect(ui.screen()).toContain("/model");
+			expect(ui.screen()).toContain("/retry");
+			expect(ui.screen()).not.toContain("Dismissed when");
 			f.recoverModel();
 			for (const cancel of ["\r", "\x1b"]) {
 				ui.send("/redo\r");
@@ -1133,6 +1217,36 @@ test.skipIf(process.platform === "win32")(
 		}
 	},
 	45_000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"/hotkeys shows product actions and the actual terminal shortcuts in Chinese",
+	async () => {
+		const f = await fixture();
+		await saveConfig(f.home, f.config);
+		const ui = openTerminal(f.home, f.cwd, [], { cols: 80, rows: 24 });
+		try {
+			await ui.ready();
+			ui.send("/hotkeys\r");
+			await ui.wait(
+				() => ui.screen().includes("快捷键 · /help 查看命令") && ui.screen().includes("Esc 返回"),
+				"hotkeys open",
+			);
+			expect(ui.screen()).toContain("操作面板");
+			expect(ui.screen()).toMatch(/(?:Ctrl\+|⌃)P/);
+			expect(ui.screen()).toContain("F2");
+			expect(ui.screen()).toContain("排队");
+			expect(ui.screen()).toContain("引导");
+			expect(ui.screen()).not.toContain("Keyboard Shortcuts");
+			ui.send("\x1b");
+			await ui.wait(() => ui.idle(), "hotkeys closed");
+			expect(f.requests).toHaveLength(0);
+		} finally {
+			await ui.close();
+			await f.close();
+		}
+	},
+	30_000,
 );
 
 test.skipIf(process.platform === "win32")(

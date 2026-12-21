@@ -790,6 +790,17 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 			requireTarget(input, "runtime");
 			requireString(input, "recoveryId", "", MAX_ID_CHARS);
 			break;
+		case "project.review":
+			requireTarget(input, "runtime");
+			requireOnlyKeys(input, ["v", "type", "commandId", "controllerId", "target", "snapshotId", "confirmed"], "");
+			requireString(input, "snapshotId", "", MAX_ID_CHARS);
+			if (input.confirmed !== true) fail("bad_field", "confirmed", "发送项目差异到当前模型前需要确认");
+			break;
+		case "project.diff":
+		case "project.review.cancel":
+			requireTarget(input, "runtime");
+			requireOnlyKeys(input, ["v", "type", "commandId", "controllerId", "target"], "");
+			break;
 		case "chat.stop":
 		case "chat.compact":
 		case "personal.read":

@@ -8,6 +8,7 @@
 import { realpath } from "node:fs/promises";
 import * as fs from "node:fs/promises";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { collectProductDiff } from "../review/diff";
 import { codeMode, setCodeMode } from "../code-mode/control";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -980,6 +981,32 @@ export class WorkerRuntime implements RuntimePort {
 			const queued = this.#queued.get(message);
 			return queued ? [queued.view] : [];
 		});
+	}
+
+	async projectDiff() {
+		const { id, patch, excluded, capturedAt, note } = await collectProductDiff(this.#host.state);
+		return { id, patch, excluded, capturedAt, note };
+	}
+
+	reviewRunning(): boolean {
+		return this.#host.state.review?.busy ?? false;
+	}
+
+	async reviewProject(snapshotId: string) {
+		const review = this.#host.state.review;
+		if (!review) throw new Error("代码审查尚未初始化。");
+		const operation = review.run(undefined, AbortSignal.timeout(105_000), snapshotId);
+		this.#changed();
+		try {
+			const { output, requests, tokens, cost, cancelled, partial, error } = await operation;
+			return { output, requests, tokens, cost, cancelled, partial, error };
+		} finally {
+			this.#changed();
+		}
+	}
+
+	cancelReview(): void {
+		this.#host.state.review?.cancel();
 	}
 
 	async pauseQueuedMessage(id: string): Promise<boolean> {
@@ -2448,6 +2475,7 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 			status: runtime.status(),
 			steeringRunId: runtime.steeringRunId(),
 			chatWorkRunning: runtime.chatWorkRunning(),
+			reviewRunning: runtime.reviewRunning(),
 			activity: activity.get(workspace.generation),
 			outcome: runtime.outcome(),
 			...(runtime.model() ? { model: runtime.model() } : {}),

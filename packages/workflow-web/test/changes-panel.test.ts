@@ -6,6 +6,22 @@ import type {
 	ChangesViewWire,
 } from "@z9t/workflow-ui-protocol";
 import { renderChangesPanel } from "../src/changes-panel";
+import { renderGitInspection } from "../src/git-review";
+
+test("finished Git reviews need a fresh preview before another request", () => {
+	const output = renderGitInspection(
+		{
+			diff: { id: "first", patch: "+hello", capturedAt: new Date(0).toISOString(), note: "", excluded: [] },
+			review: { output: "建议 <b>检查</b>", requests: 1, tokens: 5, cost: 0.2, partial: false, cancelled: false },
+		},
+		"fixture",
+		true,
+		true,
+	);
+	expect(output).toContain("建议 &lt;b&gt;检查&lt;/b&gt;");
+	expect(output).toContain("refresh-git-diff");
+	expect(output).not.toContain("review-confirm");
+});
 
 const invalidTime = '"><img src=x onerror=alert(1)>';
 

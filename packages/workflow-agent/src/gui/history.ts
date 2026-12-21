@@ -19,6 +19,7 @@ import {
 	isUnusedSession,
 	loadSessionOrganization,
 	sessionAgentDirectory,
+	withReviewTitle,
 } from "../runtime/session-organization";
 import {
 	BlobStore,
@@ -205,9 +206,8 @@ export async function listSessionFiles(
 	if (scope && (scope.presetId !== presetId || !insideDir(await fs.realpath(scope.home), directory)))
 		throw new Error("会话目录超出应用范围");
 	const infos = await listSessionsReadOnly(directory, new FileSessionStorage());
-	const summaries = sessionSummaries(infos, presetId, activeSessionId);
 	const results = await Promise.all(
-		infos.map(async (info, index) => {
+		infos.map(async info => {
 			try {
 				const file = await fs.realpath(info.path);
 				if (!insideDir(directory, file)) return;
@@ -220,12 +220,17 @@ export async function listSessionFiles(
 					const preset = manifest.preset === undefined ? "legacy" : record(manifest.preset, "预设").id;
 					if (manifest.sessionId !== info.id || manifest.cwd !== scope.cwd || preset !== presetId) return;
 				}
-					return { file, summary: summaries[index]!, empty: isUnusedSession(info) };
-				} catch {
-					return;
-				}
-			}),
-		);
+				const history = scope ? await withReviewTitle(info, scope.home) : info;
+				return {
+					file,
+					summary: sessionSummaries([history], presetId, activeSessionId)[0]!,
+					empty: isUnusedSession(history),
+				};
+			} catch {
+				return;
+			}
+		}),
+	);
 	return results.filter(item => item !== undefined);
 }
 

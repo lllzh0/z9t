@@ -405,15 +405,56 @@ test("personal memory requires a separate confirmation for the exact displayed m
 	});
 });
 
-test("an empty conversation removes the introductory card and redundant controls", async () => {
-	const gui = await workbench(new Map(), { ...imageSnapshot, pending: [] });
-	gui.control(true);
-	expect(gui.select(".chat > .transcript").textContent?.trim()).toBe("");
+async function emptySessionWithHistory(control: boolean) {
+	const gui = await workbench(new Map(), {
+		...imageSnapshot,
+		pending: [],
+		ui: { v: 1, revision: 1, view: {}, drafts: [], updatedAt: 1 },
+	});
+	gui.control(control);
+	const read = gui.commands.findLast(command => command.type === "sessions.read")!;
+	gui.reply({ commandId: read.commandId, ok: true, data: { page: { session, entries: [] } } });
+	return gui;
+}
+
+test("an empty session shows its directory and permissions and starts with an editable unsent draft", async () => {
+	const gui = await emptySessionWithHistory(true);
+	const intro = gui.select(".chat > .transcript .session-start");
+	expect(intro.textContent).toContain("/fixture");
+	expect(intro.textContent).toContain("手动授权");
+	gui.select('[data-starter="project"]').click();
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toContain("项目");
+	expect(gui.focused.at(-1)).toBe("draft");
+	expect(gui.commands.some(c => c.type === "chat.submit" || c.type === "mode.setPlan")).toBe(false);
+	replaceDraft(gui, "我自己的内容");
+	gui.dispatch(gui.select('[data-starter="changes"]'), "click");
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("我自己的内容");
+	replaceDraft(gui, "");
+	gui.select('[data-starter="changes"]').click();
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toContain("改动");
+	expect(gui.commands.some(c => c.type === "chat.submit")).toBe(false);
+	gui.emit("transcript.append", { session, entries: [{ id: "first", role: "assistant", at: 1, text: "回复" }] });
+	expect(gui.document.querySelector(".session-start")).toBeNull();
 	expect(gui.select(".topbar .brand").textContent).toBe("terminalz9t");
 	expect(gui.select(".topbar .status-open").hasAttribute("hidden")).toBe(true);
 	expect(gui.document.querySelector(".model-image-support, #open-commands, .composer #add-image")).toBeNull();
 	replaceDraft(gui, "/mo");
 	expect(gui.select('[data-slash="model"]')).toBeTruthy();
+});
+
+test("an empty read-only session and a draft with attachments reject starter actions", async () => {
+	const gui = await emptySessionWithHistory(false);
+	expect(gui.select<HTMLButtonElement>('[data-starter="project"]').disabled).toBe(true);
+	gui.dispatch(gui.select('[data-starter="project"]'), "click");
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("");
+	gui.control(true);
+	const file = deferredImageFile("keep.png", 3);
+	pasteComposerFiles(gui, [file.file]);
+	expect(gui.document.querySelector("[data-starter]:not([disabled])")).toBeNull();
+	file.resolve();
+	await Bun.sleep(0);
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("");
+	expect(gui.commands.some(c => c.type === "chat.submit")).toBe(false);
 });
 
 test("the demo badge marks the simulated model as local", async () => {
@@ -5137,6 +5178,35 @@ test("the composer can switch from manual to automatic approval and back", async
 	}
 });
 
+test("settings commands focus an expanded, interactive select and Escape returns to the composer", async () => {
+	for (const narrow of [true, false]) {
+		const gui = await workbench(
+			new Map(),
+			{
+				...imageSnapshot,
+				runtime: { ...imageSnapshot.runtime!, codeMode: "off" },
+				pending: [],
+			},
+			{ narrow, trackFocus: true },
+		);
+		gui.control(true);
+		for (const command of ["code-mode", "permissions"]) {
+			replaceDraft(gui, `/${command}`);
+			gui.keydown(gui.select("#draft"), { key: "Enter" });
+			const select =
+				command === "code-mode"
+					? gui.select("#runtime-current[open] #code-mode-select")
+					: gui.select(".composer #permissions");
+			expect(gui.document.activeElement).toBe(select);
+			expect((select.closest(".chat, .project-panel") as HTMLElement & { inert: boolean }).inert).toBe(false);
+			gui.keydown(select, { key: "Escape" });
+			expect(gui.document.activeElement).toBe(gui.select("#draft"));
+			expect(gui.document.querySelector(".project-panel")).toBeNull();
+		}
+		expect(gui.commands.some(c => c.type === "mode.setCode" || c.type === "permissions.set")).toBe(false);
+	}
+});
+
 test("full access explains its effects before switching and cancel keeps the actual mode", async () => {
 	const gui = await workbench();
 	gui.control(true);
@@ -7106,6 +7176,89 @@ test("the live client removes an earlier stopped card when a parallel result rep
 	gui.emit("transcript.append", { session, entries: [stopped("m4:stopped", "stop-2")] });
 	expect(gui.document.querySelectorAll(".entry-recovery")).toHaveLength(1);
 	expect(gui.document.querySelector(".entry-recovery")?.textContent).toContain("回答已停止");
+});
+
+for (const name of ["diff", "review", "undo", "find 单元"]) {
+	test(`/${name} opens the relevant preview without submitting or applying anything`, async () => {
+		const gui = await workbench(new Map(), { ...imageSnapshot, pending: [] });
+		gui.control(true);
+		const draft = gui.select<HTMLTextAreaElement>("#draft");
+		draft.value = `/${name}`;
+		gui.dispatch(draft, "input");
+		gui.keydown(draft, { key: "Enter" });
+		if (name === "undo") {
+			const list = gui.commands.findLast(command => command.type === "changes.list")!;
+			gui.reply({
+				commandId: list.commandId,
+				ok: true,
+				data: {
+					changes: { revision: "1", boundary: "", turns: ["old", "latest"].map(turn => ({ turn, files: [] })) },
+				},
+			});
+			await Bun.sleep(0);
+			expect(gui.commands.at(-1)).toMatchObject({ type: "changes.preview", turn: "latest" });
+		} else if (name === "find 单元") {
+			expect(gui.select<HTMLInputElement>("#conversation-search").value).toBe("单元");
+		} else {
+			expect(gui.commands.some(command => command.type === "project.diff")).toBe(true);
+			expect(gui.select("#git-diff").textContent).toContain("只读");
+		}
+		expect(
+			gui.commands.some(command => ["project.review", "changes.restore", "chat.submit"].includes(command.type)),
+		).toBe(false);
+	});
+}
+
+test("a controller taking over a review can cancel it and cannot submit a draft during review", async () => {
+	const gui = await workbench(new Map(), { ...imageSnapshot, pending: [] });
+	gui.control(true);
+	gui.emit("runtime", { ...imageSnapshot.runtime!, reviewRunning: true });
+	const draft = gui.select<HTMLTextAreaElement>("#draft");
+	draft.value = "保留草稿";
+	gui.dispatch(draft, "input");
+	gui.keydown(draft, { key: "Enter" });
+	expect(gui.commands.some(command => command.type === "chat.submit")).toBe(false);
+	gui.select("#stop-review").click();
+	expect(gui.commands.at(-1)).toMatchObject({ type: "project.review.cancel", target: scope });
+	gui.emit("runtime", { ...imageSnapshot.runtime!, reviewRunning: false });
+	expect(gui.document.querySelector("#stop-review")).toBeNull();
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("保留草稿");
+});
+
+test("Git changes and review are separate from session restore, require confirmation, and clear on a new scope", async () => {
+	const gui = await workbench(new Map(), { ...imageSnapshot, pending: [] });
+	gui.control(true);
+	gui.select("#open-panel-changes").click();
+	gui.select("#open-git-diff").click();
+	const read = gui.commands.findLast(c => c.type === "project.diff")!;
+	gui.reply({
+		commandId: read.commandId,
+		ok: true,
+		data: {
+			diff: {
+				id: "inspected",
+				capturedAt: new Date(0).toISOString(),
+				patch: "+<b>git added</b>",
+				excluded: [{ path: "private", reason: "保护" }],
+				note: "只读",
+			},
+		},
+	});
+	await Bun.sleep(0);
+	expect(gui.select("#git-diff").textContent).toContain("+<b>git added</b>");
+	expect(gui.select("#git-diff").querySelector("b")).toBeNull();
+	expect(gui.select("#git-diff").textContent).toContain("private");
+	expect(gui.commands.some(c => c.type === "project.review")).toBe(false);
+	gui.select("#review-confirm").click();
+	const command = gui.commands.findLast(c => c.type === "project.review")!;
+	expect(command).toMatchObject({ snapshotId: "inspected", confirmed: true, target: scope });
+	gui.select("#review-cancel").click();
+	expect(gui.commands.at(-1)?.type).toBe("project.review.cancel");
+	gui.emit("runtime", { ...imageSnapshot.runtime!, scope: { ...scope, generation: 3 } });
+	gui.reply({ commandId: command.commandId, ok: true, data: { review: { output: "old model output" } } });
+	await Bun.sleep(0);
+	expect(gui.document.body.textContent).not.toContain("old model output");
+	expect(gui.document.body.textContent).not.toContain("git added");
 });
 
 test("the changes panel previews start-to-end actions and reports a partial restore honestly", async () => {

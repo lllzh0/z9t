@@ -1,5 +1,25 @@
-import type { ProjectTaskWire } from "@z9t/workflow-ui-protocol";
+import { approvalModeLabel, type ProjectTaskWire, type RuntimeSnapshot } from "@z9t/workflow-ui-protocol";
 import { escapeHtml as esc } from "./markdown";
+import changes from "./prompts/start-changes.md" with { type: "text" };
+import project from "./prompts/start-project.md" with { type: "text" };
+
+export const sessionStarters = [
+	{ id: "project", label: "只读了解项目", text: project.trim() },
+	{ id: "changes", label: "检查当前改动", text: changes.trim() },
+];
+
+export function renderSessionStart(cwd: string | undefined, runtime: RuntimeSnapshot, enabled: boolean): string {
+	const plan = runtime.plan ? "计划模式已开启，禁止写入和执行命令" : "开启计划模式可禁止写入和执行命令";
+	return `<div class="empty session-start">
+		<p>可直接发消息，无需关联任务。当前目录 <bdi>${esc(cwd || "未知")}</bdi> · ${esc(approvalModeLabel(runtime.permissions))} · ${plan}。</p>
+		<div class="task-actions"><span>仅填草稿</span>${sessionStarters
+			.map(
+				item =>
+					`<button type="button" data-starter="${item.id}" ${enabled ? "" : "disabled"}>${item.label}</button>`,
+			)
+			.join("")}</div>
+	</div>`;
+}
 
 /** Chat-window copy shared by the panel so groups/context and stop scope stay explicit. */
 export const SIDE_CHAT_EXPLANATION =

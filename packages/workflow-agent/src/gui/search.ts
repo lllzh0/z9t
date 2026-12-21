@@ -115,11 +115,15 @@ export class SessionSearch {
 				}
 				if (!session && before === count) {
 					pattern.lastIndex = 0;
-					const match = pattern.exec(title);
+					const id = summary.key.sessionId;
+					const short =
+						query.startsWith("#") && query.length >= 9 && id.toLowerCase().endsWith(query.slice(1).toLowerCase());
+					const candidate = short ? query : id.toLowerCase() === query.toLowerCase() ? id : title;
+					const match = pattern.exec(candidate);
 					if (match) {
 						messageCount++;
 						matchCount++;
-						add(title, { index: match.index, length: match[0].length }, count++, 1, 1);
+						add(candidate, { index: match.index, length: match[0].length }, count++, 1, 1);
 					}
 				}
 			} catch {
