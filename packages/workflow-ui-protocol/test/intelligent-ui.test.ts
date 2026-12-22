@@ -2,9 +2,11 @@ import { describe, expect, test } from "bun:test";
 import {
 	formatUiInputNumber,
 	formatUiNumber,
+	createIncrementalSplitState,
 	parseUiCard,
 	projectIntelligentUiText,
 	splitAnswer,
+	splitAnswerIncremental,
 	UI_FENCE_LANGUAGE,
 	UI_MAX_JSON_CHARS,
 	uiCardText,
@@ -515,6 +517,65 @@ describe("splitAnswer", () => {
 		}
 	});
 
+	test("keeps protocol examples inside nested lists, quotes, fences, code and comments as Markdown", () => {
+		const body = `{"v":1,"type":"text","text":"只是代码示例"}`;
+		const cases = [
+			`- 父项\n  - 子项\n\n  \`\`\`z9t-ui\n  ${body}\n  \`\`\`\n`,
+			`- 父项\n  - 子项\n  \`\`\`z9t-ui\n  ${body}\n  \`\`\`\n`,
+			`> \`\`\`z9t-ui\n> ${body}\n> \`\`\`\n`,
+			`>\`\`\`z9t-ui\n>${body}\n>\`\`\`\n`,
+			`\`\`\`\`markdown\n\`\`\`z9t-ui\n${body}\n\`\`\`\n\`\`\`\`\n`,
+			`~~~markdown\n\`\`\`z9t-ui\n${body}\n\`\`\`\n~~~\n`,
+			`~~~z9t-ui\n${body}\n~~~\n`,
+			`    \`\`\`z9t-ui\n    ${body}\n    \`\`\`\n`,
+			`<!--\n\`\`\`z9t-ui\n${body}\n\`\`\`\n-->\n`,
+			`- item\n  \`\`\`z9t-ui\n  ${body}\n  \`\`\`\n`,
+		];
+		for (const text of cases) {
+			const blocks = splitAnswer(text, options);
+			expect(blocks.every(block => block.kind === "markdown")).toBe(true);
+			expect(reconstruct(text, blocks)).toBe(text);
+		}
+		// Streaming prefixes never briefly activate the nested example as a card.
+		const nested = cases[0]!;
+		for (let length = 1; length <= nested.length; length++) {
+			const slice = nested.slice(0, length);
+			const blocks = splitAnswer(slice, { streaming: true, truncated: false, shownOffset: 0 });
+			expect(blocks.some(block => block.kind !== "markdown")).toBe(false);
+			expect(reconstruct(slice, blocks)).toBe(slice);
+		}
+	});
+
+	test("a nested-list example dedented one level becomes a true top-level card", () => {
+		const body = `{"v":1,"type":"text","text":"顶层卡片"}`;
+		const text = `- 父项\n  - 子项\n\n\`\`\`z9t-ui\n${body}\n\`\`\`\n`;
+		const blocks = splitAnswer(text, options);
+		expect(blocks.map(block => block.kind)).toEqual(["markdown", "card"]);
+		expect(reconstruct(text, blocks)).toBe(text);
+	});
+
+	test("recovers an unclosed dedicated block only at the next top-level dedicated block", () => {
+		const broken = `\`\`\`z9t-ui\n{"v":1,"type":"text","text":"first"}\n\n`;
+		const text = `前文\n${broken}${fence(sampleB)}后文`;
+		const blocks = splitAnswer(text, options);
+		expect(blocks.map(block => block.kind)).toEqual(["markdown", "invalid", "card", "markdown"]);
+		expect(reconstruct(text, blocks)).toBe(text);
+		const invalid = blocks[1]!;
+		expect(text.slice(invalid.start, invalid.end)).toBe(`\`\`\`z9t-ui\n{"v":1,"type":"text","text":"first"}\n\n`);
+
+		// An example inside a normal code block is never rescued as a card.
+		const codeExample = `前文\n\`\`\`z9t-ui\nbroken\n\n\`\`\`markdown\n\`\`\`z9t-ui\n${sampleB}\n\`\`\`\n后文`;
+		const codeBlocks = splitAnswer(codeExample, options);
+		expect(codeBlocks.some(block => block.kind === "card")).toBe(false);
+		expect(reconstruct(codeExample, codeBlocks)).toBe(codeExample);
+
+		// An indented dedicated fence inside a list opened in the broken region is not top-level either.
+		const listExample = `前文\n\`\`\`z9t-ui\nbroken\n\n- item\n  \`\`\`z9t-ui\n  ${sampleB}\n  \`\`\`\n后文`;
+		const listBlocks = splitAnswer(listExample, options);
+		expect(listBlocks.some(block => block.kind === "card")).toBe(false);
+		expect(reconstruct(listExample, listBlocks)).toBe(listExample);
+	});
+
 	test("still parses a card after a normal fenced code block", () => {
 		const text = `\`\`\`ts\nconst a = 1;\n\`\`\`\n\n${fence(sampleB)}`;
 		const blocks = splitAnswer(text, options);
@@ -548,6 +609,37 @@ describe("splitAnswer", () => {
 		expect(blocks.map(block => block.kind)).toEqual(["markdown", "partial"]);
 		const finished = splitAnswer(`${text}\n`, { streaming: true, truncated: false, shownOffset: 0 });
 		expect(finished.map(block => block.kind)).toEqual(["markdown", "card"]);
+	});
+
+	test("requires a real newline after the closing fence unless complete and untruncated", () => {
+		const body = `{"v":1,"type":"text","text":"测试"}`;
+		const card = `\`\`\`z9t-ui\n${body}\n\`\`\``;
+		const noNewline = `前文\n\n${card}`;
+		expect(splitAnswer(noNewline, { streaming: false, truncated: true, shownOffset: 0 }).map(block => block.kind)).toEqual([
+			"markdown",
+			"pending",
+		]);
+		expect(splitAnswer(noNewline, { streaming: true, truncated: false, shownOffset: 0 }).map(block => block.kind)).toEqual([
+			"markdown",
+			"partial",
+		]);
+		expect(splitAnswer(noNewline, { streaming: false, truncated: false, shownOffset: 0 }).map(block => block.kind)).toEqual([
+			"markdown",
+			"card",
+		]);
+		const withNewline = `${noNewline}\n`;
+		expect(splitAnswer(withNewline, { streaming: true, truncated: false, shownOffset: 0 }).map(block => block.kind)).toEqual([
+			"markdown",
+			"card",
+		]);
+		// CRLF counts as a real terminator; a trailing x makes the line not a closing fence.
+		const crlf = `前文\r\n\r\n\`\`\`z9t-ui\r\n${body}\r\n\`\`\`\r\n`;
+		expect(splitAnswer(crlf, { streaming: true, truncated: false, shownOffset: 0 }).map(block => block.kind)).toEqual([
+			"markdown",
+			"card",
+		]);
+		const withX = `前文\n\n${card}x`;
+		expect(splitAnswer(withX, options).map(block => block.kind)).toEqual(["markdown", "invalid"]);
 	});
 
 	test("does not activate an incomplete opener line while streaming", () => {
@@ -586,6 +678,37 @@ describe("splitAnswer", () => {
 		const blocks = splitAnswer(text, options);
 		expect(blocks.map(block => block.kind)).toEqual(["markdown", "invalid", "card", "markdown"]);
 		expect(reconstruct(text, blocks)).toBe(text);
+	});
+
+	test("incremental split matches full parsing across appends, rewrites, rollbacks and context", () => {
+		const state = createIncrementalSplitState();
+		const prefix = `参考[文档][docs]。\n\n- 列表\n\n${fence(sampleA)}\n\n[docs]: https://example.com/reference\n\n`;
+		const full = `${prefix}后续正文。\n\n\`\`\`ts\nconst a = 1;\n\`\`\`\n\n${fence(sampleB)}结尾。`;
+		const compare = (text: string, opts = options) => {
+			const incremental = splitAnswerIncremental(text, opts, state);
+			expect(incremental).toEqual(splitAnswer(text, opts));
+			expect(reconstruct(text, incremental)).toBe(text);
+		};
+		for (let length = 1; length <= full.length; length++) {
+			const streaming = { streaming: true, truncated: false, shownOffset: 0 };
+			compare(full.slice(0, length), streaming);
+		}
+		compare(full);
+		compare(full, { streaming: false, truncated: true, shownOffset: 0 });
+		// Rollback after a stable closed card re-confirms only the tail.
+		const beforeTail = full.slice(0, full.indexOf("后续正文"));
+		compare(beforeTail);
+		compare(full);
+		// Rewriting card content invalidates the stable prefix and reparses.
+		const rewritten = full.replace("月费用试算", "新方案试算");
+		compare(rewritten);
+		// Slice-boundary changes fall back to the safe Markdown path.
+		const shifted = splitAnswerIncremental(rewritten, { streaming: false, truncated: false, shownOffset: 100 }, state);
+		expect(shifted).toEqual([{ kind: "markdown", start: 0, end: rewritten.length }]);
+		compare(rewritten);
+		// Recovering from an unclosed block still matches full parsing.
+		const broken = `\`\`\`z9t-ui\nbroken\n\n${fence(sampleB)}`;
+		compare(broken);
 	});
 
 	test("caps activation at four cards per answer without repeated parsing", () => {
