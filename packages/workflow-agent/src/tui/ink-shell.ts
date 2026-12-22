@@ -102,12 +102,13 @@ function messageText(content: unknown): string {
 }
 
 /** Read only the requested transcript, without taking a writer lock or resolving images. */
-async function sessionPreview(info: ProductSessionInfo): Promise<string> {
+export async function sessionPreview(info: ProductSessionInfo): Promise<string> {
 	const messages = await loadSessionMessagesReadOnly(info.path, { hydrateImages: false });
 	const excerpt = (role: "user" | "assistant") => {
 		const message = messages.findLast(item => item.role === role);
 		if (!message || message.role !== role) return "";
-		const text = projectIntelligentUiText(messageText(message.content)).replace(/\s+/g, " ").trim();
+		const source = messageText(message.content);
+		const text = (role === "assistant" ? projectIntelligentUiText(source) : source).replace(/\s+/g, " ").trim();
 		return truncateToWidth(formatPreviewText(text), TRUNCATE_LENGTHS.LINE);
 	};
 	return [`最近提问：${excerpt("user") || "无文字"}`, `最近回复：${excerpt("assistant") || "无文字"}`].join("\n");
@@ -119,7 +120,7 @@ export function historyHeader(input: HistorySummaryInput): string | undefined {
 	const turns = input.messages.filter(message => message.role === "user").length;
 	const task = input.messages
 		.filter(message => message.role === "user")
-		.map(message => projectIntelligentUiText(messageText(message.content)).replace(/\s+/g, " ").trim())
+		.map(message => messageText(message.content).replace(/\s+/g, " ").trim())
 		.find(text => text.length > 0);
 	const label = [`#${input.sessionId}`, input.sessionName?.trim()].filter(Boolean).join(" ");
 	return [

@@ -1,11 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import {
+	formatUiInputNumber,
+	formatUiNumber,
 	parseUiCard,
 	projectIntelligentUiText,
 	splitAnswer,
 	UI_FENCE_LANGUAGE,
 	UI_MAX_JSON_CHARS,
 	uiCardText,
+	validateUiCard,
 	type UiCard,
 } from "../src/intelligent-ui";
 import { parseGuiCommand, GuiProtocolError } from "../src/validation";
@@ -299,6 +302,52 @@ describe("parseUiCard", () => {
 				}),
 			).ok,
 		).toBe(true);
+	});
+
+	test("applies shared numeric rule to control initial values", () => {
+		const numberInput = (constraints: Record<string, unknown>, state: Record<string, number>) =>
+			JSON.stringify({ v: 1, type: "numberInput", label: "数量", bind: "n", ...constraints, state });
+		const huge = { min: 0, max: 1_000_000_000_000, step: 1 };
+		expect(parseUiCard(numberInput(huge, { n: -100 }))).toEqual({ ok: false, reason: "binding" });
+		expect(parseUiCard(numberInput(huge, { n: 1_000_000_000.5 }))).toEqual({ ok: false, reason: "binding" });
+		for (const n of [0, 1, 1_000_000_000_000]) {
+			expect(parseUiCard(numberInput(huge, { n })).ok).toBe(true);
+		}
+		const decimal = { min: 0.1, max: 10, step: 0.2 };
+		expect(parseUiCard(numberInput(decimal, { n: 0.3 })).ok).toBe(true);
+		expect(parseUiCard(numberInput(decimal, { n: 0.2 }))).toEqual({ ok: false, reason: "binding" });
+		// Normal floating-point computation noise stays inside decimal tolerance.
+		expect(parseUiCard(numberInput(decimal, { n: 0.30000000000000004 })).ok).toBe(true);
+		// The same rules govern slider initial values.
+		const slider = (n: number) =>
+			JSON.stringify({ v: 1, type: "slider", label: "数量", bind: "n", ...huge, state: { n } });
+		expect(parseUiCard(slider(-100))).toEqual({ ok: false, reason: "binding" });
+		expect(parseUiCard(slider(1_000_000_000.5))).toEqual({ ok: false, reason: "binding" });
+		expect(parseUiCard(slider(0)).ok).toBe(true);
+		// Non-finite steps are rejected explicitly rather than widening tolerance.
+		expect(
+			validateUiCard({
+				v: 1,
+				type: "numberInput",
+				label: "数量",
+				bind: "n",
+				step: Number.POSITIVE_INFINITY,
+				state: { n: 0 },
+			}),
+		).toEqual({ ok: false, reason: "schema" });
+		expect(
+			parseUiCard('{"v":1,"type":"numberInput","label":"数量","bind":"n","step":1e309,"state":{"n":0}}'),
+		).toEqual({ ok: false, reason: "schema" });
+	});
+
+	test("editable input formatting stays ungrouped and readable by its parser", () => {
+		expect(formatUiInputNumber(1000)).toBe("1000");
+		expect(formatUiInputNumber(1_000_000_000_000)).toBe("1000000000000");
+		expect(formatUiInputNumber(0.0000001)).toBe("0.0000001");
+		expect(formatUiInputNumber(0.0000005)).toBe("0.0000005");
+		expect(formatUiInputNumber(-0.0000005)).toBe("-0.0000005");
+		expect(formatUiInputNumber(-0)).toBe("0");
+		expect(formatUiNumber(10000)).toBe("10,000");
 	});
 
 	test("validates bindings, control constraints and duplicate writers", () => {
@@ -599,6 +648,36 @@ describe("uiCardText", () => {
 		);
 		expect(uiCardText(literal)).toContain("字面：[链接](https://example.com)");
 	});
+
+	test("rounds tiny decimal values consistently in card text and keeps unrelated metrics", () => {
+		const card = cardOf(
+			JSON.stringify({
+				v: 1,
+				type: "grid",
+				state: { tiny: 0.0000005 },
+				children: [
+					{ type: "metric", label: "上舍", value: { expr: "round(0.0000005, 6)" } },
+					{ type: "metric", label: "负舍", value: { expr: "round(-0.0000005, 6)" } },
+					{ type: "metric", label: "零", value: { expr: "round(0.0000001, 2)" } },
+					{ type: "metric", label: "变量", value: { expr: "round(tiny, 6)" } },
+					{ type: "metric", label: "除法", value: { expr: "round(1 / 2000000, 6)" } },
+					{ type: "metric", label: "失败", value: { expr: "1 / 0" } },
+					{ type: "metric", label: "无关", value: 42 },
+					{ type: "text", text: "其余内容正常" },
+				],
+			}),
+		);
+		const text = uiCardText(card);
+		expect(text).toContain("上舍：0.000001");
+		expect(text).toContain("负舍：-0.000001");
+		expect(text).toContain("零：0");
+		expect(text).not.toContain("零：-0");
+		expect(text).toContain("变量：0.000001");
+		expect(text).toContain("除法：0.000001");
+		expect(text).toContain("失败：暂时无法计算");
+		expect(text).toContain("无关：42");
+		expect(text).toContain("其余内容正常");
+	});
 });
 
 describe("projectIntelligentUiText", () => {
@@ -614,6 +693,38 @@ describe("projectIntelligentUiText", () => {
 		expect(projected).not.toContain('"requests"');
 		const broken = "前\n```z9t-ui\n{broken}\n```\n后";
 		expect(projectIntelligentUiText(broken)).toBe(broken);
+	});
+
+	test("restores the newline consumed by the closing fence for LF and CRLF", () => {
+		const metric = '{"v":1,"type":"metric","label":"件数","value":12}';
+		const lf = `\`\`\`z9t-ui\n${metric}\n\`\`\``;
+		expect(projectIntelligentUiText(lf)).toBe("件数：12");
+		expect(projectIntelligentUiText(`${lf}\n34 人参加`)).toBe("件数：12\n34 人参加");
+		expect(projectIntelligentUiText(`${lf}\n34 人参加\n`)).toBe("件数：12\n34 人参加\n");
+		const crlf = `\`\`\`z9t-ui\r\n${metric}\r\n\`\`\``;
+		expect(projectIntelligentUiText(`${crlf}\r\n34 人参加`)).toBe("件数：12\r\n34 人参加");
+		expect(projectIntelligentUiText(`${crlf}\r\n34 人参加\r\n`)).toBe("件数：12\r\n34 人参加\r\n");
+	});
+
+	test("keeps adjacent cards, headings, lists and empty segments separated", () => {
+		const card = (value: number) =>
+			`\`\`\`z9t-ui\n{"v":1,"type":"metric","label":"件数","value":${value}}\n\`\`\``;
+		const first = card(12);
+		const second = card(34);
+		expect(projectIntelligentUiText(`${first}\n${second}`)).toBe("件数：12\n件数：34");
+		expect(projectIntelligentUiText(`${first}\n# 标题\n- 列表`)).toBe("件数：12\n# 标题\n- 列表");
+		expect(projectIntelligentUiText(`${first}\n\n${second}\n`)).toBe("件数：12\n\n件数：34\n");
+		expect(projectIntelligentUiText(`${first}\n`)).toBe("件数：12\n");
+	});
+
+	test("leaves protocol examples in lists and outer fences untouched", () => {
+		const metric = '{"v":1,"type":"metric","label":"件数","value":12}';
+		const cases = [
+			`- 父项\n\n  \`\`\`z9t-ui\n  ${metric}\n  \`\`\`\n`,
+			`\`\`\`\`markdown\n\`\`\`z9t-ui\n${metric}\n\`\`\`\n\`\`\`\`\n`,
+			`    \`\`\`z9t-ui\n    ${metric}\n    \`\`\`\n`,
+		];
+		for (const text of cases) expect(projectIntelligentUiText(text)).toBe(text);
 	});
 });
 

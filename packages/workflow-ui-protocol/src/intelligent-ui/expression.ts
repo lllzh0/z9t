@@ -257,6 +257,14 @@ function withinBound(value: number): boolean {
 	return Number.isFinite(value) && Math.abs(value) <= UI_MAX_ABS_VALUE;
 }
 
+function shiftDecimalExponent(value: number, digits: number): number {
+	const text = String(value);
+	const exponentIndex = text.indexOf("e");
+	if (exponentIndex === -1) return Number(`${text}e${digits}`);
+	const exponent = Number(text.slice(exponentIndex + 1)) + digits;
+	return Number(`${text.slice(0, exponentIndex)}e${exponent}`);
+}
+
 /**
  * Decimal rounding with half away from zero. Shifting through the shortest
  * decimal string avoids binary artifacts such as 1.005 * 100 === 100.4999…,
@@ -266,11 +274,11 @@ function roundHalfAwayFromZero(value: number, digits: number): number | undefine
 	if (!Number.isFinite(value)) return undefined;
 	const sign = value < 0 ? -1 : 1;
 	const magnitude = Math.abs(value);
-	const shifted = Number(`${magnitude}e${digits}`);
+	const shifted = shiftDecimalExponent(magnitude, digits);
 	if (!Number.isFinite(shifted)) return undefined;
 	const rounded = Math.floor(shifted + 0.5);
 	if (!Number.isFinite(rounded)) return undefined;
-	const result = sign * Number(`${rounded}e-${digits}`);
+	const result = sign * shiftDecimalExponent(rounded, -digits);
 	if (!Number.isFinite(result)) return undefined;
 	return Object.is(result, -0) ? 0 : result;
 }

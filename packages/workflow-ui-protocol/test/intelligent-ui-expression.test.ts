@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { UI_MAX_EXPR_CHARS, UI_MAX_EXPR_TOKENS } from "../src/intelligent-ui/contract";
+import { UI_MAX_EXPR_CHARS } from "../src/intelligent-ui/contract";
 import {
 	compileUiExpression,
 	evaluateCompiledUiExpression,
@@ -39,6 +39,29 @@ describe("evaluateUiExpression", () => {
 		expect(evaluateUiExpression("round(-2.5, 0)")).toBe(-3);
 		expect(evaluateUiExpression("round(1.2345678, 6)")).toBe(1.234568);
 		expect(evaluateUiExpression("round(12345.6, 0)")).toBe(12346);
+	});
+
+	test("rounds tiny decimal values without exponent collisions or negative zero", () => {
+		const cases = [
+			["round(0.0000005, 6)", 0.000001],
+			["round(-0.0000005, 6)", -0.000001],
+			["round(0.0000001, 2)", 0],
+			["round(-0.0000001, 2)", 0],
+			["round(1.005, 2)", 1.01],
+			["round(-1.005, 2)", -1.01],
+		] as const;
+		for (const [expr, expected] of cases) {
+			const result = evaluateUiExpression(expr);
+			expect(result).toBe(expected);
+			if (expected === 0) expect(Object.is(result, -0)).toBe(false);
+		}
+		expect(evaluateUiExpression("round(x, 6)", { x: 0.0000005 })).toBe(0.000001);
+		expect(evaluateUiExpression("round(x, 6)", { x: -0.0000005 })).toBe(-0.000001);
+		expect(evaluateUiExpression("round(x, 2)", { x: 0.0000001 })).toBe(0);
+		expect(evaluateUiExpression("round(x, 2)", { x: -0.0000001 })).toBe(0);
+		expect(evaluateUiExpression("round(1 / 2000000, 6)")).toBe(0.000001);
+		expect(evaluateUiExpression("round(-1 / 2000000, 6)")).toBe(-0.000001);
+		expect(evaluateUiExpression("round(1 / 10000000, 2)")).toBe(0);
 	});
 
 	test("returns undefined for runtime division by zero, overflow and invalid values", () => {
@@ -90,15 +113,11 @@ describe("evaluateUiExpression", () => {
 	});
 
 	test("enforces length, token, node and nesting limits with boundary cases", () => {
-		// Exactly 64 tokens: 32 numbers + 31 '+'.
-		const sixtyFour = Array.from({ length: 32 }, () => "1").join("+");
-		expect(sixtyFour.split("+")).toHaveLength(32);
-		const compiled = compileUiExpression(sixtyFour, new Set());
-		expect(compiled.ok).toBe(true);
-		if (compiled.ok) expect(evaluateCompiledUiExpression(compiled.compiled)).toBe(32);
-		// 65 tokens is rejected.
-		const sixtyFive = `${sixtyFour}+1`;
-		expect(compileUiExpression(sixtyFive, new Set())).toEqual({ ok: false, reason: "limit" });
+		// 63 tokens: 32 numbers + 31 '+'. The 64th token (leading '-') only negates the first number.
+		const base = Array.from({ length: 32 }, () => "1").join("+");
+		expect(evaluateUiExpression(base)).toBe(32);
+		expect(evaluateUiExpression(`-${base}`)).toBe(30);
+		expect(compileUiExpression(`${base}+1`, new Set())).toEqual({ ok: false, reason: "limit" });
 
 		const maxChars = "1".repeat(UI_MAX_EXPR_CHARS);
 		expect(compileUiExpression(maxChars, new Set()).ok).toBe(true);
@@ -115,9 +134,6 @@ describe("evaluateUiExpression", () => {
 		// A long chain of unary minus signs is also bounded by depth.
 		expect(evaluateUiExpression(`${"-".repeat(12)}1`)).toBe(1);
 		expect(compileUiExpression(`${"-".repeat(20)}1`, new Set())).toEqual({ ok: false, reason: "limit" });
-
-		// Token budget stays within the documented constant.
-		expect(UI_MAX_EXPR_TOKENS).toBe(64);
 	});
 
 	test("reuses a compiled expression tree across evaluations", () => {

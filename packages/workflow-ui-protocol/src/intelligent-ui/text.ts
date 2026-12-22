@@ -104,7 +104,14 @@ export function projectIntelligentUiText(text: string): string {
 	const blocks = splitAnswer(text, { streaming: false, truncated: false, shownOffset: 0 });
 	if (!blocks.some(block => block.kind === "card")) return text;
 	return blocks
-		.map(block => (block.kind === "card" ? uiCardText(block.card) : text.slice(block.start, block.end)))
+		.map(block => {
+			if (block.kind !== "card") return text.slice(block.start, block.end);
+			const raw = text.slice(block.start, block.end);
+			// `splitAnswer` consumes the closing fence line's own terminator; restore
+			// it so following prose never joins the projected card text.
+			const terminator = raw.endsWith("\r\n") ? "\r\n" : raw.endsWith("\n") ? "\n" : "";
+			return `${uiCardText(block.card)}${terminator}`;
+		})
 		.join("");
 }
 
