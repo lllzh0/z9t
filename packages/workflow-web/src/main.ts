@@ -195,7 +195,12 @@ import { backdropTarget, choosePanelLayout, type PanelLayout } from "./layout";
 import { renderPanelDisclosure, renderPanelHeader, type WorkbenchPanelHeader } from "./panel-shell";
 import { renderTranscript } from "./transcript-tools";
 import { taskDraftChoiceLabels, type TaskDraftVersion } from "./task-draft";
-import { renderAssistantAnswer, type MountBlock } from "./intelligent-ui/answer";
+import {
+	clearIntelligentUiAnswerCache,
+	pruneIntelligentUiAnswerCache,
+	renderAssistantAnswer,
+	type MountBlock,
+} from "./intelligent-ui/answer";
 import { patchAnswerEntry } from "./intelligent-ui/patch";
 import {
 	captureIntelligentUiFocus,
@@ -767,6 +772,7 @@ function syncExpandedScope(): void {
 	const session = state.session ? `${state.session.presetId}\u0000${state.session.sessionId}` : undefined;
 	if (state.projectId === expandedScopeProject && session === expandedScopeSession) return;
 	clearExpandedEntries();
+	clearIntelligentUiAnswerCache();
 	expandedScopeProject = state.projectId;
 	expandedScopeSession = session;
 }
@@ -3483,6 +3489,7 @@ function renderLiveEntries(updates: TranscriptEntry[]): boolean {
 		if (uiTouched) pruneIntelligentUiRegistry(appRoot);
 		if (!follow && !restoreTranscriptAnchor(transcript, anchor)) transcript.scrollTop = top;
 	}
+	pruneIntelligentUiAnswerCacheFromRoot(appRoot);
 	if (follow) transcript.scrollTop = transcript.scrollHeight;
 	updateNewMessages(!follow);
 	updateReplyStatus();
@@ -3788,6 +3795,7 @@ function render(): void {
 	bind();
 	hydrateIntelligentUiRoot(appRoot, true);
 	pruneIntelligentUiRegistry(appRoot);
+	pruneIntelligentUiAnswerCacheFromRoot(appRoot);
 	restoreIntelligentUiFocus(document, appRoot, cardFocus);
 	updateReplyStatus();
 	const transcriptAfter = appRoot.querySelector<HTMLElement>(".transcript");
@@ -7318,8 +7326,6 @@ function submitTaskForm(form: TaskForm): void {
 	}
 }
 
-const TRUNCATION_MARKER = "\n…（已截断）";
-
 /** Live rows prefix the history index with `history:`; search ids do not. */
 function normalizedEntryId(id: string): string {
 	return id.startsWith("history:") ? id.slice("history:".length) : id;
@@ -7342,6 +7348,40 @@ function displayEntry(session: SessionKey | undefined, entry: TranscriptEntry): 
 		shownOffset: expanded.offset,
 		shownLength: expanded.text.length,
 	};
+}
+
+/**
+ * The actual original text visible for an entry. A clipped projection row
+ * carries a display hint after `shownLength`; that hint must never be parsed as
+ * Markdown or as a fence-closing newline.
+ */
+function entryVisibleText(entry: TranscriptEntry): string {
+	if (entry.truncated && entry.shownLength !== undefined)
+		return entry.text.slice(0, Math.max(0, Math.min(entry.shownLength, entry.text.length)));
+	return entry.text;
+}
+
+/** Display-only truncation hint appended to a clipped row, rendered separately. */
+function entryHintText(entry: TranscriptEntry, visible: string): string {
+	if (!entry.truncated || entry.shownLength === undefined || entry.text.length <= visible.length) return "";
+	return entry.text.slice(visible.length);
+}
+
+function entryScopeActive(session: SessionKey, projectId: string | undefined): boolean {
+	if (!projectId || state.projectId !== projectId) return false;
+	return (
+		(state.session !== undefined && sameSession(session, state.session)) ||
+		(previewSession !== undefined && sameSession(session, previewSession))
+	);
+}
+
+function pruneIntelligentUiAnswerCacheFromRoot(root: ParentNode): void {
+	const activeScopes = new Set<string>();
+	for (const answer of root.querySelectorAll<HTMLElement>("[data-zui-answer]")) {
+		const scope = answer.getAttribute("data-zui-scope");
+		if (scope) activeScopes.add(scope);
+	}
+	pruneIntelligentUiAnswerCache(activeScopes);
 }
 
 function entryRangeLabel(entry: TranscriptEntry): string {
@@ -7613,13 +7653,16 @@ function renderEntry(
 				<button type="button" data-entry-action="export">导出全文</button>
 			</span>`
 			: "";
-	const matched = !!highlight && highlight.start < highlight.end && highlight.start < entry.text.length;
-	const plain = `<pre class="entry-text">${matched ? highlighted(entry.text, highlight.start, Math.min(highlight.end, entry.text.length)) : esc(entry.text)}</pre>`;
+	const visibleText = entryVisibleText(entry);
+	const hintText = entryHintText(entry, visibleText);
+	const truncationHint = hintText ? `<span class="entry-truncation-hint">${esc(hintText)}</span>` : "";
+	const matched = !!highlight && highlight.start < highlight.end && highlight.start < visibleText.length;
+	const plain = `<pre class="entry-text">${matched ? highlighted(visibleText, highlight.start, Math.min(highlight.end, visibleText.length)) : esc(visibleText)}${truncationHint}</pre>`;
 	let body = plain;
 	if (entry.role === "assistant" && !matched) {
 		const cardSession = session ?? state.session;
 		const answer = cardSession
-			? renderAssistantAnswer(entry.text, {
+			? renderAssistantAnswer(visibleText, {
 					projectId: state.projectId ?? "",
 					presetId: cardSession.presetId,
 					sessionId: cardSession.sessionId,
@@ -7632,13 +7675,13 @@ function renderEntry(
 			: undefined;
 		if (answer?.cardAnswer) {
 			rememberIntelligentUiBlocks(answer.mountBlocks);
-			body = answer.html;
+			body = `${answer.html}${truncationHint}`;
 		} else if (answer) {
-			body = `<div class="entry-text markdown${entry.streaming ? " streaming" : ""}">${answer.html}</div>`;
+			body = `<div class="entry-text markdown${entry.streaming ? " streaming" : ""}">${answer.html}${truncationHint}</div>`;
 		} else {
 			body = entry.streaming
-				? `<div class="entry-text markdown streaming">${renderStreamingMarkdown(entry.text)}</div>`
-				: `<div class="entry-text markdown">${renderMarkdown(entry.text)}</div>`;
+				? `<div class="entry-text markdown streaming">${renderStreamingMarkdown(visibleText)}${truncationHint}</div>`
+				: `<div class="entry-text markdown">${renderMarkdown(visibleText)}${truncationHint}</div>`;
 		}
 	}
 	const recovery = options.live ? renderRecoveryBlock(entry) : "";
@@ -9245,13 +9288,13 @@ async function requestEntrySlice(
 	session: SessionKey,
 	entry: TranscriptEntry,
 	offset: number,
-): Promise<TranscriptEntryText | undefined> {
-	if (!state.projectId) return undefined;
+	projectId: string,
+): Promise<{ slice: TranscriptEntryText; revision: string } | undefined> {
 	const result = await awaitCommand(
 		manualCommand(
 			{
 				type: "sessions.entry",
-				target: { kind: "workspace", projectId: state.projectId },
+				target: { kind: "workspace", projectId },
 				session,
 				entryId: entry.id,
 				...(entry.sourceId ? { sourceId: entry.sourceId } : {}),
@@ -9262,8 +9305,42 @@ async function requestEntrySlice(
 		120_000,
 	);
 	const slice = result?.ok ? (result.data as { entry?: TranscriptEntryText } | undefined)?.entry : undefined;
-	if (!slice) pushNotice("error", result?.message ?? "读取完整消息失败，请重试");
-	return slice;
+	const active = entryScopeActive(session, projectId);
+	if (!slice) {
+		if (active) pushNotice("error", result?.message ?? "读取完整消息失败，请重试");
+		return undefined;
+	}
+	if (!active) return undefined;
+	const failStale = (): undefined => {
+		pushNotice("error", "消息内容已变化，请刷新后重试");
+		return undefined;
+	};
+	if (
+		slice.v !== 1 ||
+		!slice.session ||
+		slice.session.presetId !== session.presetId ||
+		slice.session.sessionId !== session.sessionId ||
+		slice.entryId !== entry.id ||
+		!Number.isSafeInteger(slice.length) ||
+		slice.length < 0 ||
+		slice.offset !== offset ||
+		typeof slice.text !== "string" ||
+		typeof slice.revision !== "string" ||
+		!slice.revision
+	)
+		return failStale();
+	const textEnd = offset + slice.text.length;
+	if (
+		textEnd > slice.length ||
+		(slice.nextOffset !== undefined
+			? !Number.isSafeInteger(slice.nextOffset) ||
+				slice.nextOffset <= offset ||
+				slice.nextOffset > slice.length ||
+				slice.nextOffset !== textEnd
+			: textEnd !== slice.length)
+	)
+		return failStale();
+	return { slice, revision: slice.revision };
 }
 
 /** Fetches consecutive bounded slices until the requested range is complete. */
@@ -9272,19 +9349,32 @@ async function fetchEntryText(
 	entry: TranscriptEntry,
 	start: number,
 ): Promise<{ offset: number; text: string; totalLength: number } | undefined> {
+	const projectId = state.projectId;
+	if (!projectId) return undefined;
 	let offset = start;
 	let text = "";
-	let totalLength = entry.totalLength ?? start;
+	let totalLength = entry.totalLength;
+	let revision: string | undefined;
+	const failChanged = (): undefined => {
+		pushNotice("error", "消息内容已变化，请刷新后重试");
+		return undefined;
+	};
 	for (let chunks = 0; ; chunks++) {
-		const slice = await requestEntrySlice(session, entry, offset);
-		if (!slice) return undefined;
-		if (slice.offset !== offset) {
-			pushNotice("error", "消息内容已变化，请刷新后重试");
-			return undefined;
-		}
-		text += slice.text;
+		const fetched = await requestEntrySlice(session, entry, offset, projectId);
+		if (!fetched) return undefined;
+		if (!entryScopeActive(session, projectId)) return undefined;
+		const { slice } = fetched;
+		if (revision === undefined) revision = fetched.revision;
+		else if (fetched.revision !== revision) return failChanged();
+		if (slice.offset !== offset) return failChanged();
+		if (totalLength !== undefined && slice.length !== totalLength) return failChanged();
 		totalLength = slice.length;
-		if (slice.nextOffset === undefined) return { offset: start, text, totalLength };
+		text += slice.text;
+		if (slice.nextOffset === undefined) {
+			if (offset + slice.text.length !== slice.length || text.length !== slice.length - start)
+				return failChanged();
+			return { offset: start, text, totalLength };
+		}
 		if (slice.nextOffset <= offset || chunks >= 512) {
 			pushNotice("error", "消息过长，未能加载完整内容");
 			return undefined;
@@ -9298,6 +9388,7 @@ async function entryTextAction(
 	session: SessionKey,
 	entryId: string,
 ): Promise<void> {
+	const projectId = state.projectId;
 	const entry = findEntryForActions(session, entryId);
 	if (!entry) return;
 	const key = entryKey(session, entry.id);
@@ -9306,8 +9397,10 @@ async function entryTextAction(
 	if (action === "copy" || action === "export") {
 		const fetched = await fetchEntryText(session, entry, 0);
 		if (!fetched) return;
+		if (!entryScopeActive(session, projectId) || !findEntryForActions(session, entryId)) return;
 		if (action === "copy") {
 			const copied = await copyText(fetched.text);
+			if (!entryScopeActive(session, projectId)) return;
 			pushNotice(
 				copied ? "success" : "warning",
 				copied ? "已复制完整消息。" : "浏览器未允许自动复制，请加载全文后手动选择。",
@@ -9321,31 +9414,33 @@ async function entryTextAction(
 			: expanded
 				? expanded.offset + expanded.text.length
 				: (entry.shownOffset ?? 0) + (entry.shownLength ?? entry.text.length);
-	const initialText =
-		action === "all"
-			? ""
-			: expanded
-				? expanded.text
-				: entry.text.endsWith(TRUNCATION_MARKER)
-					? entry.text.slice(0, -TRUNCATION_MARKER.length)
-					: entry.text;
+	const initialText = action === "all" ? "" : expanded ? expanded.text : entryVisibleText(entry);
 	const initialOffset = action === "all" ? 0 : expanded ? expanded.offset : (entry.shownOffset ?? 0);
 	const previous = expanded;
-	expandedEntries.set(key, {
+	const pendingState: ExpandedEntryState = {
 		offset: initialOffset,
 		text: initialText,
 		totalLength: expanded?.totalLength ?? entry.totalLength ?? start + initialText.length,
 		complete: false,
 		loading: true,
-	});
+	};
+	expandedEntries.set(key, pendingState);
 	render();
 	const fetched = await fetchEntryText(session, entry, start);
 	if (!fetched) {
 		// A failed load must keep the text that was already on screen; a failed
 		// "load from start" reverts to the original clipped row instead of blanking it.
+		if (!entryScopeActive(session, projectId)) {
+			if (expandedEntries.get(key) === pendingState) expandedEntries.delete(key);
+			return;
+		}
 		if (previous) expandedEntries.set(key, previous);
 		else expandedEntries.delete(key);
 		render();
+		return;
+	}
+	if (!entryScopeActive(session, projectId) || !findEntryForActions(session, entryId)) {
+		if (expandedEntries.get(key) === pendingState) expandedEntries.delete(key);
 		return;
 	}
 	expandedEntries.set(key, {

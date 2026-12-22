@@ -4,7 +4,12 @@
  * other document takes the unchanged Markdown path.
  */
 
-import { splitAnswer, type UiCard } from "@z9t/workflow-ui-protocol";
+import {
+	createIncrementalSplitState,
+	splitAnswerIncremental,
+	type IncrementalSplitState,
+	type UiCard,
+} from "@z9t/workflow-ui-protocol";
 import { escapeHtml, renderMarkdown, renderStreamingMarkdown } from "../markdown";
 
 export type MountKind = "card" | "pending" | "partial" | "invalid";
@@ -29,6 +34,8 @@ export interface AnswerRenderOptions extends AnswerScope {
 	streaming: boolean;
 	truncated: boolean;
 	shownOffset: number;
+	/** Optional local diagnostic hook for tests; called when a card body is parsed. */
+	onCardParse?: () => void;
 }
 
 export interface AnswerRenderResult {
@@ -94,16 +101,66 @@ export function intelligentUiSignature(kind: MountKind, raw: string): string {
 	return `${fnv(kind, 0x811c9dc5, 0x01000193).toString(36)}-${first}${second}-${raw.length.toString(36)}`;
 }
 
+/** Bounded incremental parse state keyed by project / preset / session / surface / entry. */
+const MAX_ANSWER_CACHES = 128;
+const answerCaches = new Map<string, IncrementalSplitState>();
+
+function answerCacheFor(scopeKey: string): IncrementalSplitState {
+	const existing = answerCaches.get(scopeKey);
+	if (existing) {
+		answerCaches.delete(scopeKey);
+		answerCaches.set(scopeKey, existing);
+		return existing;
+	}
+	const state = createIncrementalSplitState();
+	answerCaches.set(scopeKey, state);
+	if (answerCaches.size > MAX_ANSWER_CACHES) {
+		const oldest = answerCaches.keys().next().value;
+		if (oldest !== undefined) answerCaches.delete(oldest);
+	}
+	return state;
+}
+
+/** Drop incremental parse state when the message/scope is withdrawn or switched. */
+export function forgetIntelligentUiAnswer(scope: AnswerScope): void {
+	answerCaches.delete(intelligentUiKeyPrefix(scope));
+}
+
+/** Drop every cached incremental parse state (project/session switch or tests). */
+export function clearIntelligentUiAnswerCache(): void {
+	answerCaches.clear();
+}
+
+/** Keep only caches whose answer container is still present in the rendered page. */
+export function pruneIntelligentUiAnswerCache(activeScopes: ReadonlySet<string>): void {
+	for (const key of [...answerCaches.keys()]) {
+		if (!activeScopes.has(key)) answerCaches.delete(key);
+	}
+}
+
 /**
  * Render an assistant entry body. Returns the unchanged Markdown path when the
  * answer has no top-level card fence.
  */
 export function renderAssistantAnswer(text: string, options: AnswerRenderOptions): AnswerRenderResult {
-	const blocks = splitAnswer(text, {
-		streaming: options.streaming,
-		truncated: options.truncated,
-		shownOffset: options.shownOffset,
-	});
+	const scopeKey = intelligentUiKeyPrefix(options);
+	const hasMarker = text.includes("```z9t-ui");
+	if (!hasMarker || options.shownOffset > 0) {
+		// Plain replies keep the original Markdown path and never allocate parse state.
+		answerCaches.delete(scopeKey);
+		const html = options.streaming ? renderStreamingMarkdown(text) : renderMarkdown(text);
+		return { html, cardAnswer: false, mountBlocks: [] };
+	}
+	const blocks = splitAnswerIncremental(
+		text,
+		{
+			streaming: options.streaming,
+			truncated: options.truncated,
+			shownOffset: options.shownOffset,
+		},
+		answerCacheFor(scopeKey),
+		options.onCardParse,
+	);
 	const hasCards = blocks.some(block => block.kind !== "markdown");
 	if (!hasCards) {
 		const html = options.streaming ? renderStreamingMarkdown(text) : renderMarkdown(text);

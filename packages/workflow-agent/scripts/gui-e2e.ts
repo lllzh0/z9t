@@ -466,6 +466,12 @@ interface BrowserEvidence {
 	screenshot?: string;
 	widths: Record<string, boolean>;
 	darkMode: boolean;
+	v02?: {
+		checks: number;
+		failures: number;
+		screenshots: string[];
+		measurements: Record<string, unknown>[];
+	};
 }
 
 /** Drives the built workbench in a throwaway headless browser profile via CDP. */
@@ -478,11 +484,15 @@ async function browserLeg(url: string, outDir: string, workspace: string): Promi
 			browserPath,
 			"--headless=new",
 			"--disable-gpu",
+			"--disable-extensions",
+			"--disable-component-extensions-with-background-pages",
+			"--disable-sync",
 			"--no-first-run",
 			"--no-default-browser-check",
 			"--remote-debugging-port=0",
 			`--user-data-dir=${profile}`,
 			"--window-size=1440,900",
+			"--disable-features=WebContentsForceDark",
 			"about:blank",
 		],
 		{ stdin: "ignore", stdout: "ignore", stderr: "ignore" },
@@ -510,6 +520,17 @@ async function browserLeg(url: string, outDir: string, workspace: string): Promi
 		cdp = await CdpSession.connect(page.webSocketDebuggerUrl);
 		await cdp.call("Page.enable");
 		await cdp.call("Runtime.enable");
+		// Headless Edge can start with a small 500x320 viewport; pin desktop metrics
+		// before navigation so geometry lookups are deterministic.
+		await cdp.call("Emulation.setDeviceMetricsOverride", {
+			width: 1440,
+			height: 900,
+			deviceScaleFactor: 1,
+			mobile: false,
+		});
+		// Disable browser auto-dark color transformation so light/dark assertions
+		// observe the product theme rather than an emulation artifact.
+		await cdp.call("Emulation.setAutoDarkModeOverride", { enabled: false }).catch(() => undefined);
 		await cdp.call("Page.addScriptToEvaluateOnNewDocument", {
 			source: `(() => {
 				const originalSend = WebSocket.prototype.send;
@@ -997,6 +1018,7 @@ async function browserLeg(url: string, outDir: string, workspace: string): Promi
 		await verifyIntelligentUiToolFailureClaim(cdp);
 		await verifyIntelligentUiMatrixAndA11y(cdp);
 		await verifyIntelligentUiRealPointer(cdp);
+		evidence.v02 = await verifyIntelligentUiNarrowChart(cdp, outDir);
 
 		for (const width of [1440, 1024, 768, 390, 320]) {
 			await cdp.call("Emulation.setDeviceMetricsOverride", {
@@ -1042,7 +1064,12 @@ async function browserLeg(url: string, outDir: string, workspace: string): Promi
 			"Esc 关闭抽屉并把焦点还给会话按钮",
 		);
 		pass("浏览器: 窄窗会话抽屉键盘及焦点返回");
-		await cdp.call("Emulation.clearDeviceMetricsOverride");
+		await cdp.call("Emulation.setDeviceMetricsOverride", {
+			width: 1440,
+			height: 900,
+			deviceScaleFactor: 1,
+			mobile: false,
+		});
 
 		await cdp.call("Emulation.setEmulatedMedia", { features: [] });
 		await Bun.sleep(200);
@@ -1054,6 +1081,7 @@ async function browserLeg(url: string, outDir: string, workspace: string): Promi
 	} finally {
 		if (cdp) {
 			await cdp.releaseInput().catch(() => {});
+			await cdp.call("Emulation.clearDeviceMetricsOverride").catch(() => undefined);
 			cdp.close();
 		}
 		killTree(browser.pid);
@@ -1264,12 +1292,13 @@ async function verifyIntelligentUiCard(cdp: CdpSession): Promise<void> {
 			control: ratio(getComputedStyle(controlValue).color, cardBg),
 		};
 	})()`;
+	await waitForCardTheme(cdp, "light", ".zui-card", false);
 	const firstTheme = (await cdp.evaluate<Record<string, unknown>>(contrastScript)) ?? {};
 	await cdp.evaluate(`document.querySelector("#theme-toggle")?.shadowRoot?.querySelector("button")?.click()`);
-	await Bun.sleep(120);
+	await waitForCardTheme(cdp, "dark", ".zui-card", false);
 	const secondTheme = (await cdp.evaluate<Record<string, unknown>>(contrastScript)) ?? {};
 	await cdp.evaluate(`document.querySelector("#theme-toggle")?.shadowRoot?.querySelector("button")?.click()`);
-	await Bun.sleep(120);
+	await waitForCardTheme(cdp, "light", ".zui-card", false);
 	const contrastKeys = ["title", "metric", "field", "select", "control"] as const;
 	for (const [label, sample] of [
 		["first", firstTheme],
@@ -1710,6 +1739,489 @@ async function verifyIntelligentUiRealPointer(cdp: CdpSession): Promise<void> {
 	pass("浏览器: 真实拖动交互期间停止操作可达且状态即时显示");
 }
 
+async function waitForCardTheme(
+	cdp: CdpSession,
+	theme: "light" | "dark",
+	selector = ".zui-card",
+	setTheme = true,
+): Promise<void> {
+	if (setTheme) await cdp.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
+	try {
+		await cdp.waitFor(
+			`(() => {
+				if (document.documentElement.dataset.theme !== ${JSON.stringify(theme)}) return false;
+				const cards = [...document.querySelectorAll(${JSON.stringify(selector)})];
+				if (!cards.length) return false;
+				const hex = getComputedStyle(document.documentElement)
+					.getPropertyValue("--md-sys-color-surface-container-low")
+					.trim();
+				const match = /^#([0-9a-f]{6})$/i.exec(hex);
+				if (!match) return false;
+				const value = match[1];
+				const expected =
+					"rgb(" +
+					parseInt(value.slice(0, 2), 16) +
+					"," +
+					parseInt(value.slice(2, 4), 16) +
+					"," +
+					parseInt(value.slice(4, 6), 16) +
+					")";
+				const normalize = input => input.replace(/ /g, "");
+				return cards.every(card => normalize(getComputedStyle(card).backgroundColor) === expected);
+			})()`,
+			5_000,
+			`等待${theme === "light" ? "浅色" : "深色"}主题卡片样式生效`,
+		);
+	} catch (error) {
+		const debug = await cdp.evaluate(`(() => {
+			const cards = [...document.querySelectorAll(${JSON.stringify(selector)})];
+			return {
+				theme: document.documentElement.dataset.theme ?? null,
+				varLow: getComputedStyle(document.documentElement).getPropertyValue("--md-sys-color-surface-container-low").trim(),
+				cardCount: cards.length,
+				backgrounds: cards.map(card => getComputedStyle(card).backgroundColor),
+				body: getComputedStyle(document.body).backgroundColor,
+			};
+		})()`);
+		throw new Error(`${error instanceof Error ? error.message : String(error)}：${JSON.stringify(debug)}`);
+	}
+}
+
+async function verifyIntelligentUiNarrowChart(
+	cdp: CdpSession,
+	outDir: string,
+): Promise<NonNullable<BrowserEvidence["v02"]>> {
+	const previousTheme = await cdp.evaluate<string | null>(`document.documentElement.dataset.theme`);
+	const summary: NonNullable<BrowserEvidence["v02"]> = {
+		checks: 0,
+		failures: 0,
+		screenshots: [],
+		measurements: [],
+	};
+	const screenshot = async (name: string): Promise<void> => {
+		const image = await cdp.call<{ data: string }>("Page.captureScreenshot", { format: "png" });
+		const file = path.join(outDir, `${name}-${Date.now()}.png`);
+		await Bun.write(file, Buffer.from(image.data, "base64"));
+		summary.screenshots.push(file);
+	};
+	const setMessageWidth = async (target: number): Promise<void> => {
+		await cdp.evaluate(`(() => {
+			let style = document.getElementById("e2e-v02-width");
+			if (!style) {
+				style = document.createElement("style");
+				style.id = "e2e-v02-width";
+				document.head.append(style);
+			}
+			window.__v02SetChatWidth = width => {
+				style.dataset.width = String(width);
+				style.textContent = ".chat{width:" + width + "px !important;max-width:" + width
+					+ "px !important;flex:0 0 " + width + "px !important;margin-left:auto;margin-right:auto;}";
+			};
+			window.__v02ClearChatWidth = () => style.remove();
+			window.__v02SetChatWidth(${target + 80});
+		})()`);
+		for (let attempt = 0; attempt < 4; attempt++) {
+			const widths = await cdp.evaluate<{ content: number }>(`(() => {
+				const card = [...document.querySelectorAll(".zui-card")].find(item => item.textContent.includes("窄屏测试"));
+				if (!card) return undefined;
+				const style = getComputedStyle(card);
+				return { content: card.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) };
+			})()`);
+			if (!widths) return;
+			const diff = target - widths.content;
+			if (Math.abs(diff) <= 1) return;
+			await cdp.evaluate(`(() => {
+				const style = document.getElementById("e2e-v02-width");
+				window.__v02SetChatWidth(Number(style.dataset.width) + ${diff});
+			})()`);
+		}
+	};
+	const measure = () =>
+		cdp.evaluate<Record<string, unknown>[]>(`(() => {
+			const inspect = card => {
+				const style = getComputedStyle(card);
+				const padL = parseFloat(style.paddingLeft);
+				const padR = parseFloat(style.paddingRight);
+				const rect = card.getBoundingClientRect();
+				const contentLeft = rect.left + parseFloat(style.borderLeftWidth) + padL;
+				const contentRight = rect.right - parseFloat(style.borderRightWidth) - padR;
+				const rows = [...card.querySelectorAll(".zui-bar-row")].map(row => {
+					const rowRect = row.getBoundingClientRect();
+					const label = row.querySelector(".zui-bar-label");
+					const track = row.querySelector(".zui-bar-track");
+					const value = row.querySelector(".zui-bar-value");
+					const box = element => {
+						const box = element.getBoundingClientRect();
+						return {
+							left: box.left,
+							right: box.right,
+							top: box.top,
+							bottom: box.bottom,
+							width: box.width,
+							height: box.height,
+							scrollWidth: element.scrollWidth,
+							clientWidth: element.clientWidth,
+						};
+					};
+					return {
+						text: { label: label.textContent, value: value.textContent },
+						row: { ...box(row), left: rowRect.left, right: rowRect.right, top: rowRect.top, bottom: rowRect.bottom },
+						label: box(label),
+						track: box(track),
+						value: box(value),
+					};
+				});
+				const unit = card.querySelector(".zui-chart-unit");
+				const chart = card.querySelector(".zui-bar-chart");
+				const transcript = document.querySelector(".chat > .transcript");
+				const entry = card.closest(".entry");
+				const chat = document.querySelector(".chat");
+				return {
+					title: card.querySelector(".zui-card-title")?.textContent ?? "",
+					theme: document.documentElement.dataset.theme ?? "system",
+					viewport: { width: innerWidth, height: innerHeight },
+					page: {
+						scrollWidth: document.documentElement.scrollWidth,
+						clientWidth: document.documentElement.clientWidth,
+					},
+					chat: chat
+						? {
+								scrollWidth: chat.scrollWidth,
+								clientWidth: chat.clientWidth,
+								width: chat.getBoundingClientRect().width,
+							}
+						: null,
+					transcript: transcript
+						? { scrollWidth: transcript.scrollWidth, clientWidth: transcript.clientWidth }
+						: null,
+					entry: entry ? { scrollWidth: entry.scrollWidth, clientWidth: entry.clientWidth } : null,
+					card: {
+						left: rect.left,
+						right: rect.right,
+						width: rect.width,
+						clientWidth: card.clientWidth,
+						scrollWidth: card.scrollWidth,
+						contentWidth: card.clientWidth - padL - padR,
+						contentLeft,
+						contentRight,
+					},
+					chart: chart ? { scrollWidth: chart.scrollWidth, clientWidth: chart.clientWidth } : null,
+					rows,
+					unit: unit
+						? {
+								text: unit.textContent,
+								...(() => {
+									const box = unit.getBoundingClientRect();
+									return {
+										left: box.left,
+										right: box.right,
+										width: box.width,
+										height: box.height,
+										scrollWidth: unit.scrollWidth,
+										clientWidth: unit.clientWidth,
+									};
+								})(),
+							}
+						: null,
+					menuSummary: card.querySelector(".zui-menu-summary")?.tagName ?? null,
+				};
+			};
+			return [...document.querySelectorAll(".zui-card")]
+				.filter(card => card.querySelector(".zui-bar-chart"))
+				.map(inspect);
+		})()`);
+	const issuesFor = (measurements: Record<string, unknown>[], target: number, viewport: number): string[] => {
+		const issues: string[] = [];
+		const expected: Record<string, { labels: string[]; values: string[]; unit: string }> = {
+			窄屏测试: {
+				labels: ["长标签下的请求数量", "负数", "零"],
+				values: [
+					"1,000,000,000,000 requests per millisecond",
+					"-123,456,789 requests per millisecond",
+					"0 requests per millisecond",
+				],
+				unit: "单位：requests per millisecond",
+			},
+			连续英文: {
+				labels: ["continuousEnglishLabelWithoutSpaces_ABCDEFGHIJKLMNOPQRSTUVWXYZ"],
+				values: ["-123,456,789 requests per millisecond"],
+				unit: "单位：requests per millisecond",
+			},
+		};
+		for (const raw of measurements) {
+			const item = raw as {
+				title: string;
+				page: { scrollWidth: number; clientWidth: number };
+				chat: { scrollWidth: number; clientWidth: number } | null;
+				transcript: { scrollWidth: number; clientWidth: number } | null;
+				entry: { scrollWidth: number; clientWidth: number } | null;
+				card: { scrollWidth: number; clientWidth: number; contentWidth: number; contentLeft: number; contentRight: number };
+				chart: { scrollWidth: number; clientWidth: number } | null;
+				rows: {
+					text: { label: string; value: string };
+					row: { scrollWidth: number; clientWidth: number };
+					label: { left: number; right: number; top: number; bottom: number; scrollWidth: number; clientWidth: number };
+					track: { left: number; right: number; top: number; bottom: number; width: number; height: number; scrollWidth: number; clientWidth: number };
+					value: { left: number; right: number; top: number; bottom: number; scrollWidth: number; clientWidth: number };
+				}[];
+				unit: { text: string; left: number; right: number; scrollWidth: number; clientWidth: number } | null;
+			};
+			const prefix = `${viewport}px 视口/${target}px 消息宽度/${item.title}`;
+			if (item.page.scrollWidth > item.page.clientWidth + 1)
+				issues.push(`${prefix}: 页面横向溢出 ${item.page.scrollWidth}>${item.page.clientWidth}`);
+			if (item.chat && item.chat.scrollWidth > item.chat.clientWidth + 1)
+				issues.push(`${prefix}: 会话区横向溢出 ${item.chat.scrollWidth}>${item.chat.clientWidth}`);
+			if (item.transcript && item.transcript.scrollWidth > item.transcript.clientWidth + 1)
+				issues.push(`${prefix}: 消息区横向溢出 ${item.transcript.scrollWidth}>${item.transcript.clientWidth}`);
+			if (item.entry && item.entry.scrollWidth > item.entry.clientWidth + 1)
+				issues.push(`${prefix}: 消息条目横向溢出 ${item.entry.scrollWidth}>${item.entry.clientWidth}`);
+			if (item.card.scrollWidth > item.card.clientWidth + 1)
+				issues.push(`${prefix}: 卡片横向溢出 ${item.card.scrollWidth}>${item.card.clientWidth}`);
+			if (Math.abs(item.card.contentWidth - target) > 2)
+				issues.push(`${prefix}: 实际消息内容宽度 ${Math.round(item.card.contentWidth)} 未达到 ${target}`);
+			if (item.chart && item.chart.scrollWidth > item.chart.clientWidth + 1)
+				issues.push(`${prefix}: 图表横向溢出 ${item.chart.scrollWidth}>${item.chart.clientWidth}`);
+			const overlap = (
+				a: { left: number; right: number; top: number; bottom: number },
+				b: { left: number; right: number; top: number; bottom: number },
+			) =>
+				Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 &&
+				Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1;
+			const expectedCard = expected[item.title];
+			for (const [index, row] of item.rows.entries()) {
+				const label = `行${index + 1}`;
+				if (row.row.scrollWidth > row.row.clientWidth + 1)
+					issues.push(`${prefix} ${label}: 行横向溢出 ${row.row.scrollWidth}>${row.row.clientWidth}`);
+				for (const [name, box] of [
+					["标签", row.label],
+					["轨道", row.track],
+					["数值", row.value],
+				] as const) {
+					if (box.left < item.card.contentLeft - 1 || box.right > item.card.contentRight + 1)
+						issues.push(`${prefix} ${label}: ${name}超出卡片内容区`);
+					if (box.scrollWidth > box.clientWidth + 1)
+						issues.push(`${prefix} ${label}: ${name}被裁切 ${box.scrollWidth}>${box.clientWidth}`);
+				}
+				if (row.track.width <= 0 || row.track.height <= 0) issues.push(`${prefix} ${label}: 轨道不可见`);
+				if (overlap(row.label, row.track)) issues.push(`${prefix} ${label}: 标签与轨道重叠`);
+				if (overlap(row.track, row.value)) issues.push(`${prefix} ${label}: 轨道与数值重叠`);
+				if (overlap(row.label, row.value)) issues.push(`${prefix} ${label}: 标签与数值重叠`);
+				if (expectedCard) {
+					if (row.text.label !== expectedCard.labels[index])
+						issues.push(`${prefix} ${label}: 标签文本不完整 ${JSON.stringify(row.text.label)}`);
+					if (row.text.value !== expectedCard.values[index])
+						issues.push(`${prefix} ${label}: 数值文本不完整 ${JSON.stringify(row.text.value)}`);
+				}
+			}
+			if (item.unit) {
+				if (expectedCard && item.unit.text !== expectedCard.unit)
+					issues.push(`${prefix}: 单位说明被改写 ${JSON.stringify(item.unit.text)}`);
+				if (item.unit.left < item.card.contentLeft - 1 || item.unit.right > item.card.contentRight + 1)
+					issues.push(`${prefix}: 单位说明超出卡片内容区`);
+				if (item.unit.scrollWidth > item.unit.clientWidth + 1)
+					issues.push(`${prefix}: 单位说明被裁切 ${item.unit.scrollWidth}>${item.unit.clientWidth}`);
+			}
+		}
+		return issues;
+	};
+
+	try {
+		await setDraftWithReceipt(cdp, intelligentUiNarrowChartPrompt);
+		await cdp.evaluate(`document.querySelector("#composer").requestSubmit()`);
+		await cdp.waitFor(
+			`(() => {
+				const cards = [...document.querySelectorAll(".zui-card")];
+				return cards.filter(card => card.querySelector(".zui-bar-chart")).length >= 2
+					&& cards.some(card => card.textContent.includes("窄屏测试"));
+			})()`,
+			30_000,
+			"浏览器挂载窄屏柱状图卡片",
+		);
+		await cdp.waitFor(
+			`document.querySelector(".session.active .status-idle") !== null
+				&& document.querySelectorAll(".zui-card .zui-bar-row").length >= 4`,
+			30_000,
+			"窄屏图表回合结束",
+		);
+
+		for (const viewport of [1440, 1024, 768]) {
+			await cdp.call("Emulation.setDeviceMetricsOverride", {
+				width: viewport,
+				height: 900,
+				deviceScaleFactor: 1,
+				mobile: false,
+			});
+			await cdp.waitFor(`innerWidth === ${viewport}`, 5_000, `设置 ${viewport}px 视口`);
+			for (const target of [320, 480]) {
+				await setMessageWidth(target);
+				for (const theme of ["light", "dark"] as const) {
+					await waitForCardTheme(cdp, theme);
+					const measurements = (await measure()) ?? [];
+					const key = `${viewport}-${target}-${theme}`;
+					const issues = issuesFor(measurements, target, viewport);
+					summary.checks++;
+					summary.measurements.push({
+						key,
+						theme,
+						viewport,
+						target,
+						messageWidth: (measurements[0] as { card?: { contentWidth?: number } } | undefined)?.card
+							?.contentWidth,
+						issues,
+						cards: measurements.map(item => ({
+							title: (item as { title?: string }).title,
+							card: (item as { card?: unknown }).card,
+							chart: (item as { chart?: unknown }).chart,
+						})),
+					});
+					await cdp.evaluate(`(() => {
+						const card = [...document.querySelectorAll(".zui-card")].find(item => item.textContent.includes("窄屏测试"));
+						card?.scrollIntoView({ block: "center" });
+					})()`);
+					await screenshot(`v02-${viewport}px-viewport-${target}px-message-${theme}`);
+					if (issues.length) {
+						summary.failures++;
+						fail(`浏览器: V02 ${theme === "light" ? "浅色" : "深色"} ${viewport}px 视口 ${target}px 消息宽度柱状图`, issues.join("；"));
+					} else
+						pass(
+							`浏览器: V02 ${theme === "light" ? "浅色" : "深色"} ${viewport}px 视口 ${target}px 消息宽度柱状图`,
+							`卡片内容宽 ${Math.round((measurements[0] as { card?: { contentWidth?: number } } | undefined)?.card?.contentWidth ?? 0)}px，无溢出`,
+						);
+				}
+			}
+		}
+
+		// Narrow menu must not be clipped and the keyboard reaches its summary with a visible focus ring.
+		await cdp.call("Emulation.setDeviceMetricsOverride", {
+			width: 768,
+			height: 900,
+			deviceScaleFactor: 1,
+			mobile: false,
+		});
+		await setMessageWidth(320);
+		await waitForCardTheme(cdp, "light");
+		const menuCheck = (await cdp.evaluate<Record<string, unknown>>(`(() => {
+			const card = [...document.querySelectorAll(".zui-card")].find(item => item.textContent.includes("窄屏测试"));
+			const summary = card?.querySelector(".zui-menu-summary");
+			const entry = card?.closest(".entry");
+			entry?.focus?.();
+			return {
+				focusable: summary ? summary.tabIndex >= 0 : false,
+				tag: summary?.tagName ?? null,
+			};
+			})()`)) ?? {};
+		if (menuCheck.focusable !== true) {
+			summary.failures++;
+			fail("浏览器: V02 窄屏图表菜单可聚焦", JSON.stringify(menuCheck));
+		} else {
+			await pressKey(cdp, "Tab", "Tab", 9);
+			const focused = (await cdp.evaluate<Record<string, unknown>>(`(() => {
+				const active = document.activeElement;
+				const card = [...document.querySelectorAll(".zui-card")].find(item => item.textContent.includes("窄屏测试"));
+				const summary = card?.querySelector(".zui-menu-summary");
+				const style = summary ? getComputedStyle(summary) : null;
+				return {
+					isSummary: active === summary,
+					matchesFocusVisible: summary?.matches?.(":focus-visible") ?? false,
+					outlineStyle: style?.outlineStyle ?? "",
+					outlineWidth: style?.outlineWidth ?? "",
+				};
+			})()`)) ?? {};
+			await cdp.evaluate(`(() => {
+				const card = [...document.querySelectorAll(".zui-card")].find(item => item.textContent.includes("窄屏测试"));
+				card?.querySelector(".zui-menu-summary")?.click();
+			})()`);
+			await cdp.waitFor(
+				`(() => {
+					const card = [...document.querySelectorAll(".zui-card")].find(item => item.textContent.includes("窄屏测试"));
+					return card?.querySelector("details.zui-menu")?.hasAttribute("open") === true;
+				})()`,
+				5_000,
+				"窄屏图表菜单展开",
+			);
+			const panel = (await cdp.evaluate<Record<string, unknown>>(`(() => {
+				const card = [...document.querySelectorAll(".zui-card")].find(item => item.textContent.includes("窄屏测试"));
+				const panel = card?.querySelector(".zui-menu-panel");
+				if (!panel) return { present: false };
+				const rect = panel.getBoundingClientRect();
+				return {
+					present: true,
+					left: rect.left,
+					right: rect.right,
+					top: rect.top,
+					bottom: rect.bottom,
+					viewportWidth: innerWidth,
+					viewportHeight: innerHeight,
+					visible: rect.width > 0 && rect.height > 0 && rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight,
+				};
+			})()`)) ?? {};
+			await screenshot("v02-768px-viewport-320px-message-menu-light");
+			await cdp.evaluate(`(() => {
+				const card = [...document.querySelectorAll(".zui-card")].find(item => item.textContent.includes("窄屏测试"));
+				card?.querySelector(".zui-menu-summary")?.click();
+			})()`);
+			if (
+				focused.isSummary !== true ||
+				focused.matchesFocusVisible !== true ||
+				focused.outlineStyle === "none" ||
+				focused.outlineWidth === "0px" ||
+				panel.present !== true ||
+				panel.visible !== true
+			) {
+				summary.failures++;
+				fail("浏览器: V02 窄屏图表菜单、焦点环与键盘顺序", JSON.stringify({ focused, panel }));
+			} else pass("浏览器: V02 窄屏图表菜单不被裁切，焦点环可见且键盘可达");
+		}
+
+		// 200% zoom on a desktop viewport.
+		await cdp.evaluate(`window.__v02ClearChatWidth?.()`);
+		await cdp.call("Emulation.setDeviceMetricsOverride", {
+			width: 1280,
+			height: 800,
+			deviceScaleFactor: 1,
+			mobile: false,
+		});
+		await cdp.evaluate(`document.documentElement.style.zoom = "2"`);
+		await cdp.waitFor(`innerWidth === 1280`, 5_000, "设置 200% 缩放视口");
+		for (const theme of ["light", "dark"] as const) {
+			await waitForCardTheme(cdp, theme);
+			const measurements = (await measure()) ?? [];
+			const issues = issuesFor(measurements, 640, 1280).filter(issue => !issue.includes("未达到"));
+			summary.checks++;
+			summary.measurements.push({ key: `zoom200-${theme}`, theme, viewport: 1280, zoom: 2, issues });
+			for (let attempt = 0; attempt < 5; attempt++) {
+				const positioned = await cdp.evaluate(`(() => {
+					const card = [...document.querySelectorAll(".zui-card")].find(item => item.textContent.includes("窄屏测试"));
+					const chart = card?.querySelector(".zui-bar-chart");
+					const transcript = card?.closest(".transcript");
+					if (!chart || !transcript) return false;
+					const view = transcript.getBoundingClientRect();
+					const target = chart.getBoundingClientRect();
+					if (target.top >= view.top - 2 && target.top <= view.top + 40) return true;
+					const zoom = Number(getComputedStyle(document.documentElement).zoom) || 1;
+					transcript.scrollTop += (target.top - view.top - 8) / zoom;
+					return false;
+				})()`);
+				if (positioned) break;
+				await Bun.sleep(100);
+			}
+			await Bun.sleep(100);
+			await screenshot(`v02-zoom200-${theme}`);
+			if (issues.length) {
+				summary.failures++;
+				fail(`浏览器: V02 200% 缩放 ${theme === "light" ? "浅色" : "深色"} 柱状图`, issues.join("；"));
+			} else pass(`浏览器: V02 200% 缩放 ${theme === "light" ? "浅色" : "深色"} 柱状图无溢出`);
+		}
+		await cdp.evaluate(`document.documentElement.style.zoom = ""`);
+	} finally {
+		await cdp.evaluate(`window.__v02ClearChatWidth?.()`).catch(() => undefined);
+		await cdp.evaluate(`document.documentElement.style.zoom = ""`).catch(() => undefined);
+		await cdp.call("Emulation.clearDeviceMetricsOverride").catch(() => undefined);
+		if (previousTheme) await cdp.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(previousTheme)}`).catch(() => undefined);
+	}
+	return summary;
+}
+
 async function verifyIntelligentUiTabs(cdp: CdpSession): Promise<void> {
 	await setDraftWithReceipt(cdp, intelligentUiTabsPrompt);
 	await cdp.evaluate(`document.querySelector("#composer").requestSubmit()`);
@@ -2141,8 +2653,7 @@ async function verifyIntelligentUiMatrixAndA11y(cdp: CdpSession): Promise<void> 
 		});
 		await Bun.sleep(120);
 		for (const theme of ["light", "dark"] as const) {
-			await cdp.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
-			await Bun.sleep(80);
+			await waitForCardTheme(cdp, theme);
 			const matrix = (await cdp.evaluate<Record<string, unknown>>(matrixScript)) ?? {};
 			const label = `${theme === "light" ? "浅色" : "深色"} ${width}px 智能卡片矩阵`;
 			if (
@@ -3473,6 +3984,13 @@ const intelligentUiGridAnswer = `示例项目本月完成 30 项，仍有 10 项
 
 这里展示网格、环形图、折线图和折叠内容。`;
 
+const intelligentUiNarrowChartPrompt = "GUI fixture: intelligent ui narrow chart";
+const intelligentUiNarrowChartJson =
+	'{"v":1,"type":"barChart","title":"窄屏测试","unit":"requests per millisecond","data":[["长标签下的请求数量",1000000000000],["负数",-123456789],["零",0]]}';
+const intelligentUiEnglishChartJson =
+	'{"v":1,"type":"barChart","title":"连续英文","unit":"requests per millisecond","data":[["continuousEnglishLabelWithoutSpaces_ABCDEFGHIJKLMNOPQRSTUVWXYZ",-123456789]]}';
+const intelligentUiNarrowChartAnswer = `下面比较不同请求速率。\n\n\`\`\`z9t-ui\n${intelligentUiNarrowChartJson}\n\`\`\`\n\n\`\`\`z9t-ui\n${intelligentUiEnglishChartJson}\n\`\`\`\n\n长标签、连续英文、负号和长单位都应完整显示。`;
+
 const intelligentUiToolPrompt = "GUI fixture: intelligent ui tool insertion";
 const intelligentUiApprovalPrompt = "GUI fixture: intelligent ui approval during interaction";
 const intelligentUiApprovalFile = "intelligent-ui-approval.txt";
@@ -4373,6 +4891,7 @@ try {
 		}
 		if (text?.includes(intelligentUiTabsPrompt)) return { text: intelligentUiTabsAnswer };
 		if (text?.includes(intelligentUiGridPrompt)) return { text: intelligentUiGridAnswer };
+		if (text?.includes(intelligentUiNarrowChartPrompt)) return { text: intelligentUiNarrowChartAnswer };
 		if (text?.includes(intelligentUiPrompt)) return { timedStream: intelligentUiStreamParts };
 		if (text?.includes(stopPrompt))
 			return {

@@ -1,7 +1,10 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import {
+	clearIntelligentUiAnswerCache,
+	forgetIntelligentUiAnswer,
 	intelligentUiKeyPrefix,
 	intelligentUiSignature,
+	pruneIntelligentUiAnswerCache,
 	renderAssistantAnswer,
 	type AnswerScope,
 } from "../src/intelligent-ui/answer";
@@ -30,6 +33,8 @@ function scope(entryId = "1:text:0", surface: AnswerScope["surface"] = "main"): 
 }
 
 const base = { streaming: false, truncated: false, shownOffset: 0 } as const;
+
+afterEach(() => clearIntelligentUiAnswerCache());
 
 describe("renderAssistantAnswer", () => {
 	test("leaves ordinary Markdown on the original rendering path", () => {
@@ -199,6 +204,208 @@ describe("renderAssistantAnswer", () => {
 		});
 		expect(middle.cardAnswer).toBe(false);
 		expect(middle.mountBlocks).toEqual([]);
+	});
+
+	test("nested-list examples never briefly activate while streaming per character", () => {
+		const text = `- 父项\n  - 子项\n\n  \`\`\`z9t-ui\n  {"v":1,"type":"text","text":"只是代码示例"}\n  \`\`\`\n`;
+		for (let length = 1; length <= text.length; length++) {
+			const slice = text.slice(0, length);
+			const result = renderAssistantAnswer(slice, { ...base, ...scope("nested"), streaming: true });
+			expect(result.cardAnswer).toBe(false);
+			expect(result.mountBlocks).toEqual([]);
+		}
+		const complete = renderAssistantAnswer(text, { ...base, ...scope("nested") });
+		expect(complete.cardAnswer).toBe(false);
+		expect(complete.html).toContain("z9t-ui");
+	});
+
+	test("preview truncation boundaries stay pending until the real full message is loaded", () => {
+		const fence = "```";
+		const card = [fence + "z9t-ui", '{"v":1,"type":"text","text":"测试"}', fence].join("\n");
+		const full = "a".repeat(7999 - card.length) + "\n" + card + "x";
+		const visible = full.slice(0, 8000);
+		const scopeId = scope("boundary-entry");
+		const truncated = renderAssistantAnswer(visible, { ...base, ...scopeId, truncated: true });
+		expect(truncated.mountBlocks.map(block => block.kind)).toEqual(["pending"]);
+		expect(truncated.html).not.toContain('"v":1');
+		const invalid = renderAssistantAnswer(full, { ...base, ...scopeId });
+		expect(invalid.mountBlocks.map(block => block.kind)).toEqual(["invalid"]);
+		const completed = renderAssistantAnswer(full.slice(0, -1) + "\n" + "后续正文", { ...base, ...scopeId });
+		expect(completed.mountBlocks.map(block => block.kind)).toEqual(["card"]);
+		expect(completed.html).toContain("后续正文");
+		// A complete untruncated block without a trailing newline still mounts.
+		const noNewline = renderAssistantAnswer([fence + "z9t-ui", '{"v":1,"type":"text","text":"x"}', fence].join("\n"), {
+			...base,
+			...scope("no-newline"),
+		});
+		expect(noNewline.mountBlocks.map(block => block.kind)).toEqual(["card"]);
+		// A complete card before the cutoff remains usable.
+		const early = `\`\`\`z9t-ui\n{"v":1,"type":"text","text":"早"}\n\`\`\`\n`;
+		const long = `${early}${"b".repeat(8000 - early.length - 30)}\n\`\`\`z9t-ui\n{"v":1,"type":"text","text":"晚"}\n\`\`\``;
+		const cut = renderAssistantAnswer(long.slice(0, 8000), { ...base, ...scope("early"), truncated: true });
+		expect(cut.mountBlocks.map(block => block.kind)).toEqual(["card", "pending"]);
+		// Cutting inside the opener, at a surrogate pair, or mid-closing line never activates.
+		const openerCut = `${"前".repeat(7990)}\n\`\`\`z9t-ui\n{"v":1,"type":"text","text":"测试"}\n\`\`\``;
+		const opener = renderAssistantAnswer(openerCut.slice(0, 8000), { ...base, ...scope("opener"), truncated: true });
+		expect(opener.mountBlocks.some(block => block.kind === "card")).toBe(false);
+		const surrogate = `\`\`\`z9t-ui\n{"v":1,"type":"text","text":"😀😀"}\n\`\`\`\n`;
+		expect(renderAssistantAnswer(surrogate, { ...base, ...scope("surrogate"), truncated: true }).mountBlocks.map(b => b.kind)).toEqual([
+			"card",
+		]);
+	});
+
+	test("incremental parsing reuses closed cards across plain-text appends and reparses rewrites", () => {
+		const s = scope("incremental-entry");
+		const cardJson = '{"v":1,"type":"text","text":"旧值"}';
+		const intro = "结论。\n\n";
+		let text = `${intro}\`\`\`z9t-ui\n${cardJson}\n\`\`\`\n`;
+		let parses = 0;
+		const render = (value: string, streaming = true) =>
+			renderAssistantAnswer(value, { ...base, ...s, streaming, onCardParse: () => parses++ });
+		const first = render(text);
+		expect(first.mountBlocks.map(block => block.kind)).toEqual(["card"]);
+		expect(parses).toBe(1);
+		// Identical snapshots do not reparse.
+		render(text);
+		expect(parses).toBe(1);
+		for (let index = 0; index < 100; index++) {
+			text += `尾文 ${index}。`;
+			const result = render(text);
+			expect(result.mountBlocks.map(block => block.kind)).toEqual(["card"]);
+			expect(result.html).toContain(`尾文 ${index}。`);
+		}
+		expect(parses).toBe(1);
+		const rewritten = text.replace("旧值", "新值");
+		const updated = render(rewritten);
+		expect(updated.mountBlocks.map(block => block.kind)).toEqual(["card"]);
+		expect(JSON.stringify(updated.mountBlocks[0]?.card)).toContain("新值");
+		expect(parses).toBe(2);
+		// End-of-stream re-confirms the tail without re-parsing the stable card.
+		render(rewritten, false);
+		expect(parses).toBe(2);
+		// Cache clears with the message/scope.
+		clearIntelligentUiAnswerCache();
+		parses = 0;
+		render(text);
+		expect(parses).toBe(1);
+	});
+
+	test("incremental parsing keeps CRLF cards stable across plain-text appends", () => {
+		const s = scope("incremental-crlf");
+		const cardJson = '{"v":1,"type":"text","text":"CRLF"}';
+		let text = `结论。\r\n\r\n\`\`\`z9t-ui\r\n${cardJson}\r\n\`\`\`\r\n`;
+		let parses = 0;
+		const render = (value: string) =>
+			renderAssistantAnswer(value, { ...base, ...s, streaming: true, onCardParse: () => parses++ });
+		const first = render(text);
+		expect(first.mountBlocks.map(block => block.kind)).toEqual(["card"]);
+		expect(parses).toBe(1);
+		for (let index = 0; index < 100; index++) {
+			text += `尾文 ${index}。\r\n`;
+			const result = render(text);
+			expect(result.mountBlocks.map(block => block.kind)).toEqual(["card"]);
+			expect(result.html).toContain(`尾文 ${index}。`);
+		}
+		expect(parses).toBe(1);
+	});
+
+	test("incremental parsing re-confirms recovered block kinds when stream/truncation changes", () => {
+		const s = scope("incremental-recovered");
+		const text = `\`\`\`z9t-ui\nbroken\n\n\`\`\`z9t-ui\n{"v":1,"type":"text","text":"x"}\n\`\`\`\n`;
+		const streaming = renderAssistantAnswer(text, { ...base, ...s, streaming: true });
+		expect(streaming.mountBlocks.map(block => block.kind)).toEqual(["partial", "card"]);
+		const final = renderAssistantAnswer(text, { ...base, ...s, streaming: false });
+		expect(final.mountBlocks.map(block => block.kind)).toEqual(["invalid", "card"]);
+		expect(final.html).toContain('data-zui-mount="invalid"');
+		const truncated = renderAssistantAnswer(text, { ...base, ...s, streaming: false, truncated: true });
+		expect(truncated.mountBlocks.map(block => block.kind)).toEqual(["pending", "card"]);
+		expect(truncated.html).toContain('data-zui-mount="pending"');
+		const streamingAgain = renderAssistantAnswer(text, { ...base, ...s, streaming: true, truncated: false });
+		expect(streamingAgain.mountBlocks.map(block => block.kind)).toEqual(["partial", "card"]);
+	});
+
+	test("answer cache prunes removed scopes, forgets entries and evicts the oldest scope", () => {
+		const card = `\`\`\`z9t-ui\n{"v":1,"type":"text","text":"缓存"}\n\`\`\`\n`;
+		const firstScope = scope("prune-1");
+		const secondScope = scope("prune-2");
+		let parses = 0;
+		const render = (target: AnswerScope) =>
+			renderAssistantAnswer(card, { ...base, ...target, onCardParse: () => parses++ });
+		render(firstScope);
+		render(secondScope);
+		expect(parses).toBe(2);
+		pruneIntelligentUiAnswerCache(new Set([intelligentUiKeyPrefix(firstScope)]));
+		parses = 0;
+		render(firstScope);
+		expect(parses).toBe(0);
+		render(secondScope);
+		expect(parses).toBe(1);
+		forgetIntelligentUiAnswer(secondScope);
+		parses = 0;
+		render(secondScope);
+		expect(parses).toBe(1);
+
+		clearIntelligentUiAnswerCache();
+		const scopes = Array.from({ length: 129 }, (_, index) => scope(`evict-${index}`));
+		for (const target of scopes) renderAssistantAnswer(card, { ...base, ...target });
+		parses = 0;
+		render(scopes[0]!);
+		expect(parses).toBe(1);
+		parses = 0;
+		render(scopes.at(-1)!);
+		expect(parses).toBe(0);
+	});
+
+	test("incremental rendering matches full rendering after nested-list rollback and fence rewrite", () => {
+		const listPrefix = `- 父项\n  - 子项\n\n  \`\`\`z9t-ui\n  {"v":1,"type":"text","text":"示例"}\n  \`\`\`\n`;
+		const listStep1 = `${listPrefix}\`\`\`z9t-ui\nbroken\n`;
+		const listStep2 = `${listPrefix}  - 续子项\n\n\`\`\`z9t-ui\n{"v":1,"type":"text","text":"卡片"}\n\`\`\`\n`;
+		const listScope = scope("incremental-list-rewrite");
+		renderAssistantAnswer(listStep1, { ...base, ...listScope, streaming: true });
+		const listIncremental = renderAssistantAnswer(listStep2, { ...base, ...listScope, streaming: true });
+		clearIntelligentUiAnswerCache();
+		const listFull = renderAssistantAnswer(listStep2, { ...base, ...listScope, streaming: true });
+		expect(listIncremental.html).toBe(listFull.html);
+		expect(listIncremental.mountBlocks.map(block => block.kind)).toEqual(listFull.mountBlocks.map(block => block.kind));
+		expect(listIncremental.html).toContain("续子项");
+
+		const fenceStep1 = "```\n```\n~~~\n~~~\n```z9t-ui\nbroken\n";
+		const fenceStep2 = "```\n```\n~~~\n~~~\n```z9t-ui";
+		const fenceScope = scope("incremental-fence-rewrite");
+		renderAssistantAnswer(fenceStep1, { ...base, ...fenceScope, streaming: true });
+		const fenceIncremental = renderAssistantAnswer(fenceStep2, { ...base, ...fenceScope, streaming: true });
+		clearIntelligentUiAnswerCache();
+		const fenceFull = renderAssistantAnswer(fenceStep2, { ...base, ...fenceScope, streaming: true });
+		expect(fenceIncremental.html).toBe(fenceFull.html);
+		expect(fenceIncremental.cardAnswer).toBe(false);
+	});
+
+	test("incremental parsing preserves prefix reference definitions, lists and outer fences", () => {
+		const s = scope("incremental-context");
+		const example = `\`\`\`\`markdown\n\`\`\`z9t-ui\n${sampleB}\n\`\`\`\n\`\`\`\`\n\n`;
+		let text = `[docs]: https://example.com/ref\n\n${example}\`\`\`z9t-ui\n${sampleB}\n\`\`\`\n\n参考[文档][docs]。\n`;
+		const first = renderAssistantAnswer(text, { ...base, ...s, streaming: true });
+		expect(first.mountBlocks.map(block => block.kind)).toEqual(["card"]);
+		expect(first.html).toMatch(/<a href="https:\/\/example\.com\/ref"[^>]*>文档<\/a>/);
+		for (let index = 0; index < 20; index++) {
+			text += `尾文 ${index}。\n`;
+			const result = renderAssistantAnswer(text, { ...base, ...s, streaming: true });
+			expect(result.mountBlocks.map(block => block.kind)).toEqual(["card"]);
+			expect(result.html).toMatch(/<a href="https:\/\/example\.com\/ref"[^>]*>文档<\/a>/);
+			expect(result.html).toContain(`尾文 ${index}。`);
+		}
+		// A list opened in the prefix keeps a following example out of card activation.
+		const listPrefix = "- 父项\n  - 子项\n\n  \`\`\`z9t-ui\n  {\"v\":1,\"type\":\"text\",\"text\":\"示例\"}\n  \`\`\`\n\n";
+		const listScope = scope("incremental-list");
+		for (let index = 0; index < 10; index++) {
+			const result = renderAssistantAnswer(listPrefix + `尾文 ${index}。\n`, {
+				...base,
+				...listScope,
+				streaming: true,
+			});
+			expect(result.cardAnswer).toBe(false);
+			expect(result.mountBlocks).toEqual([]);
+		}
 	});
 
 	test("reference-style links keep working across a card boundary", () => {

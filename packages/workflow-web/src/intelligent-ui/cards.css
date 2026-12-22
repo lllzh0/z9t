@@ -327,17 +327,23 @@
 }
 .zui-bar-row {
 	display: grid;
-	grid-template-columns: minmax(64px, 28%) minmax(60px, 1fr) auto;
+	grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+	grid-template-areas:
+		"label value"
+		"track track";
 	align-items: center;
-	gap: 8px;
+	gap: 4px 8px;
 	min-width: 0;
 }
 .zui-bar-label {
+	grid-area: label;
+	min-width: 0;
 	font: var(--md-sys-typescale-body-small);
 	color: var(--md-sys-color-on-surface-variant);
 	overflow-wrap: anywhere;
 }
 .zui-bar-track {
+	grid-area: track;
 	min-width: 0;
 	height: 20px;
 }
@@ -347,9 +353,19 @@
 	height: 20px;
 }
 .zui-bar-value {
+	grid-area: value;
+	min-width: 0;
 	font: var(--md-sys-typescale-body-small);
 	font-variant-numeric: tabular-nums;
-	white-space: nowrap;
+	text-align: right;
+	overflow-wrap: anywhere;
+}
+@container (min-width: 480px) {
+	.zui-bar-row {
+		grid-template-columns: minmax(0, 28%) minmax(0, 1fr) minmax(0, 1fr);
+		grid-template-areas: "label track value";
+		gap: 8px;
+	}
 }
 .zui-chart-axis {
 	stroke: var(--md-sys-color-outline-variant);
@@ -496,6 +512,7 @@
 	margin: 0;
 	font: var(--md-sys-typescale-body-small);
 	color: var(--md-sys-color-on-surface-variant);
+	overflow-wrap: anywhere;
 }
 .zui-chart-total {
 	font: var(--md-sys-typescale-label-large);
