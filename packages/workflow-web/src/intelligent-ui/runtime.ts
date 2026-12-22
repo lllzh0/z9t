@@ -8,8 +8,10 @@
  */
 
 import {
+	checkUiNumber,
 	compileUiExpression,
 	evaluateCompiledUiExpression,
+	formatUiInputNumber,
 	formatUiNumber,
 	uiCardText,
 	type UiCard,
@@ -410,31 +412,31 @@ function nodeHasChangeableState(node: UiNode): boolean {
 	}
 }
 
-function toleranceFor(...values: number[]): number {
-	return 1e-9 * Math.max(1, ...values.map(Math.abs));
-}
-
 function parseNumberDraft(node: UiNumberInputNode, raw: string): { ok: true; value: number } | { ok: false; reason: string } {
 	const trimmed = raw.trim();
 	if (!trimmed) return { ok: false, reason: "请输入数字" };
 	if (!/^-?(?:\d+(?:\.\d+)?|\.\d+)$/u.test(trimmed)) return { ok: false, reason: "请输入完整的数字" };
-	const value = Number(trimmed);
-	if (!Number.isFinite(value)) return { ok: false, reason: "请输入有效数字" };
-	if (Math.abs(value) > 1e12) return { ok: false, reason: "数值超出允许范围" };
-	const min = node.min;
-	const max = node.max;
-	const tolerance = toleranceFor(value, min ?? 0, max ?? 0, node.step ?? 0);
-	if (min !== undefined && value < min - tolerance) return { ok: false, reason: `不能小于 ${formatUiNumber(min)}` };
-	if (max !== undefined && value > max + tolerance) return { ok: false, reason: `不能大于 ${formatUiNumber(max)}` };
-	if (node.step !== undefined) {
-		const base = min ?? 0;
-		const quotient = (value - base) / node.step;
-		const quotientTolerance = 1e-9 * Math.max(1, Math.abs(quotient));
-		if (Math.abs(quotient - Math.round(quotient)) > quotientTolerance) {
-			return { ok: false, reason: `请输入 ${formatUiNumber(node.step)} 的整数倍` };
-		}
+	const checked = checkUiNumber(Number(trimmed), {
+		...(node.min === undefined ? {} : { min: node.min }),
+		...(node.max === undefined ? {} : { max: node.max }),
+		...(node.step === undefined ? {} : { step: node.step }),
+	});
+	if (checked.ok) return { ok: true, value: checked.value };
+	switch (checked.reason) {
+		case "invalid":
+			return { ok: false, reason: "请输入有效数字" };
+		case "limit":
+			return { ok: false, reason: "数值超出允许范围" };
+		case "min":
+			return { ok: false, reason: `不能小于 ${formatUiNumber(checked.min)}` };
+		case "max":
+			return { ok: false, reason: `不能大于 ${formatUiNumber(checked.max)}` };
+		case "step":
+			return {
+				ok: false,
+				reason: `从 ${formatUiNumber(checked.base)} 开始，每次增加 ${formatUiNumber(checked.step)}`,
+			};
 	}
-	return { ok: true, value };
 }
 
 function readElementValue(element: HTMLElement): string {
@@ -739,7 +741,7 @@ function buildNumberInput(ctx: MountedCardContext, node: UiNumberInputNode, path
 	const field = el(ctx.doc, "md-outlined-text-field", { class: "zui-number-field" });
 	const draft = ctx.state.drafts[path];
 	const invalid = ctx.state.invalidDrafts[path];
-	const shown = draft ?? formatUiNumber(current);
+	const shown = draft ?? formatUiInputNumber(current);
 	field.setAttribute("label", node.label);
 	field.setAttribute("type", "text");
 	field.setAttribute("inputmode", "decimal");
@@ -763,7 +765,7 @@ function buildNumberInput(ctx: MountedCardContext, node: UiNumberInputNode, path
 		element: field,
 		errorDisplay,
 		setProgrammaticValue: value => {
-			writeTextValue(field, formatUiNumber(value));
+			writeTextValue(field, formatUiInputNumber(value));
 			errorDisplay.textContent = "";
 			setHidden(errorDisplay, true);
 			setFieldError(field, false);
@@ -780,7 +782,6 @@ function buildNumberInput(ctx: MountedCardContext, node: UiNumberInputNode, path
 		ctx.state.drafts[path] = raw;
 		const parsed = parseNumberDraft(node, raw);
 		if (parsed.ok) {
-			delete ctx.state.drafts[path];
 			delete ctx.state.invalidDrafts[path];
 			ctx.state.values[node.bind] = parsed.value;
 			binding.clearError();

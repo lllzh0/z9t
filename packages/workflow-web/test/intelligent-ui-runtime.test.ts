@@ -234,6 +234,231 @@ describe("intelligent UI runtime", () => {
 		expect(metricText(env.root)).toBe("40");
 	});
 
+	test("numberInput keeps an editable ungrouped draft through rebuild and reset (F04)", () => {
+		const env = createEnv();
+		const card = `{"v":1,"type":"stack","state":{"n":1000},"children":[{"type":"numberInput","label":"数量","bind":"n"},{"type":"metric","label":"数量","value":{"expr":"n"}}]}`;
+		const first = mount(env, fence(card));
+		const field = numberField(env.root);
+		const error = env.root.querySelector(".zui-control-error") as HTMLElement;
+		const stale = env.root.querySelector(".zui-metric-stale") as HTMLElement;
+		expect(field.value).toBe("1000");
+		expect(metricText(env.root)).toBe("1,000");
+
+		// Appending 0 to the ungrouped initial value computes 10000 and displays 10,000.
+		field.value = "10000";
+		fire(env, field, "input");
+		expect(metricText(env.root)).toBe("10,000");
+
+		// Incomplete drafts keep the raw string, last valid value, error and stale hint.
+		for (const draft of ["", "-", "0."]) {
+			field.value = draft;
+			fire(env, field, "input");
+			expect(field.value).toBe(draft);
+			expect(metricText(env.root)).toBe("10,000");
+			expect(error.hasAttribute("hidden")).toBe(false);
+			expect(stale.hasAttribute("hidden")).toBe(false);
+			expect(field.getAttribute("error")).not.toBeNull();
+		}
+
+		// Completing 0.030 updates the value while keeping the raw typed string.
+		field.value = "0.030";
+		fire(env, field, "input");
+		expect(metricText(env.root)).toBe("0.03");
+		expect(field.value).toBe("0.030");
+		expect(error.hasAttribute("hidden")).toBe(true);
+		expect(stale.hasAttribute("hidden")).toBe(true);
+		expect(field.getAttribute("error")).toBeNull();
+
+		// Undo typing to 0.03 keeps the new raw text and clears any prior error state.
+		field.value = "0.0a";
+		fire(env, field, "input");
+		expect(metricText(env.root)).toBe("0.03");
+		expect(error.hasAttribute("hidden")).toBe(false);
+		field.value = "0.03";
+		fire(env, field, "input");
+		expect(field.value).toBe("0.03");
+		expect(metricText(env.root)).toBe("0.03");
+		expect(error.hasAttribute("hidden")).toBe(true);
+
+		// IME composition postpones validation until composition end.
+		field.value = "0.030";
+		fire(env, field, "input");
+		fire(env, field, "compositionstart");
+		field.value = "0.05";
+		fire(env, field, "input");
+		expect(metricText(env.root)).toBe("0.03");
+		fire(env, field, "compositionend");
+		expect(metricText(env.root)).toBe("0.05");
+
+		// A full-page rebuild restores the raw draft string instead of reformatting it.
+		field.value = "0.030";
+		fire(env, field, "input");
+		expect(metricText(env.root)).toBe("0.03");
+		disposeIntelligentUiWithin(env.root);
+		env.root.innerHTML = first.rendered.html;
+		hydrateIntelligentUi(env.root, {
+			doc: env.document,
+			store: env.store,
+			resolve: key => first.registry.get(key),
+			pruneStore: true,
+		});
+		const rebuilt = numberField(env.root);
+		expect(rebuilt.value).toBe("0.030");
+		expect(metricText(env.root)).toBe("0.03");
+
+		// Reset clears draft, error and stale hint back to the editable default.
+		rebuilt.value = "abc";
+		fire(env, rebuilt, "input");
+		expect(rebuilt.getAttribute("error")).not.toBeNull();
+		expect(env.root.querySelector(".zui-metric-stale")!.hasAttribute("hidden")).toBe(false);
+		const reset = env.root.querySelector(".zui-reset") as HTMLElement;
+		fire(env, reset, "click");
+		expect(numberField(env.root).value).toBe("1000");
+		expect(metricText(env.root)).toBe("1,000");
+		expect(env.root.querySelector(".zui-control-error")!.hasAttribute("hidden")).toBe(true);
+		expect(env.root.querySelector(".zui-metric-stale")!.hasAttribute("hidden")).toBe(true);
+		expect(env.root.querySelector("md-outlined-text-field")!.getAttribute("error")).toBeNull();
+	});
+
+	test("numberInput initializes and resets tiny decimals without exponent notation (F04)", () => {
+		const env = createEnv();
+		const card = `{"v":1,"type":"stack","state":{"n":0.0000001},"children":[{"type":"numberInput","label":"极小","bind":"n"},{"type":"metric","label":"极小","value":{"expr":"n"}}]}`;
+		const first = mount(env, fence(card));
+		expect(numberField(env.root).value).toBe("0.0000001");
+		expect(numberField(env.root).value).not.toContain("e");
+		const field = numberField(env.root);
+		field.value = "0.0000002";
+		fire(env, field, "input");
+		expect(field.value).toBe("0.0000002");
+		expect(metricText(env.root)).toBe("2e-7");
+		disposeIntelligentUiWithin(env.root);
+		env.root.innerHTML = first.rendered.html;
+		hydrateIntelligentUi(env.root, {
+			doc: env.document,
+			store: env.store,
+			resolve: key => first.registry.get(key),
+			pruneStore: true,
+		});
+		expect(numberField(env.root).value).toBe("0.0000002");
+		const reset = env.root.querySelector(".zui-reset") as HTMLElement;
+		fire(env, reset, "click");
+		expect(numberField(env.root).value).toBe("0.0000001");
+	});
+
+	test("numberInput shares protocol bounds and step rules for manual input (F05/S03)", async () => {
+		const env = createEnv();
+		const huge = `{"v":1,"type":"stack","state":{"n":0},"children":[{"type":"numberInput","label":"数量","bind":"n","min":0,"max":1000000000000,"step":1},{"type":"metric","label":"数量","value":{"expr":"n"}}]}`;
+		const copied: string[] = [];
+		mount(env, fence(huge), {
+			copyText: async text => {
+				copied.push(text);
+				return true;
+			},
+		});
+		const field = numberField(env.root);
+		const error = env.root.querySelector(".zui-control-error") as HTMLElement;
+		expect(field.value).toBe("0");
+		for (const [draft, shown] of [
+			["1", "1"],
+			["1000000000000", "1,000,000,000,000"],
+		] as const) {
+			field.value = draft;
+			fire(env, field, "input");
+			expect(metricText(env.root)).toBe(shown);
+			expect(error.hasAttribute("hidden")).toBe(true);
+		}
+
+		// A huge max must not widen the lower-bound or step tolerance.
+		field.value = "-100";
+		fire(env, field, "input");
+		expect(metricText(env.root)).toBe("1,000,000,000,000");
+		expect(error.hasAttribute("hidden")).toBe(false);
+		expect(error.textContent).toContain("不能小于 0");
+		expect(field.value).toBe("-100");
+		field.value = "1000000000.5";
+		fire(env, field, "input");
+		expect(metricText(env.root)).toBe("1,000,000,000,000");
+		expect(error.textContent).toBe("从 0 开始，每次增加 1");
+
+		// Copying and linked metrics keep the last valid value, never the invalid draft.
+		const copy = env.root.querySelector(".zui-copy-button") as HTMLElement;
+		fire(env, copy, "click");
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(copied.at(-1)).toContain("数量：1,000,000,000,000");
+		expect(copied.at(-1)).not.toContain("1000000000.5");
+		expect(copied.at(-1)).not.toContain("-100");
+	});
+
+	test("numberInput uses min as the decimal step base and tolerates float noise (F05/S03)", () => {
+		const env = createEnv();
+		const card = `{"v":1,"type":"stack","state":{"n":0.1},"children":[{"type":"numberInput","label":"小数","bind":"n","min":0.1,"max":10,"step":0.2},{"type":"metric","label":"小数","value":{"expr":"n"}}]}`;
+		mount(env, fence(card));
+		const field = numberField(env.root);
+		const error = env.root.querySelector(".zui-control-error") as HTMLElement;
+		expect(field.value).toBe("0.1");
+		field.value = "0.3";
+		fire(env, field, "input");
+		expect(metricText(env.root)).toBe("0.3");
+		expect(error.hasAttribute("hidden")).toBe(true);
+		field.value = "0.2";
+		fire(env, field, "input");
+		expect(metricText(env.root)).toBe("0.3");
+		expect(error.textContent).toBe("从 0.1 开始，每次增加 0.2");
+		field.value = "0.30000000000000004";
+		fire(env, field, "input");
+		expect(metricText(env.root)).toBe("0.3");
+		expect(error.hasAttribute("hidden")).toBe(true);
+	});
+
+	test("tiny round values agree across metrics, text view and copy while 1/0 stays isolated (F06)", async () => {
+		const env = createEnv();
+		const card = `{"v":1,"type":"grid","state":{"tiny":0.0000005},"children":[
+			{"type":"metric","label":"上舍","value":{"expr":"round(0.0000005, 6)"}},
+			{"type":"metric","label":"负舍","value":{"expr":"round(-0.0000005, 6)"}},
+			{"type":"metric","label":"零","value":{"expr":"round(0.0000001, 2)"}},
+			{"type":"metric","label":"变量","value":{"expr":"round(tiny, 6)"}},
+			{"type":"metric","label":"失败","value":{"expr":"1 / 0"}},
+			{"type":"text","text":"其余内容正常"}
+		]}`;
+		const copied: string[] = [];
+		mount(env, fence(card), {
+			copyText: async text => {
+				copied.push(text);
+				return true;
+			},
+		});
+		const metrics = [...env.root.querySelectorAll(".zui-metric")].map(metric => [
+			metric.querySelector(".zui-metric-label")?.textContent,
+			metric.querySelector(".zui-metric-number")?.textContent,
+		]);
+		expect(metrics).toEqual([
+			["上舍", "0.000001"],
+			["负舍", "-0.000001"],
+			["零", "0"],
+			["变量", "0.000001"],
+			["失败", "暂时无法计算"],
+		]);
+		expect(env.root.querySelector(".zui-text")?.textContent).toBe("其余内容正常");
+		const toggle = env.root.querySelector('[data-zui-action="toggle-text"]') as HTMLElement;
+		fire(env, toggle, "click");
+		const textView = env.root.querySelector(".zui-text-output") as HTMLElement;
+		expect(textView.hasAttribute("hidden")).toBe(false);
+		expect(textView.textContent).toContain("上舍：0.000001");
+		expect(textView.textContent).toContain("负舍：-0.000001");
+		expect(textView.textContent).toContain("零：0");
+		expect(textView.textContent).not.toContain("零：-0");
+		expect(textView.textContent).toContain("变量：0.000001");
+		expect(textView.textContent).toContain("失败：暂时无法计算");
+		expect(textView.textContent).toContain("其余内容正常");
+		const copy = env.root.querySelector(".zui-copy-button") as HTMLElement;
+		fire(env, copy, "click");
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(copied).toHaveLength(1);
+		expect(copied[0]).toBe(textView.textContent);
+	});
+
 	test("tracks active interaction so host renders can be deferred without losing drags", () => {
 		const env = createEnv();
 		mount(env, fence(sampleA));

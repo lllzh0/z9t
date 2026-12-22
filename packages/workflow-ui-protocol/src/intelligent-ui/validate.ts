@@ -37,6 +37,7 @@ import {
 	type UiTab,
 } from "./contract";
 import { compileUiExpression } from "./expression";
+import { checkUiNumber } from "./numeric";
 
 type FailureReason = Extract<UiResult, { ok: false }>["reason"];
 
@@ -133,16 +134,6 @@ interface ValidationContext {
 	writers: Set<string>;
 	nodes: number;
 	dataPoints: number;
-}
-
-function closeEnough(left: number, right: number): boolean {
-	const scale = Math.max(1, Math.abs(left), Math.abs(right));
-	return Math.abs(left - right) <= 1e-9 * scale;
-}
-
-function alignedToStep(value: number, base: number, step: number): boolean {
-	const quotient = (value - base) / step;
-	return closeEnough(quotient, Math.round(quotient));
 }
 
 function validateLabel(node: Record<string, unknown>, key = "label"): string {
@@ -323,9 +314,7 @@ function validateNode(
 			const step = optionalBoundedNumber(input, "step") ?? 1;
 			if (!(step > 0)) fail("schema");
 			const { bind, initial } = validateBind(input, ctx);
-			const tolerance = 1e-9 * Math.max(1, Math.abs(min), Math.abs(max), Math.abs(step));
-			if (initial < min - tolerance || initial > max + tolerance || !alignedToStep(initial, min, step))
-				fail("binding");
+			if (!checkUiNumber(initial, { min, max, step }).ok) fail("binding");
 			return withTitle({
 				type: "slider",
 				label,
@@ -343,10 +332,14 @@ function validateNode(
 			const step = optionalBoundedNumber(input, "step");
 			if (step !== undefined && !(step > 0)) fail("schema");
 			const { bind, initial } = validateBind(input, ctx);
-			const tolerance = 1e-9 * Math.max(1, Math.abs(min ?? 0), Math.abs(max ?? 0), Math.abs(step ?? 0));
-			if (min !== undefined && initial < min - tolerance) fail("binding");
-			if (max !== undefined && initial > max + tolerance) fail("binding");
-			if (step !== undefined && !alignedToStep(initial, min ?? 0, step)) fail("binding");
+			if (
+				!checkUiNumber(initial, {
+					...(min === undefined ? {} : { min }),
+					...(max === undefined ? {} : { max }),
+					...(step === undefined ? {} : { step }),
+				}).ok
+			)
+				fail("binding");
 			return withTitle({
 				type: "numberInput",
 				label,
