@@ -370,6 +370,7 @@ const intelligentUiBlocks = new Map<string, MountBlock>();
 let intelligentUiDeferredRender = false;
 let intelligentUiDeferredUrgency = "";
 let intelligentUiFlushTimer: number | undefined;
+let intelligentUiStopPending = false;
 
 /** Display mode comes from the running worker; old workers omit it and keep card rendering. */
 function intelligentUiDisplayMode(): "plain" | "auto" | "rich" {
@@ -408,13 +409,24 @@ function pruneIntelligentUiRegistry(root: ParentNode): void {
 	}
 }
 
-/** Permission requests, an active stop and new error notices still render during card interaction. */
+/** Permission requests, an active stop, control loss, disconnects and new error notices still render during card interaction. */
 function intelligentUiUrgency(): string {
 	const pending = state.pending.map(item => item.requestId).join(",");
 	const errors = state.notices.filter(item => !item.dismissed && item.level === "error").length;
 	// Completion (running -> idle) is not urgent: it can wait until the drag/edit ends.
-	const stopping = state.runtime?.status === "stopping" ? "stopping" : "";
-	return `${pending}|${errors}|${stopping}`;
+	// A stop outcome is urgent even when the server reports running -> idle directly.
+	const outcome =
+		state.runtime?.outcome === "aborted" || state.runtime?.outcome === "interrupted" ? state.runtime.outcome : "";
+	const stopping = intelligentUiStopPending
+		? `stop-pending:${state.runtime?.status ?? "unknown"}`
+		: state.runtime?.status === "stopping"
+			? "stopping"
+			: state.runtime?.stopUnconfirmed
+				? `${outcome}-unconfirmed`
+				: outcome;
+	const connection = state.status === "open" ? "" : state.status;
+	const readonly = control === false ? "readonly" : "";
+	return `${pending}|${errors}|${stopping}|${connection}|${readonly}`;
 }
 
 function intelligentUiInteractionChanged(): void {
@@ -1295,6 +1307,12 @@ function send(command: unknown): boolean {
 	}
 	try {
 		socket.send(JSON.stringify({ type: "command", command }));
+		if (
+			typeof command === "object" &&
+			command !== null &&
+			(command as { type?: unknown }).type === "chat.stop"
+		)
+			intelligentUiStopPending = true;
 		return true;
 	} catch {
 		pushNotice("error", "连接已断开，命令未发送。");
@@ -3658,11 +3676,16 @@ function jumpToReplyActivity(): void {
 
 function render(): void {
 	if (firstLoginVisible) return;
-	if (isIntelligentUiInteracting() && intelligentUiUrgency() === intelligentUiDeferredUrgency) {
+	const urgency = intelligentUiUrgency();
+	if (isIntelligentUiInteracting() && urgency === intelligentUiDeferredUrgency) {
 		intelligentUiDeferredRender = true;
 		return;
 	}
-	intelligentUiDeferredUrgency = intelligentUiUrgency();
+	intelligentUiDeferredUrgency = urgency;
+	if (intelligentUiStopPending && state.runtime?.status !== "running") {
+		intelligentUiStopPending = false;
+		intelligentUiDeferredUrgency = intelligentUiUrgency();
+	}
 	syncExpandedScope();
 	// Losing the lease (takeover, disconnect, expired credential) while the
 	// full-access confirmation is open must remove the doomed confirm action.

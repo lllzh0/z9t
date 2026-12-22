@@ -73,6 +73,30 @@ describe("renderAssistantAnswer", () => {
 		expect(intelligentUiSignature("card", "x")).not.toBe(intelligentUiSignature("invalid", "x"));
 	});
 
+	test("signatures track content and kind while scope keys separate identical content in different messages", () => {
+		const text = `结论。\n\n\`\`\`z9t-ui\n${sampleA}\n\`\`\`\n`;
+		const first = renderAssistantAnswer(text, { ...base, ...scope("entry-a") });
+		const second = renderAssistantAnswer(text, { ...base, ...scope("entry-b") });
+		const firstBlock = first.mountBlocks[0]!;
+		const secondBlock = second.mountBlocks[0]!;
+		// Identical card content in another message has the same signature but a different mount key.
+		expect(firstBlock.sig).toBe(secondBlock.sig);
+		expect(firstBlock.key).not.toBe(secondBlock.key);
+
+		// Same block position with changed content: same key, different signature.
+		const changed = text.replace('"requests": 1000', '"requests": 2000');
+		const changedBlock = renderAssistantAnswer(changed, { ...base, ...scope("entry-a") }).mountBlocks[0]!;
+		expect(changedBlock.key).toBe(firstBlock.key);
+		expect(changedBlock.sig).not.toBe(firstBlock.sig);
+
+		// Same raw bytes with a different block kind must not share a signature.
+		const raw = "```z9t-ui\n{not json}\n```\n";
+		expect(intelligentUiSignature("card", raw)).not.toBe(intelligentUiSignature("invalid", raw));
+		const invalid = renderAssistantAnswer(`前文\n${raw}`, { ...base, ...scope("entry-invalid") });
+		expect(invalid.mountBlocks[0]!.kind).toBe("invalid");
+		expect(invalid.mountBlocks[0]!.sig).not.toBe(intelligentUiSignature("card", raw));
+	});
+
 	test("per-character streaming never exposes JSON and settles into one usable card", () => {
 		const prefix = "结论先说：每月约 20 美元。\n\n";
 		const suffix = "\n\n后续正文继续出现。";

@@ -326,6 +326,7 @@ class CdpSession {
 	readonly #socket: WebSocket;
 	#id = 0;
 	#pending = new Map<number, (message: Record<string, unknown>) => void>();
+	#mouse: { x: number; y: number; button: "left" | "right" | "middle" } | undefined;
 
 	private constructor(socket: WebSocket) {
 		this.#socket = socket;
@@ -385,6 +386,73 @@ class CdpSession {
 			if (value) return value;
 			if (Date.now() > deadline) throw new Error(`浏览器等待超时：${label}`);
 			await Bun.sleep(250);
+		}
+	}
+
+	async mouseDown(x: number, y: number, button: "left" | "right" | "middle" = "left"): Promise<void> {
+		const buttons = button === "left" ? 1 : button === "right" ? 2 : 4;
+		await this.call("Input.dispatchMouseEvent", {
+			type: "mousePressed",
+			x,
+			y,
+			button,
+			buttons,
+			clickCount: 1,
+		});
+		this.#mouse = { x, y, button };
+	}
+
+	async mouseMove(x: number, y: number): Promise<void> {
+		const active = this.#mouse;
+		const buttons = active ? (active.button === "left" ? 1 : active.button === "right" ? 2 : 4) : 0;
+		await this.call("Input.dispatchMouseEvent", {
+			type: "mouseMoved",
+			x,
+			y,
+			button: active?.button ?? "none",
+			buttons,
+		});
+		if (active) this.#mouse = { ...active, x, y };
+	}
+
+	async mouseUp(x?: number, y?: number): Promise<void> {
+		const active = this.#mouse;
+		if (!active) return;
+		const px = x ?? active.x;
+		const py = y ?? active.y;
+		await this.call("Input.dispatchMouseEvent", {
+			type: "mouseReleased",
+			x: px,
+			y: py,
+			button: active.button,
+			buttons: 0,
+			clickCount: 1,
+		});
+		this.#mouse = undefined;
+	}
+
+	async mouseClick(x: number, y: number): Promise<void> {
+		await this.mouseDown(x, y);
+		await this.mouseUp(x, y);
+	}
+
+	async mouseDrag(start: { x: number; y: number }, end: { x: number; y: number }, steps = 6): Promise<void> {
+		await this.mouseDown(start.x, start.y);
+		for (let step = 1; step <= steps; step++) {
+			await this.mouseMove(
+				start.x + ((end.x - start.x) * step) / steps,
+				start.y + ((end.y - start.y) * step) / steps,
+			);
+			await Bun.sleep(12);
+		}
+	}
+
+	async releaseInput(): Promise<void> {
+		if (!this.#mouse) return;
+		try {
+			await this.mouseUp();
+		} catch {
+			this.#mouse = undefined;
 		}
 	}
 
@@ -448,6 +516,7 @@ async function browserLeg(url: string, outDir: string, workspace: string): Promi
 				window.e2eSent = [];
 				window.e2eResults = [];
 				window.e2eErrors = [];
+				window.e2eEvents = [];
 				window.e2eCommandTypes = {};
 				const watched = new WeakSet();
 				WebSocket.prototype.send = function(data) {
@@ -475,6 +544,8 @@ async function browserLeg(url: string, outDir: string, workspace: string): Promi
 									});
 								} else if (frame.type === "error") {
 									window.e2eErrors.push(frame);
+								} else if (frame.type === "event" && frame.event) {
+									window.e2eEvents.push(frame.event);
 								}
 							} catch {}
 						});
@@ -925,6 +996,7 @@ async function browserLeg(url: string, outDir: string, workspace: string): Promi
 		await verifyIntelligentUiToolInsertion(cdp);
 		await verifyIntelligentUiToolFailureClaim(cdp);
 		await verifyIntelligentUiMatrixAndA11y(cdp);
+		await verifyIntelligentUiRealPointer(cdp);
 
 		for (const width of [1440, 1024, 768, 390, 320]) {
 			await cdp.call("Emulation.setDeviceMetricsOverride", {
@@ -980,7 +1052,10 @@ async function browserLeg(url: string, outDir: string, workspace: string): Promi
 		evidence.screenshot = screenshotPath;
 		pass("浏览器: 工作台截图", screenshotPath);
 	} finally {
-		cdp?.close();
+		if (cdp) {
+			await cdp.releaseInput().catch(() => {});
+			cdp.close();
+		}
 		killTree(browser.pid);
 		browser.kill("SIGKILL");
 		await browser.exited.catch(() => {});
@@ -1233,13 +1308,406 @@ async function pressKey(cdp: CdpSession, key: string, code: string, keyCode: num
 		nativeVirtualKeyCode: keyCode,
 		...(text === undefined ? {} : { text }),
 	});
-	await cdp.call("Input.dispatchKeyEvent", {
-		type: "keyUp",
-		key,
-		code,
-		windowsVirtualKeyCode: keyCode,
-		nativeVirtualKeyCode: keyCode,
-	});
+	try {
+		await cdp.call("Input.dispatchKeyEvent", {
+			type: "keyUp",
+			key,
+			code,
+			windowsVirtualKeyCode: keyCode,
+			nativeVirtualKeyCode: keyCode,
+		});
+	} catch {
+		// Best effort; the browser profile and process are torn down by the caller.
+	}
+}
+
+async function centerOf(cdp: CdpSession, expression: string, label: string): Promise<{ x: number; y: number }> {
+	const point = await cdp.evaluate<{ x: number; y: number; hit: boolean } | undefined>(`(() => {
+		const el = ${expression};
+		if (!el) return undefined;
+		el.scrollIntoView?.({ block: "center", inline: "nearest" });
+		const rect = el.getBoundingClientRect();
+		if (rect.width <= 0 || rect.height <= 0) return undefined;
+		const x = rect.left + rect.width / 2;
+		const y = rect.top + rect.height / 2;
+		const hit = document.elementFromPoint(x, y);
+		return { x, y, hit: !!hit && (hit === el || el.contains(hit) || hit.contains(el)) };
+	})()`);
+	if (!point?.hit) throw new Error(`找不到可见元素坐标：${label}`);
+	return { x: point.x, y: point.y };
+}
+
+interface CardPointerGeometry {
+	titleStart: { x: number; y: number };
+	titleOutside: { x: number; y: number };
+	summary: { x: number; y: number };
+	outside: { x: number; y: number };
+	titleText: string;
+}
+
+async function cardPointerGeometry(cdp: CdpSession, cardExpression: string): Promise<CardPointerGeometry> {
+	const geometry = await cdp.evaluate<CardPointerGeometry | undefined>(`(() => {
+		const card = ${cardExpression};
+		if (!card) return undefined;
+		card.scrollIntoView({ block: "center", inline: "nearest" });
+		const title = card.querySelector(".zui-card-title");
+		const summary = card.querySelector(".zui-menu-summary");
+		if (!title || !summary) return undefined;
+		const cr = card.getBoundingClientRect();
+		const range = document.createRange();
+		range.selectNodeContents(title);
+		const tr = range.getBoundingClientRect();
+		const sr = summary.getBoundingClientRect();
+		const titleStart = { x: tr.left + 2, y: tr.top + tr.height / 2 };
+		const center = rect => ({ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 });
+		const valid = p => p.x > 8 && p.y > 8 && p.x < innerWidth - 8 && p.y < innerHeight - 8;
+		const interactive = ".zui-card, button, a, input, textarea, select, summary, md-text-button, md-icon-button, .session, .sidebar, .topbar, #interactions, .composer, [data-panel]";
+		const candidates = [
+			{ x: cr.left - 28, y: cr.top + Math.min(80, cr.height / 2) },
+			{ x: cr.right + 28, y: cr.top + Math.min(80, cr.height / 2) },
+			{ x: cr.left + cr.width / 2, y: cr.bottom + 28 },
+			{ x: cr.left + cr.width / 2, y: cr.top - 28 },
+		];
+		const inspected = candidates
+			.filter(valid)
+			.map(point => ({ ...point, hit: document.elementFromPoint(point.x, point.y) }))
+			.filter(entry => !!entry.hit && !card.contains(entry.hit));
+		const safe = inspected.find(entry => !entry.hit.closest(interactive));
+		const outside = safe ?? inspected[0];
+		if (!outside) return undefined;
+		const right = cr.right + 20 < innerWidth - 8 ? { x: cr.right + 20, y: titleStart.y } : undefined;
+		return {
+			titleStart,
+			titleOutside: right ?? { x: outside.x, y: outside.y },
+			summary: center(sr),
+			outside: { x: outside.x, y: outside.y },
+			titleText: title.textContent ?? "",
+		};
+	})()`);
+	if (!geometry) throw new Error("找不到样例 A 卡片的可见交互坐标");
+	return geometry;
+}
+
+interface SliderDragGeometry {
+	start: { x: number; y: number };
+	target: { x: number; y: number };
+	release: { x: number; y: number };
+	value0: number;
+	targetValue: number;
+}
+
+async function prepareSliderDrag(cdp: CdpSession, cardExpression: string): Promise<SliderDragGeometry> {
+	const geometry = await cdp.evaluate<SliderDragGeometry | undefined>(`(() => {
+		const card = ${cardExpression};
+		if (!card) return undefined;
+		card.scrollIntoView({ block: "center", inline: "nearest" });
+		card.querySelector(".zui-reset")?.click();
+		const slider = card.querySelector("md-slider");
+		const input = slider?.shadowRoot?.querySelector("input.end") ?? slider?.shadowRoot?.querySelector("input");
+		const nub = slider?.shadowRoot?.querySelector(".handle.end .handleNub") ?? slider?.shadowRoot?.querySelector(".handleNub");
+		if (!slider || !input) return undefined;
+		const inputRect = input.getBoundingClientRect();
+		const nubRect = nub?.getBoundingClientRect();
+		const min = Number(slider.min);
+		const max = Number(slider.max);
+		const value0 = Number(slider.value);
+		const thumb = nubRect && nubRect.width > 0 ? nubRect.width : 20;
+		const usable = Math.max(1, inputRect.width - thumb);
+		const xFor = value => inputRect.left + thumb / 2 + ((value - min) / (max - min)) * usable;
+		const startX = nubRect && nubRect.width > 0 ? nubRect.left + nubRect.width / 2 : xFor(value0);
+		const start = { x: startX, y: inputRect.top + inputRect.height / 2 };
+		const targetValue = 5000;
+		const target = { x: xFor(targetValue), y: start.y };
+		const cardRect = card.getBoundingClientRect();
+		let releaseY = cardRect.bottom + 24;
+		if (releaseY > innerHeight - 8) releaseY = cardRect.top - 24;
+		if (releaseY < 8) releaseY = Math.min(innerHeight - 8, cardRect.bottom + 12);
+		window.__zuiRealDrag = { card, slider, value0 };
+		window.__zuiDragSubmitBaseline = window.e2eSent.filter(item => item.command?.type === "chat.submit").length;
+		window.__zuiToolEventCursor = window.e2eEvents.at(-1)?.seq ?? 0;
+		window.__zuiToolRowsBefore = document.querySelectorAll(".tool-row").length;
+		return {
+			start,
+			target,
+			release: { x: target.x, y: releaseY },
+			value0,
+			targetValue,
+		};
+	})()`);
+	if (!geometry) throw new Error("找不到可拖动的样例 A 滑块");
+	return geometry;
+}
+
+async function verifyIntelligentUiRealPointer(cdp: CdpSession): Promise<void> {
+	const aSelector = await findSampleACardExpression();
+	const submitCount = async () =>
+		(await cdp.evaluate<number>(`window.e2eSent.filter(item => item.command?.type === "chat.submit").length`)) ?? 0;
+
+	// 1. Real mouse selection drag on the card title, released outside the card,
+	// followed by a normal host render that would stay deferred if the pointer flag stuck.
+	const titleGeometry = await cardPointerGeometry(cdp, aSelector);
+	const submitsBeforeTitle = await submitCount();
+	await cdp.mouseDown(titleGeometry.titleStart.x, titleGeometry.titleStart.y);
+	for (let step = 1; step <= 6; step++) {
+		await cdp.mouseMove(
+			titleGeometry.titleStart.x + ((titleGeometry.titleOutside.x - titleGeometry.titleStart.x) * step) / 6,
+			titleGeometry.titleStart.y + ((titleGeometry.titleOutside.y - titleGeometry.titleStart.y) * step) / 6,
+		);
+		await Bun.sleep(12);
+	}
+	await cdp.mouseUp(titleGeometry.titleOutside.x, titleGeometry.titleOutside.y);
+	const selected = (await cdp.evaluate<string>(`window.getSelection()?.toString() ?? ""`)) ?? "";
+	if (!selected.trim()) throw new Error("标题拖选没有选中文字");
+	const capsule = await centerOf(cdp, `document.querySelector("#project-capsule")`, "项目入口");
+	await cdp.mouseClick(capsule.x, capsule.y);
+	await cdp.waitFor(`document.querySelector(".project-panel") !== null`, 15_000, "标题拖出松手后普通操作可以刷新工作台");
+	await cdp.evaluate(`document.querySelector("#close-panel")?.click()`);
+	await cdp.waitFor(`document.querySelector(".project-panel") === null`, 15_000, "关闭项目面板");
+	if ((await submitCount()) !== submitsBeforeTitle) throw new Error("标题拖选触发了聊天发送");
+	pass("浏览器: 真实鼠标在卡片标题拖选并移出松手，交互恢复且后续刷新正常", selected.trim());
+
+	// 2. Real mouse menu interactions: same-card title, blank workspace and a menu item.
+	const menuOpen = `${aSelector}.querySelector("details.zui-menu")?.hasAttribute("open") === true`;
+	const menuSummary = () => centerOf(cdp, `${aSelector}.querySelector(".zui-menu-summary")`, "更多菜单按钮");
+	let menuGeometry = await cardPointerGeometry(cdp, aSelector);
+	let summaryPoint = await menuSummary();
+	await cdp.mouseClick(summaryPoint.x, summaryPoint.y);
+	await cdp.waitFor(menuOpen, 5_000, "真实点击展开更多菜单");
+	await cdp.mouseClick(menuGeometry.titleStart.x, menuGeometry.titleStart.y);
+	await cdp.waitFor(`!(${menuOpen})`, 5_000, "点击同卡标题关闭菜单");
+	summaryPoint = await menuSummary();
+	await cdp.mouseClick(summaryPoint.x, summaryPoint.y);
+	await cdp.waitFor(menuOpen, 5_000, "再次展开更多菜单");
+	menuGeometry = await cardPointerGeometry(cdp, aSelector);
+	await cdp.mouseClick(menuGeometry.outside.x, menuGeometry.outside.y);
+	await cdp.waitFor(`!(${menuOpen})`, 5_000, "点击工作台空白处关闭菜单");
+	summaryPoint = await menuSummary();
+	await cdp.mouseClick(summaryPoint.x, summaryPoint.y);
+	await cdp.waitFor(menuOpen, 5_000, "展开菜单以点击菜单项");
+	const rawItem = await centerOf(cdp, `${aSelector}.querySelector('[data-zui-action="toggle-raw"]')`, "查看原文菜单项");
+	await cdp.mouseClick(rawItem.x, rawItem.y);
+	await cdp.waitFor(
+		`!(${menuOpen}) && !${aSelector}.querySelector(".zui-raw-text").hasAttribute("hidden")`,
+		5_000,
+		"真实点击菜单项执行操作并关闭菜单",
+	);
+	summaryPoint = await menuSummary();
+	await cdp.mouseClick(summaryPoint.x, summaryPoint.y);
+	await cdp.waitFor(menuOpen, 5_000, "再次展开菜单以收起原文");
+	const rawItemAgain = await centerOf(cdp, `${aSelector}.querySelector('[data-zui-action="toggle-raw"]')`, "查看原文菜单项");
+	await cdp.mouseClick(rawItemAgain.x, rawItemAgain.y);
+	await cdp.waitFor(
+		`!(${menuOpen}) && ${aSelector}.querySelector(".zui-raw-text").hasAttribute("hidden")`,
+		5_000,
+		"再次点击菜单项收起原文",
+	);
+	if ((await submitCount()) !== submitsBeforeTitle) throw new Error("真实点击菜单触发误导的聊天发送");
+	pass("浏览器: 真实鼠标菜单同卡/空白/菜单项关闭路径正常且无误发送");
+
+	// 3. Real mouse slider drag; the tool-result protocol event must arrive in the
+	// browser before release, while the card node and value remain untouched.
+	const drag = await prepareSliderDrag(cdp, aSelector);
+	const submitsBeforeDrag = await submitCount();
+	await cdp.mouseDown(drag.start.x, drag.start.y);
+	for (let step = 1; step <= 6; step++) {
+		await cdp.mouseMove(
+			drag.start.x + ((drag.target.x - drag.start.x) * step) / 6,
+			drag.start.y + ((drag.target.y - drag.start.y) * step) / 6,
+		);
+		await Bun.sleep(15);
+	}
+	const duringExpr = `(() => {
+		const card = ${aSelector};
+		const slider = card?.querySelector("md-slider");
+		const value = Number(slider?.value);
+		const metricText = card?.querySelector(".zui-metric-number")?.textContent ?? "";
+		const metricNumber = Number(metricText.replace(/,/g, ""));
+		const expected = Math.round(value * 0.02 * 100) / 100;
+		return {
+			sameCard: card === window.__zuiRealDrag.card,
+			sameSlider: slider === window.__zuiRealDrag.slider,
+			connected: !!card?.isConnected && !!slider?.isConnected,
+			value,
+			value0: window.__zuiRealDrag.value0,
+			metricText,
+			metricNumber,
+			expected,
+			submits: window.e2eSent.filter(item => item.command?.type === "chat.submit").length,
+			submittedBefore: window.__zuiDragSubmitBaseline,
+			toolEventObserved: window.e2eEvents.some(event =>
+				event.seq > window.__zuiToolEventCursor
+				&& event.type === "transcript.append"
+				&& event.payload?.entries?.some(entry => entry.role === "tool" && entry.tool?.status === "succeeded"),
+			),
+			toolRows: document.querySelectorAll(".tool-row").length,
+			toolRowsBefore: window.__zuiToolRowsBefore,
+		};
+	})()`;
+	const checkBeforeRelease = (
+		state: Record<string, unknown> | undefined,
+		label: string,
+	): { value: number } => {
+		if (!state) throw new Error(`${label}：无法读取拖动状态`);
+		if (state.sameCard !== true || state.sameSlider !== true || state.connected !== true)
+			throw new Error(`${label}：拖动期间卡片或滑块节点被替换：${JSON.stringify(state)}`);
+		if (!(Number(state.value) > Number(state.value0)) || Number(state.value) % 100 !== 0)
+			throw new Error(`${label}：真实拖动没有改变滑块值：${JSON.stringify(state)}`);
+		if (Number(state.metricNumber) !== Number(state.expected))
+			throw new Error(`${label}：试算值与滑块不一致：${JSON.stringify(state)}`);
+		if (Number(state.submits) !== Number(state.submittedBefore) + 1)
+			throw new Error(`${label}：拖动期间聊天请求数量不符：${JSON.stringify(state)}`);
+		if (state.toolEventObserved !== true)
+			throw new Error(`${label}：尚未收到本轮工具结果协议事件：${JSON.stringify(state)}`);
+		if (Number(state.toolRows) !== Number(state.toolRowsBefore))
+			throw new Error(`${label}：工具结果行不应当提前替换拖动中的卡片：${JSON.stringify(state)}`);
+		return { value: Number(state.value) };
+	};
+	// Submit the tool turn while the pointer is still held; wait on the WebSocket
+	// event observed in the page, not on a DOM row that the host defers.
+	await cdp.evaluate(`(() => {
+		const draft = document.querySelector("#draft");
+		draft.value = ${JSON.stringify(intelligentUiToolPrompt)};
+		draft.dispatchEvent(new Event("input", { bubbles: true }));
+		document.querySelector("#composer").requestSubmit();
+	})()`);
+	await cdp.waitFor(
+		`window.e2eSent.filter(item => item.command?.type === "chat.submit").length > window.__zuiDragSubmitBaseline`,
+		10_000,
+		"真实拖动期间发送工具结果测试消息",
+	);
+	await cdp.waitFor(
+		`window.e2eEvents.some(event =>
+			event.seq > window.__zuiToolEventCursor
+			&& event.type === "transcript.append"
+			&& event.payload?.entries?.some(entry => entry.role === "tool" && entry.tool?.status === "succeeded"),
+		)`,
+		30_000,
+		"浏览器实际收到本轮工具结果协议事件",
+	);
+	checkBeforeRelease(await cdp.evaluate<Record<string, unknown>>(duringExpr), "拖动中");
+	// Move outside the card while still pressed, then verify the same node/value
+	// immediately before releasing outside the card.
+	await cdp.mouseMove(drag.release.x, drag.release.y);
+	await Bun.sleep(60);
+	const beforeReleaseState = await cdp.evaluate<Record<string, unknown>>(duringExpr);
+	const beforeRelease = checkBeforeRelease(beforeReleaseState, "卡外松手前");
+	await cdp.mouseUp(drag.release.x, drag.release.y);
+	await cdp.waitFor(
+		`(() => {
+			const entries = [...document.querySelectorAll(".chat .role-assistant .entry-text")];
+			return document.querySelectorAll(".tool-row").length > window.__zuiToolRowsBefore
+				&& entries.some(entry => entry.textContent.includes("TOOL_INSERTION_DONE"))
+				&& document.querySelector(".session.active .status-idle") !== null
+				&& window.e2eSent.filter(item => item.command?.type === "chat.submit").length === window.__zuiDragSubmitBaseline + 1;
+		})()`,
+		30_000,
+		"卡外松手后显示工具结果、最终正文并回到空闲",
+	);
+	const afterRelease = (await cdp.evaluate<Record<string, unknown>>(`(() => {
+		const card = ${aSelector};
+		const value = Number(card?.querySelector("md-slider")?.value);
+		const metricText = card?.querySelector(".zui-metric-number")?.textContent ?? "";
+		return {
+			value,
+			metricNumber: Number(metricText.replace(/,/g, "")),
+			expected: Math.round(value * 0.02 * 100) / 100,
+			submits: window.e2eSent.filter(item => item.command?.type === "chat.submit").length,
+			submittedBefore: window.__zuiDragSubmitBaseline,
+			replacedNode: card !== window.__zuiRealDrag.card,
+		};
+	})()`)) ?? {};
+	if (
+		Number(afterRelease.value) !== beforeRelease.value ||
+		Number(afterRelease.metricNumber) !== Number(afterRelease.expected) ||
+		Number(afterRelease.submits) !== Number(afterRelease.submittedBefore) + 1
+	)
+		throw new Error(`松手刷新后卡片状态或请求数量异常：${JSON.stringify(afterRelease)}`);
+	// A later ordinary action must still be able to force a host render.
+	const capsuleAfter = await centerOf(cdp, `document.querySelector("#project-capsule")`, "项目入口");
+	await cdp.mouseClick(capsuleAfter.x, capsuleAfter.y);
+	await cdp.waitFor(`document.querySelector(".project-panel") !== null`, 15_000, "松手后普通操作可以刷新工作台");
+	await cdp.evaluate(`document.querySelector("#close-panel")?.click()`);
+	await cdp.waitFor(`document.querySelector(".project-panel") === null`, 15_000, "关闭项目面板");
+	pass(
+		"浏览器: 真实鼠标拖动滑块、工具事件到达后卡外松手，状态与刷新正常",
+		`value=${beforeRelease.value}, metric=${String(afterRelease.metricNumber)}`,
+	);
+
+	// 4. An urgent approval request must render while a real pointer interaction is held.
+	let approvalGeometry = await cardPointerGeometry(cdp, aSelector);
+	const submitsBeforeApproval = await submitCount();
+	await cdp.mouseDown(approvalGeometry.titleStart.x, approvalGeometry.titleStart.y);
+	await cdp.mouseMove(approvalGeometry.titleStart.x + 8, approvalGeometry.titleStart.y);
+	await cdp.evaluate(`(() => {
+		const draft = document.querySelector("#draft");
+		draft.value = ${JSON.stringify(intelligentUiApprovalPrompt)};
+		draft.dispatchEvent(new Event("input", { bubbles: true }));
+		document.querySelector("#composer").requestSubmit();
+	})()`);
+	await cdp.waitFor(
+		`(() => {
+			const card = document.querySelector("#interactions .file-approval");
+			return !!card
+				&& card.textContent.includes(${JSON.stringify(intelligentUiApprovalFile)})
+				&& card.querySelector("[data-decision=deny]") !== null;
+		})()`,
+		30_000,
+		"真实拖动交互期间审批请求即时显示",
+	);
+	await cdp.mouseUp(approvalGeometry.titleOutside.x, approvalGeometry.titleOutside.y);
+	const deny = await centerOf(cdp, `document.querySelector("#interactions .file-approval [data-decision=deny]")`, "审批拒绝按钮");
+	await cdp.mouseClick(deny.x, deny.y);
+	await cdp.waitFor(
+		`(() => {
+			const entries = [...document.querySelectorAll(".chat .role-assistant .entry-text")];
+			return !document.querySelector("#interactions .file-approval")
+				&& entries.some(entry => entry.textContent.includes("UI_APPROVAL_DONE"))
+				&& document.querySelector(".session.active .status-idle") !== null
+				&& window.e2eSent.filter(item => item.command?.type === "chat.submit").length === ${submitsBeforeApproval + 1};
+		})()`,
+		30_000,
+		"交互期间审批拒绝后回合结束",
+	);
+	pass("浏览器: 真实拖动交互期间紧急审批可达且不产生额外请求");
+
+	// 5. An active stop must remain reachable and render its stopped state during interaction.
+	await setDraftWithReceipt(cdp, `${stopPrompt} (real pointer)`);
+	await cdp.evaluate(`document.querySelector("#composer").requestSubmit()`);
+	await cdp.waitFor(
+		`document.querySelector("#stop:not([disabled])") !== null
+			&& document.querySelector("#reply-status")?.textContent === "正在输出正文"`,
+		30_000,
+		"长回答开始输出并显示停止操作",
+	);
+	approvalGeometry = await cardPointerGeometry(cdp, aSelector);
+	await cdp.mouseDown(approvalGeometry.titleStart.x, approvalGeometry.titleStart.y);
+	await cdp.mouseMove(approvalGeometry.titleStart.x + 8, approvalGeometry.titleStart.y);
+	const stopMark = (await cdp.evaluate<number>(`window.e2eSent.filter(item => item.command?.type === "chat.stop").length`)) ?? 0;
+	await cdp.evaluate(`document.querySelector("#stop")?.click()`);
+	try {
+		await cdp.waitFor(
+			`window.e2eSent.filter(item => item.command?.type === "chat.stop").length === ${stopMark + 1}
+				&& document.querySelector("#stop") === null
+				&& [...document.querySelectorAll(".chat .role-notice .entry-text")].some(entry => entry.textContent === "回答已停止")
+				&& document.querySelector(".session.active .status-stopped") !== null`,
+			30_000,
+			"真实拖动交互期间停止请求立即生效并显示停止状态",
+		);
+	} catch (error) {
+		const debug = await cdp.evaluate(`(() => ({
+			stopSent: window.e2eSent.filter(item => item.command?.type === "chat.stop").length,
+			stopMark: ${stopMark},
+			stopButton: !!document.querySelector("#stop"),
+			stopDisabled: document.querySelector("#stop")?.disabled ?? null,
+			sessionHtml: document.querySelector(".session.active")?.className ?? "",
+			statusText: document.querySelector("#reply-status")?.textContent ?? "",
+			notices: [...document.querySelectorAll(".chat .role-notice .entry-text")].map(entry => entry.textContent),
+			running: window.e2eEvents.filter(event => event.type === "runtime").slice(-3).map(event => ({ status: event.payload?.status, outcome: event.payload?.outcome })),
+		}))()`);
+		throw new Error(`${error instanceof Error ? error.message : String(error)}：${JSON.stringify(debug)}`);
+	}
+	await cdp.mouseUp(approvalGeometry.titleOutside.x, approvalGeometry.titleOutside.y);
+	pass("浏览器: 真实拖动交互期间停止操作可达且状态即时显示");
 }
 
 async function verifyIntelligentUiTabs(cdp: CdpSession): Promise<void> {
@@ -3006,6 +3474,8 @@ const intelligentUiGridAnswer = `示例项目本月完成 30 项，仍有 10 项
 这里展示网格、环形图、折线图和折叠内容。`;
 
 const intelligentUiToolPrompt = "GUI fixture: intelligent ui tool insertion";
+const intelligentUiApprovalPrompt = "GUI fixture: intelligent ui approval during interaction";
+const intelligentUiApprovalFile = "intelligent-ui-approval.txt";
 const intelligentUiFailurePrompt = "GUI fixture: intelligent ui tool failure claim";
 const intelligentUiClaimAnswer = `模型声称全部通过。
 
@@ -3890,6 +4360,11 @@ try {
 			return request.messages.at(-1)?.role === "tool"
 				? { text: "TOOL_INSERTION_DONE" }
 				: { call: { name: "read", arguments: { path: "code-mode-fixture.txt" } } };
+		}
+		if (text?.includes(intelligentUiApprovalPrompt)) {
+			return request.messages.at(-1)?.role === "tool"
+				? { text: "UI_APPROVAL_DONE" }
+				: { call: { name: "write", arguments: { path: intelligentUiApprovalFile, content: "approved" } } };
 		}
 		if (text?.includes(intelligentUiFailurePrompt)) {
 			return request.messages.at(-1)?.role === "tool"

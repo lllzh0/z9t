@@ -74,6 +74,8 @@ export interface Host extends CreateAgentSessionResult {
 	state: RunState;
 	closed: Promise<void>;
 	setResumeUI(handler: ResumeUI | undefined): void;
+	/** Toggle card rules for one background turn and refresh the cached system prompt. */
+	setAnswerUiSuppressed(suppressed: boolean): Promise<void>;
 	activate(): Promise<void>;
 	dispose(): Promise<void>;
 }
@@ -350,7 +352,12 @@ export async function openHost(options: HostOptions): Promise<Host> {
 						collaboration: state.team ? collaborationPrompt : undefined,
 						intelligentUi:
 							state.ui && answerUi && state.answerUiSuppressed !== true
-								? prompt.render(intelligentUiTemplate, { plain: answerUi === "plain" })
+								? prompt.render(intelligentUiTemplate, {
+										mode: answerUi,
+										plain: answerUi === "plain",
+										auto: answerUi === "auto",
+										rich: answerUi === "rich",
+									})
 								: undefined,
 						projectRules: state.projectRules,
 						skills: (state.skillAccess?.effectiveSkills() ?? []).filter(
@@ -607,6 +614,14 @@ export async function openHost(options: HostOptions): Promise<Host> {
 				state,
 				closed: closed.promise,
 				setResumeUI: handler => sessions!.setUI(handler),
+				async setAnswerUiSuppressed(suppressed: boolean) {
+					const next = suppressed ? true : undefined;
+					if (state.answerUiSuppressed === next) return;
+					state.answerUiSuppressed = next;
+					await session.refreshBaseSystemPrompt().catch(error => {
+						logger.warn("Answer UI suppression prompt refresh failed", { error: String(error) });
+					});
+				},
 				async activate() {
 					await preparedTranscript?.activate(manager);
 				},
