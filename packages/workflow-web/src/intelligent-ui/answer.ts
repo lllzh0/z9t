@@ -34,6 +34,8 @@ export interface AnswerRenderOptions extends AnswerScope {
 	streaming: boolean;
 	truncated: boolean;
 	shownOffset: number;
+	/** Optional local diagnostic hook for tests; called when a card body is parsed. */
+	onCardParse?: () => void;
 }
 
 export interface AnswerRenderResult {
@@ -157,6 +159,7 @@ export function renderAssistantAnswer(text: string, options: AnswerRenderOptions
 			shownOffset: options.shownOffset,
 		},
 		answerCacheFor(scopeKey),
+		options.onCardParse,
 	);
 	const hasCards = blocks.some(block => block.kind !== "markdown");
 	if (!hasCards) {

@@ -1,8 +1,10 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import {
 	clearIntelligentUiAnswerCache,
+	forgetIntelligentUiAnswer,
 	intelligentUiKeyPrefix,
 	intelligentUiSignature,
+	pruneIntelligentUiAnswerCache,
 	renderAssistantAnswer,
 	type AnswerScope,
 } from "../src/intelligent-ui/answer";
@@ -31,6 +33,8 @@ function scope(entryId = "1:text:0", surface: AnswerScope["surface"] = "main"): 
 }
 
 const base = { streaming: false, truncated: false, shownOffset: 0 } as const;
+
+afterEach(() => clearIntelligentUiAnswerCache());
 
 describe("renderAssistantAnswer", () => {
 	test("leaves ordinary Markdown on the original rendering path", () => {
@@ -255,52 +259,101 @@ describe("renderAssistantAnswer", () => {
 		const cardJson = '{"v":1,"type":"text","text":"旧值"}';
 		const intro = "结论。\n\n";
 		let text = `${intro}\`\`\`z9t-ui\n${cardJson}\n\`\`\`\n`;
-		clearIntelligentUiAnswerCache();
-		const originalParse = JSON.parse;
 		let parses = 0;
-		JSON.parse = ((...args: Parameters<typeof JSON.parse>) => {
-			parses++;
-			return originalParse(...args);
-		}) as typeof JSON.parse;
-		try {
-			const first = renderAssistantAnswer(text, { ...base, ...s, streaming: true });
-			expect(first.mountBlocks.map(block => block.kind)).toEqual(["card"]);
-			expect(parses).toBe(1);
-			// Identical snapshots do not reparse.
-			renderAssistantAnswer(text, { ...base, ...s, streaming: true });
-			expect(parses).toBe(1);
-			for (let index = 0; index < 100; index++) {
-				text += `尾文 ${index}。`;
-				const result = renderAssistantAnswer(text, { ...base, ...s, streaming: true });
-				expect(result.mountBlocks.map(block => block.kind)).toEqual(["card"]);
-				expect(result.html).toContain(`尾文 ${index}。`);
-			}
-			expect(parses).toBe(1);
-			const rewritten = text.replace("旧值", "新值");
-			const updated = renderAssistantAnswer(rewritten, { ...base, ...s, streaming: true });
-			expect(updated.mountBlocks.map(block => block.kind)).toEqual(["card"]);
-			expect(JSON.stringify(updated.mountBlocks[0]?.card)).toContain("新值");
-			expect(parses).toBe(2);
-			// End-of-stream re-confirms the tail without re-parsing the stable card.
-			renderAssistantAnswer(rewritten, { ...base, ...s, streaming: false });
-			expect(parses).toBe(2);
-		} finally {
-			JSON.parse = originalParse;
+		const render = (value: string, streaming = true) =>
+			renderAssistantAnswer(value, { ...base, ...s, streaming, onCardParse: () => parses++ });
+		const first = render(text);
+		expect(first.mountBlocks.map(block => block.kind)).toEqual(["card"]);
+		expect(parses).toBe(1);
+		// Identical snapshots do not reparse.
+		render(text);
+		expect(parses).toBe(1);
+		for (let index = 0; index < 100; index++) {
+			text += `尾文 ${index}。`;
+			const result = render(text);
+			expect(result.mountBlocks.map(block => block.kind)).toEqual(["card"]);
+			expect(result.html).toContain(`尾文 ${index}。`);
 		}
+		expect(parses).toBe(1);
+		const rewritten = text.replace("旧值", "新值");
+		const updated = render(rewritten);
+		expect(updated.mountBlocks.map(block => block.kind)).toEqual(["card"]);
+		expect(JSON.stringify(updated.mountBlocks[0]?.card)).toContain("新值");
+		expect(parses).toBe(2);
+		// End-of-stream re-confirms the tail without re-parsing the stable card.
+		render(rewritten, false);
+		expect(parses).toBe(2);
 		// Cache clears with the message/scope.
 		clearIntelligentUiAnswerCache();
-		const parseAgain = originalParse;
-		let secondCount = 0;
-		JSON.parse = ((...args: Parameters<typeof JSON.parse>) => {
-			secondCount++;
-			return parseAgain(...args);
-		}) as typeof JSON.parse;
-		try {
-			renderAssistantAnswer(text, { ...base, ...s, streaming: true });
-			expect(secondCount).toBe(1);
-		} finally {
-			JSON.parse = parseAgain;
+		parses = 0;
+		render(text);
+		expect(parses).toBe(1);
+	});
+
+	test("incremental parsing keeps CRLF cards stable across plain-text appends", () => {
+		const s = scope("incremental-crlf");
+		const cardJson = '{"v":1,"type":"text","text":"CRLF"}';
+		let text = `结论。\r\n\r\n\`\`\`z9t-ui\r\n${cardJson}\r\n\`\`\`\r\n`;
+		let parses = 0;
+		const render = (value: string) =>
+			renderAssistantAnswer(value, { ...base, ...s, streaming: true, onCardParse: () => parses++ });
+		const first = render(text);
+		expect(first.mountBlocks.map(block => block.kind)).toEqual(["card"]);
+		expect(parses).toBe(1);
+		for (let index = 0; index < 100; index++) {
+			text += `尾文 ${index}。\r\n`;
+			const result = render(text);
+			expect(result.mountBlocks.map(block => block.kind)).toEqual(["card"]);
+			expect(result.html).toContain(`尾文 ${index}。`);
 		}
+		expect(parses).toBe(1);
+	});
+
+	test("incremental parsing re-confirms recovered block kinds when stream/truncation changes", () => {
+		const s = scope("incremental-recovered");
+		const text = `\`\`\`z9t-ui\nbroken\n\n\`\`\`z9t-ui\n{"v":1,"type":"text","text":"x"}\n\`\`\`\n`;
+		const streaming = renderAssistantAnswer(text, { ...base, ...s, streaming: true });
+		expect(streaming.mountBlocks.map(block => block.kind)).toEqual(["partial", "card"]);
+		const final = renderAssistantAnswer(text, { ...base, ...s, streaming: false });
+		expect(final.mountBlocks.map(block => block.kind)).toEqual(["invalid", "card"]);
+		expect(final.html).toContain('data-zui-mount="invalid"');
+		const truncated = renderAssistantAnswer(text, { ...base, ...s, streaming: false, truncated: true });
+		expect(truncated.mountBlocks.map(block => block.kind)).toEqual(["pending", "card"]);
+		expect(truncated.html).toContain('data-zui-mount="pending"');
+		const streamingAgain = renderAssistantAnswer(text, { ...base, ...s, streaming: true, truncated: false });
+		expect(streamingAgain.mountBlocks.map(block => block.kind)).toEqual(["partial", "card"]);
+	});
+
+	test("answer cache prunes removed scopes, forgets entries and evicts the oldest scope", () => {
+		const card = `\`\`\`z9t-ui\n{"v":1,"type":"text","text":"缓存"}\n\`\`\`\n`;
+		const firstScope = scope("prune-1");
+		const secondScope = scope("prune-2");
+		let parses = 0;
+		const render = (target: AnswerScope) =>
+			renderAssistantAnswer(card, { ...base, ...target, onCardParse: () => parses++ });
+		render(firstScope);
+		render(secondScope);
+		expect(parses).toBe(2);
+		pruneIntelligentUiAnswerCache(new Set([intelligentUiKeyPrefix(firstScope)]));
+		parses = 0;
+		render(firstScope);
+		expect(parses).toBe(0);
+		render(secondScope);
+		expect(parses).toBe(1);
+		forgetIntelligentUiAnswer(secondScope);
+		parses = 0;
+		render(secondScope);
+		expect(parses).toBe(1);
+
+		clearIntelligentUiAnswerCache();
+		const scopes = Array.from({ length: 129 }, (_, index) => scope(`evict-${index}`));
+		for (const target of scopes) renderAssistantAnswer(card, { ...base, ...target });
+		parses = 0;
+		render(scopes[0]!);
+		expect(parses).toBe(1);
+		parses = 0;
+		render(scopes.at(-1)!);
+		expect(parses).toBe(0);
 	});
 
 	test("incremental parsing preserves prefix reference definitions, lists and outer fences", () => {

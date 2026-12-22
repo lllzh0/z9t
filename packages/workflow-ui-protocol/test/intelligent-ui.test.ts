@@ -680,6 +680,95 @@ describe("splitAnswer", () => {
 		expect(reconstruct(text, blocks)).toBe(text);
 	});
 
+	test("keeps protocol examples inside raw HTML blocks as Markdown and streaming prefixes never activate", () => {
+		const body = `{"v":1,"type":"text","text":"HTML 示例"}`;
+		const cases = [
+			`<pre>\n\`\`\`z9t-ui\n${body}\n\`\`\`\n</pre>\n`,
+			`<script>\n\`\`\`z9t-ui\n${body}\n\`\`\`\n</script>\n`,
+			`<textarea>\n\`\`\`z9t-ui\n${body}\n\`\`\`\n</textarea>\n`,
+			`<div>\n\`\`\`z9t-ui\n${body}\n\`\`\`\n</div>\n`,
+			`<span>\n\`\`\`z9t-ui\n${body}\n\`\`\`\n</span>\n`,
+		];
+		for (const text of cases) {
+			const blocks = splitAnswer(text, options);
+			expect(blocks.every(block => block.kind === "markdown")).toBe(true);
+			expect(reconstruct(text, blocks)).toBe(text);
+			for (let length = 1; length <= text.length; length++) {
+				const slice = text.slice(0, length);
+				const streaming = splitAnswer(slice, { streaming: true, truncated: false, shownOffset: 0 });
+				expect(streaming.some(block => block.kind !== "markdown")).toBe(false);
+			}
+		}
+		const after = `<pre>\n${body}\n</pre>\n\n${fence(sampleB)}`;
+		expect(splitAnswer(after, options).map(block => block.kind)).toEqual(["markdown", "card"]);
+	});
+
+	test("unterminated HTML comments stay scoped to their list or quote container", () => {
+		const body = `{"v":1,"type":"text","text":"评论示例"}`;
+		const cases = [
+			`> <!--\n> \`\`\`z9t-ui\n> ${body}\n> \`\`\`\n\n${fence(sampleB)}`,
+			`- <!--\n  \`\`\`z9t-ui\n  ${body}\n  \`\`\`\n\n${fence(sampleB)}`,
+		];
+		for (const text of cases) {
+			const blocks = splitAnswer(text, options);
+			expect(blocks.map(block => block.kind)).toEqual(["markdown", "card"]);
+			expect(reconstruct(text, blocks)).toBe(text);
+		}
+	});
+
+	test("incremental split re-evaluates recovered unclosed block kinds across option changes", () => {
+		const text = `\`\`\`z9t-ui\nbroken\n\n\`\`\`z9t-ui\n{"v":1,"type":"text","text":"x"}\n\`\`\`\n`;
+		const state = createIncrementalSplitState();
+		const opts = (streaming: boolean, truncated: boolean) => ({ streaming, truncated, shownOffset: 0 });
+		const streaming = splitAnswerIncremental(text, opts(true, false), state);
+		expect(streaming).toEqual(splitAnswer(text, opts(true, false)));
+		expect(streaming.map(block => block.kind)).toEqual(["partial", "card"]);
+		const final = splitAnswerIncremental(text, opts(false, false), state);
+		expect(final).toEqual(splitAnswer(text, opts(false, false)));
+		expect(final.map(block => block.kind)).toEqual(["invalid", "card"]);
+		const truncated = splitAnswerIncremental(text, opts(false, true), state);
+		expect(truncated).toEqual(splitAnswer(text, opts(false, true)));
+		expect(truncated.map(block => block.kind)).toEqual(["pending", "card"]);
+		const backToStreaming = splitAnswerIncremental(text, opts(true, false), state);
+		expect(backToStreaming).toEqual(splitAnswer(text, opts(true, false)));
+		expect(backToStreaming.map(block => block.kind)).toEqual(["partial", "card"]);
+	});
+
+	test("incremental split matches full parsing across mixed option sequences", () => {
+		const recovered = `\`\`\`z9t-ui\nbroken\n\n\`\`\`z9t-ui\n{"v":1,"type":"text","text":"x"}\n\`\`\`\n`;
+		const samples = [
+			recovered,
+			`结论。\r\n\r\n\`\`\`z9t-ui\r\n{"v":1,"type":"text","text":"CRLF"}\r\n\`\`\`\r\n尾文。`,
+			`- 父项\n  - 子项\n\n  \`\`\`z9t-ui\n  {"v":1,"type":"text","text":"示例"}\n  \`\`\`\n\n${fence(sampleA)}尾文。`,
+			`<pre>\n\`\`\`z9t-ui\n{"v":1,"type":"text","text":"HTML"}\n\`\`\`\n</pre>\n\n${fence(sampleB)}尾文。`,
+		];
+		const optionPairs = [
+			[true, false],
+			[true, true],
+			[false, false],
+			[false, true],
+			[true, false],
+			[false, true],
+			[false, false],
+		] as const;
+		for (const sample of samples) {
+			const state = createIncrementalSplitState();
+			for (const [streaming, truncated] of optionPairs) {
+				const opts = { streaming, truncated, shownOffset: 0 };
+				const incremental = splitAnswerIncremental(sample, opts, state);
+				expect(incremental).toEqual(splitAnswer(sample, opts));
+				expect(reconstruct(sample, incremental)).toBe(sample);
+			}
+			const stateWithAppends = createIncrementalSplitState();
+			for (let length = 1; length <= sample.length; length++) {
+				const [streaming, truncated] = optionPairs[length % optionPairs.length]!;
+				const opts = { streaming, truncated, shownOffset: 0 };
+				const slice = sample.slice(0, length);
+				expect(splitAnswerIncremental(slice, opts, stateWithAppends)).toEqual(splitAnswer(slice, opts));
+			}
+		}
+	});
+
 	test("incremental split matches full parsing across appends, rewrites, rollbacks and context", () => {
 		const state = createIncrementalSplitState();
 		const prefix = `参考[文档][docs]。\n\n- 列表\n\n${fence(sampleA)}\n\n[docs]: https://example.com/reference\n\n`;

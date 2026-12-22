@@ -1643,6 +1643,82 @@ test("entry slice loads reject stale session, entry, revision and scope response
 	expect(gui.select<HTMLButtonElement>('.preview-overlay [data-entry-id="history:2:text:0"] [data-entry-action="more"]').disabled).toBe(false);
 });
 
+test("entry slice loads validate length, terminal endpoint and response fields", async () => {
+	const entry: TranscriptEntry = {
+		id: "history:0:text:0",
+		role: "assistant",
+		text: `${"a".repeat(8_000)}\n…（已截断）`,
+		at: 1,
+		truncated: true,
+		totalLength: 12_000,
+		shownOffset: 0,
+		shownLength: 8_000,
+		sourceId: "src-validate",
+	};
+	const gui = await workbench(new Map(), { ...snapshot, transcript: [entry] });
+	gui.control(true);
+	const article = () => gui.select<HTMLElement>('[data-entry-id="history:0:text:0"]');
+	const noticeCount = () => gui.document.querySelectorAll(".notices .notice").length;
+	const clickMore = () => {
+		gui.select<HTMLButtonElement>('[data-entry-action="more"]').click();
+		return gui.commands.findLast(item => item.type === "sessions.entry")!;
+	};
+	const reply = (commandId: string, overrides: Record<string, unknown>) => {
+		gui.reply({
+			commandId,
+			ok: true,
+			data: {
+				entry: {
+					v: 1,
+					session,
+					entryId: entry.id,
+					revision: "rev-validate",
+					length: 12_000,
+					offset: 8_000,
+					text: "b".repeat(4_000),
+					...overrides,
+				},
+			},
+		});
+	};
+	const clearNotices = () => {
+		while (gui.document.querySelector("[data-dismiss-notice]"))
+			gui.select<HTMLButtonElement>("[data-dismiss-notice]").click();
+	};
+	const expectRejected = async (overrides: Record<string, unknown>) => {
+		clearNotices();
+		expect(noticeCount()).toBe(0);
+		const command = clickMore();
+		expect(command).toMatchObject({ type: "sessions.entry", offset: 8_000 });
+		reply(command.commandId, overrides);
+		await Bun.sleep(0);
+		expect(noticeCount()).toBe(1);
+		expect(gui.select(".notices").textContent).toContain("消息内容已变化");
+		expect(article().querySelector(".entry-text")?.textContent).not.toContain("bbbb");
+	};
+
+	// First-slice length mismatch against entry.totalLength is rejected even when
+	// the terminal endpoint itself would match the shorter slice.
+	await expectRejected({ length: 11_999, text: "b".repeat(3_999) });
+	// A terminal slice must reach the declared total length.
+	await expectRejected({ length: 12_000, text: "b".repeat(3_999) });
+	// Response version and text type are validated before applying.
+	await expectRejected({ v: 2 });
+	await expectRejected({ text: 123 });
+	// Consecutive slices cannot change the declared length with the same revision.
+	const first = clickMore();
+	reply(first.commandId, { nextOffset: 12_000 });
+	await Bun.sleep(0);
+	const second = gui.commands.findLast(item => item.type === "sessions.entry")!;
+	expect(second).toMatchObject({ type: "sessions.entry", offset: 12_000 });
+	clearNotices();
+	reply(second.commandId, { length: 12_001, offset: 12_000, text: "c", nextOffset: undefined });
+	await Bun.sleep(0);
+	expect(noticeCount()).toBe(1);
+	expect(gui.select(".notices").textContent).toContain("消息内容已变化");
+	expect(article().querySelector(".entry-text")?.textContent).not.toContain("bbbb");
+});
+
 test("a failed load keeps the slice already on screen", async () => {
 	const shown = "m".repeat(3_000);
 	const entry: TranscriptEntry = {

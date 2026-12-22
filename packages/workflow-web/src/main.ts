@@ -9316,13 +9316,21 @@ async function requestEntrySlice(
 		return undefined;
 	};
 	if (
+		slice.v !== 1 ||
 		!slice.session ||
 		slice.session.presetId !== session.presetId ||
 		slice.session.sessionId !== session.sessionId ||
 		slice.entryId !== entry.id ||
+		!Number.isSafeInteger(slice.length) ||
+		slice.length < 0 ||
 		slice.offset !== offset ||
+		typeof slice.text !== "string" ||
 		typeof slice.revision !== "string" ||
-		!slice.revision
+		!slice.revision ||
+		(slice.nextOffset !== undefined &&
+			(!Number.isSafeInteger(slice.nextOffset) ||
+				slice.nextOffset <= offset ||
+				slice.nextOffset > slice.length))
 	)
 		return failStale();
 	return { slice, revision: slice.revision };
@@ -9338,29 +9346,27 @@ async function fetchEntryText(
 	if (!projectId) return undefined;
 	let offset = start;
 	let text = "";
-	let totalLength = entry.totalLength ?? start;
+	let totalLength = entry.totalLength;
 	let revision: string | undefined;
+	const failChanged = (): undefined => {
+		pushNotice("error", "消息内容已变化，请刷新后重试");
+		return undefined;
+	};
 	for (let chunks = 0; ; chunks++) {
 		const fetched = await requestEntrySlice(session, entry, offset, projectId);
 		if (!fetched) return undefined;
 		if (!entryScopeActive(session, projectId)) return undefined;
 		const { slice } = fetched;
 		if (revision === undefined) revision = fetched.revision;
-		else if (fetched.revision !== revision) {
-			pushNotice("error", "消息内容已变化，请刷新后重试");
-			return undefined;
-		}
-		if (slice.offset !== offset) {
-			pushNotice("error", "消息内容已变化，请刷新后重试");
-			return undefined;
-		}
-		text += slice.text;
-		if (totalLength !== slice.length && chunks > 0) {
-			pushNotice("error", "消息内容已变化，请刷新后重试");
-			return undefined;
-		}
+		else if (fetched.revision !== revision) return failChanged();
+		if (slice.offset !== offset) return failChanged();
+		if (totalLength !== undefined && slice.length !== totalLength) return failChanged();
 		totalLength = slice.length;
-		if (slice.nextOffset === undefined) return { offset: start, text, totalLength };
+		text += slice.text;
+		if (slice.nextOffset === undefined) {
+			if (offset + slice.text.length !== slice.length) return failChanged();
+			return { offset: start, text, totalLength };
+		}
 		if (slice.nextOffset <= offset || chunks >= 512) {
 			pushNotice("error", "消息过长，未能加载完整内容");
 			return undefined;

@@ -50,6 +50,15 @@ const BLOCKQUOTE_PREFIX = /^ {0,3}>[ \t]?/u;
 const HTML_COMMENT_START = /^ {0,3}<!--/u;
 const CARD_OPENER_INFO = /^z9t-ui[ \t]*$/u;
 const CARD_CLOSER = /^ {0,3}```[ \t]*$/u;
+const HTML_RAW_TEXT_START = /^ {0,3}<(script|pre|style|textarea)(?:[ \t>]|$)/iu;
+const HTML_BLOCK_TAG_NAMES =
+	"address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h1|h2|h3|h4|h5|h6|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul";
+const HTML_BLOCK_TAG_START = new RegExp(
+	`^ {0,3}</?(?:${HTML_BLOCK_TAG_NAMES})(?:[ \\t>]|/?>|$)`,
+	"iu",
+);
+const HTML_TAG_LINE =
+	/^ {0,3}(?:<[a-z][a-z0-9-]*(?:[ \t]+[^<>]*)?\/?>|<\/[a-z][a-z0-9-]*[ \t]*>)[ \t]*$/iu;
 
 function leadingSpaces(text: string): number {
 	let count = 0;
@@ -87,6 +96,11 @@ interface NormalFence {
 	depth: number;
 }
 
+type HtmlBlockState =
+	| { kind: "comment"; depth: number }
+	| { kind: "rawText"; depth: number; closing: RegExp }
+	| { kind: "block"; depth: number };
+
 interface LineContextInit {
 	cards?: number;
 }
@@ -101,7 +115,7 @@ type LineClassification = { kind: "content" } | { kind: "card-opener" };
 class MarkdownLineContext {
 	readonly #containers: Container[] = [];
 	#normalFence: NormalFence | undefined;
-	#inHtmlComment = false;
+	#htmlBlock: HtmlBlockState | undefined;
 	#cards: number;
 
 	constructor(init: LineContextInit = {}) {
@@ -114,6 +128,21 @@ class MarkdownLineContext {
 
 	incrementCards(): void {
 		this.#cards++;
+	}
+
+	#matchHtmlBlockStart(remaining: string): HtmlBlockState | undefined {
+		const depth = this.#containers.length;
+		if (HTML_COMMENT_START.test(remaining)) {
+			return remaining.includes("-->") ? undefined : { kind: "comment", depth };
+		}
+		const rawText = HTML_RAW_TEXT_START.exec(remaining);
+		if (rawText) {
+			const closing = new RegExp(`</${rawText[1]!.toLowerCase()}>`, "iu");
+			return closing.test(remaining) ? undefined : { kind: "rawText", depth, closing };
+		}
+		if (HTML_BLOCK_TAG_START.test(remaining) || HTML_TAG_LINE.test(remaining))
+			return { kind: "block", depth };
+		return undefined;
 	}
 
 	scanLine(line: SourceLine): LineClassification {
@@ -151,9 +180,21 @@ class MarkdownLineContext {
 			}
 		}
 
-		if (this.#inHtmlComment) {
-			if (remaining.includes("-->")) this.#inHtmlComment = false;
-			return { kind: "content" };
+		if (this.#htmlBlock) {
+			const block = this.#htmlBlock;
+			if (this.#containers.length < block.depth) {
+				// A comment/raw-HTML block cannot outlive its list or quote container.
+				this.#htmlBlock = undefined;
+			} else {
+				const ended =
+					block.kind === "comment"
+						? remaining.includes("-->")
+						: block.kind === "rawText"
+							? block.closing.test(remaining)
+							: remaining.trim().length === 0;
+				if (ended) this.#htmlBlock = undefined;
+				return { kind: "content" };
+			}
 		}
 
 		if (blank || remaining.trim().length === 0) return { kind: "content" };
@@ -180,21 +221,18 @@ class MarkdownLineContext {
 			break;
 		}
 
+		const htmlStart = this.#matchHtmlBlockStart(remaining);
+		if (htmlStart) {
+			this.#htmlBlock = htmlStart;
+			return { kind: "content" };
+		}
+
 		if (this.#containers.length > 0) {
-			if (HTML_COMMENT_START.test(remaining)) {
-				this.#inHtmlComment = !remaining.includes("-->");
-				return { kind: "content" };
-			}
 			const fence = FENCE_LINE.exec(remaining);
 			if (fence) {
 				const marker = fence[2]!;
 				this.#normalFence = { character: marker[0]!, length: marker.length, depth: this.#containers.length };
 			}
-			return { kind: "content" };
-		}
-
-		if (HTML_COMMENT_START.test(remaining)) {
-			this.#inHtmlComment = !remaining.includes("-->");
 			return { kind: "content" };
 		}
 
@@ -222,6 +260,7 @@ function scanBlocks(
 	options: SplitAnswerOptions,
 	startOffset: number,
 	cards: number,
+	onCardParse?: () => void,
 ): UiBlock[] {
 	const lines = splitLines(text.slice(startOffset), startOffset);
 	const context = new MarkdownLineContext({ cards });
@@ -289,6 +328,7 @@ function scanBlocks(
 			// Over-budget cards degrade to readable raw text without repeated parsing.
 			blocks.push({ kind: "invalid", start: openerStart, end: blockEnd });
 		} else {
+			onCardParse?.();
 			const result = parseUiCard(body);
 			if (result.ok) {
 				context.incrementCards();
@@ -368,17 +408,26 @@ function isStableClosedBlock(text: string, block: UiBlock): boolean {
 	const lastLine = beforeNewline.slice(lastNewline + 1).replace(/\r$/u, "");
 	if (!CARD_CLOSER.test(lastLine)) return false;
 	const firstLineEnd = raw.indexOf("\n");
-	const firstLine = firstLineEnd === -1 ? raw : raw.slice(0, firstLineEnd);
+	const firstLine = (firstLineEnd === -1 ? raw : raw.slice(0, firstLineEnd)).replace(/\r$/u, "");
 	return isCardOpenerLine(firstLine);
+}
+
+/**
+ * A cached prefix may contain only blocks whose kind and offsets are
+ * option-independent and append-stable: Markdown before another block, and
+ * closed card/invalid blocks followed by a newline. Recovered unclosed blocks
+ * (partial/pending/invalid) and trailing Markdown are always rescanned.
+ */
+function isStablePrefixBlock(text: string, block: UiBlock, index: number, blocks: readonly UiBlock[]): boolean {
+	if (block.kind === "markdown") return index < blocks.length - 1;
+	return isStableClosedBlock(text, block);
 }
 
 function updateStablePrefix(text: string, blocks: readonly UiBlock[], state: IncrementalSplitState): void {
 	let stableIndex = -1;
-	for (let index = blocks.length - 1; index >= 0; index--) {
-		if (isStableClosedBlock(text, blocks[index]!)) {
-			stableIndex = index;
-			break;
-		}
+	for (let index = 0; index < blocks.length; index++) {
+		if (!isStablePrefixBlock(text, blocks[index]!, index, blocks)) break;
+		stableIndex = index;
 	}
 	if (stableIndex < 0) {
 		state.stableText = "";
@@ -406,6 +455,7 @@ export function splitAnswerIncremental(
 	text: string,
 	options: SplitAnswerOptions,
 	state: IncrementalSplitState,
+	onCardParse?: () => void,
 ): UiBlock[] {
 	if (options.shownOffset > 0) {
 		resetIncrementalState(state);
@@ -423,8 +473,8 @@ export function splitAnswerIncremental(
 		text.length >= state.stableEnd &&
 		text.startsWith(state.stableText);
 	const blocks = canReuse
-		? [...state.stableBlocks, ...scanBlocks(text, options, state.stableEnd, state.stableCards)]
-		: scanBlocks(text, options, 0, 0);
+		? [...state.stableBlocks, ...scanBlocks(text, options, state.stableEnd, state.stableCards, onCardParse)]
+		: scanBlocks(text, options, 0, 0, onCardParse);
 	state.text = text;
 	state.options = { ...options };
 	state.result = blocks;

@@ -1292,13 +1292,13 @@ async function verifyIntelligentUiCard(cdp: CdpSession): Promise<void> {
 			control: ratio(getComputedStyle(controlValue).color, cardBg),
 		};
 	})()`;
-	await waitForCardTheme(cdp, "light");
+	await waitForCardTheme(cdp, "light", ".zui-card", false);
 	const firstTheme = (await cdp.evaluate<Record<string, unknown>>(contrastScript)) ?? {};
 	await cdp.evaluate(`document.querySelector("#theme-toggle")?.shadowRoot?.querySelector("button")?.click()`);
-	await waitForCardTheme(cdp, "dark");
+	await waitForCardTheme(cdp, "dark", ".zui-card", false);
 	const secondTheme = (await cdp.evaluate<Record<string, unknown>>(contrastScript)) ?? {};
 	await cdp.evaluate(`document.querySelector("#theme-toggle")?.shadowRoot?.querySelector("button")?.click()`);
-	await waitForCardTheme(cdp, "light");
+	await waitForCardTheme(cdp, "light", ".zui-card", false);
 	const contrastKeys = ["title", "metric", "field", "select", "control"] as const;
 	for (const [label, sample] of [
 		["first", firstTheme],
@@ -1739,8 +1739,13 @@ async function verifyIntelligentUiRealPointer(cdp: CdpSession): Promise<void> {
 	pass("浏览器: 真实拖动交互期间停止操作可达且状态即时显示");
 }
 
-async function waitForCardTheme(cdp: CdpSession, theme: "light" | "dark", selector = ".zui-card"): Promise<void> {
-	await cdp.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
+async function waitForCardTheme(
+	cdp: CdpSession,
+	theme: "light" | "dark",
+	selector = ".zui-card",
+	setTheme = true,
+): Promise<void> {
+	if (setTheme) await cdp.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
 	try {
 		await cdp.waitFor(
 			`(() => {
@@ -2105,9 +2110,10 @@ async function verifyIntelligentUiNarrowChart(
 				tag: summary?.tagName ?? null,
 			};
 			})()`)) ?? {};
-		if (menuCheck.focusable !== true)
+		if (menuCheck.focusable !== true) {
+			summary.failures++;
 			fail("浏览器: V02 窄屏图表菜单可聚焦", JSON.stringify(menuCheck));
-		else {
+		} else {
 			await pressKey(cdp, "Tab", "Tab", 9);
 			const focused = (await cdp.evaluate<Record<string, unknown>>(`(() => {
 				const active = document.activeElement;
