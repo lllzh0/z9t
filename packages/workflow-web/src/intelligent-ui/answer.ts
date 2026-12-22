@@ -139,7 +139,7 @@ export function renderAssistantAnswer(text: string, options: AnswerRenderOptions
 		);
 	}
 	return {
-		html: `<div class="entry-answer" data-zui-answer>${segments.join("")}</div>`,
+		html: `<div class="entry-answer" data-zui-answer data-zui-scope="${escapeHtml(prefix)}">${segments.join("")}</div>`,
 		cardAnswer: true,
 		mountBlocks,
 	};

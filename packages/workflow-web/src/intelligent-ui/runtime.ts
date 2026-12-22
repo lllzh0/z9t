@@ -48,7 +48,8 @@ export interface CardInteractionState {
 	values: Record<string, number>;
 	drafts: Record<string, string>;
 	invalidDrafts: Record<string, string>;
-	activeTab: number;
+	/** Active tab index per tab group, keyed by structural node path. */
+	activeTabs: Record<string, number>;
 	collapses: Record<string, boolean>;
 	sorts: Record<string, TableSortState>;
 	mode: "rich" | "text";
@@ -58,72 +59,145 @@ export interface CardInteractionState {
 interface StoredState {
 	sig: string;
 	state: CardInteractionState;
+	modified: boolean;
+	seq: number;
 }
 
 const MAX_STORED_CARDS = 128;
 
-/** Bounded per-page state store. Oldest keys are evicted first. */
+/**
+ * Per-page card state with two lifecycles:
+ * - Active mounted instances are owned by their live DOM node (bounded by the
+ *   view itself, not by the pending cache) so restoring a large view does not
+ *   evict states that are about to be restored.
+ * - Pending states are unmounted, user-modified states in a bounded cache.
+ *   Defaults are never cached on unmount and access never promotes an entry;
+ *   eviction prefers unmodified entries, then the least-recently-modified.
+ */
 export class IntelligentUiStore {
-	readonly #entries = new Map<string, StoredState>();
+	readonly #pending = new Map<string, StoredState>();
+	readonly #active = new Map<string, StoredState>();
 	readonly #maxEntries: number;
+	#sequence = 0;
 
 	constructor(maxEntries = MAX_STORED_CARDS) {
 		this.#maxEntries = Math.max(1, maxEntries);
 	}
 
 	get size(): number {
-		return this.#entries.size;
+		return this.#pending.size + this.#active.size;
 	}
 
 	has(key: string): boolean {
-		return this.#entries.has(key);
+		return this.#active.has(key) || this.#pending.has(key);
 	}
 
-	/** Returns the saved state for an unchanged block, otherwise a fresh initial state. */
+	/** Pending cache lookup/create; repeated access never promotes a default entry. */
 	stateFor(key: string, sig: string, create: () => CardInteractionState): CardInteractionState {
-		const existing = this.#entries.get(key);
-		if (existing && existing.sig === sig) {
-			this.#entries.delete(key);
-			this.#entries.set(key, existing);
-			return existing.state;
-		}
+		const existing = this.#pending.get(key);
+		if (existing && existing.sig === sig) return existing.state;
 		const state = create();
-		this.#entries.delete(key);
-		this.#entries.set(key, { sig, state });
-		while (this.#entries.size > this.#maxEntries) {
-			const oldest = this.#entries.keys().next().value;
-			if (oldest === undefined) break;
-			this.#entries.delete(oldest);
-		}
+		this.#putPending(key, { sig, state, modified: false, seq: ++this.#sequence });
 		return state;
 	}
 
+	/** Claim state for a mounted instance, moving a matching pending entry out of the cache. */
+	claim(key: string, sig: string, create: () => CardInteractionState): CardInteractionState {
+		const active = this.#active.get(key);
+		if (active) {
+			if (active.sig === sig) return active.state;
+			this.#active.delete(key);
+		}
+		const pending = this.#pending.get(key);
+		if (pending) this.#pending.delete(key);
+		if (pending && pending.sig === sig) {
+			pending.seq = ++this.#sequence;
+			this.#active.set(key, pending);
+			return pending.state;
+		}
+		const state = create();
+		this.#active.set(key, { sig, state, modified: false, seq: ++this.#sequence });
+		return state;
+	}
+
+	/** Record a user modification; modified state is retained ahead of defaults. */
 	update(key: string, sig: string, state: CardInteractionState): void {
-		const existing = this.#entries.get(key);
-		if (existing) {
-			existing.state = state;
+		const active = this.#active.get(key);
+		if (active) {
+			active.sig = sig;
+			active.state = state;
+			active.modified = true;
+			active.seq = ++this.#sequence;
 			return;
 		}
-		this.#entries.set(key, { sig, state });
-		while (this.#entries.size > this.#maxEntries) {
-			const oldest = this.#entries.keys().next().value;
-			if (oldest === undefined) break;
-			this.#entries.delete(oldest);
+		const pending = this.#pending.get(key);
+		if (pending) {
+			pending.sig = sig;
+			pending.state = state;
+			pending.modified = true;
+			pending.seq = ++this.#sequence;
+			return;
 		}
+		this.#putPending(key, { sig, state, modified: true, seq: ++this.#sequence });
+	}
+
+	/** Release a destroyed mounted instance; only user-modified state enters the pending cache. */
+	release(key: string, state: CardInteractionState): void {
+		const active = this.#active.get(key);
+		if (!active || active.state !== state) return;
+		this.#active.delete(key);
+		if (!active.modified) return;
+		active.seq = ++this.#sequence;
+		this.#putPending(key, active);
 	}
 
 	delete(key: string): void {
-		this.#entries.delete(key);
+		this.#active.delete(key);
+		this.#pending.delete(key);
 	}
 
 	clear(): void {
-		this.#entries.clear();
+		this.#active.clear();
+		this.#pending.clear();
 	}
 
 	/** Keep only keys still present in the current view (session switch, removal). */
 	prune(keepKeys: ReadonlySet<string>): void {
-		for (const key of [...this.#entries.keys()]) {
-			if (!keepKeys.has(key)) this.#entries.delete(key);
+		for (const key of [...this.#pending.keys()]) {
+			if (!keepKeys.has(key)) this.#pending.delete(key);
+		}
+		for (const key of [...this.#active.keys()]) {
+			if (!keepKeys.has(key)) this.#active.delete(key);
+		}
+	}
+
+	/** Drop states in one message scope that no longer match a confirmed card block. */
+	pruneScope(prefix: string, confirmed: ReadonlyMap<string, string>): void {
+		for (const [key, entry] of [...this.#pending]) {
+			if (key.startsWith(prefix) && confirmed.get(key) !== entry.sig) this.#pending.delete(key);
+		}
+		for (const [key, entry] of [...this.#active]) {
+			if (key.startsWith(prefix) && confirmed.get(key) !== entry.sig) this.#active.delete(key);
+		}
+	}
+
+	#putPending(key: string, entry: StoredState): void {
+		this.#pending.delete(key);
+		this.#pending.set(key, entry);
+		while (this.#pending.size > this.#maxEntries) {
+			let victimKey: string | undefined;
+			let victimRank = 2;
+			let victimSeq = Number.POSITIVE_INFINITY;
+			for (const [candidate, candidateEntry] of this.#pending) {
+				const rank = candidateEntry.modified ? 1 : 0;
+				if (rank < victimRank || (rank === victimRank && candidateEntry.seq < victimSeq)) {
+					victimKey = candidate;
+					victimRank = rank;
+					victimSeq = candidateEntry.seq;
+				}
+			}
+			if (victimKey === undefined) return;
+			this.#pending.delete(victimKey);
 		}
 	}
 }
@@ -137,7 +211,7 @@ export function createInitialState(card: UiCard, plainMode: boolean): CardIntera
 		values,
 		drafts: {},
 		invalidDrafts: {},
-		activeTab: 0,
+		activeTabs: {},
 		collapses: {},
 		sorts: {},
 		mode: plainMode ? "text" : "rich",
@@ -159,6 +233,34 @@ const handlesByMount = new WeakMap<HTMLElement, Handle>();
 const activeHandles = new Set<Handle>();
 const docCallbacks = new WeakMap<Document, () => void>();
 const menuOwners = new WeakMap<Element, MountedCardContext>();
+const storesByDocument = new WeakMap<Document, IntelligentUiStore>();
+
+/** The store last hydrated into `doc`; lets DOM patching reconcile state without extra plumbing. */
+export function intelligentUiStoreForDocument(doc: Document | null | undefined): IntelligentUiStore | undefined {
+	return doc ? storesByDocument.get(doc) : undefined;
+}
+
+/** Confirmed card blocks currently rendered under `root`, keyed by mount key with their content signature. */
+export function confirmedCardStates(root: ParentNode): Map<string, string> {
+	const states = new Map<string, string>();
+	for (const mount of root.querySelectorAll<HTMLElement>('[data-zui-mount="card"]')) {
+		const key = mount.getAttribute("data-zui-key");
+		const sig = mount.getAttribute("data-zui-sig");
+		if (key && sig) states.set(key, sig);
+	}
+	return states;
+}
+
+/** Remove trial state for cards withdrawn, invalidated or rewritten between two snapshots. */
+export function reconcileConfirmedCardStates(
+	store: IntelligentUiStore,
+	before: ReadonlyMap<string, string>,
+	after: ReadonlyMap<string, string>,
+): void {
+	for (const [key, sig] of before) {
+		if (after.get(key) !== sig) store.delete(key);
+	}
+}
 
 interface DocumentInteractionState {
 	refs: number;
@@ -333,6 +435,8 @@ interface MountedCardContext {
 	doc: Document;
 	card: UiCard;
 	cardKey: string;
+	sig: string;
+	store: IntelligentUiStore;
 	state: CardInteractionState;
 	controls: ControlBinding[];
 	metrics: MetricBinding[];
@@ -491,9 +595,10 @@ function buildNode(ctx: MountedCardContext, node: UiNode, path: string, instance
 			const tabBar = el(ctx.doc, "md-tabs", { class: "zui-tab-bar" });
 			tabBar.setAttribute("auto-activate", "");
 			const panels: HTMLElement[] = [];
+			const savedTab = ctx.state.activeTabs[path];
 			const activeIndex =
-				Number.isInteger(ctx.state.activeTab) && ctx.state.activeTab >= 0 && ctx.state.activeTab < node.tabs.length
-					? ctx.state.activeTab
+				typeof savedTab === "number" && Number.isInteger(savedTab) && savedTab >= 0 && savedTab < node.tabs.length
+					? savedTab
 					: 0;
 			for (const [index, tab] of node.tabs.entries()) {
 				const tabId = `zui-${instanceId}-t-${path}-${index}`.replace(/[^\w-]/gu, "_");
@@ -518,8 +623,17 @@ function buildNode(ctx: MountedCardContext, node: UiNode, path: string, instance
 			(tabBar as HTMLElement & { activeTabIndex?: number }).activeTabIndex = activeIndex;
 			listen(ctx, tabBar, "change", () => {
 				const next = (tabBar as HTMLElement & { activeTabIndex?: number }).activeTabIndex ?? 0;
-				if (!Number.isInteger(next) || next < 0 || next >= panels.length) return;
-				ctx.state.activeTab = next;
+				if (!Number.isInteger(next) || next < 0 || next >= panels.length) {
+					const stored = ctx.state.activeTabs[path];
+					const fallback =
+						typeof stored === "number" && Number.isInteger(stored) && stored >= 0 && stored < panels.length
+							? stored
+							: 0;
+					(tabBar as HTMLElement & { activeTabIndex?: number }).activeTabIndex = fallback;
+					return;
+				}
+				ctx.state.activeTabs[path] = next;
+				markStateModified(ctx);
 				for (const [index, panel] of panels.entries()) setHidden(panel, index !== next);
 			});
 			ctx.tabGroups.push({
@@ -540,6 +654,7 @@ function buildNode(ctx: MountedCardContext, node: UiNode, path: string, instance
 			if (ctx.state.collapses[path]) details.setAttribute("open", "");
 			listen(ctx, details, "toggle", () => {
 				ctx.state.collapses[path] = details.hasAttribute("open");
+				markStateModified(ctx);
 			});
 			details.append(summary, inner);
 			ctx.collapses.push({ path, details });
@@ -628,6 +743,7 @@ function buildTableNode(ctx: MountedCardContext, node: UiTableNode, path: string
 			} else {
 				delete ctx.state.sorts[path];
 			}
+			markStateModified(ctx);
 			applyTableSort(ctx, binding);
 		});
 		th.append(button);
@@ -724,6 +840,7 @@ function buildSliderControl(ctx: MountedCardContext, node: UiSliderNode, path: s
 		const next = Number(readElementValue(slider));
 		if (!Number.isFinite(next)) return;
 		ctx.state.values[node.bind] = next;
+		markStateModified(ctx);
 		valueDisplay.textContent = formatUiNumber(next);
 		slider.setAttribute("aria-valuetext", formatUiNumber(next));
 		updateMetrics(ctx);
@@ -780,6 +897,7 @@ function buildNumberInput(ctx: MountedCardContext, node: UiNumberInputNode, path
 
 	const applyDraft = (raw: string): void => {
 		ctx.state.drafts[path] = raw;
+		markStateModified(ctx);
 		const parsed = parseNumberDraft(node, raw);
 		if (parsed.ok) {
 			delete ctx.state.invalidDrafts[path];
@@ -797,6 +915,7 @@ function buildNumberInput(ctx: MountedCardContext, node: UiNumberInputNode, path
 	listen(ctx, field, "input", () => {
 		if (ctx.activeReasons.has(`composition:${path}`)) {
 			ctx.state.drafts[path] = readElementValue(field);
+			markStateModified(ctx);
 			return;
 		}
 		applyDraft(readElementValue(field));
@@ -866,6 +985,7 @@ function buildSelectControl(ctx: MountedCardContext, node: UiSelectNode, path: s
 			return;
 		}
 		ctx.state.values[node.bind] = matched.value;
+		markStateModified(ctx);
 		updateMetrics(ctx);
 		announce(ctx, `${node.label}：${matched.label}`);
 	});
@@ -876,6 +996,10 @@ function buildSelectControl(ctx: MountedCardContext, node: UiSelectNode, path: s
 		listen(ctx, select, eventName, () => setActiveReason(ctx, `select:${path}`, false));
 	}
 	return wrapper;
+}
+
+function markStateModified(ctx: MountedCardContext): void {
+	ctx.store.update(ctx.cardKey, ctx.sig, ctx.state);
 }
 
 function setActiveReason(ctx: MountedCardContext, reason: string, active: boolean): void {
@@ -926,13 +1050,15 @@ function mountCard(
 	if (!card) return undefined;
 	const plainMode = options.plainMode === true;
 	const store = options.store;
-	const state = store.stateFor(key, sig, () => createInitialState(card, plainMode));
+	const state = store.claim(key, sig, () => createInitialState(card, plainMode));
 	if (plainMode) state.mode = "text";
 	const instanceId = ++nextInstanceId;
 	const ctx: MountedCardContext = {
 		doc,
 		card,
 		cardKey: key,
+		sig,
+		store,
 		state,
 		controls: [],
 		metrics: [],
@@ -981,7 +1107,7 @@ function mountCard(
 		state.values = defaults.values;
 		state.drafts = {};
 		state.invalidDrafts = {};
-		state.activeTab = 0;
+		state.activeTabs = {};
 		state.collapses = {};
 		state.sorts = {};
 		for (const control of ctx.controls) {
@@ -995,6 +1121,7 @@ function mountCard(
 			(group.tabs as HTMLElement & { activeTabIndex?: number }).activeTabIndex = 0;
 			for (const [index, panel] of group.panels.entries()) setHidden(panel, index !== 0);
 		}
+		markStateModified(ctx);
 		updateMetrics(ctx);
 		if (plainMode || state.mode === "text") shell.textView.textContent = uiCardText(card, state.values);
 		shell.live.textContent = "已重置为默认值";
@@ -1006,12 +1133,14 @@ function mountCard(
 	if (shell.toggleTextButton) {
 		listen(ctx, shell.toggleTextButton, "click", () => {
 			state.mode = state.mode === "text" ? "rich" : "text";
+			markStateModified(ctx);
 			applyDisplayMode();
 			closeMenu(ctx, shell.menu);
 		});
 	}
 	listen(ctx, shell.rawButton, "click", () => {
 		state.rawOpen = !state.rawOpen;
+		markStateModified(ctx);
 		applyRawView();
 		closeMenu(ctx, shell.menu);
 	});
@@ -1079,12 +1208,11 @@ function mountCard(
 			ctx.activeReasons.clear();
 			for (const dispose of ctx.disposers.splice(0)) dispose();
 			mountRoot.remove();
+			ctx.store.release(ctx.cardKey, ctx.state);
 			notifyDocument(doc);
 			releaseDocumentInteractions(doc);
 		},
 	};
-	// Keep state in the store across ordinary DOM rebuilds but drop it on prune.
-	store.update(key, sig, state);
 	activeHandles.add(handle);
 	handlesByMount.set(mount, handle);
 	const Observer = doc.defaultView?.MutationObserver;
@@ -1115,9 +1243,19 @@ export function hydrateIntelligentUi(
 	options: HydrateIntelligentUiOptions,
 ): HydrateResult {
 	const doc = options.doc;
+	storesByDocument.set(doc, options.store);
 	if (options.onInteractionChange) docCallbacks.set(doc, options.onInteractionChange);
 	const copyText = options.copyText ?? defaultCopyText;
 	const keys = new Set<string>();
+	const scopedAnswers: Element[] = [];
+	if (typeof (root as Element).matches === "function" && (root as Element).matches("[data-zui-answer][data-zui-scope]")) {
+		scopedAnswers.push(root as Element);
+	}
+	for (const answer of root.querySelectorAll("[data-zui-answer][data-zui-scope]")) scopedAnswers.push(answer);
+	for (const answer of scopedAnswers) {
+		const prefix = answer.getAttribute("data-zui-scope");
+		if (prefix) options.store.pruneScope(prefix, confirmedCardStates(answer));
+	}
 	const mounts = [...root.querySelectorAll<HTMLElement>("[data-zui-mount]")];
 	for (const mount of mounts) {
 		const key = mount.getAttribute("data-zui-key") ?? "";
@@ -1166,6 +1304,7 @@ export function hydrateIntelligentUi(
 		} catch {
 			// Error boundary: only this card degrades; surrounding content stays intact.
 			if (handlesByMount.get(mount)) handlesByMount.get(mount)!.destroy();
+			options.store.delete(key);
 			const view = buildInvalidView(doc, block.raw, "卡片显示失败，可查看原文。");
 			wireCopy(view.copyButton, block.raw, copyText);
 			mount.replaceChildren(view.root);
@@ -1177,10 +1316,10 @@ export function hydrateIntelligentUi(
 			const key = candidate.getAttribute("data-zui-key");
 			if (key) present.add(key);
 		}
-		options.store.prune(present);
 		for (const handle of [...activeHandles]) {
 			if (!root.contains(handle.mount)) handle.destroy();
 		}
+		options.store.prune(present);
 	}
 	return { keys };
 }

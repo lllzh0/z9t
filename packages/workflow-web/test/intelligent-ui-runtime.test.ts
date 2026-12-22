@@ -1,9 +1,15 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { parseUiCard } from "@z9t/workflow-ui-protocol";
 import { parseHTML } from "linkedom";
-import { renderAssistantAnswer, type AnswerScope, type MountBlock } from "../src/intelligent-ui/answer";
+import {
+	renderAssistantAnswer,
+	type AnswerRenderResult,
+	type AnswerScope,
+	type MountBlock,
+} from "../src/intelligent-ui/answer";
 import { patchAnswerEntry } from "../src/intelligent-ui/patch";
 import {
+	captureIntelligentUiFocus,
 	createInitialState,
 	disposeAllIntelligentUi,
 	disposeIntelligentUiWithin,
@@ -11,6 +17,7 @@ import {
 	IntelligentUiStore,
 	intelligentUiActiveInstanceCount,
 	isIntelligentUiInteracting,
+	restoreIntelligentUiFocus,
 	type HydrateIntelligentUiOptions,
 } from "../src/intelligent-ui/runtime";
 
@@ -59,7 +66,7 @@ interface TestEnv {
 	store: IntelligentUiStore;
 }
 
-function createEnv(): TestEnv {
+function createEnv(maxEntries?: number): TestEnv {
 	const parsed = parseHTML('<!doctype html><html><body><div id="root"></div></body></html>');
 	const document = parsed.document as unknown as Document;
 	const root = document.querySelector("#root") as HTMLElement;
@@ -67,7 +74,7 @@ function createEnv(): TestEnv {
 		window: parsed.window as unknown as Window & { Event: typeof Event },
 		document,
 		root,
-		store: new IntelligentUiStore(),
+		store: new IntelligentUiStore(maxEntries),
 	};
 }
 
@@ -112,7 +119,7 @@ function mount(
 	env: TestEnv,
 	text: string,
 	options: MountOptions = {},
-): { rendered: ReturnType<typeof renderText>; registry: Map<string, MountBlock> } {
+): { rendered: AnswerRenderResult; registry: Map<string, MountBlock> } {
 	const scope = { ...defaultScope, ...options.scope };
 	const rendered = renderText(text, scope);
 	env.root.innerHTML = rendered.html;
@@ -132,6 +139,122 @@ function mount(
 
 function fence(body: string): string {
 	return `\`\`\`z9t-ui\n${body}\n\`\`\`\n`;
+}
+
+const numberCard = `{"v":1,"type":"stack","state":{"n":1000},"children":[{"type":"numberInput","label":"数量","bind":"n"},{"type":"metric","label":"数量","value":{"expr":"n"}}]}`;
+
+interface ArticleEntry {
+	article: HTMLElement;
+	html: string;
+	registry: Map<string, MountBlock>;
+	mountBlocks: MountBlock[];
+}
+
+function renderArticle(env: TestEnv, text: string, scope: AnswerScope, streaming = true): ArticleEntry {
+	const rendered = renderAssistantAnswer(text, { ...scope, streaming, truncated: false, shownOffset: 0 });
+	const holder = env.document.createElement("div");
+	const html = `<article data-entry-id="${scope.entryId}" class="entry role-assistant" tabindex="-1">${rendered.html}<div class="entry-actions"></div></article>`;
+	holder.innerHTML = html;
+	const registry = new Map<string, MountBlock>(rendered.mountBlocks.map(block => [block.key, block]));
+	return {
+		article: holder.firstElementChild as HTMLElement,
+		html,
+		registry,
+		mountBlocks: rendered.mountBlocks,
+	};
+}
+
+/** Mirrors main.ts' local entry refresh: patch when possible, otherwise dispose and replace. */
+function updateArticleEntry(
+	env: TestEnv,
+	current: HTMLElement,
+	text: string,
+	scope: AnswerScope,
+	registry: Map<string, MountBlock>,
+	streaming = true,
+): HTMLElement {
+	const rendered = renderAssistantAnswer(text, { ...scope, streaming, truncated: false, shownOffset: 0 });
+	for (const block of rendered.mountBlocks) registry.set(block.key, block);
+	const holder = env.document.createElement("div");
+	holder.innerHTML = `<article data-entry-id="${scope.entryId}" class="entry role-assistant" tabindex="-1">${rendered.html}<div class="entry-actions"></div></article>`;
+	const nextEntry = holder.firstElementChild as HTMLElement;
+	const cardFocus = captureIntelligentUiFocus(env.document, current);
+	const answer = patchAnswerEntry(current, nextEntry, env.store);
+	if (answer) {
+		hydrateIntelligentUi(answer, {
+			doc: env.document,
+			store: env.store,
+			resolve: key => registry.get(key),
+		});
+		restoreIntelligentUiFocus(env.document, answer, cardFocus);
+		return current;
+	}
+	disposeIntelligentUiWithin(current);
+	current.replaceWith(nextEntry);
+	hydrateIntelligentUi(nextEntry, {
+		doc: env.document,
+		store: env.store,
+		resolve: key => registry.get(key),
+	});
+	restoreIntelligentUiFocus(env.document, nextEntry, cardFocus);
+	return nextEntry;
+}
+
+function setField(env: TestEnv, field: HTMLElement & { value?: string }, value: string): void {
+	field.value = value;
+	fire(env, field, "input");
+}
+
+function setActiveElement(doc: Document, element: Element | undefined): () => void {
+	const descriptor = Object.getOwnPropertyDescriptor(doc, "activeElement");
+	Object.defineProperty(doc, "activeElement", { configurable: true, get: () => element ?? null });
+	return () => {
+		if (descriptor) Object.defineProperty(doc, "activeElement", descriptor);
+		else Reflect.deleteProperty(doc, "activeElement");
+	};
+}
+
+interface MultiCardView {
+	html: string;
+	keys: string[];
+	registry: Map<string, MountBlock>;
+	hydrate: () => void;
+	rebuild: () => void;
+}
+
+function mountIndependentCards(env: TestEnv, count: number, store: IntelligentUiStore, prefix = "multi"): MultiCardView {
+	const registry = new Map<string, MountBlock>();
+	const keys: string[] = [];
+	let html = "";
+	for (let index = 0; index < count; index++) {
+		const scope: AnswerScope = { ...defaultScope, entryId: `${prefix}-${index}` };
+		const rendered = renderArticle(env, fence(numberCard), scope, false);
+		for (const block of rendered.mountBlocks) {
+			registry.set(block.key, block);
+			keys.push(block.key);
+		}
+		html += rendered.html;
+	}
+	const hydrate = () => {
+		hydrateIntelligentUi(env.root, {
+			doc: env.document,
+			store,
+			resolve: key => registry.get(key),
+			pruneStore: true,
+		});
+	};
+	const rebuild = () => {
+		disposeIntelligentUiWithin(env.root);
+		env.root.innerHTML = html;
+		hydrate();
+	};
+	env.root.innerHTML = html;
+	hydrate();
+	return { html, keys, registry, hydrate, rebuild };
+}
+
+function multiFields(root: ParentNode): (HTMLElement & { value?: string })[] {
+	return [...root.querySelectorAll<HTMLElement>("md-outlined-text-field")];
 }
 
 function metricText(root: ParentNode, index = 0): string {
@@ -1125,6 +1248,627 @@ describe("intelligent UI runtime", () => {
 		disposeAllIntelligentUi();
 		env.store.clear();
 		expect(intelligentUiActiveInstanceCount()).toBe(0);
+	});
+
+	test("multiple tab groups keep independent structural state across rebuild, focus and reset (F03)", () => {
+		const env = createEnv();
+		const multiTabs = `{
+  "v": 1, "type": "stack", "title": "多组标签",
+  "children": [
+    { "type": "tabs", "tabs": [
+      { "label": "共享", "children": [
+        { "type": "tabs", "tabs": [
+          { "label": "甲", "children": [{ "type": "text", "text": "内层一" }] },
+          { "label": "共享", "children": [{ "type": "text", "text": "内层二" }] },
+          { "label": "第三", "children": [{ "type": "text", "text": "内层三" }] }
+        ] }
+      ] },
+      { "label": "乙", "children": [{ "type": "text", "text": "外层乙" }] }
+    ] },
+    { "type": "tabs", "tabs": [
+      { "label": "共享", "children": [{ "type": "text", "text": "第二组一" }] },
+      { "label": "第二", "children": [{ "type": "text", "text": "第二组二" }] }
+    ] }
+  ]
+}`;
+		const first = mount(env, fence(multiTabs));
+		const bars = () => [...env.root.querySelectorAll<HTMLElement>("md-tabs")];
+		const groupPanels = (bar: HTMLElement) =>
+			[...(bar.parentElement as HTMLElement).children].filter(child =>
+				child.classList.contains("zui-tabpanel"),
+			) as HTMLElement[];
+		const activeIndexes = () =>
+			bars().map(bar => (bar as HTMLElement & { activeTabIndex?: number }).activeTabIndex);
+		const activate = (bar: HTMLElement, index: number) => {
+			(bar as HTMLElement & { activeTabIndex?: number }).activeTabIndex = index;
+			fire(env, bar, "change");
+		};
+		expect(bars()).toHaveLength(3);
+		expect(bars().map(bar => groupPanels(bar).length)).toEqual([2, 3, 2]);
+
+		activate(bars()[0]!, 1);
+		activate(bars()[2]!, 1);
+		activate(bars()[1]!, 2);
+		// A stored out-of-range index for this group is ignored and cannot affect other groups.
+		activate(bars()[1]!, 99);
+
+		const assertTabs = (expected: number[]) => {
+			const currentBars = bars();
+			expect(activeIndexes()).toEqual(expected);
+			const ids: string[] = [];
+			for (const [index, bar] of currentBars.entries()) {
+				const panels = groupPanels(bar);
+				const tabs = [...bar.querySelectorAll<HTMLElement>("md-secondary-tab")];
+				expect(tabs).toHaveLength(panels.length);
+				for (const [panelIndex, panel] of panels.entries()) {
+					expect(panel.hasAttribute("hidden")).toBe(panelIndex !== expected[index]);
+					const tab = tabs[panelIndex]!;
+					expect(tab.id.length).toBeGreaterThan(0);
+					expect(panel.id.length).toBeGreaterThan(0);
+					expect(tab.getAttribute("aria-controls")).toBe(panel.id);
+					expect(panel.getAttribute("role")).toBe("tabpanel");
+					expect(panel.getAttribute("aria-labelledby")).toBe(tab.id);
+					ids.push(tab.id, panel.id);
+				}
+			}
+			expect(new Set(ids).size).toBe(ids.length);
+		};
+		assertTabs([1, 2, 1]);
+		const visibleText = (barIndex: number) => {
+			const panels = groupPanels(bars()[barIndex]!);
+			const expected = [1, 2, 1][barIndex]!;
+			return panels[expected]!.textContent ?? "";
+		};
+		expect(visibleText(0)).toBe("外层乙");
+		expect(visibleText(1)).toBe("内层三");
+		expect(visibleText(2)).toBe("第二组二");
+
+		// Keyboard focus restoration targets the selected tab after rebuilding the page.
+		const selectedSecondTab = [...bars()[2]!.querySelectorAll<HTMLElement>("md-secondary-tab")][1]!;
+		const restoreActive = setActiveElement(env.document, selectedSecondTab);
+		const focusSnapshot = captureIntelligentUiFocus(env.document, env.root);
+		restoreActive();
+		expect(focusSnapshot).toBeDefined();
+
+		disposeIntelligentUiWithin(env.root);
+		env.root.innerHTML = first.rendered.html;
+		hydrateIntelligentUi(env.root, {
+			doc: env.document,
+			store: env.store,
+			resolve: key => first.registry.get(key),
+			pruneStore: true,
+		});
+		assertTabs([1, 2, 1]);
+		const rebuiltSecondTab = [...bars()[2]!.querySelectorAll<HTMLElement>("md-secondary-tab")][1]!;
+		let focusedTarget: Element | undefined;
+		(rebuiltSecondTab as HTMLElement & { focus: (options?: unknown) => void }).focus = () => {
+			focusedTarget = rebuiltSecondTab;
+		};
+		restoreIntelligentUiFocus(env.document, env.root, focusSnapshot);
+		expect(focusedTarget).toBe(rebuiltSecondTab);
+
+		const reset = env.root.querySelector(".zui-reset") as HTMLElement;
+		fire(env, reset, "click");
+		assertTabs([0, 0, 0]);
+		expect(groupPanels(bars()[1]!)[0]!.textContent).toBe("内层一");
+		expect(groupPanels(bars()[2]!)[0]!.textContent).toBe("第二组一");
+
+		// The rebuilt group handlers still only update their own group.
+		activate(bars()[0]!, 1);
+		expect(activeIndexes()).toEqual([1, 0, 0]);
+		expect(groupPanels(bars()[0]!)[1]!.hasAttribute("hidden")).toBe(false);
+		expect(groupPanels(bars()[2]!)[0]!.hasAttribute("hidden")).toBe(false);
+	});
+
+	test("patch refresh keeps card state through 100 trailing appends and identical snapshots (F10)", () => {
+		const env = createEnv();
+		const scope: AnswerScope = { ...defaultScope, entryId: "f10-append" };
+		const first = renderArticle(env, fence(numberCard), scope);
+		env.root.append(first.article);
+		hydrateIntelligentUi(env.root, {
+			doc: env.document,
+			store: env.store,
+			resolve: key => first.registry.get(key),
+			pruneStore: true,
+		});
+		const key = first.mountBlocks[0]!.key;
+		const initialField = numberField(env.root);
+		setField(env, initialField, "42");
+		expect(metricText(env.root)).toBe("42");
+		const cardNode = env.root.querySelector("[data-zui-card]") as HTMLElement;
+		let current = first.article;
+		let text = fence(numberCard);
+		for (let index = 0; index < 100; index++) {
+			text += `后续第${index}段。`;
+			current = updateArticleEntry(env, current, text, scope, first.registry, true);
+			expect(env.root.querySelector("[data-zui-card]")).toBe(cardNode);
+			expect(numberField(env.root).value).toBe("42");
+			expect(metricText(env.root)).toBe("42");
+			expect(env.root.textContent).toContain(`后续第${index}段。`);
+		}
+		// Identical snapshot resend (with sourceId added by the host) keeps the same instance and value.
+		const resent = renderArticle(env, text, scope);
+		resent.article.setAttribute("data-source-id", "source-1");
+		for (const block of resent.mountBlocks) first.registry.set(block.key, block);
+		const answer = patchAnswerEntry(current, resent.article, env.store);
+		expect(answer).toBeDefined();
+		hydrateIntelligentUi(answer!, {
+			doc: env.document,
+			store: env.store,
+			resolve: key => first.registry.get(key),
+		});
+		expect(env.root.querySelector("[data-zui-card]")).toBe(cardNode);
+		expect(numberField(env.root).value).toBe("42");
+		expect(env.store.has(key)).toBe(true);
+	});
+
+	test("full-page rebuild restores trial value, draft, focus and table sort (F10)", () => {
+		const env = createEnv();
+		const richCard = `{
+  "v": 1, "type": "stack", "state": { "n": 1000, "p": 0.02 },
+  "children": [
+    { "type": "numberInput", "label": "数量", "bind": "n", "min": 0, "max": 10000, "step": 1 },
+    { "type": "numberInput", "label": "单价", "bind": "p", "min": 0, "max": 10, "step": 0.01 },
+    { "type": "table", "columns": ["项", "值"], "rows": [["甲", 2], ["乙", 10], ["丙", 1]] },
+    { "type": "metric", "label": "数量", "value": { "expr": "n" } }
+  ]
+}`;
+		const first = mount(env, fence(richCard));
+		const fields = () => multiFields(env.root);
+		fields()[0]!.value = "42";
+		fire(env, fields()[0]!, "input");
+		fields()[1]!.value = "0.030";
+		fire(env, fields()[1]!, "input");
+		const sortButtons = [...env.root.querySelectorAll<HTMLButtonElement>(".zui-sort-button")];
+		fire(env, sortButtons[1]!, "click");
+		expect(metricText(env.root)).toBe("42");
+		expect(fields()[1]!.value).toBe("0.030");
+		const sortedValues = () =>
+			[...env.root.querySelectorAll("tbody tr")].map(row => row.querySelectorAll("td")[1]!.textContent);
+		expect(sortedValues()).toEqual(["1", "2", "10"]);
+
+		const restoreActive = setActiveElement(env.document, fields()[1]!);
+		const focusSnapshot = captureIntelligentUiFocus(env.document, env.root);
+		restoreActive();
+		expect(focusSnapshot).toBeDefined();
+
+		disposeIntelligentUiWithin(env.root);
+		env.root.innerHTML = first.rendered.html;
+		hydrateIntelligentUi(env.root, {
+			doc: env.document,
+			store: env.store,
+			resolve: key => first.registry.get(key),
+			pruneStore: true,
+		});
+		expect(fields()[0]!.value).toBe("42");
+		expect(fields()[1]!.value).toBe("0.030");
+		expect(metricText(env.root)).toBe("42");
+		expect(sortedValues()).toEqual(["1", "2", "10"]);
+		expect([...env.root.querySelectorAll<HTMLElement>("th")][1]!.getAttribute("aria-sort")).toBe("ascending");
+		const rebuiltPrice = fields()[1]!;
+		let focusedTarget: Element | undefined;
+		(rebuiltPrice as HTMLElement & { focus: (options?: unknown) => void }).focus = () => {
+			focusedTarget = rebuiltPrice;
+		};
+		restoreIntelligentUiFocus(env.document, env.root, focusSnapshot);
+		expect(focusedTarget).toBe(rebuiltPrice);
+	});
+
+	test("withdrawn, invalid or rewritten cards drop trial state before regenerating (F10)", () => {
+		const env = createEnv();
+		const scope: AnswerScope = { ...defaultScope, entryId: "f10-regenerate" };
+		const first = renderArticle(env, fence(numberCard), scope);
+		env.root.append(first.article);
+		hydrateIntelligentUi(env.root, {
+			doc: env.document,
+			store: env.store,
+			resolve: key => first.registry.get(key),
+			pruneStore: true,
+		});
+		const key = first.mountBlocks[0]!.key;
+		setField(env, numberField(env.root), "42");
+		expect(metricText(env.root)).toBe("42");
+		let current = first.article;
+
+		// Legal block withdrawn to an unclosed streaming fence at the same offset.
+		const unclosed = "```z9t-ui\n" + numberCard;
+		current = updateArticleEntry(env, current, unclosed, scope, first.registry, true);
+		expect(env.root.querySelector("[data-zui-card]")).toBeNull();
+		expect(env.root.querySelector('[data-zui-mount="partial"]')).not.toBeNull();
+		expect(env.store.has(key)).toBe(false);
+		expect(env.store.size).toBe(0);
+
+		// Closing the identical card again starts from its initial value.
+		current = updateArticleEntry(env, current, fence(numberCard), scope, first.registry, true);
+		expect(numberField(env.root).value).toBe("1000");
+		expect(metricText(env.root)).toBe("1,000");
+
+		// Rewriting the closed block as invalid drops the trial value too.
+		setField(env, numberField(env.root), "42");
+		current = updateArticleEntry(env, current, "```z9t-ui\n{not json\n```\n", scope, first.registry, true);
+		expect(env.root.querySelector("[data-zui-card]")).toBeNull();
+		expect(env.root.querySelector(".zui-invalid")).not.toBeNull();
+		expect(env.store.has(key)).toBe(false);
+		current = updateArticleEntry(env, current, fence(numberCard), scope, first.registry, true);
+		expect(numberField(env.root).value).toBe("1000");
+		expect(metricText(env.root)).toBe("1,000");
+
+		// Rewriting the card content at the same key invalidates the old state;
+		// returning to the original content must not resurrect the old trial.
+		setField(env, numberField(env.root), "42");
+		const rewritten = numberCard.replace('"n":1000', '"n":2000');
+		current = updateArticleEntry(env, current, fence(rewritten), scope, first.registry, true);
+		expect(numberField(env.root).value).toBe("2000");
+		expect(metricText(env.root)).toBe("2,000");
+		current = updateArticleEntry(env, current, fence(numberCard), scope, first.registry, true);
+		expect(numberField(env.root).value).toBe("1000");
+		expect(metricText(env.root)).toBe("1,000");
+	});
+
+	test("removing only one card preserves the sibling card's state (F10)", () => {
+		const env = createEnv();
+		const scope: AnswerScope = { ...defaultScope, entryId: "f10-siblings" };
+		const prefix = `${fence(numberCard)}\n\n中间文字\n\n`;
+		const fullText = `${prefix}${fence(numberCard)}`;
+		const first = renderArticle(env, fullText, scope, true);
+		env.root.append(first.article);
+		hydrateIntelligentUi(env.root, {
+			doc: env.document,
+			store: env.store,
+			resolve: key => first.registry.get(key),
+			pruneStore: true,
+		});
+		const blocks = first.mountBlocks;
+		expect(blocks).toHaveLength(2);
+		const keyA = blocks[0]!.key;
+		const keyB = blocks[1]!.key;
+		const fields = () => multiFields(env.root);
+		expect(fields()).toHaveLength(2);
+		setField(env, fields()[0]!, "42");
+		setField(env, fields()[1]!, "77");
+		expect(metricText(env.root, 0)).toBe("42");
+		expect(metricText(env.root, 1)).toBe("77");
+		const cardNodes = [...env.root.querySelectorAll<HTMLElement>("[data-zui-card]")];
+		const cardA = cardNodes[0]!;
+
+		let current = updateArticleEntry(env, first.article, prefix, scope, first.registry, true);
+		expect(env.root.querySelectorAll("[data-zui-card]")).toHaveLength(1);
+		expect(env.root.querySelector("[data-zui-card]")).toBe(cardA);
+		expect(env.root.textContent).toContain("中间文字");
+		expect(multiFields(env.root)[0]!.value).toBe("42");
+		expect(metricText(env.root)).toBe("42");
+		expect(env.store.has(keyA)).toBe(true);
+		expect(env.store.has(keyB)).toBe(false);
+
+		current = updateArticleEntry(env, current, fullText, scope, first.registry, true);
+		expect(env.root.querySelectorAll("[data-zui-card]")).toHaveLength(2);
+		expect(env.root.querySelectorAll("[data-zui-card]")[0]).toBe(cardA);
+		expect(multiFields(env.root)[0]!.value).toBe("42");
+		expect(metricText(env.root, 0)).toBe("42");
+		expect(multiFields(env.root)[1]!.value).toBe("1000");
+		expect(metricText(env.root, 1)).toBe("1,000");
+	});
+
+	test("removed messages and project or session switches clear stale state and callbacks (F10)", () => {
+		const env = createEnv();
+		let notifications = 0;
+		const onInteractionChange = () => {
+			notifications++;
+		};
+		const scope: AnswerScope = { ...defaultScope, entryId: "f10-scope" };
+		const first = renderArticle(env, fence(numberCard), scope);
+		env.root.append(first.article);
+		hydrateIntelligentUi(env.root, {
+			doc: env.document,
+			store: env.store,
+			resolve: key => first.registry.get(key),
+			pruneStore: true,
+			onInteractionChange,
+		});
+		const key = first.mountBlocks[0]!.key;
+		const field = numberField(env.root);
+		setField(env, field, "42");
+		const oldNumber = env.root.querySelector(".zui-metric-number") as HTMLElement;
+		const oldCard = env.root.querySelector("[data-zui-card]") as HTMLElement;
+		expect(oldNumber.textContent).toBe("42");
+
+		disposeIntelligentUiWithin(env.root);
+		env.root.innerHTML = renderText("普通回答", scope).html;
+		hydrateIntelligentUi(env.root, {
+			doc: env.document,
+			store: env.store,
+			resolve: () => undefined,
+			pruneStore: true,
+			onInteractionChange,
+		});
+		expect(env.store.size).toBe(0);
+		expect(env.store.has(key)).toBe(false);
+		expect(intelligentUiActiveInstanceCount()).toBe(0);
+		expect(isIntelligentUiInteracting()).toBe(false);
+		const settled = notifications;
+		field.value = "99";
+		fire(env, field, "input");
+		fire(env, field, "focus");
+		fire(env, oldCard, "click");
+		firePointer(env, oldCard, "pointerdown", 61);
+		fireKey(env, oldCard, "Escape");
+		expect(oldNumber.textContent).toBe("42");
+		expect(isIntelligentUiInteracting()).toBe(false);
+		expect(notifications).toBe(settled);
+
+		// Project switch with the same message text starts from the card's initial value.
+		const firstProject = renderArticle(env, fence(numberCard), scope);
+		env.root.innerHTML = firstProject.html;
+		hydrateIntelligentUi(env.root, {
+			doc: env.document,
+			store: env.store,
+			resolve: key => firstProject.registry.get(key),
+			pruneStore: true,
+			onInteractionChange,
+		});
+		const projectField = numberField(env.root);
+		setField(env, projectField, "42");
+		const projectKey = firstProject.mountBlocks[0]!.key;
+
+		const otherProject: AnswerScope = { ...scope, projectId: "project-2" };
+		const nextProject = renderArticle(env, fence(numberCard), otherProject);
+		disposeIntelligentUiWithin(env.root);
+		env.root.innerHTML = nextProject.html;
+		hydrateIntelligentUi(env.root, {
+			doc: env.document,
+			store: env.store,
+			resolve: key => nextProject.registry.get(key),
+			pruneStore: true,
+			onInteractionChange,
+		});
+		expect(numberField(env.root).value).toBe("1000");
+		expect(env.store.has(projectKey)).toBe(false);
+		expect(env.store.size).toBe(1);
+		setField(env, numberField(env.root), "43");
+		const secondProjectKey = nextProject.mountBlocks[0]!.key;
+
+		const otherSession: AnswerScope = { ...otherProject, sessionId: "session-2" };
+		const nextSession = renderArticle(env, fence(numberCard), otherSession);
+		disposeIntelligentUiWithin(env.root);
+		env.root.innerHTML = nextSession.html;
+		hydrateIntelligentUi(env.root, {
+			doc: env.document,
+			store: env.store,
+			resolve: key => nextSession.registry.get(key),
+			pruneStore: true,
+			onInteractionChange,
+		});
+		expect(numberField(env.root).value).toBe("1000");
+		expect(env.store.has(secondProjectKey)).toBe(false);
+		expect(env.store.size).toBe(1);
+	});
+
+	test("store pending cache keeps modified entries without promoting defaults (F11 capacity 3)", () => {
+		const store = new IntelligentUiStore(3);
+		const card = parseUiCard(numberCard);
+		if (!card.ok) throw new Error("fixture invalid");
+		const create = () => createInitialState(card.card, false);
+		const a = store.stateFor("a", "s1", create);
+		store.stateFor("b", "s1", create);
+		store.stateFor("c", "s1", create);
+		// Repeatedly reading a default entry must not refresh its eviction priority.
+		expect(store.stateFor("a", "s1", create)).toBe(a);
+		store.update("a", "s1", a);
+		store.stateFor("d", "s1", create);
+		expect(store.size).toBe(3);
+		// The oldest unmodified default ("b") is evicted; modified "a" survives.
+		expect(store.has("b")).toBe(false);
+		expect(store.has("a")).toBe(true);
+		expect(store.has("c")).toBe(true);
+		expect(store.has("d")).toBe(true);
+
+		const untouched = new IntelligentUiStore(3);
+		untouched.stateFor("a", "s1", create);
+		untouched.stateFor("b", "s1", create);
+		untouched.stateFor("c", "s1", create);
+		// Accessing an unchanged default does not promote it: "a" stays the oldest victim.
+		untouched.stateFor("a", "s1", create);
+		untouched.stateFor("d", "s1", create);
+		expect(untouched.has("a")).toBe(false);
+		expect(untouched.has("b")).toBe(true);
+
+		// Active mounted instances live outside the bounded pending cache.
+		const active = store.claim("active", "s1", create);
+		store.update("active", "s1", active);
+		expect(store.size).toBe(4);
+		store.release("active", active);
+		// Releasing moves the modified active state into the bounded pending cache,
+		// evicting the oldest modified cached entry instead of dropping the new one.
+		expect(store.size).toBe(3);
+		expect(store.has("active")).toBe(true);
+	});
+
+	test("capacity 3 restores all cached modified cards without chain eviction (F11)", () => {
+		const env = createEnv(3);
+		const multi = mountIndependentCards(env, 4, env.store, "cap3");
+		const fields = multiFields(env.root);
+		fields.forEach((field, index) => setField(env, field, String(11 + index)));
+		expect(multiFields(env.root).map(field => field.value)).toEqual(["11", "12", "13", "14"]);
+
+		disposeIntelligentUiWithin(env.root);
+		const cached = multi.keys.filter(key => env.store.has(key));
+		expect(cached).toHaveLength(3);
+		expect(env.store.size).toBe(3);
+		env.root.innerHTML = multi.html;
+		multi.hydrate();
+		expect(multiFields(env.root).map(field => field.value)).toEqual(["1000", "12", "13", "14"]);
+		expect(env.store.size).toBe(4);
+	});
+
+	test("127, 128 and 129 cards rebuild without losing cached trial values (F11)", () => {
+		for (const count of [127, 128]) {
+			const env = createEnv();
+			const multi = mountIndependentCards(env, count, env.store, `cards-${count}`);
+			const fields = multiFields(env.root);
+			expect(fields).toHaveLength(count);
+			setField(env, fields[count - 1]!, "42");
+			multi.rebuild();
+			const rebuilt = multiFields(env.root);
+			expect(rebuilt).toHaveLength(count);
+			expect(rebuilt[count - 1]!.value).toBe("42");
+			expect(rebuilt[count - 2]!.value).toBe("1000");
+			expect(intelligentUiActiveInstanceCount()).toBe(count);
+		}
+
+		// Only the 129th card modified: it must survive the rebuild.
+		{
+			const env = createEnv();
+			const multi = mountIndependentCards(env, 129, env.store, "cards-129-last");
+			const fields = multiFields(env.root);
+			setField(env, fields[128]!, "42");
+			multi.rebuild();
+			const rebuilt = multiFields(env.root);
+			expect(rebuilt[128]!.value).toBe("42");
+			expect(rebuilt[0]!.value).toBe("1000");
+			expect(intelligentUiActiveInstanceCount()).toBe(129);
+		}
+
+		// All 129 modified with a 128-item pending cache: the 128 cached entries
+		// all restore (no chain eviction), and one card falls back to its default.
+		{
+			const env = createEnv();
+			const multi = mountIndependentCards(env, 129, env.store, "cards-129-all");
+			const fields = multiFields(env.root);
+			fields.forEach((field, index) => setField(env, field, String(200 + index)));
+			const expected = fields.map((_, index) => String(200 + index));
+			disposeIntelligentUiWithin(env.root);
+			const cachedKeys = new Set(multi.keys.filter(key => env.store.has(key)));
+			expect(cachedKeys.size).toBe(128);
+			expect(env.store.size).toBe(128);
+			env.root.innerHTML = multi.html;
+			multi.hydrate();
+			const rebuilt = multiFields(env.root);
+			let restored = 0;
+			for (const [index, key] of multi.keys.entries()) {
+				if (cachedKeys.has(key)) {
+					expect(rebuilt[index]!.value).toBe(expected[index]!);
+					restored++;
+				} else {
+					expect(rebuilt[index]!.value).toBe("1000");
+				}
+			}
+			expect(restored).toBe(128);
+			expect(env.store.size).toBe(129);
+		}
+	});
+
+	test("50 rebuilds and project/session switches stay bounded with inert destroyed controls", () => {
+		const env = createEnv();
+		let notifications = 0;
+		const onInteractionChange = () => {
+			notifications++;
+		};
+		let documentAdds = 0;
+		let documentRemoves = 0;
+		let windowAdds = 0;
+		let windowRemoves = 0;
+		const documentTarget = env.document as Document;
+		const windowTarget = env.window;
+		const originalDocumentAdd = documentTarget.addEventListener.bind(documentTarget);
+		const originalDocumentRemove = documentTarget.removeEventListener.bind(documentTarget);
+		const originalWindowAdd = windowTarget.addEventListener.bind(windowTarget);
+		const originalWindowRemove = windowTarget.removeEventListener.bind(windowTarget);
+		documentTarget.addEventListener = ((...args: Parameters<Document["addEventListener"]>) => {
+			documentAdds++;
+			return originalDocumentAdd(...args);
+		}) as Document["addEventListener"];
+		documentTarget.removeEventListener = ((...args: Parameters<Document["removeEventListener"]>) => {
+			documentRemoves++;
+			return originalDocumentRemove(...args);
+		}) as Document["removeEventListener"];
+		windowTarget.addEventListener = ((...args: Parameters<Window["addEventListener"]>) => {
+			windowAdds++;
+			return originalWindowAdd(...args);
+		}) as Window["addEventListener"];
+		windowTarget.removeEventListener = ((...args: Parameters<Window["removeEventListener"]>) => {
+			windowRemoves++;
+			return originalWindowRemove(...args);
+		}) as Window["removeEventListener"];
+
+		try {
+			let scope: AnswerScope = { ...defaultScope, projectId: "stress-project-0", sessionId: "stress-session-0", entryId: "stress-f11" };
+			let expected = "1000";
+			let previousField: (HTMLElement & { value?: string }) | undefined;
+			for (let index = 0; index < 50; index++) {
+				const kind = index % 3;
+				if (index > 0) {
+					if (kind === 1) scope = { ...scope, projectId: `stress-project-${index}` };
+					else if (kind === 2) scope = { ...scope, sessionId: `stress-session-${index}` };
+				}
+				const rendered = renderArticle(env, fence(numberCard), scope, true);
+				const registry = new Map<string, MountBlock>(rendered.mountBlocks.map(block => [block.key, block]));
+				disposeIntelligentUiWithin(env.root);
+				env.root.innerHTML = rendered.html;
+				hydrateIntelligentUi(env.root, {
+					doc: env.document,
+					store: env.store,
+					resolve: key => registry.get(key),
+					pruneStore: true,
+					onInteractionChange,
+				});
+				const field = numberField(env.root);
+				if (index > 0) expect(field.value).toBe(kind === 0 ? expected : "1000");
+				expect(env.store.size).toBe(1);
+				expect(intelligentUiActiveInstanceCount()).toBe(1);
+				expect(isIntelligentUiInteracting()).toBe(false);
+
+				const nextValue = String(300 + index);
+				setField(env, field, nextValue);
+				expected = nextValue;
+				expect(field.value).toBe(nextValue);
+
+				if (previousField) {
+					const beforeNotifications = notifications;
+					previousField.value = "999";
+					fire(env, previousField, "input");
+					fire(env, previousField, "focus");
+					fire(env, previousField, "blur");
+					expect(numberField(env.root).value).toBe(nextValue);
+					expect(env.store.size).toBe(1);
+					expect(notifications).toBe(beforeNotifications);
+					expect(isIntelligentUiInteracting()).toBe(false);
+				}
+				const cardRoot = env.root.querySelector("[data-zui-card]") as HTMLElement;
+				firePointer(env, cardRoot, "pointerdown", index + 1);
+				expect(isIntelligentUiInteracting()).toBe(true);
+				firePointer(env, cardRoot, "pointerup", index + 1);
+				expect(isIntelligentUiInteracting()).toBe(false);
+				// Document listeners for the single live card are replaced, not accumulated.
+				expect(documentAdds - documentRemoves).toBe(5);
+				expect(windowAdds - windowRemoves).toBe(1);
+				previousField = numberField(env.root);
+			}
+
+			disposeIntelligentUiWithin(env.root);
+			env.root.innerHTML = renderText("普通回答", scope).html;
+			hydrateIntelligentUi(env.root, {
+				doc: env.document,
+				store: env.store,
+				resolve: () => undefined,
+				pruneStore: true,
+				onInteractionChange,
+			});
+			expect(env.store.size).toBe(0);
+			expect(intelligentUiActiveInstanceCount()).toBe(0);
+			expect(documentAdds - documentRemoves).toBe(0);
+			expect(windowAdds - windowRemoves).toBe(0);
+			const settled = notifications;
+			previousField!.value = "888";
+			fire(env, previousField!, "input");
+			fire(env, previousField!, "focus");
+			expect(isIntelligentUiInteracting()).toBe(false);
+			expect(notifications).toBe(settled);
+		} finally {
+			documentTarget.addEventListener = originalDocumentAdd as Document["addEventListener"];
+			documentTarget.removeEventListener = originalDocumentRemove as Document["removeEventListener"];
+			windowTarget.addEventListener = originalWindowAdd as Window["addEventListener"];
+			windowTarget.removeEventListener = originalWindowRemove as Window["removeEventListener"];
+		}
 	});
 });
 

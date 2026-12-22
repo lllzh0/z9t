@@ -199,10 +199,12 @@ import { renderAssistantAnswer, type MountBlock } from "./intelligent-ui/answer"
 import { patchAnswerEntry } from "./intelligent-ui/patch";
 import {
 	captureIntelligentUiFocus,
+	confirmedCardStates,
 	disposeIntelligentUiWithin,
 	hydrateIntelligentUi,
 	IntelligentUiStore,
 	isIntelligentUiInteracting,
+	reconcileConfirmedCardStates,
 	restoreIntelligentUiFocus,
 } from "./intelligent-ui/runtime";
 
@@ -3422,8 +3424,10 @@ function renderLiveEntries(updates: TranscriptEntry[]): boolean {
 		const focused = transcript.contains(active) ? active?.getAttribute("data-entry-id") : undefined;
 		const id = transcript.contains(active) ? active?.id : undefined;
 		const cardFocus = captureIntelligentUiFocus(document, transcript);
+		const previousCards = confirmedCardStates(transcript);
 		disposeIntelligentUiWithin(transcript);
 		transcript.innerHTML = liveTranscriptContent();
+		reconcileConfirmedCardStates(intelligentUiStore, previousCards, confirmedCardStates(transcript));
 		restoreToolReadingPosition(transcript, position);
 		hydrateIntelligentUiRoot(transcript, false);
 		pruneIntelligentUiRegistry(appRoot);
@@ -3450,7 +3454,7 @@ function renderLiveEntries(updates: TranscriptEntry[]): boolean {
 				container.innerHTML = html;
 				const nextEntry = container.firstElementChild as HTMLElement | null;
 				const cardFocus = captureIntelligentUiFocus(document, current);
-				const answer = nextEntry ? patchAnswerEntry(current, nextEntry) : undefined;
+				const answer = nextEntry ? patchAnswerEntry(current, nextEntry, intelligentUiStore) : undefined;
 				if (answer) {
 					// Kept card nodes stay in place; only new placeholders are hydrated.
 					hydrateIntelligentUiRoot(answer, false);
