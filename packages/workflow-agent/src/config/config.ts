@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 const { copyFile, mkdir } = fs;
 import { randomUUID } from "node:crypto";
 import type { Api, ThinkingConfig } from "@oh-my-pi/pi-ai";
+import type { UiMode } from "@z9t/workflow-ui-protocol";
 import { getModelsConfigSchemaBundle } from "@oh-my-pi/pi-coding-agent/config/models-config-schema-bundle";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { atomicJson, readJson, record } from "../storage.ts";
@@ -36,6 +37,8 @@ export interface ModelConfig {
 
 export interface Config {
 	version: 1;
+	/** Shared workbench defaults that are not part of a preset's capability surface. */
+	workbench?: { answerUi?: UiMode };
 	/**
 	 * Optional explicit model connection. When omitted, z9t uses OMP's native
 	 * model registry and the product credential store (`z9t login` or `/login`).
@@ -69,6 +72,7 @@ export const EXPLICIT_MODEL_LOGIN_HINT =
 export function defaultConfig(): Config {
 	return {
 		version: 1,
+		workbench: { answerUi: "auto" },
 		resources: { instructions: [], skills: [], extensions: [], appendSystem: [] },
 		permissions: { readRoots: [], writeRoots: [], allowNetwork: true },
 		search: { provider: "tavily", apiKeyEnv: "TAVILY_API_KEY", maxResults: 5 },
@@ -230,6 +234,13 @@ export function validateConfig(input: unknown): Config {
 	)
 		throw new Error("sandbox.allowedDomains 无效");
 	record(raw.mcpServers, "mcpServers");
+	if (raw.workbench !== undefined) {
+		const workbench = record(raw.workbench, "workbench");
+		if (Object.keys(workbench).some(key => key !== "answerUi")) throw new Error("workbench 有不支持的字段");
+		const answerUi = workbench.answerUi;
+		if (answerUi !== undefined && answerUi !== "plain" && answerUi !== "auto" && answerUi !== "rich")
+			throw new Error("workbench.answerUi 只能是 plain、auto 或 rich");
+	}
 	return raw as unknown as Config;
 }
 

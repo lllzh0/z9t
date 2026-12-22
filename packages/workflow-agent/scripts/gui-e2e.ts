@@ -352,7 +352,10 @@ class CdpSession {
 		const response = await new Promise<Record<string, unknown>>((resolve, reject) => {
 			const timer = setTimeout(() => {
 				this.#pending.delete(id);
-				reject(new Error(`CDP ${method} 超时`));
+				const detail = method === "Runtime.evaluate" && typeof params.expression === "string"
+					? `：${params.expression.slice(0, 180)}`
+					: "";
+				reject(new Error(`CDP ${method} 超时${detail}`));
 			}, 30_000);
 			this.#pending.set(id, message => {
 				clearTimeout(timer);
@@ -916,6 +919,12 @@ async function browserLeg(url: string, outDir: string, workspace: string): Promi
 		await verifySessionCommands(cdp);
 		await verifyComposerSettings(cdp);
 		await verifyFullAccessConfirmation(cdp);
+		await verifyIntelligentUiCard(cdp);
+		await verifyIntelligentUiTabs(cdp);
+		await verifyIntelligentUiGrid(cdp);
+		await verifyIntelligentUiToolInsertion(cdp);
+		await verifyIntelligentUiToolFailureClaim(cdp);
+		await verifyIntelligentUiMatrixAndA11y(cdp);
 
 		for (const width of [1440, 1024, 768, 390, 320]) {
 			await cdp.call("Emulation.setDeviceMetricsOverride", {
@@ -978,6 +987,815 @@ async function browserLeg(url: string, outDir: string, workspace: string): Promi
 		await fs.rm(profile, { recursive: true, force: true }).catch(() => {});
 	}
 	return evidence;
+}
+
+async function verifyIntelligentUiCard(cdp: CdpSession): Promise<void> {
+	await setDraftWithReceipt(cdp, intelligentUiPrompt);
+	await cdp.evaluate(`document.querySelector("#composer").requestSubmit()`);
+	await cdp.waitFor(
+		`(() => {
+			const card = [...document.querySelectorAll(".zui-card")].at(-1);
+			return !!card && card.querySelector(".zui-metric-number")?.textContent === "20";
+		})()`,
+		30_000,
+		"浏览器挂载智能卡片",
+	);
+	pass("浏览器: 助手回复挂载 Material 3 交互卡片");
+
+	const interaction = (await cdp.evaluate<Record<string, unknown>>(`(() => {
+		const card = [...document.querySelectorAll(".zui-card")].at(-1);
+		window.__zuiCard = card;
+		window.__zuiChatSends = window.e2eSent.filter(item => item.command?.type === "chat.submit").length;
+		card.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+		const metric = () => card.querySelector(".zui-metric-number").textContent;
+		const slider = card.querySelector("md-slider");
+		slider.value = 5000;
+		slider.dispatchEvent(new Event("input", { bubbles: true }));
+		const afterSlide = metric();
+		const field = card.querySelector("md-outlined-text-field");
+		field.value = "0.";
+		field.dispatchEvent(new Event("input", { bubbles: true }));
+		const draftError = card.querySelector(".zui-control-error").textContent;
+		const staleVisible = !card.querySelector(".zui-metric-stale").hasAttribute("hidden");
+		const afterInvalid = metric();
+		field.value = "0.03";
+		field.dispatchEvent(new Event("input", { bubbles: true }));
+		const afterPrice = metric();
+		const select = card.querySelector("md-outlined-select");
+		const initialSelectText = select.displayText;
+		select.value = "12";
+		select.dispatchEvent(new Event("change", { bubbles: true }));
+		const afterYear = metric();
+		const styles = getComputedStyle(card);
+		const beforeReset = metric();
+		card.querySelector(".zui-reset").click();
+		return {
+			afterSlide,
+			draftError,
+			staleVisible,
+			afterInvalid,
+			afterPrice,
+			afterYear,
+			beforeReset,
+			afterReset: metric(),
+			sliderReset: slider.value,
+			initialSelectText,
+			resetSelectText: select.displayText,
+			borderRadius: styles.borderRadius,
+			background: styles.backgroundColor,
+		};
+	})()`)) ?? {};
+	if (
+		interaction.afterSlide !== "100" ||
+		interaction.afterInvalid !== "100" ||
+		interaction.afterPrice !== "150" ||
+		interaction.afterYear !== "1,800" ||
+		interaction.beforeReset !== "1,800" ||
+		interaction.afterReset !== "20" ||
+		Number(interaction.sliderReset) !== 1000
+	)
+		throw new Error(`卡片试算结果不符：${JSON.stringify(interaction)}`);
+	if (!String(interaction.draftError ?? "").length || interaction.staleVisible !== true)
+		throw new Error(`非法草稿没有保留旧值提示：${JSON.stringify(interaction)}`);
+	pass("浏览器: 滑块、数字框、下拉联动、非法草稿提示和重置");
+	if (!String(interaction.borderRadius ?? "").match(/[1-9]/) || interaction.background === "rgba(0, 0, 0, 0)")
+		throw new Error(`卡片未应用 Material 3 主题：${JSON.stringify(interaction)}`);
+	if (interaction.initialSelectText !== "每月" || interaction.resetSelectText !== "每月")
+		throw new Error(`下拉框没有显示已选选项：${JSON.stringify(interaction)}`);
+
+	await cdp.waitFor(
+		`(() => {
+			const entries = [...document.querySelectorAll(".chat .role-assistant .entry-text")];
+			const hasTail = entries.some(entry => entry.textContent.includes("后续正文继续出现"));
+			const card = [...document.querySelectorAll(".zui-card")].at(-1);
+			return hasTail && !!card && card === window.__zuiCard
+				&& window.e2eSent.filter(item => item.command?.type === "chat.submit").length === window.__zuiChatSends;
+		})()`,
+		30_000,
+		"卡片交互期间流式更新不替换卡片节点且不触发聊天发送",
+	);
+	pass("浏览器: 流式更新保留已挂载卡片节点，交互无新增请求");
+	await cdp.evaluate(`window.__zuiCard.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }))`);
+	await cdp.waitFor(
+		`document.querySelector(".session.active .status-idle") !== null`,
+		30_000,
+		"释放交互后补做延迟刷新并回到空闲",
+	);
+
+	const menuResult = (await cdp.evaluate<Record<string, unknown>>(`(() => {
+		const card = [...document.querySelectorAll(".zui-card")].at(-1);
+		window.__zuiCard = card;
+		card.querySelector('[data-zui-action="toggle-text"]').click();
+		const bodyHidden = card.querySelector(".zui-card-body").hasAttribute("hidden");
+		const textView = card.querySelector(".zui-text-output");
+		const textShown = !textView.hasAttribute("hidden");
+		const text = textView.textContent;
+		card.querySelector('[data-zui-action="toggle-text"]').click();
+		card.querySelector('[data-zui-action="toggle-raw"]').click();
+		const raw = card.querySelector(".zui-raw-text");
+		const rawShown = !raw.hasAttribute("hidden");
+		const rawText = raw.textContent;
+		card.querySelector('[data-zui-action="toggle-raw"]').click();
+		return { bodyHidden, textShown, text, rawShown, rawText };
+	})()`)) ?? {};
+	if (
+		menuResult.bodyHidden !== true ||
+		menuResult.textShown !== true ||
+		!String(menuResult.text ?? "").includes("预计费用：20 USD") ||
+		menuResult.rawShown !== true ||
+		!String(menuResult.rawText ?? "").includes('"type": "stack"')
+	)
+		throw new Error(`文字/原文切换异常：${JSON.stringify(menuResult)}`);
+	pass("浏览器: 卡片可切换文字版和查看原文");
+
+	// A full shell render (opening the project panel) restores card state from the store.
+	const rebuild = (await cdp.evaluate<Record<string, unknown>>(`(() => {
+		const card = window.__zuiCard;
+		const slider = card.querySelector("md-slider");
+		slider.value = 5000;
+		slider.dispatchEvent(new Event("input", { bubbles: true }));
+		const draft = document.querySelector("#draft");
+		draft.value = "卡片重建时保留的草稿";
+		draft.dispatchEvent(new Event("input", { bubbles: true }));
+		const sends = window.e2eSent.filter(item => item.command?.type === "chat.submit").length;
+		document.querySelector("#project-capsule")?.click();
+		return { sends, metric: card.querySelector(".zui-metric-number").textContent };
+	})()`)) ?? {};
+	await cdp.waitFor(
+		`(() => {
+			const card = [...document.querySelectorAll(".zui-card")].at(-1);
+			return !!card && card !== window.__zuiCard
+				&& card.querySelector(".zui-metric-number")?.textContent === "100"
+				&& Number(card.querySelector("md-slider")?.value) === 5000
+				&& document.querySelector("#draft")?.value === "卡片重建时保留的草稿";
+		})()`,
+		15_000,
+		"整页重建后恢复卡片值、草稿和交互状态",
+	);
+	if ((await cdp.evaluate<number>(`window.e2eSent.filter(item => item.command?.type === "chat.submit").length`)) !== rebuild.sends)
+		throw new Error("卡片重建触发了聊天发送");
+	await cdp.evaluate(`document.querySelector("#close-panel")?.click()`);
+	await cdp.waitFor(`!document.querySelector(".project-panel")`, 15_000, "关闭项目面板");
+	pass("浏览器: 全量刷新后恢复卡片状态与未发送草稿");
+
+	// Text contrast stays readable in both themes, including Material controls.
+	const contrastScript = `(() => {
+		const parse = value => {
+			const match = /rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/.exec(value ?? "");
+			return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
+		};
+		const luminance = rgb => {
+			const [r, g, b] = rgb.map(channel => {
+				const value = channel / 255;
+				return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+			});
+			return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+		};
+		const ratio = (foreground, background) => {
+			const fg = parse(foreground);
+			const bg = parse(background);
+			if (!fg || !bg) return 0;
+			const [light, dark] = [luminance(fg), luminance(bg)].sort((a, b) => b - a);
+			return (light + 0.05) / (dark + 0.05);
+		};
+		const card = [...document.querySelectorAll(".zui-card")].at(-1);
+		const cardBg = getComputedStyle(card).backgroundColor;
+		const metric = card.querySelector(".zui-metric");
+		const title = card.querySelector(".zui-card-title");
+		const number = card.querySelector(".zui-metric-number");
+		const field = card.querySelector("md-outlined-text-field");
+		const input = field?.shadowRoot?.querySelector("input");
+		const fieldColor = input ? getComputedStyle(input).color : getComputedStyle(field).color;
+		const select = card.querySelector("md-outlined-select");
+		const selectLabel = select?.shadowRoot?.querySelector("#label");
+		const selectColor = selectLabel ? getComputedStyle(selectLabel).color : getComputedStyle(select).color;
+		const controlValue = card.querySelector(".zui-control-value");
+		return {
+			theme: document.documentElement.dataset.theme ?? "system",
+			cardBg,
+			bodyBg: getComputedStyle(document.body).backgroundColor,
+			cardColor: getComputedStyle(card).color,
+			varLow: getComputedStyle(document.documentElement).getPropertyValue("--md-sys-color-surface-container-low").trim(),
+			cardVar: getComputedStyle(card).getPropertyValue("--md-sys-color-surface-container-low").trim(),
+			cardStyle: card.getAttribute("style"),
+			cardParent: card.closest(".entry")?.className ?? "",
+			cardTag: card.tagName,
+			cardOpacity: getComputedStyle(card).opacity,
+			htmlAttr: document.documentElement.getAttribute("data-theme"),
+			title: ratio(getComputedStyle(title).color, cardBg),
+			metric: ratio(getComputedStyle(number).color, getComputedStyle(metric).backgroundColor),
+			field: ratio(fieldColor, cardBg),
+			select: ratio(selectColor, cardBg),
+			control: ratio(getComputedStyle(controlValue).color, cardBg),
+		};
+	})()`;
+	const firstTheme = (await cdp.evaluate<Record<string, unknown>>(contrastScript)) ?? {};
+	await cdp.evaluate(`document.querySelector("#theme-toggle")?.shadowRoot?.querySelector("button")?.click()`);
+	await Bun.sleep(120);
+	const secondTheme = (await cdp.evaluate<Record<string, unknown>>(contrastScript)) ?? {};
+	await cdp.evaluate(`document.querySelector("#theme-toggle")?.shadowRoot?.querySelector("button")?.click()`);
+	await Bun.sleep(120);
+	const contrastKeys = ["title", "metric", "field", "select", "control"] as const;
+	for (const [label, sample] of [
+		["first", firstTheme],
+		["second", secondTheme],
+	] as const) {
+		for (const key of contrastKeys) {
+			if (Number(sample[key]) < 4.5)
+				throw new Error(`卡片文字对比度不足(${label}/${key})：${JSON.stringify({ firstTheme, secondTheme })}`);
+		}
+	}
+	if (firstTheme.cardBg === secondTheme.cardBg) throw new Error("卡片没有随明暗主题切换背景");
+	pass(
+		"浏览器: 卡片与输入控件在明暗主题下的文字对比度",
+		`输入框 ${Number(firstTheme.field).toFixed(1)}/${Number(secondTheme.field).toFixed(1)}，下拉 ${Number(firstTheme.select).toFixed(1)}/${Number(secondTheme.select).toFixed(1)}`,
+	);
+
+	// Return the last card to defaults and clear the composer draft for later steps.
+	await cdp.evaluate(`(() => {
+		const card = [...document.querySelectorAll(".zui-card")].at(-1);
+		card?.querySelector(".zui-reset")?.click();
+		const draft = document.querySelector("#draft");
+		if (draft?.value === "卡片重建时保留的草稿") {
+			draft.value = "";
+			draft.dispatchEvent(new Event("input", { bubbles: true }));
+		}
+	})()`);
+}
+
+async function pressKey(cdp: CdpSession, key: string, code: string, keyCode: number): Promise<void> {
+	const text = key === "Enter" ? "\r" : key === " " ? " " : undefined;
+	await cdp.call("Input.dispatchKeyEvent", {
+		type: text === undefined ? "rawKeyDown" : "keyDown",
+		key,
+		code,
+		windowsVirtualKeyCode: keyCode,
+		nativeVirtualKeyCode: keyCode,
+		...(text === undefined ? {} : { text }),
+	});
+	await cdp.call("Input.dispatchKeyEvent", {
+		type: "keyUp",
+		key,
+		code,
+		windowsVirtualKeyCode: keyCode,
+		nativeVirtualKeyCode: keyCode,
+	});
+}
+
+async function verifyIntelligentUiTabs(cdp: CdpSession): Promise<void> {
+	await setDraftWithReceipt(cdp, intelligentUiTabsPrompt);
+	await cdp.evaluate(`document.querySelector("#composer").requestSubmit()`);
+	await cdp.waitFor(
+		`(() => {
+			const card = [...document.querySelectorAll(".zui-card")].at(-1);
+			return !!card && !!card.querySelector(".zui-tabs")
+				&& card.querySelectorAll(".zui-tabpanel").length === 2
+				&& card.querySelectorAll(".zui-bar-row").length === 3
+				&& card.querySelectorAll(".zui-sortable tbody tr").length === 3;
+		})()`,
+		30_000,
+		"浏览器挂载样例 B 标签页卡片",
+	);
+	await cdp.waitFor(`document.querySelector(".session.active .status-idle") !== null`, 15_000, "标签页回合结束");
+	pass("浏览器: 样例 B 标签页/柱状图/表格挂载");
+
+	const switchTab = async (index: number): Promise<void> => {
+		await cdp.evaluate(`(() => {
+			const card = [...document.querySelectorAll(".zui-card")].at(-1);
+			const tab = card.querySelectorAll("md-secondary-tab")[${index}];
+			const target = tab?.shadowRoot?.querySelector(".button") ?? tab;
+			target?.click();
+		})()`);
+		await cdp.waitFor(
+			`(() => {
+				const card = [...document.querySelectorAll(".zui-card")].at(-1);
+				const panels = [...card.querySelectorAll(".zui-tabpanel")];
+				return !panels[${index}].hasAttribute("hidden")
+					&& panels.every((panel, panelIndex) => panelIndex === ${index} || panel.hasAttribute("hidden"));
+			})()`,
+			5_000,
+			`切换到第 ${index + 1} 个标签页`,
+		);
+	};
+	await cdp.evaluate(`window.__zuiTabsCard = [...document.querySelectorAll(".zui-card")].at(-1)`);
+	await switchTab(1);
+	const firstData = (await cdp.evaluate<Record<string, unknown>>(`(() => {
+		const card = window.__zuiTabsCard;
+		const rows = [...card.querySelectorAll(".zui-sortable tbody tr")].map(row =>
+			[...row.querySelectorAll("td")].map(cell => cell.textContent.trim()));
+		const headers = [...card.querySelectorAll(".zui-sortable th")];
+		const hiddenPanel = card.querySelectorAll(".zui-tabpanel")[0];
+		const hiddenButton = hiddenPanel?.querySelector("button");
+		return {
+			rows,
+			sort: headers.map(header => header.getAttribute("aria-sort")),
+			hiddenFocusable: hiddenButton ? hiddenButton.getClientRects().length > 0 : false,
+		};
+	})()`)) ?? {};
+	if (
+		JSON.stringify(firstData.rows) !== JSON.stringify([["A", "120"], ["B", "95"], ["C", "80"]]) ||
+		JSON.stringify(firstData.sort) !== JSON.stringify(["none", "none"]) ||
+		firstData.hiddenFocusable !== false
+	)
+		throw new Error(`样例 B 数据页初始状态异常：${JSON.stringify(firstData)}`);
+
+	// Table header sorting: ascending, descending, original; state survives tab switches.
+	const sortState = async (): Promise<Record<string, unknown>> =>
+		(await cdp.evaluate<Record<string, unknown>>(`(() => {
+			const card = window.__zuiTabsCard;
+			return {
+				rows: [...card.querySelectorAll(".zui-sortable tbody tr")].map(row =>
+					[...row.querySelectorAll("td")].map(cell => cell.textContent.trim())),
+				sort: [...card.querySelectorAll(".zui-sortable th")].map(header => header.getAttribute("aria-sort")),
+				icons: [...card.querySelectorAll(".zui-sort-icon")].map(icon => icon.textContent),
+			};
+		})()`)) ?? {};
+	await cdp.evaluate(`window.__zuiTabsCard.querySelectorAll(".zui-sort-button")[1].click()`);
+	const ascending = await sortState();
+	expectRowOrder(ascending.rows, ["C", "80", "B", "95", "A", "120"], "表格升序");
+	if (JSON.stringify(ascending.sort) !== JSON.stringify(["none", "ascending"]))
+		throw new Error(`表格升序 aria-sort 异常：${JSON.stringify(ascending)}`);
+	await switchTab(0);
+	await switchTab(1);
+	const afterSwitch = await sortState();
+	if (JSON.stringify(afterSwitch.rows) !== JSON.stringify(ascending.rows) || JSON.stringify(afterSwitch.sort) !== JSON.stringify(ascending.sort))
+		throw new Error("切换标签页后表格排序状态丢失");
+	// Keyboard sorting on the focused header button.
+	await cdp.evaluate(`window.__zuiTabsCard.querySelectorAll(".zui-sort-button")[1].focus()`);
+	await pressKey(cdp, "Enter", "Enter", 13);
+	const descending = await cdp.waitFor(
+		`(() => {
+			const card = window.__zuiTabsCard;
+			const sort = [...card.querySelectorAll(".zui-sortable th")].map(header => header.getAttribute("aria-sort"));
+			if (sort[1] !== "descending") return null;
+			return { rows: [...card.querySelectorAll(".zui-sortable tbody tr")].map(row =>
+				[...row.querySelectorAll("td")].map(cell => cell.textContent.trim())), sort };
+		})()`,
+		5_000,
+		"键盘 Enter 切换表格降序",
+	) as Record<string, unknown>;
+	expectRowOrder(descending.rows, ["A", "120", "B", "95", "C", "80"], "表格降序");
+	await cdp.evaluate(`window.__zuiTabsCard.querySelectorAll(".zui-sort-button")[1].focus()`);
+	await pressKey(cdp, " ", "Space", 32);
+	const original = await cdp.waitFor(
+		`(() => {
+			const card = window.__zuiTabsCard;
+			const sort = [...card.querySelectorAll(".zui-sortable th")].map(header => header.getAttribute("aria-sort"));
+			if (sort[1] !== "none") return null;
+			return { rows: [...card.querySelectorAll(".zui-sortable tbody tr")].map(row =>
+				[...row.querySelectorAll("td")].map(cell => cell.textContent.trim())), sort };
+		})()`,
+		5_000,
+		"键盘 Space 恢复表格原序",
+	) as Record<string, unknown>;
+	expectRowOrder(original.rows, ["A", "120", "B", "95", "C", "80"], "表格原序");
+
+	// Tabs keyboard: focus the active tab and move with ArrowLeft/ArrowRight.
+	await cdp.evaluate(`(() => {
+		const tab = window.__zuiTabsCard.querySelectorAll("md-secondary-tab")[1];
+		(tab?.shadowRoot?.querySelector("[tabindex]") ?? tab)?.focus();
+	})()`);
+	await pressKey(cdp, "ArrowLeft", "ArrowLeft", 37);
+	const keyboardTab = await cdp.waitFor(
+		`(() => {
+			const card = window.__zuiTabsCard;
+			const tabs = card.querySelector("md-tabs");
+			const panels = [...card.querySelectorAll(".zui-tabpanel")];
+			return !panels[0].hasAttribute("hidden") && panels[1].hasAttribute("hidden") && tabs.activeTabIndex === 0
+				? true
+				: null;
+		})()`,
+		5_000,
+		"键盘方向键切换标签页",
+	);
+	if (keyboardTab !== true) throw new Error("方向键没有切回第一个标签页");
+
+	// Reset restores initial tab and original table order.
+	await switchTab(1);
+	await cdp.evaluate(`window.__zuiTabsCard.querySelectorAll(".zui-sort-button")[1].click()`);
+	await cdp.evaluate(`window.__zuiTabsCard.querySelector(".zui-reset").click()`);
+	const resetState = await cdp.waitFor(
+		`(() => {
+			const card = window.__zuiTabsCard;
+			const panels = [...card.querySelectorAll(".zui-tabpanel")];
+			const sort = [...card.querySelectorAll(".zui-sortable th")].map(header => header.getAttribute("aria-sort"));
+			if (panels[0].hasAttribute("hidden") || !panels[1].hasAttribute("hidden") || sort[1] !== "none") return null;
+			return { rows: [...card.querySelectorAll(".zui-sortable tbody tr")].map(row =>
+				[...row.querySelectorAll("td")].map(cell => cell.textContent.trim())) };
+		})()`,
+		5_000,
+		"重置恢复初始标签页和表格原序",
+	) as Record<string, unknown>;
+	expectRowOrder(resetState.rows, ["A", "120", "B", "95", "C", "80"], "重置后表格原序");
+	pass("浏览器: 样例 B 标签页、柱状图、表格三次排序/键盘操作与重置");
+}
+
+function expectRowOrder(rows: unknown, expected: string[], label: string): void {
+	const flattened = Array.isArray(rows) ? rows.flat().map(value => String(value)) : [];
+	if (JSON.stringify(flattened) !== JSON.stringify(expected))
+		throw new Error(`${label}异常：${JSON.stringify(rows)}`);
+}
+
+async function verifyIntelligentUiGrid(cdp: CdpSession): Promise<void> {
+	await setDraftWithReceipt(cdp, intelligentUiGridPrompt);
+	await cdp.evaluate(`document.querySelector("#composer").requestSubmit()`);
+	await cdp.waitFor(
+		`(() => {
+			const card = [...document.querySelectorAll(".zui-card")].at(-1);
+			return !!card && !!card.querySelector(".zui-grid")
+				&& card.querySelectorAll(".zui-line-point").length === 4
+				&& card.querySelectorAll(".zui-legend-item").length === 2
+				&& !!card.querySelector(".zui-collapse");
+		})()`,
+		30_000,
+		"浏览器挂载样例 C 网格卡片",
+	);
+	await cdp.waitFor(`document.querySelector(".session.active .status-idle") !== null`, 15_000, "网格回合结束");
+	const grid = (await cdp.evaluate<Record<string, unknown>>(`(() => {
+		const card = [...document.querySelectorAll(".zui-card")].at(-1);
+		window.__zuiGridCard = card;
+		const metric = card.querySelector(".zui-metric");
+		const legend = [...card.querySelectorAll(".zui-legend-item")].map(item => item.textContent.trim());
+		const lineLabels = [...card.querySelectorAll(".zui-line-label")].map(item => item.textContent.trim());
+		const details = card.querySelector(".zui-collapse");
+		const text = details.querySelector(".zui-text");
+		return {
+			metric: metric.querySelector(".zui-metric-number")?.textContent,
+			unit: metric.querySelector(".zui-metric-unit")?.textContent,
+			legend,
+			total: card.querySelector(".zui-chart-total")?.textContent,
+			lineLabels,
+			linePoints: [...card.querySelectorAll(".zui-line-point")].map(point => point.getAttribute("data-label")),
+			gridColsAttribute: card.querySelector(".zui-grid")?.getAttribute("data-cols"),
+			collapsed: !details.hasAttribute("open"),
+			hiddenTextVisible: text ? text.getClientRects().length > 0 : false,
+			detailsTitle: details.querySelector("summary")?.textContent,
+		};
+	})()`)) ?? {};
+	if (
+		grid.metric !== "75" ||
+		grid.unit !== "%" ||
+		grid.total !== "合计：40" ||
+		!Array.isArray(grid.legend) ||
+		!String(grid.legend[0]).includes("已完成") ||
+		!String(grid.legend[0]).includes("30") ||
+		!String(grid.legend[0]).includes("75%") ||
+		!String(grid.legend[1]).includes("待处理") ||
+		!String(grid.legend[1]).includes("10") ||
+		!String(grid.legend[1]).includes("25%") ||
+		JSON.stringify(grid.lineLabels) !== JSON.stringify(["第 1 周", "第 2 周", "第 3 周", "第 4 周"]) ||
+		JSON.stringify(grid.linePoints) !== JSON.stringify(["第 1 周", "第 2 周", "第 3 周", "第 4 周"]) ||
+		grid.gridColsAttribute !== "3" ||
+		grid.collapsed !== true ||
+		grid.detailsTitle !== "统计口径"
+	)
+		throw new Error(`样例 C 网格/环形图/折线图初始状态异常：${JSON.stringify(grid)}`);
+
+	// Expand with mouse, then toggle with keyboard and keep focus on the summary.
+	await cdp.evaluate(`window.__zuiGridCard.querySelector(".zui-collapse summary").click()`);
+	await cdp.waitFor(
+		`(() => {
+			const details = window.__zuiGridCard.querySelector(".zui-collapse");
+			const text = details.querySelector(".zui-text");
+			return details.hasAttribute("open") && text && text.getClientRects().length > 0
+				&& text.textContent.includes("按本月首次登记的 40 项任务计算");
+		})()`,
+		5_000,
+		"展开统计口径",
+	);
+	await cdp.evaluate(`window.__zuiGridCard.querySelector(".zui-collapse summary").focus()`);
+	await pressKey(cdp, " ", "Space", 32);
+	await cdp.waitFor(
+		`!window.__zuiGridCard.querySelector(".zui-collapse").hasAttribute("open")
+			&& document.activeElement === window.__zuiGridCard.querySelector(".zui-collapse summary")`,
+		5_000,
+		"键盘 Space 折叠并保留标题焦点",
+	);
+	await pressKey(cdp, "Enter", "Enter", 13);
+	await cdp.waitFor(
+		`window.__zuiGridCard.querySelector(".zui-collapse").hasAttribute("open")
+			&& document.activeElement === window.__zuiGridCard.querySelector(".zui-collapse summary")`,
+		5_000,
+		"键盘 Enter 展开并保留标题焦点",
+	);
+	await cdp.evaluate(`window.__zuiGridCard.querySelector(".zui-reset").click()`);
+	await cdp.waitFor(
+		`!window.__zuiGridCard.querySelector(".zui-collapse").hasAttribute("open")`,
+		5_000,
+		"重置折叠状态",
+	);
+	pass("浏览器: 样例 C 网格/环形图/折线图/折叠键盘与重置");
+}
+
+async function findSampleACardExpression(): Promise<string> {
+	return `[...document.querySelectorAll(".zui-card")].findLast(card => card.querySelector("md-slider") && card.querySelector("md-outlined-text-field"))`;
+}
+
+async function verifyIntelligentUiToolInsertion(cdp: CdpSession): Promise<void> {
+	const aCard = await findSampleACardExpression();
+	await cdp.evaluate(`(() => {
+		const card = ${aCard};
+		window.__zuiToolCard = card;
+		card.querySelector(".zui-reset").click();
+		const slider = card.querySelector("md-slider");
+		slider.value = 5000;
+		slider.dispatchEvent(new Event("input", { bubbles: true }));
+		window.__zuiToolRowsBefore = document.querySelectorAll(".tool-row").length;
+		card.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+		const draft = document.querySelector("#draft");
+		draft.value = ${JSON.stringify(intelligentUiToolPrompt)};
+		draft.dispatchEvent(new Event("input", { bubbles: true }));
+		window.__zuiToolSubmitsBefore = window.e2eSent.filter(item => item.command?.type === "chat.submit").length;
+		document.querySelector("#composer").requestSubmit();
+	})()`);
+	await cdp.waitFor(
+		`window.e2eSent.filter(item => item.command?.type === "chat.submit").length > window.__zuiToolSubmitsBefore`,
+		10_000,
+		"拖动期间发送工具结果测试消息",
+	);
+	await Bun.sleep(1_800);
+	const duringDrag = (await cdp.evaluate<Record<string, unknown>>(`(() => {
+		const card = window.__zuiToolCard;
+		const current = ${aCard};
+		return {
+			sameNode: current === card && card.isConnected,
+			metric: card.querySelector(".zui-metric-number")?.textContent,
+			sliderValue: card.querySelector("md-slider")?.value,
+			toolRows: document.querySelectorAll(".tool-row").length,
+			rowsBefore: window.__zuiToolRowsBefore,
+		};
+	})()`)) ?? {};
+	if (
+		duringDrag.sameNode !== true ||
+		duringDrag.metric !== "100" ||
+		Number(duringDrag.sliderValue) !== 5000
+	)
+		throw new Error(`拖动期间卡片节点或状态被替换：${JSON.stringify(duringDrag)}`);
+	await cdp.evaluate(`window.__zuiToolCard.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }))`);
+	await cdp.waitFor(
+		`(() => {
+			const entries = [...document.querySelectorAll(".chat .role-assistant .entry-text")];
+			return document.querySelectorAll(".tool-row").length > window.__zuiToolRowsBefore
+				&& entries.some(entry => entry.textContent.includes("TOOL_INSERTION_DONE"))
+				&& document.querySelector(".session.active .status-idle") !== null;
+		})()`,
+		30_000,
+		"释放拖动后显示被延后的工具结果与整段刷新",
+	);
+	const afterFlush = (await cdp.evaluate<Record<string, unknown>>(`(() => {
+		const card = ${aCard};
+		return {
+			metric: card.querySelector(".zui-metric-number")?.textContent,
+			sliderValue: card.querySelector("md-slider")?.value,
+			replacedNode: card !== window.__zuiToolCard,
+		};
+	})()`)) ?? {};
+	if (afterFlush.metric !== "100" || Number(afterFlush.sliderValue) !== 5000)
+		throw new Error(`工具结果整段刷新后卡片状态丢失：${JSON.stringify(afterFlush)}`);
+	pass("浏览器: 拖动期间插入工具结果触发整段刷新，延后且保留卡片状态");
+
+	// A non-deferred tool result refresh also restores state from the store.
+	await cdp.evaluate(`(() => {
+		const card = ${aCard};
+		card.querySelector(".zui-reset").click();
+		const slider = card.querySelector("md-slider");
+		slider.value = 3000;
+		slider.dispatchEvent(new Event("input", { bubbles: true }));
+		window.__zuiToolRowsBefore = document.querySelectorAll(".tool-row").length;
+		window.__zuiToolDoneBefore = [...document.querySelectorAll(".chat .role-assistant .entry-text")]
+			.filter(entry => entry.textContent.includes("TOOL_INSERTION_DONE")).length;
+		const draft = document.querySelector("#draft");
+		draft.value = ${JSON.stringify(intelligentUiToolPrompt)};
+		draft.dispatchEvent(new Event("input", { bubbles: true }));
+		document.querySelector("#composer").requestSubmit();
+	})()`);
+	await cdp.waitFor(
+		`(() => {
+			const entries = [...document.querySelectorAll(".chat .role-assistant .entry-text")];
+			const done = entries.filter(entry => entry.textContent.includes("TOOL_INSERTION_DONE")).length;
+			return document.querySelectorAll(".tool-row").length > window.__zuiToolRowsBefore
+				&& done > window.__zuiToolDoneBefore
+				&& document.querySelector(".session.active .status-idle") !== null;
+		})()`,
+		30_000,
+		"非拖动时工具结果即时整段刷新",
+	);
+	const afterToolRefresh = (await cdp.evaluate<Record<string, unknown>>(`(() => {
+		const card = ${aCard};
+		return { metric: card.querySelector(".zui-metric-number")?.textContent, sliderValue: card.querySelector("md-slider")?.value };
+	})()`)) ?? {};
+	if (afterToolRefresh.metric !== "60" || Number(afterToolRefresh.sliderValue) !== 3000)
+		throw new Error(`非拖动工具结果刷新后卡片状态丢失：${JSON.stringify(afterToolRefresh)}`);
+	await cdp.evaluate(`${aCard}.querySelector(".zui-reset").click()`);
+	pass("浏览器: 非拖动工具结果整段刷新后卡片状态保持默认值可恢复");
+}
+
+async function verifyIntelligentUiToolFailureClaim(cdp: CdpSession): Promise<void> {
+	const before = (await cdp.evaluate<Record<string, number>>(`(() => ({
+		cardCount: document.querySelectorAll(".zui-card").length,
+		failedRows: document.querySelectorAll(".tool-row-error").length,
+	}))()`)) ?? { cardCount: 0, failedRows: 0 };
+	await setDraftWithReceipt(cdp, intelligentUiFailurePrompt);
+	await cdp.evaluate(`document.querySelector("#composer").requestSubmit()`);
+	await cdp.waitFor(
+		`(() => {
+			const card = [...document.querySelectorAll(".zui-card")].at(-1);
+			return document.querySelectorAll(".zui-card").length > ${before.cardCount}
+				&& !!card && card.textContent.includes("已通过全部检查");
+		})()`,
+		30_000,
+		"模型声称成功的卡片出现",
+	);
+	await cdp.waitFor(`document.querySelector(".session.active .status-idle") !== null`, 15_000, "失败工具回合结束");
+	const result = (await cdp.evaluate<Record<string, unknown>>(`(() => {
+		const card = [...document.querySelectorAll(".zui-card")].at(-1);
+		const failedRows = [...document.querySelectorAll(".tool-row-error")];
+		const lastFailed = failedRows.at(-1);
+		return {
+			failedRows: failedRows.length,
+			failedInsideCard: lastFailed ? card.contains(lastFailed) : null,
+			failedText: lastFailed?.textContent ?? "",
+			cardText: card.textContent,
+			systemMarkers: card.querySelectorAll(".badge, .approval-card, .approval-details, .tool-row, .tool-row-error, [data-approval-expand], [data-recovery-retry], [data-recovery-confirm]").length,
+			actionLabels: [...card.querySelectorAll("button, md-text-button, md-icon-button")].map(node => (node.textContent ?? "").trim()),
+		};
+	})()`)) ?? {};
+	if (
+		Number(result.failedRows) <= before.failedRows ||
+		result.failedInsideCard !== false ||
+		result.systemMarkers !== 0 ||
+		!Array.isArray(result.actionLabels) ||
+		result.actionLabels.some(label => /批准|允许执行|恢复|重试|执行命令/.test(String(label)))
+	)
+		throw new Error(`模型成功声明与失败工具记录混淆：${JSON.stringify(result)}`);
+	pass("浏览器: 真实失败工具记录可辨识，模型卡片无系统成功标记或执行权限");
+}
+
+async function verifyIntelligentUiMatrixAndA11y(cdp: CdpSession): Promise<void> {
+	// Widths and themes required by UI-18, plus container-query column checks across all three samples.
+	const previousTheme = await cdp.evaluate<string | null>(`document.documentElement.dataset.theme`);
+	const matrixScript = `(() => {
+		const transcript = document.querySelector(".chat > .transcript");
+		const view = transcript.getBoundingClientRect();
+		const cards = [...document.querySelectorAll(".zui-card")];
+		const overflowCards = cards.filter(card => {
+			const rect = card.getBoundingClientRect();
+			return rect.width <= 0 || rect.height <= 0 || rect.right > view.right + 1 || rect.left < view.left - 1;
+		}).length;
+		const grid = [...document.querySelectorAll(".zui-card .zui-grid")].at(-1);
+		let gridCols = 0;
+		let containerWidth = 0;
+		let expectedCols = 0;
+		if (grid) {
+			const card = grid.closest(".zui-card");
+			const style = getComputedStyle(card);
+			containerWidth = card.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+			gridCols = getComputedStyle(grid).gridTemplateColumns.split(" ").filter(Boolean).length;
+			expectedCols = containerWidth < 480 ? 1 : containerWidth < 720 ? 2 : 3;
+		}
+		return {
+			theme: document.documentElement.dataset.theme ?? "system",
+			scrollWidth: document.documentElement.scrollWidth,
+			innerWidth,
+			cards: cards.length,
+			overflowCards,
+			gridCols,
+			expectedCols,
+			containerWidth,
+		};
+	})()`;
+	for (const width of [1440, 1024, 768, 480, 320]) {
+		await cdp.call("Emulation.setDeviceMetricsOverride", {
+			width,
+			height: width <= 320 ? 568 : 900,
+			deviceScaleFactor: 1,
+			mobile: width < 800,
+		});
+		await Bun.sleep(120);
+		for (const theme of ["light", "dark"] as const) {
+			await cdp.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
+			await Bun.sleep(80);
+			const matrix = (await cdp.evaluate<Record<string, unknown>>(matrixScript)) ?? {};
+			const label = `${theme === "light" ? "浅色" : "深色"} ${width}px 智能卡片矩阵`;
+			if (
+				matrix.theme !== theme ||
+				matrix.cards !== 4 ||
+				Number(matrix.scrollWidth) > Number(matrix.innerWidth) + 1 ||
+				matrix.overflowCards !== 0 ||
+				matrix.gridCols !== matrix.expectedCols
+			)
+				fail(`浏览器: ${label}`, JSON.stringify(matrix));
+			else
+				pass(
+					`浏览器: ${label}`,
+					`卡片 ${matrix.cards} 张，网格 ${matrix.gridCols} 列（容器 ${Math.round(Number(matrix.containerWidth))}px）`,
+				);
+		}
+		await cdp.call("Emulation.clearDeviceMetricsOverride");
+	}
+	if (previousTheme) await cdp.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(previousTheme)}`);
+
+	// 200% zoom on a desktop window.
+	await cdp.call("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+	await cdp.evaluate(`document.documentElement.style.zoom = "2"`);
+	await Bun.sleep(150);
+	const zoomMatrix = (await cdp.evaluate<Record<string, unknown>>(`(() => {
+		const transcript = document.querySelector(".chat > .transcript");
+		const view = transcript.getBoundingClientRect();
+		const cards = [...document.querySelectorAll(".zui-card")];
+		const overflow = cards.filter(card => {
+			const rect = card.getBoundingClientRect();
+			return rect.width <= 0 || rect.right > view.right + 1 || rect.left < view.left - 1;
+		}).length;
+		return { scrollWidth: document.documentElement.scrollWidth, innerWidth, overflow, cards: cards.length };
+	})()`)) ?? {};
+	await cdp.evaluate(`document.documentElement.style.zoom = ""`);
+	await cdp.call("Emulation.clearDeviceMetricsOverride");
+	if (Number(zoomMatrix.scrollWidth) > Number(zoomMatrix.innerWidth) + 1 || zoomMatrix.overflow !== 0)
+		fail("浏览器: 200% 缩放智能卡片矩阵", JSON.stringify(zoomMatrix));
+	else pass("浏览器: 200% 缩放智能卡片矩阵", `${zoomMatrix.cards} 张卡片在会话区域内`);
+
+	// Reduced motion: the shared duration variable is zero and card transitions are disabled.
+	await cdp.call("Emulation.setEmulatedMedia", {
+		features: [{ name: "prefers-reduced-motion", value: "reduce" }],
+	});
+	await Bun.sleep(120);
+	const reduced = (await cdp.evaluate<Record<string, unknown>>(`(() => {
+		const card = [...document.querySelectorAll(".zui-card")].at(-1);
+		const summary = card.querySelector(".zui-menu-summary");
+		return {
+			duration: getComputedStyle(document.documentElement).getPropertyValue("--md-sys-motion-duration-short").trim(),
+			cardTransition: getComputedStyle(card).transitionDuration,
+			summaryAnimation: getComputedStyle(summary).animationDuration,
+		};
+	})()`)) ?? {};
+	await cdp.call("Emulation.setEmulatedMedia", { features: [] });
+	const reducedDuration = parseFloat(String(reduced.duration ?? "NaN"));
+	if (!(reducedDuration === 0) || reduced.cardTransition !== "0s" || reduced.summaryAnimation !== "0s")
+		fail("浏览器: 减少动态效果", JSON.stringify(reduced));
+	else pass("浏览器: 减少动态效果生效");
+
+	// Keyboard traversal (UI-17): Tab through the calculation card without hidden panels or traps,
+	// adjust the slider with arrows, and reset with the keyboard.
+	const aSelector = await findSampleACardExpression();
+	await cdp.evaluate(`(() => {
+		const card = ${aSelector};
+		window.__zuiKeyboardCard = card;
+		card.querySelector(".zui-reset").click();
+		const slider = card.querySelector("md-slider");
+		const input = slider?.shadowRoot?.querySelector("input");
+		(input ?? slider)?.focus();
+	})()`);
+	const visited: string[] = [];
+	let hiddenFocus = false;
+	for (let step = 0; step < 16; step++) {
+		const state = (await cdp.evaluate<Record<string, unknown>>(`(() => {
+			const active = document.activeElement;
+			if (!active) return { label: "none", insideCard: false, hiddenPanel: false };
+			const card = window.__zuiKeyboardCard;
+			const insideCard = card.contains(active) || active === card;
+			const hiddenPanel = !!active.closest?.(".zui-tabpanel[hidden]");
+			return {
+				label: active.tagName + (active.className ? "." + String(active.className).split(" ")[0] : ""),
+				insideCard,
+				hiddenPanel,
+			};
+		})()`)) ?? {};
+		if (state.hiddenPanel === true) hiddenFocus = true;
+		if (state.insideCard === true && state.label && visited.at(-1) !== state.label) visited.push(String(state.label));
+		await pressKey(cdp, "Tab", "Tab", 9);
+	}
+	const visitedSet = new Set(visited);
+	const controlKinds = ["MD-SLIDER", "MD-OUTLINED-TEXT-FIELD", "MD-OUTLINED-SELECT", "MD-TEXT-BUTTON", "BUTTON"];
+	const visitedKinds = [...visitedSet].filter(label => controlKinds.some(kind => String(label).startsWith(kind)));
+	if (hiddenFocus || visitedKinds.length < 3)
+		fail("浏览器: 卡片键盘遍历", `visited=${JSON.stringify(visited)} hidden=${hiddenFocus}`);
+	else pass("浏览器: 卡片键盘遍历无隐藏页与焦点陷阱", `visited=${visitedKinds.length} 类控件`);
+
+	const sliderBefore = (await cdp.evaluate<number>(`Number(${aSelector}.querySelector("md-slider").value)`)) ?? 0;
+	await cdp.evaluate(`(() => {
+		const slider = ${aSelector}.querySelector("md-slider");
+		(slider?.shadowRoot?.querySelector("input") ?? slider)?.focus();
+	})()`);
+	await pressKey(cdp, "ArrowRight", "ArrowRight", 39);
+	await cdp.waitFor(
+		`Number(${aSelector}.querySelector("md-slider").value) === ${sliderBefore + 100}
+			&& ${aSelector}.querySelector(".zui-metric-number")?.textContent === "22"`,
+		5_000,
+		"键盘方向键调整滑块",
+	);
+	await cdp.evaluate(`(() => {
+		const reset = ${aSelector}.querySelector(".zui-reset");
+		reset.focus();
+	})()`);
+	await pressKey(cdp, "Enter", "Enter", 13);
+	await cdp.waitFor(
+		`${aSelector}.querySelector(".zui-metric-number")?.textContent === "20"
+			&& Number(${aSelector}.querySelector("md-slider").value) === 1000`,
+		5_000,
+		"键盘 Enter 重置卡片",
+	);
+	pass("浏览器: 键盘调整滑块与重置卡片");
 }
 
 async function setDraftWithReceipt(cdp: CdpSession, text: string): Promise<{ commandId: string; revision: number }> {
@@ -1755,9 +2573,7 @@ async function verifyRunViewport(cdp: CdpSession, stage: "回答" | "审批" | "
 				deviceScaleFactor: 1,
 				mobile: width < 800,
 			});
-			await cdp.evaluate(
-				`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))`,
-			);
+			await Bun.sleep(120);
 			const failures = await cdp.evaluate<string[]>(`(() => {
 				const errors = [];
 				function visible(node) {
@@ -2116,6 +2932,94 @@ const replayReasoningParts = replayParts(deepseekStreamShape.reasoning, 0);
 const replayTextParts = replayParts(deepseekStreamShape.text, 1_000);
 const replayText = replayTextParts.map(part => part.text).join("");
 
+const intelligentUiPrompt = "GUI fixture: intelligent ui card";
+const intelligentUiCardJson = `{
+  "v": 1,
+  "type": "stack",
+  "title": "月费用试算",
+  "state": { "requests": 1000, "price": 0.02, "months": 1 },
+  "children": [
+    { "type": "slider", "label": "每月请求次数", "bind": "requests", "min": 100, "max": 10000, "step": 100 },
+    { "type": "row", "children": [
+      { "type": "numberInput", "label": "单价（美元）", "bind": "price", "min": 0, "max": 10, "step": 0.01 },
+      { "type": "select", "label": "周期", "bind": "months", "options": [
+        { "label": "每月", "value": 1 }, { "label": "每年", "value": 12 }
+      ] }
+    ] },
+    { "type": "metric", "label": "预计费用", "unit": "USD", "value": { "expr": "round(requests * price * months, 2)" } }
+  ]
+}`;
+const intelligentUiIntro = "按每次 0.02 美元计算，每月 1,000 次约为 20 美元。拖动滑块可试算其他用量。\n\n";
+const intelligentUiCore = `\`\`\`z9t-ui\n${intelligentUiCardJson}\n\`\`\``;
+const intelligentUiTail = ["\n\n这里按固定单价估算，", "未计入阶梯优惠。", "后续正文继续出现。"];
+const intelligentUiAnswer = `${intelligentUiIntro}${intelligentUiCore}${intelligentUiTail.join("")}`;
+const intelligentUiStreamParts: { delayMs: number; delta: { content: string } }[] = [
+	{ delayMs: 80, delta: { content: intelligentUiIntro } },
+	...Array.from({ length: Math.ceil(intelligentUiCore.length / 64) }, (_, index) => ({
+		delayMs: 12,
+		delta: { content: intelligentUiCore.slice(index * 64, (index + 1) * 64) },
+	})),
+	...intelligentUiTail.map((content, index) => ({
+		delayMs: index === 0 ? 120 : 450,
+		delta: { content },
+	})),
+];
+
+const intelligentUiTabsPrompt = "GUI fixture: intelligent ui tabs";
+const intelligentUiTabsAnswer = `在这组模拟数据里，方案 A 用时最长，方案 C 用时最短。
+
+\`\`\`z9t-ui
+{
+  "v": 1,
+  "type": "tabs",
+  "title": "三种方案耗时",
+  "tabs": [
+    { "label": "对比", "children": [
+      { "type": "barChart", "unit": "ms", "data": [["方案 A", 120], ["方案 B", 95], ["方案 C", 80]] }
+    ] },
+    { "label": "数据", "children": [
+      { "type": "table", "columns": ["方案", "耗时（ms）"], "rows": [["A", 120], ["B", 95], ["C", 80]] }
+    ] }
+  ]
+}
+\`\`\`
+
+这里展示标签页、柱状图和数据表排序。`;
+
+const intelligentUiGridPrompt = "GUI fixture: intelligent ui grid";
+const intelligentUiGridAnswer = `示例项目本月完成 30 项，仍有 10 项待处理。
+
+\`\`\`z9t-ui
+{
+  "v": 1, "type": "grid", "title": "项目进度示例",
+  "children": [
+    { "type": "metric", "label": "完成率", "value": 75, "unit": "%" },
+    { "type": "pieChart", "title": "任务构成", "data": [["已完成", 30], ["待处理", 10]] },
+    { "type": "lineChart", "title": "累计完成", "unit": "项", "data": [["第 1 周", 3], ["第 2 周", 12], ["第 3 周", 20], ["第 4 周", 30]] },
+    { "type": "collapse", "title": "统计口径", "children": [
+      { "type": "text", "text": "按本月首次登记的 40 项任务计算，数据仅用于演示。" }
+    ] }
+  ]
+}
+\`\`\`
+
+这里展示网格、环形图、折线图和折叠内容。`;
+
+const intelligentUiToolPrompt = "GUI fixture: intelligent ui tool insertion";
+const intelligentUiFailurePrompt = "GUI fixture: intelligent ui tool failure claim";
+const intelligentUiClaimAnswer = `模型声称全部通过。
+
+\`\`\`z9t-ui
+{
+  "v": 1, "type": "stack", "title": "模型结论",
+  "children": [
+    { "type": "metric", "label": "验证状态", "value": "已通过" },
+    { "type": "text", "text": "已通过全部检查，可以执行。" }
+  ]
+}
+\`\`\`
+`;
+
 async function verifyStreamReplay(client: ProtoClient, runtime: RuntimeScope): Promise<void> {
 	const cursor = client.events.at(-1)?.seq ?? 0;
 	const submitted = await request(client, { type: "chat.submit", target: runtime, text: replayPrompt });
@@ -2167,6 +3071,85 @@ const approvalCases = [
 	{ prompt: "GUI fixture: approve one write", file: "approved.txt", decision: "once" },
 	{ prompt: "GUI fixture: deny one write", file: "denied.txt", decision: "deny" },
 ] as const;
+
+async function verifyIntelligentUiContract(
+	client: ProtoClient,
+	runtime: RuntimeScope,
+	model: { requests: readonly WireRequest[] },
+): Promise<void> {
+	// The actual workbench request carries the card capability; the user message stays verbatim.
+	const initialRequest = model.requests.find(request =>
+		JSON.stringify(request.messages).includes(initialSessionPrompt),
+	);
+	if (!initialRequest) throw new Error("模型请求中找不到初始用户消息");
+	const systemText = JSON.stringify(initialRequest.messages[0]);
+	if (!systemText.includes("z9t-ui") || !systemText.includes("智能回答卡片"))
+		throw new Error("主工作台模型请求缺少智能卡片能力说明");
+	const initialUser = initialRequest.messages.findLast(message => message.role === "user");
+	const initialUserText = contentText(initialUser?.content);
+	if (initialUserText.includes("z9t-ui") || initialUserText.includes("智能回答卡片"))
+		throw new Error("协议说明出现在了用户原文里");
+	pass("模型请求包含卡片能力，用户原文保持原样");
+
+	const cursor = client.events.at(-1)?.seq ?? 0;
+	const submitted = await request(client, { type: "chat.submit", target: runtime, text: intelligentUiPrompt });
+	if (!submitted.ok) throw new Error(submitted.message ?? "智能卡片请求未接纳");
+	const final = await client.waitEvent(
+		event =>
+			event.seq > cursor &&
+			event.type === "transcript.append" &&
+			event.payload.entries.some(
+				entry => entry.role === "assistant" && entry.text.includes("```z9t-ui") && entry.text.includes("月费用试算"),
+			),
+		60_000,
+		"等待智能卡片回复保存",
+	);
+	await client.waitEvent(event => event.seq > final.seq && event.type === "runtime" && event.payload.status === "idle");
+	pass("智能卡片回复完整写入会话");
+
+	// Settings: answerUi rides the revision, old/stale saves conflict, running mode stays frozen.
+	const workspaceTarget = { kind: "workspace" as const, projectId: runtime.projectId };
+	const firstRead = await request(client, { type: "settings.read", target: workspaceTarget });
+	const firstSettings = (firstRead.data as { settings?: { approval: string; searchLimit: number; answerUi?: string; revision: string } } | undefined)?.settings;
+	if (!firstRead.ok || !firstSettings || firstSettings.answerUi !== "auto")
+		throw new Error(`settings.read 缺少 answerUi=auto：${JSON.stringify(firstRead)}`);
+	const saved = await request(client, {
+		type: "settings.save",
+		target: workspaceTarget,
+		revision: firstSettings.revision,
+		values: { approval: firstSettings.approval, searchLimit: firstSettings.searchLimit, answerUi: "rich" },
+	});
+	const savedSettings = (saved.data as { settings?: { answerUi?: string; revision: string } } | undefined)?.settings;
+	if (!saved.ok || savedSettings?.answerUi !== "rich")
+		throw new Error(`settings.save answerUi 失败：${JSON.stringify(saved)}`);
+	const conflict = await request(client, {
+		type: "settings.save",
+		target: workspaceTarget,
+		revision: firstSettings.revision,
+		values: { approval: firstSettings.approval, searchLimit: firstSettings.searchLimit, answerUi: "plain" },
+	});
+	if (conflict.ok || conflict.code !== "conflict") throw new Error("旧 revision 的 answerUi 保存没有冲突拒绝");
+	const runtimeAfterSave = await client.waitEvent(
+		event =>
+			event.type === "runtime" &&
+			typeof (event.payload as { answerUi?: unknown }).answerUi === "string" &&
+			(event.payload as { answerUi: string }).answerUi === "auto",
+		5_000,
+		"运行中模式保持冻结",
+	).catch(() => undefined);
+	const replay = await request(client, { type: "settings.read", target: workspaceTarget });
+	const replaySettings = (replay.data as { settings?: { answerUi?: string; revision: string } } | undefined)?.settings;
+	if (replaySettings?.answerUi !== "rich") throw new Error("设置未持久化 answerUi=rich");
+	// Restore auto for any later restart in this run.
+	const restored = await request(client, {
+		type: "settings.save",
+		target: workspaceTarget,
+		revision: replaySettings.revision,
+		values: { approval: firstSettings.approval, searchLimit: firstSettings.searchLimit, answerUi: "auto" },
+	});
+	if (!restored.ok) throw new Error(`恢复 answerUi=auto 失败：${JSON.stringify(restored)}`);
+	pass("回答展示设置写入、revision 冲突与运行中冻结", runtimeAfterSave ? "runtime 仍为 auto" : "未发生重启");
+}
 
 async function verifyToolApprovals(
 	client: ProtoClient,
@@ -2444,6 +3427,9 @@ async function runWorkbench(modelConfig: Config, model: { requests: readonly Wir
 			"WebSocket 快照",
 			`epoch=${snapshot.serverEpoch.slice(0, 8)} cursor=${snapshot.cursor} project=${snapshot.workspace.projectId} models=${snapshot.workspace.models?.length ?? 0}`,
 		);
+		if (snapshot.runtime?.answerUi !== "auto")
+			throw new Error(`运行态快照缺少生效的回答展示模式：${String(snapshot.runtime?.answerUi)}`);
+		pass("运行态快照包含生效的回答展示模式", snapshot.runtime.answerUi);
 
 		let runtime = runtimeScopeOf(snapshot);
 
@@ -2597,6 +3583,7 @@ async function runWorkbench(modelConfig: Config, model: { requests: readonly Wir
 		pass("服务端接收并撤回排队消息");
 		pass("停止主回答后保留已流出的正文");
 		await verifyStreamReplay(client, runtime);
+		await verifyIntelligentUiContract(client, runtime, model);
 
 		client.close();
 		client = await ProtoClient.connect(socketUrl, token);
@@ -2899,6 +3886,19 @@ try {
 	model.respond(request => {
 		const text = JSON.stringify(request.messages.findLast(message => message.role === "user")?.content);
 		if (text?.includes("INITIAL_SESSION_BODY")) return { text: initialSessionReply };
+		if (text?.includes(intelligentUiToolPrompt)) {
+			return request.messages.at(-1)?.role === "tool"
+				? { text: "TOOL_INSERTION_DONE" }
+				: { call: { name: "read", arguments: { path: "code-mode-fixture.txt" } } };
+		}
+		if (text?.includes(intelligentUiFailurePrompt)) {
+			return request.messages.at(-1)?.role === "tool"
+				? { text: intelligentUiClaimAnswer }
+				: { call: { name: "read", arguments: { path: "missing-ui-fixture.txt" } } };
+		}
+		if (text?.includes(intelligentUiTabsPrompt)) return { text: intelligentUiTabsAnswer };
+		if (text?.includes(intelligentUiGridPrompt)) return { text: intelligentUiGridAnswer };
+		if (text?.includes(intelligentUiPrompt)) return { timedStream: intelligentUiStreamParts };
 		if (text?.includes(stopPrompt))
 			return {
 				pendingStream: [

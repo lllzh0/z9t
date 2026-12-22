@@ -1498,6 +1498,8 @@ test(
 			);
 			expect(workRequests.length).toBeGreaterThan(0);
 			expect(JSON.stringify(workRequests)).toContain("SYNTHETIC_WORK_RULE");
+			expect(JSON.stringify(workRequests)).not.toContain("智能回答卡片");
+			expect(JSON.stringify(workRequests)).not.toContain("z9t-ui");
 			expect(JSON.stringify(workRequests)).not.toContain("SYNTHETIC_CHAT");
 			expect(JSON.stringify(workRequests)).not.toMatch(/chat_soul|SYNTHETIC_STYLED_HISTORY/);
 			expect(JSON.stringify(workRequests)).not.toContain("只留在聊天窗的私人开场");

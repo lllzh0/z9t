@@ -62,6 +62,7 @@ import type {
 	SessionSearchHit,
 	SessionSearchPage,
 	TranscriptMatch,
+	UiMode,
 	SideChatGroupWire,
 	SideChatHistoryWire,
 	SideChatRecordWire,
@@ -194,6 +195,16 @@ import { backdropTarget, choosePanelLayout, type PanelLayout } from "./layout";
 import { renderPanelDisclosure, renderPanelHeader, type WorkbenchPanelHeader } from "./panel-shell";
 import { renderTranscript } from "./transcript-tools";
 import { taskDraftChoiceLabels, type TaskDraftVersion } from "./task-draft";
+import { renderAssistantAnswer, type MountBlock } from "./intelligent-ui/answer";
+import { patchAnswerEntry } from "./intelligent-ui/patch";
+import {
+	captureIntelligentUiFocus,
+	disposeIntelligentUiWithin,
+	hydrateIntelligentUi,
+	IntelligentUiStore,
+	isIntelligentUiInteracting,
+	restoreIntelligentUiFocus,
+} from "./intelligent-ui/runtime";
 
 type PanelId =
 	| "project"
@@ -354,6 +365,82 @@ let settings: WorkbenchSettingsWire | undefined;
 let settingsDraft: WorkbenchSettingsValues | undefined;
 let settingsBusy = false;
 let settingsFeedback: { text: string; error?: boolean } | undefined;
+const intelligentUiStore = new IntelligentUiStore();
+const intelligentUiBlocks = new Map<string, MountBlock>();
+let intelligentUiDeferredRender = false;
+let intelligentUiDeferredUrgency = "";
+let intelligentUiFlushTimer: number | undefined;
+
+/** Display mode comes from the running worker; old workers omit it and keep card rendering. */
+function intelligentUiDisplayMode(): "plain" | "auto" | "rich" {
+	return state.runtime?.answerUi ?? "auto";
+}
+
+function answerUiModeLabel(mode: UiMode | undefined): string {
+	switch (mode) {
+		case "plain":
+			return "纯文本（不生成卡片）";
+		case "rich":
+			return "丰富交互（有数据和交互时优先卡片）";
+		default:
+			return "自动（适合时使用卡片）";
+	}
+}
+
+function rememberIntelligentUiBlocks(blocks: MountBlock[]): void {
+	for (const block of blocks) intelligentUiBlocks.set(block.key, block);
+	if (intelligentUiBlocks.size <= 512) return;
+	let excess = intelligentUiBlocks.size - 512;
+	for (const key of intelligentUiBlocks.keys()) {
+		if (excess-- <= 0) break;
+		intelligentUiBlocks.delete(key);
+	}
+}
+
+function pruneIntelligentUiRegistry(root: ParentNode): void {
+	const present = new Set<string>();
+	for (const mount of root.querySelectorAll<HTMLElement>("[data-zui-mount]")) {
+		const key = mount.dataset.zuiKey;
+		if (key) present.add(key);
+	}
+	for (const key of [...intelligentUiBlocks.keys()]) {
+		if (!present.has(key)) intelligentUiBlocks.delete(key);
+	}
+}
+
+/** Permission requests, an active stop and new error notices still render during card interaction. */
+function intelligentUiUrgency(): string {
+	const pending = state.pending.map(item => item.requestId).join(",");
+	const errors = state.notices.filter(item => !item.dismissed && item.level === "error").length;
+	// Completion (running -> idle) is not urgent: it can wait until the drag/edit ends.
+	const stopping = state.runtime?.status === "stopping" ? "stopping" : "";
+	return `${pending}|${errors}|${stopping}`;
+}
+
+function intelligentUiInteractionChanged(): void {
+	if (!intelligentUiDeferredRender || isIntelligentUiInteracting() || intelligentUiFlushTimer !== undefined) return;
+	// Let the current pointerup/click sequence finish on the still-attached card
+	// before the deferred full render replaces the shell.
+	intelligentUiFlushTimer = window.setTimeout(() => {
+		intelligentUiFlushTimer = undefined;
+		if (intelligentUiDeferredRender && !isIntelligentUiInteracting()) {
+			intelligentUiDeferredRender = false;
+			render();
+		}
+	}, 0);
+}
+
+function hydrateIntelligentUiRoot(root: ParentNode, pruneStore: boolean): void {
+	hydrateIntelligentUi(root, {
+		doc: document,
+		store: intelligentUiStore,
+		resolve: key => intelligentUiBlocks.get(key),
+		plainMode: intelligentUiDisplayMode() === "plain",
+		copyText: text => copyText(text),
+		onInteractionChange: intelligentUiInteractionChanged,
+		pruneStore,
+	});
+}
 /** Capability preview selected from the preset dropdown but not yet switched. */
 let presetPreview: string | undefined;
 let accountConfirm:
@@ -3293,26 +3380,36 @@ function liveTranscriptContent(): string {
 }
 
 function renderLiveEntry(entry: TranscriptEntry): string {
-	return renderEntry(entry, undefined, false, state.session, { live: true });
+	return renderEntry(entry, undefined, false, state.session, { live: true, surface: "main" });
 }
 
 function renderLiveEntries(updates: TranscriptEntry[]): boolean {
 	const transcript = appRoot.querySelector<HTMLElement>(".chat > .transcript");
 	if (!transcript || renderPending) return false;
 	if (!updates.length) return true;
+	const fullRebuild =
+		updates.some(entry => entry.role === "tool" || entry.role === "user") ||
+		!!transcript.lastElementChild?.matches(".turn-changes");
+	if (fullRebuild && isIntelligentUiInteracting()) {
+		// Defer the whole-transcript rebuild until the drag/edit/menu ends.
+		intelligentUiDeferredRender = true;
+		return true;
+	}
 	const follow = atTranscriptEnd(transcript);
 	const top = transcript.scrollTop;
 	const anchor = follow ? undefined : captureTranscriptAnchor(transcript);
-	if (
-		updates.some(entry => entry.role === "tool" || entry.role === "user") ||
-		transcript.lastElementChild?.matches(".turn-changes")
-	) {
+	if (fullRebuild) {
 		const position = toolReadingPosition(transcript);
 		const active = document.activeElement;
 		const focused = transcript.contains(active) ? active?.getAttribute("data-entry-id") : undefined;
 		const id = transcript.contains(active) ? active?.id : undefined;
+		const cardFocus = captureIntelligentUiFocus(document, transcript);
+		disposeIntelligentUiWithin(transcript);
 		transcript.innerHTML = liveTranscriptContent();
 		restoreToolReadingPosition(transcript, position);
+		hydrateIntelligentUiRoot(transcript, false);
+		pruneIntelligentUiRegistry(appRoot);
+		restoreIntelligentUiFocus(document, transcript, cardFocus);
 		if (id) document.getElementById(id)?.focus({ preventScroll: true });
 		else if (focused)
 			transcript
@@ -3322,17 +3419,46 @@ function renderLiveEntries(updates: TranscriptEntry[]): boolean {
 	} else {
 		const changedIds = new Set(updates.map(entry => entry.id));
 		transcript.querySelector(":scope > .empty")?.remove();
+		let uiTouched = false;
 		for (const entry of state.transcript) {
 			if (!changedIds.has(entry.id)) continue;
 			const displayed = displayEntry(state.session, entry);
+			const html = renderLiveEntry(displayed);
 			const selector = `[data-entry-id="${CSS.escape(entry.id)}"]`;
-			const current = transcript.querySelector(selector);
+			const current = transcript.querySelector<HTMLElement>(selector);
 			if (current) {
 				const focused = current === document.activeElement;
-				current.outerHTML = renderLiveEntry(displayed);
+				const container = document.createElement("div");
+				container.innerHTML = html;
+				const nextEntry = container.firstElementChild as HTMLElement | null;
+				const cardFocus = captureIntelligentUiFocus(document, current);
+				const answer = nextEntry ? patchAnswerEntry(current, nextEntry) : undefined;
+				if (answer) {
+					// Kept card nodes stay in place; only new placeholders are hydrated.
+					hydrateIntelligentUiRoot(answer, false);
+					restoreIntelligentUiFocus(document, answer, cardFocus);
+					uiTouched = true;
+				} else {
+					disposeIntelligentUiWithin(current);
+					current.outerHTML = html;
+					const inserted = transcript.querySelector<HTMLElement>(selector);
+					if (inserted) {
+						hydrateIntelligentUiRoot(inserted, false);
+						restoreIntelligentUiFocus(document, inserted, cardFocus);
+						uiTouched = true;
+					}
+				}
 				if (focused) transcript.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true });
-			} else transcript.insertAdjacentHTML("beforeend", renderLiveEntry(displayed));
+			} else {
+				transcript.insertAdjacentHTML("beforeend", html);
+				const inserted = transcript.lastElementChild as HTMLElement | null;
+				if (inserted?.matches(selector)) {
+					hydrateIntelligentUiRoot(inserted, false);
+					uiTouched = true;
+				}
+			}
 		}
+		if (uiTouched) pruneIntelligentUiRegistry(appRoot);
 		if (!follow && !restoreTranscriptAnchor(transcript, anchor)) transcript.scrollTop = top;
 	}
 	if (follow) transcript.scrollTop = transcript.scrollHeight;
@@ -3532,6 +3658,11 @@ function jumpToReplyActivity(): void {
 
 function render(): void {
 	if (firstLoginVisible) return;
+	if (isIntelligentUiInteracting() && intelligentUiUrgency() === intelligentUiDeferredUrgency) {
+		intelligentUiDeferredRender = true;
+		return;
+	}
+	intelligentUiDeferredUrgency = intelligentUiUrgency();
 	syncExpandedScope();
 	// Losing the lease (takeover, disconnect, expired credential) while the
 	// full-access confirmation is open must remove the doomed confirm action.
@@ -3610,6 +3741,8 @@ function render(): void {
 	const skillTop = appRoot.querySelector("#skill-list")?.scrollTop;
 	const jobsTop = appRoot.querySelector(".sidebar")?.scrollTop;
 	syncPanelLayout();
+	const cardFocus = captureIntelligentUiFocus(document, appRoot);
+	disposeIntelligentUiWithin(appRoot);
 	appRoot.innerHTML = shell();
 	// Docked panels start below all rows of the top app bar, even when it wraps.
 	const topbar = appRoot.querySelector<HTMLElement>(".topbar");
@@ -3626,6 +3759,9 @@ function render(): void {
 		if (element) element.scrollTop = top;
 	}
 	bind();
+	hydrateIntelligentUiRoot(appRoot, true);
+	pruneIntelligentUiRegistry(appRoot);
+	restoreIntelligentUiFocus(document, appRoot, cardFocus);
 	updateReplyStatus();
 	const transcriptAfter = appRoot.querySelector<HTMLElement>(".transcript");
 	if (transcriptAfter) {
@@ -3947,8 +4083,13 @@ async function readOrSaveSettings(values?: WorkbenchSettingsValues): Promise<voi
 	const next = result?.data?.settings as WorkbenchSettingsWire | undefined;
 	if (result?.ok && next) {
 		settings = next;
-		settingsDraft = { approval: next.approval, searchLimit: next.searchLimit };
-		if (values) settingsFeedback = { text: "默认值已保存。" };
+		settingsDraft = { approval: next.approval, searchLimit: next.searchLimit, answerUi: next.answerUi ?? "auto" };
+		if (values) {
+			const answerUiPending = values.answerUi !== undefined && values.answerUi !== state.runtime?.answerUi;
+			settingsFeedback = {
+				text: answerUiPending ? "默认值已保存；回答展示的新模式将在下次启动工作台后生效。" : "默认值已保存。",
+			};
+		}
 	} else settingsFeedback = { text: result?.message ?? "未收到设置结果，请重新读取。", error: true };
 	render();
 }
@@ -5218,7 +5359,7 @@ function renderPreview(): string {
 						focus = { ...focus, start: focus.start + delta, end: focus.end + delta };
 					}
 				}
-				return renderEntry(entry, focus, firstPart, previewSession);
+				return renderEntry(entry, focus, firstPart, previewSession, { surface: "preview" });
 			},
 			{ showTrailingChanges: !previewPage?.newerCursor, showChangeRestore: false },
 		) || '<p class="empty">这个会话还没有可显示的记录。</p>';
@@ -6669,6 +6810,12 @@ function renderRuntimePanel(): string {
 			? `<form id="workbench-settings-form">
 				<label class="runtime-row">默认审批方式 <select id="settings-approval" ${settingsBusy || !canSend() ? "disabled" : ""}><option value="manual" ${settingsDraft.approval === "manual" ? "selected" : ""}>${esc(approvalModeLabel("manual"))}</option><option value="auto" ${settingsDraft.approval === "auto" ? "selected" : ""}>${esc(approvalModeLabel("auto"))}</option></select></label>
 				<label class="runtime-row">每次搜索的结果上限 <input id="settings-search-limit" type="number" min="1" max="10" required value="${settingsDraft.searchLimit || ""}" ${settingsBusy || !canSend() ? "disabled" : ""} /></label>
+				<label class="runtime-row">回答展示 <select id="settings-answer-ui" ${settingsBusy || !canSend() ? "disabled" : ""}>
+					<option value="plain" ${settingsDraft.answerUi === "plain" ? "selected" : ""}>${esc(answerUiModeLabel("plain"))}</option>
+					<option value="auto" ${(settingsDraft.answerUi ?? "auto") === "auto" ? "selected" : ""}>${esc(answerUiModeLabel("auto"))}</option>
+					<option value="rich" ${settingsDraft.answerUi === "rich" ? "selected" : ""}>${esc(answerUiModeLabel("rich"))}</option>
+				</select></label>
+				<p class="hint" id="settings-answer-ui-hint">当前生效：${esc(runtime?.answerUi ? answerUiModeLabel(runtime.answerUi) : "旧工作台未提供（按自动兼容）")}。新模式保存后将在下次启动工作台（或切换工作区/预设重启工作进程）时生效，运行中不会切换。</p>
 				<p class="hint">保存到共享配置，下次启动或切换工作区时应用。预设可覆盖默认值。</p>
 				<button type="submit" class="primary" ${settingsBusy || !canSend() ? "disabled" : ""}>保存默认值</button>
 			</form>`
@@ -7301,6 +7448,8 @@ function renderRecoveryBlock(entry: TranscriptEntry): string {
 interface EntryRenderOptions {
 	/** Only the live transcript offers recovery actions; previews stay read-only. */
 	live?: boolean;
+	/** Display context in the card state key: main transcript or read-only preview. */
+	surface?: "main" | "preview";
 }
 
 function transcriptSession(): SessionKey | undefined {
@@ -7440,10 +7589,31 @@ function renderEntry(
 	const matched = !!highlight && highlight.start < highlight.end && highlight.start < entry.text.length;
 	const plain = `<pre class="entry-text">${matched ? highlighted(entry.text, highlight.start, Math.min(highlight.end, entry.text.length)) : esc(entry.text)}</pre>`;
 	let body = plain;
-	if (entry.role === "assistant" && !matched)
-		body = entry.streaming
-			? `<div class="entry-text markdown streaming">${renderStreamingMarkdown(entry.text)}</div>`
-			: `<div class="entry-text markdown">${renderMarkdown(entry.text)}</div>`;
+	if (entry.role === "assistant" && !matched) {
+		const cardSession = session ?? state.session;
+		const answer = cardSession
+			? renderAssistantAnswer(entry.text, {
+					projectId: state.projectId ?? "",
+					presetId: cardSession.presetId,
+					sessionId: cardSession.sessionId,
+					surface: options.surface ?? "main",
+					entryId: entry.id,
+					streaming: !!entry.streaming,
+					truncated: !!entry.truncated,
+					shownOffset: entry.shownOffset ?? 0,
+				})
+			: undefined;
+		if (answer?.cardAnswer) {
+			rememberIntelligentUiBlocks(answer.mountBlocks);
+			body = answer.html;
+		} else if (answer) {
+			body = `<div class="entry-text markdown${entry.streaming ? " streaming" : ""}">${answer.html}</div>`;
+		} else {
+			body = entry.streaming
+				? `<div class="entry-text markdown streaming">${renderStreamingMarkdown(entry.text)}</div>`
+				: `<div class="entry-text markdown">${renderMarkdown(entry.text)}</div>`;
+		}
+	}
 	const recovery = options.live ? renderRecoveryBlock(entry) : "";
 	const images = entry.images?.length
 		? `<div class="entry-images">${entry.images.map(image => renderHistoryImage(entry, image)).join("")}</div>`
@@ -9353,6 +9523,10 @@ function bind(): void {
 	});
 	appRoot.querySelector("#settings-search-limit")?.addEventListener("input", event => {
 		if (settingsDraft) settingsDraft.searchLimit = Number((event.currentTarget as HTMLInputElement).value);
+	});
+	appRoot.querySelector("#settings-answer-ui")?.addEventListener("change", event => {
+		const value = (event.currentTarget as HTMLSelectElement).value;
+		if (settingsDraft && (value === "plain" || value === "auto" || value === "rich")) settingsDraft.answerUi = value;
 	});
 	appRoot.querySelector("#workbench-settings-form")?.addEventListener("submit", event => {
 		event.preventDefault();

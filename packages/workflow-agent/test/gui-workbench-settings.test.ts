@@ -7,6 +7,7 @@ import { browseWorkspaces, rememberWorkspace, workspaceSessions } from "../src/g
 import { readWorkbenchSettings, saveWorkbenchSettings } from "../src/gui/workbench-settings";
 import { loadResources, matchesResumeResources } from "../src/runtime/resources";
 import { sessionStateDirectory } from "../src/runtime/session-state";
+import { builtinPreset, compilePreset } from "../src/presets/presets";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
 test("directory browsing lists only child directories and remembers previously opened projects", async () => {
@@ -49,6 +50,65 @@ test("settings share the product configuration and refuse a stale edit", async (
 		expect((await loadConfig(home)).search.maxResults).toBe(8);
 	} finally {
 		await fs.rm(home, { recursive: true, force: true });
+	}
+});
+
+test("answerUi defaults to auto, rounds back through save and survives older clients", async () => {
+	const home = await fs.mkdtemp(path.join(os.tmpdir(), "gui-settings-answer-ui-"));
+	try {
+		const original = defaultConfig();
+		await saveConfig(home, original);
+		const initial = await readWorkbenchSettings(home);
+		expect(initial.answerUi).toBe("auto");
+		const saved = await saveWorkbenchSettings(home, initial.revision, {
+			approval: initial.approval,
+			searchLimit: initial.searchLimit,
+			answerUi: "rich",
+		});
+		expect(saved.answerUi).toBe("rich");
+		expect((await loadConfig(home)).workbench?.answerUi).toBe("rich");
+		expect(saved.revision).not.toBe(initial.revision);
+		// Revision now covers answerUi: a stale save using the first revision conflicts.
+		await expect(
+			saveWorkbenchSettings(home, initial.revision, {
+				approval: "manual",
+				searchLimit: 1,
+				answerUi: "plain",
+			}),
+		).rejects.toMatchObject({ code: "conflict" });
+		// An older client saving only the two legacy fields preserves the stored mode.
+		const older = await saveWorkbenchSettings(home, saved.revision, { approval: "auto", searchLimit: 7 });
+		expect(older.answerUi).toBe("rich");
+		expect((await loadConfig(home)).workbench?.answerUi).toBe("rich");
+		expect((await loadConfig(home)).search.maxResults).toBe(7);
+		// Invalid values are rejected by config validation.
+		const broken = { ...original, workbench: { answerUi: "rich2" } };
+		await expect(saveConfig(home, broken)).rejects.toThrow(/answerUi/);
+		// Old configuration files without the field load as auto.
+		const legacy = { ...original } as Record<string, unknown>;
+		delete legacy.workbench;
+		await Bun.write(path.join(home, "config.json"), JSON.stringify(legacy));
+		expect((await readWorkbenchSettings(home)).answerUi).toBe("auto");
+	} finally {
+		await fs.rm(home, { recursive: true, force: true });
+	}
+});
+
+test("named presets preserve the workbench answer display setting", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gui-settings-preset-"));
+	try {
+		const home = path.join(root, "home");
+		const cwd = path.join(root, "work");
+		await fs.mkdir(home, { recursive: true });
+		await fs.mkdir(cwd, { recursive: true });
+		const config = defaultConfig();
+		config.workbench = { answerUi: "rich" };
+		await saveConfig(home, config);
+		const preset = await compilePreset(home, cwd, builtinPreset("chat"), config);
+		expect(preset.config.workbench?.answerUi).toBe("rich");
+		expect((await readWorkbenchSettings(home)).answerUi).toBe("rich");
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
 	}
 });
 

@@ -369,6 +369,7 @@ export class AssistantMessageComponent extends Container {
 	#thinkingRateLive = false;
 
 	#textColorTransform?: (text: string) => string;
+	#assistantTextTransform?: (text: string) => string;
 	#linkTargets: ReadonlyMap<string, string> = EMPTY_LINK_TARGETS;
 	#markdownTheme: MarkdownTheme | undefined;
 	/** Text-block sources with {@link #linkTargets} applied, for the native `md` nodes; reset with the targets. */
@@ -395,6 +396,33 @@ export class AssistantMessageComponent extends Container {
 
 	setTextColorTransform(transform?: (text: string) => string): void {
 		this.#textColorTransform = transform;
+	}
+
+	/**
+	 * Install a product-supplied display-only transform for assistant prose.
+	 * The verbatim message stays in `#lastMessage`; only the displayed copy is
+	 * projected (for example, replacing validated UI cards with readable text).
+	 */
+	setAssistantTextTransform(transform?: (text: string) => string): void {
+		if (this.#assistantTextTransform === transform) return;
+		this.#assistantTextTransform = transform;
+		this.#fastPathKey = undefined;
+		this.#fastPathItems = undefined;
+		if (this.#lastMessage) this.updateContent(this.#lastMessage, { transient: this.#lastUpdateTransient });
+	}
+
+	#projectAssistantProse(message: AssistantMessage): AssistantMessage {
+		const transform = this.#assistantTextTransform;
+		if (!transform) return message;
+		let changed = false;
+		const content = message.content.map(block => {
+			if (block.type !== "text") return block;
+			const projected = transform(block.text);
+			if (projected === block.text) return block;
+			changed = true;
+			return { ...block, text: projected };
+		});
+		return changed ? { ...message, content } : message;
 	}
 
 	/**
@@ -1764,6 +1792,8 @@ export class AssistantMessageComponent extends Container {
 		// Everything below renders the display form; #lastMessage keeps the
 		// verbatim message so re-renders re-derive the reaction deterministically.
 		message = this.#displayMessage(message, this.#lastUpdateTransient);
+		// A streaming partial may still be an unclosed card; project only settled text.
+		if (!this.#lastUpdateTransient) message = this.#projectAssistantProse(message);
 		this.#displayedMessage = message;
 
 		// Streaming-speed gauge: only a live, in-flight render of the single

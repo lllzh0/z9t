@@ -7,6 +7,7 @@ import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mod
 import { EXPLICIT_MODEL_LOGIN_HINT, loadConfig, saveConfig, recoverConfig } from "./config/config";
 import { productAuthDbPath, resolveProductCwd, resolveProductHome } from "./config/paths";
 import { type Host, openHost } from "./runtime/host";
+import { projectIntelligentUiText } from "@z9t/workflow-ui-protocol";
 import { redact, record } from "./storage";
 import { mcpRunsOnCurrentPlatform, parseMcpConfig } from "./mcp/config";
 import { productKeybindings, productResumeCommand } from "./tui/options";
@@ -288,6 +289,7 @@ async function run(): Promise<void> {
 			host.eventBus,
 		);
 		mode.pinnedErrorHint = message => modelErrorHint(message, host.state.models?.mode);
+		mode.assistantTextTransform = projectIntelligentUiText;
 		const drafts = new SessionDrafts(
 			() => mode.editor,
 			() => host.session.sessionManager.getSessionId(),

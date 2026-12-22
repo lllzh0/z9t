@@ -9,6 +9,7 @@
 import type { ProjectMemoryCommand } from "./project-memory";
 import type { PersonalMemoryKind } from "./personal-memory";
 import type { ChatSoul } from "./chat-soul";
+import type { UiMode } from "./intelligent-ui/contract";
 
 export const GUI_PROTOCOL_VERSION = 1;
 /** Maximum text accepted by `chat.submit`; recovery prompts share this bound. */
@@ -117,6 +118,8 @@ export interface WorkspaceBrowseWire {
 export interface WorkbenchSettingsValues {
 	approval: "manual" | "auto";
 	searchLimit: number;
+	/** Answer presentation preference; omitted by older clients so saving preserves the stored value. */
+	answerUi?: UiMode;
 }
 
 export interface WorkbenchSettingsWire extends WorkbenchSettingsValues {
@@ -682,6 +685,8 @@ export interface RuntimeSnapshot {
 	retry?: RuntimeRetrySnapshot;
 	/** Error/stopped entry ids whose recovery actions the user dismissed. */
 	dismissedRecovery?: string[];
+	/** Effective answer-card mode of the running worker; absent on older workers. */
+	answerUi?: UiMode;
 }
 
 export interface ProjectTaskSnapshot {

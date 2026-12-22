@@ -109,6 +109,7 @@ import {
 } from "./approval-summary";
 import type { Request } from "../policy/policy";
 import { openHost, type Host } from "../runtime/host";
+import { readWorkbenchSettings } from "./workbench-settings";
 import { sessionStateDirectory } from "../runtime/session-state";
 import type { ModelBinding } from "../models/controller";
 import { redact, readJson } from "../storage";
@@ -942,8 +943,12 @@ export class WorkerRuntime implements RuntimePort {
 			if (started && event.type === "agent_end" && event.isTerminal !== false)
 				answer = event.messages.findLast((message): message is AssistantMessage => message.role === "assistant");
 		});
+		const previousAnswerUiSuppressed = state.answerUiSuppressed === true;
 		try {
 			state.policy.setUserTask(task);
+			// Background chat-window work reuses the main session; it must not inherit
+			// the workbench card prompt or render card responses.
+			state.answerUiSuppressed = true;
 			const accepted = await chatWorkOrigin.run(channelId, () =>
 				session.promptCustomMessage(
 					{
@@ -969,6 +974,7 @@ export class WorkerRuntime implements RuntimePort {
 			const text = answer.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
 			return { status: "completed", receipt: chatReceipt(text) };
 		} finally {
+			state.answerUiSuppressed = previousAnswerUiSuppressed ? true : undefined;
 			unsubscribe();
 			this.#chatWorkRunning = false;
 			this.#changed();
@@ -2294,10 +2300,12 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 				settings.resumeSessionId,
 			)
 		: settings.resume;
+	const answerUi = (await readWorkbenchSettings(settings.home).catch(() => undefined))?.answerUi ?? "auto";
 	const host = await openHost({
 		home: settings.home,
 		cwd: settings.cwd,
 		collaboration: true,
+		answerUi,
 		...(settings.preset ? { preset: settings.preset } : {}),
 		...(resume ? { resume } : {}),
 		...(settings.light ? { light: true } : {}),
@@ -2490,6 +2498,7 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 			stopUnconfirmed: runtime.stopUnconfirmed(),
 			...(modelAccess ? { modelAccess } : {}),
 			...(runtime.goal() ? { goal: runtime.goal() } : {}),
+			...(host.state.answerUi ? { answerUi: host.state.answerUi } : {}),
 			...(usage ? { usage } : {}),
 			...(compaction ? { compaction } : {}),
 			...(retry ? { retry } : {}),

@@ -6,7 +6,11 @@ import { loadConfig, saveConfig, type Config } from "../config/config";
 import { digest } from "../storage";
 
 function settingsOf(config: Config): WorkbenchSettingsWire {
-	const values = { approval: config.permissions.approval ?? "manual", searchLimit: config.search.maxResults } as const;
+	const values = {
+		approval: config.permissions.approval ?? "manual",
+		searchLimit: config.search.maxResults,
+		answerUi: config.workbench?.answerUi ?? "auto",
+	} as const;
 	return { ...values, revision: digest(JSON.stringify(values)) };
 }
 
@@ -26,6 +30,8 @@ export async function saveWorkbenchSettings(
 			throw Object.assign(new Error("设置已在其他窗口更新。请重新读取后再保存。"), { code: "conflict" });
 		config.permissions.approval = values.approval;
 		config.search.maxResults = values.searchLimit;
+		// An older browser saving the other two fields must not erase the stored mode.
+		if (values.answerUi !== undefined) config.workbench = { ...(config.workbench ?? {}), answerUi: values.answerUi };
 		await saveConfig(home, config);
 		return settingsOf(config);
 	});
