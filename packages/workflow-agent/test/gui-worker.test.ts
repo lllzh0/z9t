@@ -1534,6 +1534,33 @@ test(
 			expect(after.ok, after.message).toBe(true);
 			expect(JSON.stringify(f.requests.at(-1)?.messages ?? [])).not.toContain("SYNTHETIC_CHAT");
 			expect(JSON.stringify(f.requests.at(-1)?.messages ?? [])).toContain("chat_soul");
+
+			// After the background dispatch ends, the main session gets its card policy back.
+			const restoreMark = f.requests.length;
+			const restoredMain = await client.execute({
+				...base,
+				commandId: "restore-main-policy",
+				type: "chat.submit",
+				text: "恢复主回答",
+			});
+			expect(restoredMain.ok, restoredMain.message).toBe(true);
+			let restoredRequest: (typeof f.requests)[number] | undefined;
+			for (let attempt = 0; attempt < 250 && !restoredRequest; attempt++) {
+				restoredRequest = f.requests
+					.slice(restoreMark)
+					.find(request =>
+						JSON.stringify(request.messages.findLast(message => message.role === "user")?.content).includes(
+							"恢复主回答",
+						),
+					);
+				if (!restoredRequest) await Bun.sleep(20);
+			}
+			expect(JSON.stringify(restoredRequest?.messages)).toContain("智能回答卡片");
+			expect(JSON.stringify(restoredRequest?.messages)).toContain("z9t-ui");
+			for (let attempt = 0; attempt < 250; attempt++) {
+				if ((await client.snapshot()).runtime?.status === "idle") break;
+				await Bun.sleep(20);
+			}
 		} finally {
 			await client.close();
 			if (keyBefore === undefined) delete process.env.PRODUCT_TEST_KEY;

@@ -75,6 +75,19 @@ function fire(env: TestEnv, target: EventTarget, type: string, init?: EventInit)
 	target.dispatchEvent(new env.window.Event(type, { bubbles: true, ...init }));
 }
 
+function firePointer(env: TestEnv, target: EventTarget, type: string, pointerId: number): void {
+	const event = new env.window.Event(type, { bubbles: true });
+	Object.defineProperty(event, "pointerId", { value: pointerId });
+	Object.defineProperty(event, "button", { value: 0 });
+	target.dispatchEvent(event);
+}
+
+function fireKey(env: TestEnv, target: EventTarget, key: string): void {
+	const event = new env.window.Event("keydown", { bubbles: true, cancelable: true });
+	Object.defineProperty(event, "key", { value: key });
+	target.dispatchEvent(event);
+}
+
 const defaultScope: AnswerScope = {
 	projectId: "project-1",
 	presetId: "legacy",
@@ -88,6 +101,7 @@ interface MountOptions {
 	plainMode?: boolean;
 	copyText?: (text: string) => Promise<boolean>;
 	pruneStore?: boolean;
+	onInteractionChange?: () => void;
 }
 
 function renderText(text: string, scope: AnswerScope) {
@@ -110,6 +124,7 @@ function mount(
 		...(options.plainMode ? { plainMode: true } : {}),
 		...(options.copyText ? { copyText: options.copyText } : {}),
 		...(options.pruneStore ? { pruneStore: true } : {}),
+		...(options.onInteractionChange ? { onInteractionChange: options.onInteractionChange } : {}),
 	};
 	hydrateIntelligentUi(env.root, hydrateOptions);
 	return { rendered, registry };
@@ -246,6 +261,195 @@ describe("intelligent UI runtime", () => {
 		menu.removeAttribute("open");
 		fire(env, menu, "toggle");
 		expect(isIntelligentUiInteracting()).toBe(false);
+	});
+
+	test("releasing a pointer outside the card clears interaction and runs a deferred render", () => {
+		const env = createEnv();
+		let deferred = false;
+		let notifications = 0;
+		let executions = 0;
+		const render = () => {
+			if (isIntelligentUiInteracting()) {
+				deferred = true;
+				return;
+			}
+			executions++;
+		};
+		mount(env, fence(sampleA), {
+			onInteractionChange: () => {
+				notifications++;
+				if (deferred && !isIntelligentUiInteracting()) {
+					deferred = false;
+					executions++;
+				}
+			},
+		});
+		render();
+		expect(executions).toBe(1);
+
+		const title = env.root.querySelector(".zui-card-title") as HTMLElement;
+		const outside = env.document.createElement("div");
+		env.root.append(outside);
+
+		firePointer(env, title, "pointerdown", 1);
+		expect(isIntelligentUiInteracting()).toBe(true);
+		render();
+		expect(deferred).toBe(true);
+		expect(executions).toBe(1);
+
+		firePointer(env, outside, "pointerup", 1);
+		expect(isIntelligentUiInteracting()).toBe(false);
+		expect(notifications).toBeGreaterThan(0);
+		expect(deferred).toBe(false);
+		expect(executions).toBe(2);
+
+		// Pressing and releasing an outside sibling never registers interaction.
+		firePointer(env, outside, "pointerdown", 2);
+		expect(isIntelligentUiInteracting()).toBe(false);
+		firePointer(env, outside, "pointerup", 2);
+		expect(isIntelligentUiInteracting()).toBe(false);
+	});
+
+	test("two pointers keep interaction active until the last one releases", () => {
+		const env = createEnv();
+		mount(env, fence(sampleA));
+		const title = env.root.querySelector(".zui-card-title") as HTMLElement;
+		const outside = env.document.createElement("div");
+		env.root.append(outside);
+
+		firePointer(env, title, "pointerdown", 11);
+		firePointer(env, title, "pointerdown", 12);
+		expect(isIntelligentUiInteracting()).toBe(true);
+		firePointer(env, outside, "pointerup", 11);
+		expect(isIntelligentUiInteracting()).toBe(true);
+		firePointer(env, title, "pointerup", 12);
+		expect(isIntelligentUiInteracting()).toBe(false);
+
+		// Release order does not matter, and cancel/lost capture also clear their pointer.
+		firePointer(env, title, "pointerdown", 21);
+		firePointer(env, title, "pointerdown", 22);
+		firePointer(env, title, "pointerup", 22);
+		expect(isIntelligentUiInteracting()).toBe(true);
+		firePointer(env, outside, "pointerup", 21);
+		expect(isIntelligentUiInteracting()).toBe(false);
+
+		firePointer(env, title, "pointerdown", 31);
+		firePointer(env, outside, "pointercancel", 31);
+		expect(isIntelligentUiInteracting()).toBe(false);
+
+		firePointer(env, title, "pointerdown", 41);
+		firePointer(env, title, "lostpointercapture", 41);
+		expect(isIntelligentUiInteracting()).toBe(false);
+	});
+
+	test("menu outside click closes the current menu on capture while preserving edits and drafts", () => {
+		const env = createEnv();
+		mount(env, fence(sampleA));
+		const title = env.root.querySelector(".zui-card-title") as HTMLElement;
+		const menu = env.root.querySelector("details.zui-menu") as HTMLElement;
+		const field = numberField(env.root);
+		const rawButton = env.root.querySelector('[data-zui-action="toggle-raw"]') as HTMLButtonElement;
+		const outside = env.document.createElement("div");
+		env.root.append(outside);
+
+		field.value = "0.03";
+		fire(env, field, "input");
+		fire(env, field, "focus");
+		menu.setAttribute("open", "");
+		fire(env, menu, "toggle");
+		expect(isIntelligentUiInteracting()).toBe(true);
+
+		// Clicking the card title must close the menu (the card still stops host bubbling).
+		fire(env, title, "click");
+		expect(menu.hasAttribute("open")).toBe(false);
+		// Editing is an independent reason and the draft is untouched.
+		expect(isIntelligentUiInteracting()).toBe(true);
+		expect(field.value).toBe("0.03");
+		expect(metricText(env.root)).toBe("30");
+		fire(env, field, "blur");
+		expect(isIntelligentUiInteracting()).toBe(false);
+
+		// A menu item still runs its action and closes the menu.
+		menu.setAttribute("open", "");
+		fire(env, menu, "toggle");
+		fire(env, rawButton, "click");
+		expect(menu.hasAttribute("open")).toBe(false);
+		expect(isIntelligentUiInteracting()).toBe(false);
+		expect((env.root.querySelector(".zui-raw-text") as HTMLElement).hasAttribute("hidden")).toBe(false);
+
+		// Blank workspace click and Escape both end menu interaction.
+		menu.setAttribute("open", "");
+		fire(env, menu, "toggle");
+		fire(env, outside, "click");
+		expect(menu.hasAttribute("open")).toBe(false);
+		expect(isIntelligentUiInteracting()).toBe(false);
+
+		menu.setAttribute("open", "");
+		fire(env, menu, "toggle");
+		fireKey(env, title, "Escape");
+		expect(menu.hasAttribute("open")).toBe(false);
+		expect(isIntelligentUiInteracting()).toBe(false);
+	});
+
+	test("menu outside click on another card closes the open menu", () => {
+		const env = createEnv();
+		mount(env, `${fence(sampleA)}\n\n${fence(sampleA)}`);
+		const menus = [...env.root.querySelectorAll<HTMLElement>("details.zui-menu")];
+		const titles = [...env.root.querySelectorAll<HTMLElement>(".zui-card-title")];
+		expect(menus).toHaveLength(2);
+		menus[0]!.setAttribute("open", "");
+		fire(env, menus[0]!, "toggle");
+		expect(isIntelligentUiInteracting()).toBe(true);
+		fire(env, titles[1]!, "click");
+		expect(menus[0]!.hasAttribute("open")).toBe(false);
+		expect(isIntelligentUiInteracting()).toBe(false);
+	});
+
+	test("window blur releases pointers without discarding drafts", () => {
+		const env = createEnv();
+		mount(env, fence(sampleA));
+		const title = env.root.querySelector(".zui-card-title") as HTMLElement;
+		const field = numberField(env.root);
+		field.value = "0.03";
+		fire(env, field, "input");
+		expect(metricText(env.root)).toBe("30");
+
+		firePointer(env, title, "pointerdown", 7);
+		expect(isIntelligentUiInteracting()).toBe(true);
+		env.window.dispatchEvent(new env.window.Event("blur"));
+		expect(isIntelligentUiInteracting()).toBe(false);
+		expect(field.value).toBe("0.03");
+		expect(metricText(env.root)).toBe("30");
+	});
+
+	test("destroying or removing a mounted card clears interaction and releases document listeners", async () => {
+		const env = createEnv();
+		let notifications = 0;
+		const callback = () => {
+			notifications++;
+		};
+		mount(env, fence(sampleA), { onInteractionChange: callback });
+		const title = env.root.querySelector(".zui-card-title") as HTMLElement;
+		const outside = env.document.createElement("div");
+		env.root.append(outside);
+		firePointer(env, title, "pointerdown", 51);
+		expect(isIntelligentUiInteracting()).toBe(true);
+		disposeAllIntelligentUi();
+		expect(isIntelligentUiInteracting()).toBe(false);
+		const settled = notifications;
+		firePointer(env, outside, "pointerup", 51);
+		fire(env, outside, "click");
+		expect(notifications).toBe(settled);
+
+		// Unmounting the node directly also releases the interaction.
+		mount(env, fence(sampleA), { onInteractionChange: callback, scope: { entryId: "removed" } });
+		const removedTitle = env.root.querySelector(".zui-card-title") as HTMLElement;
+		firePointer(env, removedTitle, "pointerdown", 52);
+		expect(isIntelligentUiInteracting()).toBe(true);
+		env.root.querySelector("[data-zui-card]")!.remove();
+		await Bun.sleep(0);
+		expect(isIntelligentUiInteracting()).toBe(false);
+		expect(intelligentUiActiveInstanceCount()).toBe(0);
 	});
 
 	test("tabs and table sort keep state across a DOM rebuild and reset restores defaults", () => {

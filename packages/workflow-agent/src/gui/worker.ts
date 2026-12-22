@@ -948,7 +948,7 @@ export class WorkerRuntime implements RuntimePort {
 			state.policy.setUserTask(task);
 			// Background chat-window work reuses the main session; it must not inherit
 			// the workbench card prompt or render card responses.
-			state.answerUiSuppressed = true;
+			await this.#host.setAnswerUiSuppressed(true);
 			const accepted = await chatWorkOrigin.run(channelId, () =>
 				session.promptCustomMessage(
 					{
@@ -974,7 +974,7 @@ export class WorkerRuntime implements RuntimePort {
 			const text = answer.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
 			return { status: "completed", receipt: chatReceipt(text) };
 		} finally {
-			state.answerUiSuppressed = previousAnswerUiSuppressed ? true : undefined;
+			await this.#host.setAnswerUiSuppressed(previousAnswerUiSuppressed);
 			unsubscribe();
 			this.#chatWorkRunning = false;
 			this.#changed();

@@ -156,7 +156,15 @@ interface Handle {
 const handlesByMount = new WeakMap<HTMLElement, Handle>();
 const activeHandles = new Set<Handle>();
 const docCallbacks = new WeakMap<Document, () => void>();
-const guardedDocuments = new WeakSet<Document>();
+const menuOwners = new WeakMap<Element, MountedCardContext>();
+
+interface DocumentInteractionState {
+	refs: number;
+	pointers: Map<number, MountedCardContext>;
+	disposers: (() => void)[];
+}
+
+const documentInteractions = new WeakMap<Document, DocumentInteractionState>();
 
 function notifyDocument(doc: Document): void {
 	docCallbacks.get(doc)?.();
@@ -175,24 +183,107 @@ export function isIntelligentUiInteracting(): boolean {
 	return false;
 }
 
-function ensureDocumentGuards(doc: Document): void {
-	if (guardedDocuments.has(doc)) return;
-	guardedDocuments.add(doc);
-	doc.addEventListener("click", event => {
-		const target = event.target;
-		for (const menu of [...doc.querySelectorAll<HTMLElement>("details.zui-menu[open]")]) {
-			const insideMenu =
-				!!target &&
-				typeof target === "object" &&
-				"closest" in target &&
-				typeof (target as Element).closest === "function" &&
-				(target as Element).closest("details.zui-menu") !== null;
-			if (!insideMenu) {
-				menu.removeAttribute("open");
-				notifyDocument(doc);
-			}
-		}
-	});
+function pointerIdOf(event: Event): number {
+	const value = (event as Event & { pointerId?: unknown }).pointerId;
+	return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function isEventInsideMenu(event: Event, menu: Element): boolean {
+	const path = typeof event.composedPath === "function" ? event.composedPath() : [];
+	if (path.includes(menu)) return true;
+	const target = event.target;
+	if (!target || typeof target !== "object" || !("closest" in target)) return false;
+	const element = target as Element;
+	return element === menu || (typeof element.closest === "function" && element.closest("details.zui-menu") === menu);
+}
+
+function releasePointerFor(ctx: MountedCardContext, pointerId: number): void {
+	ctx.pointers.delete(pointerId);
+	setActiveReason(ctx, `pointer:${pointerId}`, false);
+}
+
+function trackPointer(ctx: MountedCardContext, event: Event): void {
+	const pointerId = pointerIdOf(event);
+	if (ctx.pointers.has(pointerId)) return;
+	const state = documentInteractions.get(ctx.doc);
+	if (state) {
+		const previous = state.pointers.get(pointerId);
+		if (previous && previous !== ctx) releasePointerFor(previous, pointerId);
+		state.pointers.set(pointerId, ctx);
+	}
+	ctx.pointers.add(pointerId);
+	setActiveReason(ctx, `pointer:${pointerId}`, true);
+}
+
+function releaseTrackedPointer(doc: Document, event: Event): void {
+	const state = documentInteractions.get(doc);
+	if (!state) return;
+	const pointerId = pointerIdOf(event);
+	const ctx = state.pointers.get(pointerId);
+	if (!ctx) return;
+	state.pointers.delete(pointerId);
+	releasePointerFor(ctx, pointerId);
+}
+
+function releaseAllPointers(doc: Document): void {
+	const state = documentInteractions.get(doc);
+	if (!state) return;
+	for (const [pointerId, ctx] of [...state.pointers]) {
+		state.pointers.delete(pointerId);
+		releasePointerFor(ctx, pointerId);
+	}
+}
+
+function closeMenu(ctx: MountedCardContext, menu: HTMLElement): void {
+	if (menu.hasAttribute("open")) menu.removeAttribute("open");
+	setActiveReason(ctx, "menu", false);
+}
+
+function closeOpenMenus(doc: Document, outsideEvent?: Event): void {
+	for (const menu of [...doc.querySelectorAll<HTMLElement>("details.zui-menu[open]")]) {
+		if (outsideEvent && isEventInsideMenu(outsideEvent, menu)) continue;
+		const ctx = menuOwners.get(menu);
+		if (ctx) closeMenu(ctx, menu);
+		else menu.removeAttribute("open");
+	}
+}
+
+function retainDocumentInteractions(doc: Document): void {
+	let state = documentInteractions.get(doc);
+	if (!state) {
+		state = { refs: 0, pointers: new Map(), disposers: [] };
+		documentInteractions.set(doc, state);
+		const add = (target: EventTarget, type: string, handler: EventListener, capture = false): void => {
+			target.addEventListener(type, handler, capture);
+			state!.disposers.push(() => target.removeEventListener(type, handler, capture));
+		};
+		add(doc, "pointerup", event => releaseTrackedPointer(doc, event), true);
+		add(doc, "pointercancel", event => releaseTrackedPointer(doc, event), true);
+		add(doc, "lostpointercapture", event => releaseTrackedPointer(doc, event), true);
+		add(doc, "click", event => closeOpenMenus(doc, event), true);
+		add(
+			doc,
+			"keydown",
+			event => {
+				if ((event as KeyboardEvent).key === "Escape") closeOpenMenus(doc);
+			},
+			true,
+		);
+		const view = doc.defaultView;
+		if (view) add(view, "blur", () => releaseAllPointers(doc));
+	}
+	state.refs++;
+}
+
+function releaseDocumentInteractions(doc: Document): void {
+	const state = documentInteractions.get(doc);
+	if (!state) return;
+	state.refs--;
+	if (state.refs > 0) return;
+	for (const dispose of state.disposers.splice(0)) dispose();
+	state.pointers.clear();
+	documentInteractions.delete(doc);
+	docCallbacks.delete(doc);
 }
 
 /** Tear down every mounted card inside a subtree before its host replaces the DOM. */
@@ -218,17 +309,6 @@ export interface HydrateIntelligentUiOptions {
 	onInteractionChange?: () => void;
 	/** Prune store entries and stale handles outside the hydrated root (full renders only). */
 	pruneStore?: boolean;
-}
-
-function hashString(value: string): string {
-	let first = 0x811c9dc5;
-	let second = 0x9e3779b1;
-	for (let index = 0; index < value.length; index++) {
-		const code = value.charCodeAt(index);
-		first = Math.imul(first ^ code, 0x01000193) >>> 0;
-		second = Math.imul(second ^ (code + index), 0x85ebca6b) >>> 0;
-	}
-	return `${first.toString(36)}${second.toString(36)}`;
 }
 
 function chartHint(raw: string): boolean {
@@ -258,12 +338,19 @@ interface MountedCardContext {
 	collapses: CollapseBinding[];
 	tabGroups: TabGroupBinding[];
 	activeReasons: Set<string>;
+	pointers: Set<number>;
 	disposers: (() => void)[];
 }
 
-function listen(ctx: MountedCardContext, target: EventTarget, type: string, handler: EventListener): void {
-	target.addEventListener(type, handler);
-	ctx.disposers.push(() => target.removeEventListener(type, handler));
+function listen(
+	ctx: MountedCardContext,
+	target: EventTarget,
+	type: string,
+	handler: EventListener,
+	capture = false,
+): void {
+	target.addEventListener(type, handler, capture);
+	ctx.disposers.push(() => target.removeEventListener(type, handler, capture));
 }
 
 interface ControlBinding {
@@ -852,6 +939,7 @@ function mountCard(
 		collapses: [],
 		tabGroups: [],
 		activeReasons: new Set(),
+		pointers: new Set(),
 		disposers: [],
 	};
 	const showReset = nodeHasChangeableState(card);
@@ -863,15 +951,7 @@ function mountCard(
 	});
 	announcementFor.set(ctx, shell.live);
 	textViewFor.set(ctx, shell.textView);
-
-	const findings = activeReasonsFor(ctx);
-	const markActive = (reason: string, active: boolean) => {
-		const had = findings.size > 0;
-		if (active) findings.add(reason);
-		else findings.delete(reason);
-		const has = findings.size > 0;
-		if (had !== has) notifyDocument(doc);
-	};
+	menuOwners.set(shell.menu, ctx);
 
 	// Build the card body; any unexpected failure is caught by the caller's error boundary.
 	const body = buildNode(ctx, card, "root", instanceId, true);
@@ -926,20 +1006,17 @@ function mountCard(
 		listen(ctx, shell.toggleTextButton, "click", () => {
 			state.mode = state.mode === "text" ? "rich" : "text";
 			applyDisplayMode();
-			shell.menu.removeAttribute("open");
-			markActive("menu", false);
+			closeMenu(ctx, shell.menu);
 		});
 	}
 	listen(ctx, shell.rawButton, "click", () => {
 		state.rawOpen = !state.rawOpen;
 		applyRawView();
-		shell.menu.removeAttribute("open");
-		markActive("menu", false);
+		closeMenu(ctx, shell.menu);
 	});
 	listen(ctx, shell.copyMenuButton, "click", () => {
 		void copyResult();
-		shell.menu.removeAttribute("open");
-		markActive("menu", false);
+		closeMenu(ctx, shell.menu);
 	});
 	for (const metric of ctx.metrics) {
 		listen(ctx, metric.refs.copyButton, "click", () => {
@@ -948,26 +1025,23 @@ function mountCard(
 	}
 
 	listen(ctx, shell.menu, "toggle", () => {
-		const open = shell.menu.hasAttribute("open");
-		markActive("menu", open);
+		setActiveReason(ctx, "menu", shell.menu.hasAttribute("open"));
 	});
 
+	// The document capture listener closes menus clicked outside any card; this
+	// card-level capture listener also covers clicks that the card later stops
+	// from bubbling (same card title, another card, menu summary/item).
+	listen(ctx, shell.root, "click", event => closeOpenMenus(doc, event), true);
 	// Card controls must never bubble into host shortcuts or command proxies.
 	for (const eventName of ["click", "keydown", "keyup", "submit"]) {
 		listen(ctx, shell.root, eventName, event => {
 			event.stopPropagation();
 		});
 	}
-	listen(ctx, shell.root, "pointerdown", () => markActive("pointer", true));
-	for (const eventName of ["pointerup", "pointercancel", "lostpointercapture"]) {
-		listen(ctx, shell.root, eventName, () => markActive("pointer", false));
-	}
+	listen(ctx, shell.root, "pointerdown", event => trackPointer(ctx, event), true);
 	listen(ctx, shell.root, "keydown", event => {
-		if ((event as KeyboardEvent).key === "Escape") {
-			if (shell.menu.hasAttribute("open")) {
-				shell.menu.removeAttribute("open");
-				markActive("menu", false);
-			}
+		if ((event as KeyboardEvent).key === "Escape" && shell.menu.hasAttribute("open")) {
+			closeMenu(ctx, shell.menu);
 		}
 	});
 
@@ -976,6 +1050,7 @@ function mountCard(
 	updateMetrics(ctx);
 
 	const mountRoot = shell.root;
+	retainDocumentInteractions(doc);
 	mount.replaceChildren(mountRoot);
 
 	let destroyed = false;
@@ -985,34 +1060,41 @@ function mountCard(
 		key,
 		sig,
 		doc,
-		isActive: () => activeReasonsFor(ctx).size > 0,
+		isActive: () => ctx.activeReasons.size > 0,
 		destroy: () => {
 			if (destroyed) return;
 			destroyed = true;
 			activeHandles.delete(handle);
 			if (handlesByMount.get(mount) === handle) handlesByMount.delete(mount);
 			if (shell.menu.hasAttribute("open")) shell.menu.removeAttribute("open");
-			activeReasonsFor(ctx).clear();
+			menuOwners.delete(shell.menu);
+			const state = documentInteractions.get(doc);
+			if (state) {
+				for (const [pointerId, owner] of [...state.pointers]) {
+					if (owner === ctx) state.pointers.delete(pointerId);
+				}
+			}
+			ctx.pointers.clear();
+			ctx.activeReasons.clear();
 			for (const dispose of ctx.disposers.splice(0)) dispose();
 			mountRoot.remove();
 			notifyDocument(doc);
+			releaseDocumentInteractions(doc);
 		},
 	};
 	// Keep state in the store across ordinary DOM rebuilds but drop it on prune.
 	store.update(key, sig, state);
 	activeHandles.add(handle);
 	handlesByMount.set(mount, handle);
-	return handle;
-}
-
-const reasonsByContext = new WeakMap<MountedCardContext, Set<string>>();
-function activeReasonsFor(ctx: MountedCardContext): Set<string> {
-	let set = reasonsByContext.get(ctx);
-	if (!set) {
-		set = ctx.activeReasons;
-		reasonsByContext.set(ctx, set);
+	const Observer = doc.defaultView?.MutationObserver;
+	if (typeof Observer === "function") {
+		const observer = new Observer(() => {
+			if (!mountRoot.isConnected) handle.destroy();
+		});
+		observer.observe(doc.documentElement ?? mountRoot, { childList: true, subtree: true });
+		ctx.disposers.push(() => observer.disconnect());
 	}
-	return set;
+	return handle;
 }
 
 function wireCopy(element: HTMLElement, text: string, copyText: (value: string) => Promise<boolean>): void {
@@ -1032,7 +1114,6 @@ export function hydrateIntelligentUi(
 	options: HydrateIntelligentUiOptions,
 ): HydrateResult {
 	const doc = options.doc;
-	ensureDocumentGuards(doc);
 	if (options.onInteractionChange) docCallbacks.set(doc, options.onInteractionChange);
 	const copyText = options.copyText ?? defaultCopyText;
 	const keys = new Set<string>();
@@ -1177,4 +1258,4 @@ export function restoreIntelligentUiFocus(doc: Document, root: ParentNode, snaps
 	}
 }
 
-export { hashString as intelligentUiSignature, isPlainTextMode };
+export { isPlainTextMode };
