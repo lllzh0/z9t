@@ -356,6 +356,30 @@ describe("renderAssistantAnswer", () => {
 		expect(parses).toBe(0);
 	});
 
+	test("incremental rendering matches full rendering after nested-list rollback and fence rewrite", () => {
+		const listPrefix = `- 父项\n  - 子项\n\n  \`\`\`z9t-ui\n  {"v":1,"type":"text","text":"示例"}\n  \`\`\`\n`;
+		const listStep1 = `${listPrefix}\`\`\`z9t-ui\nbroken\n`;
+		const listStep2 = `${listPrefix}  - 续子项\n\n\`\`\`z9t-ui\n{"v":1,"type":"text","text":"卡片"}\n\`\`\`\n`;
+		const listScope = scope("incremental-list-rewrite");
+		renderAssistantAnswer(listStep1, { ...base, ...listScope, streaming: true });
+		const listIncremental = renderAssistantAnswer(listStep2, { ...base, ...listScope, streaming: true });
+		clearIntelligentUiAnswerCache();
+		const listFull = renderAssistantAnswer(listStep2, { ...base, ...listScope, streaming: true });
+		expect(listIncremental.html).toBe(listFull.html);
+		expect(listIncremental.mountBlocks.map(block => block.kind)).toEqual(listFull.mountBlocks.map(block => block.kind));
+		expect(listIncremental.html).toContain("续子项");
+
+		const fenceStep1 = "```\n```\n~~~\n~~~\n```z9t-ui\nbroken\n";
+		const fenceStep2 = "```\n```\n~~~\n~~~\n```z9t-ui";
+		const fenceScope = scope("incremental-fence-rewrite");
+		renderAssistantAnswer(fenceStep1, { ...base, ...fenceScope, streaming: true });
+		const fenceIncremental = renderAssistantAnswer(fenceStep2, { ...base, ...fenceScope, streaming: true });
+		clearIntelligentUiAnswerCache();
+		const fenceFull = renderAssistantAnswer(fenceStep2, { ...base, ...fenceScope, streaming: true });
+		expect(fenceIncremental.html).toBe(fenceFull.html);
+		expect(fenceIncremental.cardAnswer).toBe(false);
+	});
+
 	test("incremental parsing preserves prefix reference definitions, lists and outer fences", () => {
 		const s = scope("incremental-context");
 		const example = `\`\`\`\`markdown\n\`\`\`z9t-ui\n${sampleB}\n\`\`\`\n\`\`\`\`\n\n`;

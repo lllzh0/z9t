@@ -9326,11 +9326,18 @@ async function requestEntrySlice(
 		slice.offset !== offset ||
 		typeof slice.text !== "string" ||
 		typeof slice.revision !== "string" ||
-		!slice.revision ||
-		(slice.nextOffset !== undefined &&
-			(!Number.isSafeInteger(slice.nextOffset) ||
+		!slice.revision
+	)
+		return failStale();
+	const textEnd = offset + slice.text.length;
+	if (
+		textEnd > slice.length ||
+		(slice.nextOffset !== undefined
+			? !Number.isSafeInteger(slice.nextOffset) ||
 				slice.nextOffset <= offset ||
-				slice.nextOffset > slice.length))
+				slice.nextOffset > slice.length ||
+				slice.nextOffset !== textEnd
+			: textEnd !== slice.length)
 	)
 		return failStale();
 	return { slice, revision: slice.revision };
@@ -9364,7 +9371,8 @@ async function fetchEntryText(
 		totalLength = slice.length;
 		text += slice.text;
 		if (slice.nextOffset === undefined) {
-			if (offset + slice.text.length !== slice.length) return failChanged();
+			if (offset + slice.text.length !== slice.length || text.length !== slice.length - start)
+				return failChanged();
 			return { offset: start, text, totalLength };
 		}
 		if (slice.nextOffset <= offset || chunks >= 512) {

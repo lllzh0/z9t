@@ -2189,6 +2189,23 @@ async function verifyIntelligentUiNarrowChart(
 			const issues = issuesFor(measurements, 640, 1280).filter(issue => !issue.includes("未达到"));
 			summary.checks++;
 			summary.measurements.push({ key: `zoom200-${theme}`, theme, viewport: 1280, zoom: 2, issues });
+			for (let attempt = 0; attempt < 5; attempt++) {
+				const positioned = await cdp.evaluate(`(() => {
+					const card = [...document.querySelectorAll(".zui-card")].find(item => item.textContent.includes("窄屏测试"));
+					const chart = card?.querySelector(".zui-bar-chart");
+					const transcript = card?.closest(".transcript");
+					if (!chart || !transcript) return false;
+					const view = transcript.getBoundingClientRect();
+					const target = chart.getBoundingClientRect();
+					if (target.top >= view.top - 2 && target.top <= view.top + 40) return true;
+					const zoom = Number(getComputedStyle(document.documentElement).zoom) || 1;
+					transcript.scrollTop += (target.top - view.top - 8) / zoom;
+					return false;
+				})()`);
+				if (positioned) break;
+				await Bun.sleep(100);
+			}
+			await Bun.sleep(100);
 			await screenshot(`v02-zoom200-${theme}`);
 			if (issues.length) {
 				summary.failures++;

@@ -1719,6 +1719,75 @@ test("entry slice loads validate length, terminal endpoint and response fields",
 	expect(article().querySelector(".entry-text")?.textContent).not.toContain("bbbb");
 });
 
+test("entry slice loads reject non-terminal gaps and overlaps and allow retry", async () => {
+	const entry: TranscriptEntry = {
+		id: "history:0:text:0",
+		role: "assistant",
+		text: `${"a".repeat(8_000)}\n…（已截断）`,
+		at: 1,
+		truncated: true,
+		totalLength: 12_000,
+		shownOffset: 0,
+		shownLength: 8_000,
+		sourceId: "src-contiguous",
+	};
+	const gui = await workbench(new Map(), { ...snapshot, transcript: [entry] });
+	gui.control(true);
+	const article = () => gui.select<HTMLElement>('[data-entry-id="history:0:text:0"]');
+	const noticeCount = () => gui.document.querySelectorAll(".notices .notice").length;
+	const clearNotices = () => {
+		while (gui.document.querySelector("[data-dismiss-notice]"))
+			gui.select<HTMLButtonElement>("[data-dismiss-notice]").click();
+	};
+	const clickMore = () => {
+		gui.select<HTMLButtonElement>('[data-entry-action="more"]').click();
+		return gui.commands.findLast(item => item.type === "sessions.entry")!;
+	};
+	const reply = (commandId: string, overrides: Record<string, unknown>) => {
+		gui.reply({
+			commandId,
+			ok: true,
+			data: {
+				entry: {
+					v: 1,
+					session,
+					entryId: entry.id,
+					revision: "rev-contiguous",
+					length: 12_000,
+					offset: 8_000,
+					...overrides,
+				},
+			},
+		});
+	};
+
+	// A gap: only 100 chars are returned but nextOffset jumps to the end.
+	let command = clickMore();
+	reply(command.commandId, { text: "b".repeat(100), nextOffset: 12_000 });
+	await Bun.sleep(0);
+	expect(noticeCount()).toBe(1);
+	expect(gui.select(".notices").textContent).toContain("消息内容已变化");
+	expect(article().querySelector(".entry-text")?.textContent).not.toContain("bbbb");
+	// An overlap: 5000 chars at offset 8000 exceed the declared length.
+	clearNotices();
+	command = clickMore();
+	expect(command).toMatchObject({ type: "sessions.entry", offset: 8_000 });
+	reply(command.commandId, { text: "b".repeat(5_000), nextOffset: 12_000 });
+	await Bun.sleep(0);
+	expect(noticeCount()).toBe(1);
+	expect(gui.select(".notices").textContent).toContain("消息内容已变化");
+	expect(article().querySelector(".entry-text")?.textContent).not.toContain("bbbb");
+	// A valid contiguous retry completes the text without truncation or duplication.
+	clearNotices();
+	command = clickMore();
+	reply(command.commandId, { text: "b".repeat(4_000) });
+	await Bun.sleep(0);
+	const expected = `${"a".repeat(8_000)}${"b".repeat(4_000)}`;
+	const rendered = article().querySelector(".entry-text")?.textContent?.trim() ?? "";
+	expect(rendered).toBe(expected);
+	expect(article().querySelector(".entry-truncation-hint")).toBeNull();
+});
+
 test("a failed load keeps the slice already on screen", async () => {
 	const shown = "m".repeat(3_000);
 	const entry: TranscriptEntry = {

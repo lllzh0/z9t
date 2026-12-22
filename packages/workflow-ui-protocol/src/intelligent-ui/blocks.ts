@@ -413,21 +413,30 @@ function isStableClosedBlock(text: string, block: UiBlock): boolean {
 }
 
 /**
- * A cached prefix may contain only blocks whose kind and offsets are
- * option-independent and append-stable: Markdown before another block, and
- * closed card/invalid blocks followed by a newline. Recovered unclosed blocks
- * (partial/pending/invalid) and trailing Markdown are always rescanned.
+ * Cache only through a closed card/invalid block ending with a real newline.
+ * A trailing Markdown block (or Markdown followed by an unclosed/recovered
+ * block) is never cached because its boundary can depend on the unstable tail;
+ * for example a list opened in the prefix can absorb a later indented line.
+ * Preceding Markdown and closed blocks are safe once a later closed block
+ * anchors the prefix, provided no option-dependent block sits before it.
  */
-function isStablePrefixBlock(text: string, block: UiBlock, index: number, blocks: readonly UiBlock[]): boolean {
-	if (block.kind === "markdown") return index < blocks.length - 1;
-	return isStableClosedBlock(text, block);
-}
-
 function updateStablePrefix(text: string, blocks: readonly UiBlock[], state: IncrementalSplitState): void {
 	let stableIndex = -1;
-	for (let index = 0; index < blocks.length; index++) {
-		if (!isStablePrefixBlock(text, blocks[index]!, index, blocks)) break;
-		stableIndex = index;
+	for (let index = blocks.length - 1; index >= 0; index--) {
+		if (isStableClosedBlock(text, blocks[index]!)) {
+			stableIndex = index;
+			break;
+		}
+	}
+	if (stableIndex >= 0) {
+		for (let index = 0; index < stableIndex; index++) {
+			const block = blocks[index]!;
+			if (block.kind === "markdown") continue;
+			if (!isStableClosedBlock(text, block)) {
+				stableIndex = -1;
+				break;
+			}
+		}
 	}
 	if (stableIndex < 0) {
 		state.stableText = "";

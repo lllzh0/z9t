@@ -734,6 +734,67 @@ describe("splitAnswer", () => {
 		expect(backToStreaming.map(block => block.kind)).toEqual(["partial", "card"]);
 	});
 
+	test("incremental split matches full parsing when an unclosed tail is rewritten into prefix context", () => {
+		const listPrefix = `- 父项\n  - 子项\n\n  \`\`\`z9t-ui\n  {"v":1,"type":"text","text":"示例"}\n  \`\`\`\n`;
+		const listStep1 = `${listPrefix}\`\`\`z9t-ui\nbroken\n`;
+		const listStep2 = `${listPrefix}  - 续子项\n\n\`\`\`z9t-ui\n{"v":1,"type":"text","text":"卡片"}\n\`\`\`\n`;
+		const streaming = { streaming: true, truncated: false, shownOffset: 0 };
+		const listState = createIncrementalSplitState();
+		expect(splitAnswerIncremental(listStep1, streaming, listState)).toEqual(splitAnswer(listStep1, streaming));
+		const rewritten = splitAnswerIncremental(listStep2, streaming, listState);
+		expect(rewritten).toEqual(splitAnswer(listStep2, streaming));
+		expect(rewritten.map(block => block.kind)).toEqual(["markdown", "card"]);
+		expect(reconstruct(listStep2, rewritten)).toBe(listStep2);
+		// Rollback to the unclosed tail and rewrite again still matches full parsing.
+		expect(splitAnswerIncremental(listStep1, streaming, listState)).toEqual(splitAnswer(listStep1, streaming));
+		expect(splitAnswerIncremental(listStep2, streaming, listState)).toEqual(splitAnswer(listStep2, streaming));
+
+		const fenceStep1 = "```\n```\n~~~\n~~~\n```z9t-ui\nbroken\n";
+		const fenceStep2 = "```\n```\n~~~\n~~~\n```z9t-ui";
+		const fenceState = createIncrementalSplitState();
+		expect(splitAnswerIncremental(fenceStep1, streaming, fenceState)).toEqual(splitAnswer(fenceStep1, streaming));
+		const fenceRewritten = splitAnswerIncremental(fenceStep2, streaming, fenceState);
+		expect(fenceRewritten).toEqual(splitAnswer(fenceStep2, streaming));
+		expect(fenceRewritten.map(block => block.kind)).toEqual(["markdown"]);
+		expect(reconstruct(fenceStep2, fenceRewritten)).toBe(fenceStep2);
+	});
+
+	test("incremental split matches full parsing across rewrite, rollback and option transitions", () => {
+		const listPrefix = `- 父项\n  - 子项\n\n  \`\`\`z9t-ui\n  {"v":1,"type":"text","text":"示例"}\n  \`\`\`\n`;
+		const listStep1 = `${listPrefix}\`\`\`z9t-ui\nbroken\n`;
+		const listStep2 = `${listPrefix}  - 续子项\n\n\`\`\`z9t-ui\n{"v":1,"type":"text","text":"卡片"}\n\`\`\`\n尾文。`;
+		const listStep3 = `${listPrefix}  - 续子项\n\n\`\`\`z9t-ui\n{"v":1,"type":"text","text":"新卡片"}\n\`\`\`\n尾文。`;
+		const fenceStep1 = "```\n```\n~~~\n~~~\n```z9t-ui\nbroken\n";
+		const fenceStep2 = "```\n```\n~~~\n~~~\n```z9t-ui";
+		const sequences = [
+			[listStep1, listStep2, listStep1, listStep3, listStep2],
+			[fenceStep1, fenceStep2, fenceStep1, `${fenceStep2}\n尾文。`],
+		];
+		const optionPairs = [
+			[true, false],
+			[true, true],
+			[false, false],
+			[false, true],
+		] as const;
+		for (const sequence of sequences) {
+			const state = createIncrementalSplitState();
+			for (const [stepIndex, text] of sequence.entries()) {
+				for (const [streaming, truncated] of optionPairs) {
+					const opts = { streaming, truncated, shownOffset: 0 };
+					const incremental = splitAnswerIncremental(text, opts, state);
+					expect(incremental).toEqual(splitAnswer(text, opts));
+					expect(reconstruct(text, incremental)).toBe(text);
+				}
+				if (stepIndex === sequence.length - 1) {
+					for (const [streaming, truncated] of optionPairs) {
+						const opts = { streaming, truncated, shownOffset: 0 };
+						expect(splitAnswerIncremental(text, opts, state)).toEqual(splitAnswer(text, opts));
+					}
+				}
+			}
+		}
+	});
+
 	test("incremental split matches full parsing across mixed option sequences", () => {
 		const recovered = `\`\`\`z9t-ui\nbroken\n\n\`\`\`z9t-ui\n{"v":1,"type":"text","text":"x"}\n\`\`\`\n`;
 		const samples = [
