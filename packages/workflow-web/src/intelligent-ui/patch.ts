@@ -5,7 +5,13 @@
  * replacing only changed Markdown segments or genuinely changed cards.
  */
 
-import { disposeIntelligentUiWithin } from "./runtime";
+import {
+	confirmedCardStates,
+	disposeIntelligentUiWithin,
+	intelligentUiStoreForDocument,
+	reconcileConfirmedCardStates,
+	type IntelligentUiStore,
+} from "./runtime";
 
 function directChildBy(element: ParentNode, predicate: (node: Element) => boolean): HTMLElement | undefined {
 	for (const child of element.children) {
@@ -73,11 +79,19 @@ function syncAnswerChildren(oldAnswer: HTMLElement, newAnswer: HTMLElement): voi
  * Returns the preserved answer container (caller re-hydrates new mounts), or
  * undefined when the caller must fall back to a full replacement.
  */
-export function patchAnswerEntry(current: HTMLElement, next: HTMLElement): HTMLElement | undefined {
+export function patchAnswerEntry(
+	current: HTMLElement,
+	next: HTMLElement,
+	store: IntelligentUiStore | undefined = intelligentUiStoreForDocument(current.ownerDocument),
+): HTMLElement | undefined {
+	if (store) reconcileConfirmedCardStates(store, confirmedCardStates(current), confirmedCardStates(next));
 	const oldAnswer = answerContainer(current);
 	const newAnswer = answerContainer(next);
 	if (!oldAnswer || !newAnswer) return undefined;
 	syncAnswerChildren(oldAnswer, newAnswer);
+	const scope = newAnswer.getAttribute("data-zui-scope");
+	if (scope !== null) oldAnswer.setAttribute("data-zui-scope", scope);
+	else oldAnswer.removeAttribute("data-zui-scope");
 
 	const before: Node[] = [];
 	const after: Node[] = [];
