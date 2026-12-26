@@ -23,6 +23,8 @@ export interface AssistantMessageHost {
 	readonly hideToolActivity: boolean;
 	readonly toolOutputExpanded: boolean;
 	readonly ui: { requestRender(): void; readonly imageBudget: ImageBudget };
+	/** Optional display-only prose transform supplied by the product (never persisted). */
+	readonly assistantTextTransform?: (text: string) => string;
 	/** Resolve already-extracted Markdown link destinations to local targets. */
 	resolveAssistantMessageLinkHrefs(hrefs: readonly string[]): Promise<ReadonlyMap<string, string>>;
 }
@@ -126,6 +128,7 @@ export function createAssistantMessageComponent(
 		linkTargets,
 		ctx.expandThinkingBlocks,
 	);
+	component.setAssistantTextTransform(ctx.assistantTextTransform);
 	component.setImagesVisible(ctx.assistantImagesVisible);
 	component.setTableChartsVisible(ctx.tableChartsVisible);
 	component.setToolResultImagesVisible(!ctx.hideToolActivity);

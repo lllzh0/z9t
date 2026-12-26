@@ -190,6 +190,8 @@ export interface InteractiveModeContext {
 	/** Clear loader, transient HUD/pending containers, streaming state, and pending tools. */
 	clearTransientSessionUi(): void;
 	settings: Settings;
+	/** Optional display-only transform for assistant prose supplied by an embedding product. */
+	assistantTextTransform?: (text: string) => string;
 	keybindings: KeybindingsManager;
 	agent: AgentSession["agent"];
 	historyStorage?: HistoryStorage;

@@ -30,6 +30,7 @@ import {
 } from "./protocol";
 
 import { MAX_PROJECT_MEMORY_CHARS, PROJECT_MEMORY_MODES } from "./project-memory";
+import { UI_MODES } from "./intelligent-ui/contract";
 import { MAX_PERSONAL_MEMORY_CHARS, PERSONAL_MEMORY_KINDS } from "./personal-memory";
 import { CHAT_SOULS } from "./chat-soul";
 
@@ -623,11 +624,12 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 			requireString(input, "revision", "", MAX_ID_CHARS);
 			const values = input.values;
 			if (!isObject(values)) fail("bad_field", "values", "缺少设置值");
-			requireOnlyKeys(values, ["approval", "searchLimit"], "values");
+			requireOnlyKeys(values, ["approval", "searchLimit", "answerUi"], "values");
 			requireEnum(values, "approval", "values", ["manual", "auto"]);
 			const limit = values.searchLimit;
 			if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 10)
 				fail("bad_field", "values.searchLimit", "搜索结果数须为 1 到 10 的整数");
+			if (values.answerUi !== undefined) requireEnum(values, "answerUi", "values", UI_MODES);
 			break;
 		}
 		case "project.apply":

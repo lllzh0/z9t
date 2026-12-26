@@ -1426,6 +1426,441 @@ test("a clipped message loads its remainder, copies and exports the complete tex
 	expect(reverted.querySelector(".entry-text")?.textContent).toContain("已截断");
 });
 
+test("a truncated preview slice never treats its display hint as a closing newline", async () => {
+	const fence = "```";
+	const card = [fence + "z9t-ui", '{"v":1,"type":"text","text":"测试"}', fence].join("\n");
+	const full = "a".repeat(7999 - card.length) + "\n" + card + "x";
+	const entry: TranscriptEntry = {
+		id: "history:0:text:0",
+		role: "assistant",
+		text: `${full.slice(0, 8_000)}\n…（已截断）`,
+		at: 1,
+		truncated: true,
+		totalLength: full.length,
+		shownOffset: 0,
+		shownLength: 8_000,
+		sourceId: "src-boundary",
+	};
+	const gui = await workbench(new Map(), { ...snapshot, transcript: [entry] });
+	gui.control(true);
+	const article = () => gui.select<HTMLElement>('[data-entry-id="history:0:text:0"]');
+	expect(gui.document.querySelector(".zui-card")).toBeNull();
+	expect(article().querySelector('[data-zui-mount="pending"]')).toBeTruthy();
+	expect(article().querySelector(".entry-truncation-hint")?.textContent).toContain("已截断");
+
+	// Loading the real remainder ("x") makes the fence line invalid; it must not mount a card.
+	gui.select<HTMLButtonElement>('[data-entry-action="more"]').click();
+	const more = gui.commands.findLast(command => command.type === "sessions.entry")!;
+	expect(more).toMatchObject({ type: "sessions.entry", offset: 8_000, entryId: entry.id, session });
+	gui.reply({
+		commandId: more.commandId,
+		ok: true,
+		data: {
+			entry: {
+				v: 1,
+				session,
+				entryId: entry.id,
+				revision: "rev-boundary",
+				length: full.length,
+				offset: 8_000,
+				text: "x",
+			},
+		},
+	});
+	await Bun.sleep(0);
+	expect(gui.document.querySelector(".zui-card")).toBeNull();
+	expect(article().querySelector('[data-zui-mount="invalid"]')).toBeTruthy();
+	expect(article().querySelector(".entry-truncation-hint")).toBeNull();
+
+	// Replacing x with a real newline and completing the text mounts exactly once.
+	const valid = `${full.slice(0, -1)}\n后续正文`;
+	const validEntry: TranscriptEntry = {
+		...entry,
+		id: "history:1:text:0",
+		text: `${valid.slice(0, 8_000)}\n…（已截断）`,
+		totalLength: valid.length,
+	};
+	const second = await workbench(new Map(), { ...snapshot, transcript: [validEntry] });
+	second.control(true);
+	expect(second.document.querySelector(".zui-card")).toBeNull();
+	second.select<HTMLButtonElement>('[data-entry-action="more"]').click();
+	const load = second.commands.findLast(command => command.type === "sessions.entry")!;
+	second.reply({
+		commandId: load.commandId,
+		ok: true,
+		data: {
+			entry: {
+				v: 1,
+				session,
+				entryId: validEntry.id,
+				revision: "rev-valid",
+				length: valid.length,
+				offset: 8_000,
+				text: valid.slice(8_000),
+			},
+		},
+	});
+	await Bun.sleep(0);
+	expect(second.document.querySelectorAll(".zui-card")).toHaveLength(1);
+	expect(second.document.querySelectorAll('[data-zui-mount="card"]')).toHaveLength(1);
+	expect(second.document.querySelector(".zui-mount-pending")).toBeNull();
+	expect(second.select('[data-entry-id="history:1:text:0"]').textContent).toContain("后续正文");
+	expect(second.document.querySelector('[data-entry-id="history:1:text:0"] .entry-truncation-hint')).toBeNull();
+
+	// A complete, untruncated block without a trailing newline still mounts.
+	const complete = await workbench(new Map(), {
+		...snapshot,
+		transcript: [
+			{
+				id: "complete-no-newline",
+				role: "assistant",
+				text: [fence + "z9t-ui", '{"v":1,"type":"text","text":"完整"}', fence].join("\n"),
+				at: 1,
+			},
+		],
+	});
+	complete.control(true);
+	expect(complete.document.querySelectorAll(".zui-card")).toHaveLength(1);
+});
+
+function clippedAssistantEntry(sourceId: string): TranscriptEntry {
+	return {
+		id: "history:0:text:0",
+		role: "assistant",
+		text: `${"a".repeat(8_000)}\n…（已截断）`,
+		at: 1,
+		truncated: true,
+		totalLength: 12_000,
+		shownOffset: 0,
+		shownLength: 8_000,
+		sourceId,
+	};
+}
+
+function entrySliceReply(commandId: string, entry: TranscriptEntry, overrides: Record<string, unknown>): CommandResult {
+	return {
+		commandId,
+		ok: true,
+		data: {
+			entry: {
+				v: 1,
+				session,
+				entryId: entry.id,
+				revision: "rev-1",
+				length: entry.totalLength,
+				offset: 8_000,
+				text: "b".repeat(4_000),
+				...overrides,
+			},
+		},
+	};
+}
+
+for (const action of ["more", "copy", "export"] as const) {
+	test(`replaying an identical transcript keeps a pending ${action} request alive`, async () => {
+		const entry = clippedAssistantEntry("src-replay");
+		const initial = { ...snapshot, transcript: [entry] };
+		const gui = await workbench(new Map(), initial);
+		gui.control(true);
+		gui.select(`[data-entry-action="${action}"]`).click();
+		const command = gui.commands.findLast(item => item.type === "sessions.entry")!;
+		gui.emit("snapshot", { ...initial, cursor: 2 });
+		gui.emit("transcript.replace", { v: 1, session, cursor: null, entries: [{ ...entry }] });
+		const full = "a".repeat(8_000) + "b".repeat(4_000);
+		const offset = action === "more" ? 8_000 : 0;
+		gui.reply(entrySliceReply(command.commandId, entry, { offset, text: full.slice(offset) }));
+		await Bun.sleep(0);
+		if (action === "copy") expect(gui.clipboard).toEqual([full]);
+		else if (action === "export") expect(await gui.blobs[0]?.text()).toBe(full);
+		else expect(gui.select(".chat .entry-text").textContent?.trim()).toBe(full);
+	});
+}
+
+test("a withdrawn copy cannot write the clipboard after the identical row returns", async () => {
+	const entry = clippedAssistantEntry("src-withdrawn");
+	const gui = await workbench(new Map(), { ...snapshot, transcript: [entry] });
+	gui.control(true);
+	gui.select('[data-entry-action="copy"]').click();
+	const command = gui.commands.findLast(item => item.type === "sessions.entry")!;
+	gui.emit("transcript.remove", { session, entryIds: [entry.id] });
+	gui.emit("transcript.append", { session, entries: [entry] });
+	gui.reply(entrySliceReply(command.commandId, entry, { offset: 0, text: "a".repeat(12_000) }));
+	await Bun.sleep(0);
+	expect(gui.clipboard).toEqual([]);
+});
+
+for (const phase of ["loading", "complete", "removed"] as const) {
+	test(`expanded text is invalidated when a live entry changes while ${phase}`, async () => {
+		const entry = clippedAssistantEntry("src-changed");
+		const gui = await workbench(new Map(), { ...snapshot, transcript: [entry] });
+		gui.control(true);
+		const more = () => gui.select<HTMLButtonElement>('[data-entry-action="more"]');
+		more().click();
+		const previous = gui.commands.findLast(item => item.type === "sessions.entry")!;
+		const finish = async () => {
+			gui.reply(entrySliceReply(previous.commandId, entry, { text: "d".repeat(4_000) }));
+			await Bun.sleep(0);
+		};
+		const text = () => gui.select(".chat .role-assistant .entry-text").textContent?.trim() ?? "";
+		if (phase !== "loading") {
+			await finish();
+			expect(text().endsWith("dddd")).toBe(true);
+		}
+		if (phase === "removed") gui.emit("transcript.remove", { session, entryIds: [entry.id] });
+		const prefix = phase === "removed" ? "a" : "b";
+		gui.emit("transcript.append", {
+			session,
+			entries: [phase === "removed" ? entry : { ...entry, text: prefix.repeat(8_000) }],
+		});
+		expect(text().startsWith(prefix.repeat(100))).toBe(true);
+		expect(text().includes("dddd")).toBe(false);
+		expect(more().disabled).toBe(false);
+		if (phase === "loading") {
+			more().click();
+			await finish();
+			expect(more().disabled).toBe(true);
+			expect(text().startsWith("bbbb")).toBe(true);
+		}
+	});
+}
+
+for (const lateResult of ["success", "failure"] as const) {
+	test(`reopened preview ignores a late ${lateResult} after a newer expansion`, async () => {
+		const gui = await workbench();
+		gui.control(true);
+		const other = { ...session, sessionId: "preview-session" };
+		const entry = clippedAssistantEntry("src-reopened");
+		gui.emit("sessions", {
+			sessions: [
+				{ key: session, title: "当前会话", updatedAt: 1, active: true },
+				{ key: other, title: "预览会话", updatedAt: 2, active: false },
+			],
+		});
+		const expand = async (prefix: string) => {
+			gui.select('[data-session="preview-session"]').click();
+			const read = gui.commands.findLast(item => item.type === "sessions.read")!;
+			const entries = [{ ...entry, text: prefix.repeat(8_000) }];
+			gui.reply({
+				commandId: read.commandId,
+				ok: true,
+				data: { page: { v: 1, session: other, cursor: null, entries } },
+			});
+			await Bun.sleep(0);
+			gui.select<HTMLButtonElement>('.preview-overlay [data-entry-action="more"]').click();
+			return gui.commands.findLast(item => item.type === "sessions.entry")!.commandId;
+		};
+		const finish = (commandId: string, suffix: string) =>
+			gui.reply(entrySliceReply(commandId, entry, { session: other, revision: suffix, text: suffix.repeat(4_000) }));
+		const late = await expand("a");
+		gui.select("#close-preview").click();
+		const current = await expand("b");
+		finish(current, "c");
+		await Bun.sleep(0);
+		const text = () => gui.select(".preview-overlay .entry-text").textContent?.trim();
+		const expected = "b".repeat(8_000) + "c".repeat(4_000);
+		expect(text() === expected).toBe(true);
+		const notices = gui.document.querySelectorAll(".notices .notice").length;
+		if (lateResult === "success") finish(late, "d");
+		else gui.reply({ commandId: late, ok: false, message: "stale" });
+		await Bun.sleep(0);
+		expect(text() === expected).toBe(true);
+		expect(gui.document.querySelectorAll(".notices .notice")).toHaveLength(notices);
+	});
+}
+
+test("entry slice loads reject stale session, entry, revision and scope responses", async () => {
+	const entry = clippedAssistantEntry("src-stale");
+	const gui = await workbench(new Map(), { ...snapshot, transcript: [entry] });
+	gui.control(true);
+	const article = () => gui.select<HTMLElement>('[data-entry-id="history:0:text:0"]');
+	const replySlice = (commandId: string, overrides: Record<string, unknown>) => {
+		gui.reply(entrySliceReply(commandId, entry, overrides));
+	};
+
+	// Wrong session in the response payload.
+	gui.select<HTMLButtonElement>('[data-entry-action="more"]').click();
+	let command = gui.commands.findLast(item => item.type === "sessions.entry")!;
+	replySlice(command.commandId, { session: { ...session, sessionId: "other-session" } });
+	await Bun.sleep(0);
+	expect(gui.select(".notices").textContent).toContain("消息内容已变化");
+	expect(article().querySelector(".entry-text")?.textContent).toContain("a".repeat(20));
+	expect(article().querySelector(".entry-text")?.textContent).not.toContain("bbbb");
+
+	// Wrong entry id.
+	gui.select<HTMLButtonElement>('[data-entry-action="more"]').click();
+	command = gui.commands.findLast(item => item.type === "sessions.entry")!;
+	replySlice(command.commandId, { entryId: "history:1:text:0" });
+	await Bun.sleep(0);
+	expect(article().querySelector(".entry-text")?.textContent).not.toContain("bbbb");
+
+	// Only the revision differs: both slices are individually contiguous and in bounds.
+	while (gui.document.querySelector("[data-dismiss-notice]"))
+		gui.select<HTMLButtonElement>("[data-dismiss-notice]").click();
+	gui.select<HTMLButtonElement>('[data-entry-action="more"]').click();
+	command = gui.commands.findLast(item => item.type === "sessions.entry")!;
+	replySlice(command.commandId, { nextOffset: 11_996, text: "b".repeat(3_996) });
+	await Bun.sleep(0);
+	const next = gui.commands.findLast(item => item.type === "sessions.entry")!;
+	expect(next).toMatchObject({ type: "sessions.entry", offset: 11_996 });
+	replySlice(next.commandId, { revision: "rev-2", offset: 11_996, text: "cccc", nextOffset: undefined });
+	await Bun.sleep(0);
+	expect(gui.select(".notices").textContent).toContain("消息内容已变化");
+	expect(article().querySelector(".entry-text")?.textContent).not.toContain("bbbb");
+
+	// A late slice after leaving the preview scope is ignored.
+	const other = { ...session, sessionId: "preview-session" };
+	const previewEntry: TranscriptEntry = {
+		...entry,
+		id: "history:2:text:0",
+		sourceId: "src-preview",
+	};
+	gui.emit("sessions", {
+		sessions: [
+			{ key: session, title: "当前会话", updatedAt: 1, active: true },
+			{ key: other, title: "预览会话", updatedAt: 2, active: false },
+		],
+	});
+	gui.select('[data-session="preview-session"]').click();
+	const previewRead = gui.commands.findLast(item => item.type === "sessions.read")!;
+	gui.reply({
+		commandId: previewRead.commandId,
+		ok: true,
+		data: { page: { v: 1, session: other, cursor: null, entries: [previewEntry] } },
+	});
+	await Bun.sleep(0);
+	gui.select<HTMLButtonElement>('.preview-overlay [data-entry-action="more"]').click();
+	const late = gui.commands.findLast(item => item.type === "sessions.entry")!;
+	expect(late).toMatchObject({ type: "sessions.entry", session: other, offset: 8_000 });
+	gui.select("#close-preview").click();
+	const noticesBefore = gui.document.querySelectorAll(".notices .notice").length;
+	gui.reply({
+		commandId: late.commandId,
+		ok: true,
+		data: {
+			entry: {
+				v: 1,
+				session: other,
+				entryId: previewEntry.id,
+				revision: "rev-preview",
+				length: 12_000,
+				offset: 8_000,
+				text: "dddd",
+			},
+		},
+	});
+	await Bun.sleep(0);
+	expect(gui.document.querySelectorAll(".notices .notice").length).toBe(noticesBefore);
+	expect(gui.document.querySelector(".preview-overlay")).toBeNull();
+	// Reopening the preview shows the original clipped row, not stuck loading or replaced text.
+	gui.select('[data-session="preview-session"]').click();
+	const reopen = gui.commands.findLast(item => item.type === "sessions.read")!;
+	gui.reply({
+		commandId: reopen.commandId,
+		ok: true,
+		data: { page: { v: 1, session: other, cursor: null, entries: [previewEntry] } },
+	});
+	await Bun.sleep(0);
+	const previewArticle = gui.select<HTMLElement>('.preview-overlay [data-entry-id="history:2:text:0"]');
+	expect(previewArticle.querySelector(".entry-text")?.textContent).not.toContain("dddd");
+	expect(gui.select<HTMLButtonElement>('.preview-overlay [data-entry-id="history:2:text:0"] [data-entry-action="more"]').disabled).toBe(false);
+});
+
+test("entry slice loads validate length, terminal endpoint and response fields", async () => {
+	const entry = clippedAssistantEntry("src-validate");
+	const gui = await workbench(new Map(), { ...snapshot, transcript: [entry] });
+	gui.control(true);
+	const article = () => gui.select<HTMLElement>('[data-entry-id="history:0:text:0"]');
+	const noticeCount = () => gui.document.querySelectorAll(".notices .notice").length;
+	const clickMore = () => {
+		gui.select<HTMLButtonElement>('[data-entry-action="more"]').click();
+		return gui.commands.findLast(item => item.type === "sessions.entry")!;
+	};
+	const reply = (commandId: string, overrides: Record<string, unknown>) => {
+		gui.reply(entrySliceReply(commandId, entry, overrides));
+	};
+	const clearNotices = () => {
+		while (gui.document.querySelector("[data-dismiss-notice]"))
+			gui.select<HTMLButtonElement>("[data-dismiss-notice]").click();
+	};
+	const expectRejected = async (overrides: Record<string, unknown>) => {
+		clearNotices();
+		expect(noticeCount()).toBe(0);
+		const command = clickMore();
+		expect(command).toMatchObject({ type: "sessions.entry", offset: 8_000 });
+		reply(command.commandId, overrides);
+		await Bun.sleep(0);
+		expect(noticeCount()).toBe(1);
+		expect(gui.select(".notices").textContent).toContain("消息内容已变化");
+		expect(article().querySelector(".entry-text")?.textContent).not.toContain("bbbb");
+	};
+
+	// First-slice length mismatch against entry.totalLength is rejected even when
+	// the terminal endpoint itself would match the shorter slice.
+	await expectRejected({ length: 11_999, text: "b".repeat(3_999) });
+	// A terminal slice must reach the declared total length.
+	await expectRejected({ length: 12_000, text: "b".repeat(3_999) });
+	// Response version and text type are validated before applying.
+	await expectRejected({ v: 2 });
+	await expectRejected({ text: 123 });
+	// Consecutive slices cannot change the declared length with the same revision.
+	const first = clickMore();
+	reply(first.commandId, { nextOffset: 12_000 });
+	await Bun.sleep(0);
+	const second = gui.commands.findLast(item => item.type === "sessions.entry")!;
+	expect(second).toMatchObject({ type: "sessions.entry", offset: 12_000 });
+	clearNotices();
+	reply(second.commandId, { length: 12_001, offset: 12_000, text: "c", nextOffset: undefined });
+	await Bun.sleep(0);
+	expect(noticeCount()).toBe(1);
+	expect(gui.select(".notices").textContent).toContain("消息内容已变化");
+	expect(article().querySelector(".entry-text")?.textContent).not.toContain("bbbb");
+});
+
+test("entry slice loads reject non-terminal gaps and overlaps and allow retry", async () => {
+	const entry = clippedAssistantEntry("src-contiguous");
+	const gui = await workbench(new Map(), { ...snapshot, transcript: [entry] });
+	gui.control(true);
+	const article = () => gui.select<HTMLElement>('[data-entry-id="history:0:text:0"]');
+	const noticeCount = () => gui.document.querySelectorAll(".notices .notice").length;
+	const clearNotices = () => {
+		while (gui.document.querySelector("[data-dismiss-notice]"))
+			gui.select<HTMLButtonElement>("[data-dismiss-notice]").click();
+	};
+	const clickMore = () => {
+		gui.select<HTMLButtonElement>('[data-entry-action="more"]').click();
+		return gui.commands.findLast(item => item.type === "sessions.entry")!;
+	};
+	const reply = (commandId: string, overrides: Record<string, unknown>) => {
+		gui.reply(entrySliceReply(commandId, entry, { revision: "rev-contiguous", ...overrides }));
+	};
+
+	// A gap: only 100 chars are returned but nextOffset jumps to the end.
+	let command = clickMore();
+	reply(command.commandId, { text: "b".repeat(100), nextOffset: 12_000 });
+	await Bun.sleep(0);
+	expect(noticeCount()).toBe(1);
+	expect(gui.select(".notices").textContent).toContain("消息内容已变化");
+	expect(article().querySelector(".entry-text")?.textContent).not.toContain("bbbb");
+	// The next slice would repeat the last character of this in-bounds slice.
+	clearNotices();
+	command = clickMore();
+	expect(command).toMatchObject({ type: "sessions.entry", offset: 8_000 });
+	reply(command.commandId, { text: "b".repeat(4_000), nextOffset: 11_999 });
+	await Bun.sleep(0);
+	expect(noticeCount()).toBe(1);
+	expect(gui.select(".notices").textContent).toContain("消息内容已变化");
+	expect(article().querySelector(".entry-text")?.textContent).not.toContain("bbbb");
+	// A valid contiguous retry completes the text without truncation or duplication.
+	clearNotices();
+	command = clickMore();
+	reply(command.commandId, { text: "b".repeat(4_000) });
+	await Bun.sleep(0);
+	const expected = `${"a".repeat(8_000)}${"b".repeat(4_000)}`;
+	const rendered = article().querySelector(".entry-text")?.textContent?.trim() ?? "";
+	expect(rendered).toBe(expected);
+	expect(article().querySelector(".entry-truncation-hint")).toBeNull();
+});
+
 test("a failed load keeps the slice already on screen", async () => {
 	const shown = "m".repeat(3_000);
 	const entry: TranscriptEntry = {
@@ -2497,6 +2932,201 @@ test("a background command shows its exit code and reason after it fails and lin
 	expect(row.querySelector("summary")?.textContent).toContain("失败 · 退出码 1 · 断言失败");
 	gui.select(".chat .tool-row button").click();
 	expect(gui.commands.at(-1)).toMatchObject({ type: "jobs.output", jobId: job.id });
+});
+
+const testFence = "```";
+const trialCard = [
+	testFence + "z9t-ui",
+	'{"v":1,"type":"numberInput","label":"数量","bind":"n","state":{"n":1000}}',
+	testFence,
+	"",
+].join("\n");
+
+test("expanded trials survive identical snapshots and source ID enrichment but not a new source", async () => {
+	const entry = {
+		...clippedAssistantEntry(""),
+		sourceId: undefined,
+		text: trialCard.padEnd(7_999, "a") + "\n\n…（已截断）",
+	};
+	const gui = await workbench(new Map(), { ...snapshot, transcript: [entry] });
+	gui.control(true);
+	gui.select('[data-entry-action="more"]').click();
+	const command = gui.commands.findLast(item => item.type === "sessions.entry")!;
+	gui.reply(entrySliceReply(command.commandId, entry, { text: trialCard.padEnd(4_000, "d") }));
+	await Bun.sleep(0);
+	const fields = () => [...gui.document.querySelectorAll<HTMLInputElement>(".zui-number-field")];
+	for (const sourceId of [undefined, "persisted"]) {
+		const second = fields()[1]!;
+		gui.dispatch(second, "focus");
+		second.value = "42";
+		gui.dispatch(second, "input");
+		gui.emit("transcript.replace", { v: 1, session, cursor: null, entries: [{ ...entry, sourceId }] });
+		gui.dispatch(second, "blur");
+		gui.control(false);
+		expect(fields().map(field => field.value)).toEqual(["1000", "42"]);
+	}
+	gui.emit("transcript.replace", { v: 1, session, cursor: null, entries: [{ ...entry, sourceId: "other" }] });
+	expect(fields()).toHaveLength(1);
+});
+
+test("replacing a persisted message resets a trial even when the new card has the same text and position", async () => {
+	const entry = { id: "reused", sourceId: "first", role: "assistant", text: trialCard, at: 1 } as const;
+	const gui = await workbench(new Map(), { ...snapshot, transcript: [entry] });
+	gui.control(true);
+	const field = () => gui.select<HTMLInputElement>(".zui-number-field");
+	field().value = "42";
+	gui.dispatch(field(), "input");
+	gui.emit("transcript.replace", { v: 1, session, cursor: null, entries: [{ ...entry, sourceId: "second" }] });
+	expect(field().value).toBe("1000");
+});
+
+test("removing an expanded-only card while editing discards its trial before the full entry returns", async () => {
+	const entry = clippedAssistantEntry("expanded-only");
+	const gui = await workbench(new Map(), { ...snapshot, transcript: [entry] });
+	gui.control(true);
+	gui.select('[data-entry-action="more"]').click();
+	const command = gui.commands.findLast(item => item.type === "sessions.entry")!;
+	const tail = "\n" + trialCard.padEnd(3_999, "x");
+	gui.reply(entrySliceReply(command.commandId, entry, { text: tail }));
+	await Bun.sleep(0);
+	const old = gui.select<HTMLInputElement>(".zui-number-field");
+	gui.dispatch(old, "focus");
+	old.value = "42";
+	gui.dispatch(old, "input");
+	gui.emit("transcript.remove", { session, entryIds: [entry.id] });
+	gui.emit("transcript.append", {
+		session,
+		entries: [{ id: entry.id, role: "assistant", at: entry.at, text: "a".repeat(8_000) + tail }],
+	});
+	gui.dispatch(old, "blur");
+	gui.control(false);
+	expect(gui.select<HTMLInputElement>(".zui-number-field").value).toBe("1000");
+});
+
+for (const operation of ["remove", "rollback", "rewrite", "append"] as const) {
+	test(`composer IME preserves only continuous trials during ${operation}`, async () => {
+		const entry = { id: "ime-card", role: "assistant", text: trialCard, at: 1 } as const;
+		const gui = await workbench(new Map(), { ...snapshot, transcript: [entry] });
+		gui.control(true);
+		const field = () => gui.select<HTMLInputElement>(".zui-number-field");
+		field().value = "42";
+		gui.dispatch(field(), "input");
+		const draft = gui.select("#draft");
+		gui.dispatch(draft, "compositionstart");
+		if (operation === "remove") gui.emit("transcript.remove", { session, entryIds: [entry.id] });
+		else {
+			const text =
+				operation === "rollback"
+					? trialCard.slice(0, -4)
+					: operation === "rewrite"
+						? trialCard.replace("1000", "2000")
+						: trialCard + "正文";
+			gui.emit("transcript.replace", { v: 1, session, cursor: null, entries: [{ ...entry, text }] });
+		}
+		if (operation !== "append") gui.emit("transcript.append", { session, entries: [entry] });
+		expect(gui.select("#draft") === draft).toBe(true);
+		gui.dispatch(draft, "compositionend");
+		gui.control(false);
+		expect(field().value).toBe(operation === "append" ? "42" : "1000");
+	});
+}
+
+for (const operation of ["remove", "rollback", "append"] as const) {
+	test(`deferred ${operation} clears only a withdrawn trial while an editor is active`, async () => {
+		const entry = { id: "trial", role: "assistant", text: trialCard.repeat(2), at: 1 } as const;
+		const gui = await workbench(new Map(), { ...snapshot, transcript: [entry] });
+		gui.control(true);
+		const fields = () => [...gui.document.querySelectorAll<HTMLInputElement>(".zui-number-field")];
+		const [first, second] = fields();
+		first!.value = "21";
+		gui.dispatch(first!, "input");
+		gui.dispatch(second!, "focus");
+		second!.value = "42";
+		gui.dispatch(second!, "input");
+		if (operation === "remove") gui.emit("transcript.remove", { session, entryIds: [entry.id] });
+		else {
+			const text = operation === "rollback" ? entry.text.slice(0, -4) : entry.text + "正文";
+			gui.emit("transcript.replace", { v: 1, session, cursor: null, entries: [{ ...entry, text }] });
+		}
+		gui.emit("transcript.append", { session, entries: [entry] });
+		gui.dispatch(second!, "blur");
+		gui.control(false);
+		expect(fields().map(field => field.value)).toEqual([
+			operation === "remove" ? "1000" : "21",
+			operation === "append" ? "42" : "1000",
+		]);
+	});
+}
+
+test("each mounted card stays readable when a transcript grows beyond 512 cards", async () => {
+	const label = (index: number) => `标记${index}号`;
+	const card = (index: number) =>
+		[
+			testFence + "z9t-ui",
+			JSON.stringify({ v: 1, type: "metric", label: label(index), value: index }),
+			testFence,
+			"",
+		].join("\n");
+	const message = (at: number, count: number): TranscriptEntry => ({
+		id: "cards-" + at,
+		role: "assistant",
+		at,
+		text: Array.from({ length: count }, (_, index) => card(4 * at + index)).join(""),
+	});
+	const transcript = Array.from({ length: 128 }, (_, i) => message(i, 4));
+	const gui = await workbench(new Map(), { ...snapshot, transcript });
+	const cards = () => [...gui.document.querySelectorAll<HTMLElement>(".zui-card")];
+	let buttons: HTMLElement[] = [];
+	for (const count of [0, 1, 4]) {
+		if (count)
+			gui.emit("transcript.replace", { v: 1, session, cursor: null, entries: [...transcript, message(128, count)] });
+		const visible = cards();
+		expect(visible).toHaveLength(512 + count);
+		const start = gui.clipboard.length;
+		buttons = visible.map((node, index) => {
+			expect(node.textContent).toContain(label(index));
+			return node.querySelector<HTMLElement>('[data-zui-action="copy"]')!;
+		});
+		for (const button of buttons) button.click();
+		await Bun.sleep(0);
+		expect(gui.clipboard.slice(start)).toEqual(visible.map((_, index) => `${label(index)}：${index}`));
+	}
+	const other = { ...session, sessionId: "other" };
+	gui.emit("snapshot", {
+		...snapshot,
+		cursor: 4,
+		runtime: { ...snapshot.runtime!, scope: { ...scope, ...other, generation: 2 }, session: other },
+		transcript: [],
+	});
+	expect(cards()).toHaveLength(0);
+	const copied = gui.clipboard.length;
+	for (const button of buttons) button.click();
+	await Bun.sleep(0);
+	expect(gui.clipboard).toHaveLength(copied);
+}, 20_000);
+
+test("cumulative streaming snapshots keep a closed card while plain tails append", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	const body = '{"v":1,"type":"text","text":"流式卡片"}';
+	const card = `\`\`\`z9t-ui\n${body}\n\`\`\`\n`;
+	const entry = { id: "stream-card", role: "assistant", at: 1 } as const;
+	const emitSnapshot = (text: string, streaming = true) =>
+		gui.emit("transcript.delta", { session, entries: [{ ...entry, text, streaming }] });
+	emitSnapshot(card);
+	expect(gui.document.querySelectorAll(".zui-card")).toHaveLength(1);
+	const mounted = gui.select(".zui-card");
+	let text = card;
+	for (let index = 0; index < 100; index++) {
+		text += `尾文 ${index}。`;
+		emitSnapshot(text);
+	}
+	expect(gui.document.querySelectorAll(".zui-card")).toHaveLength(1);
+	expect(gui.select(".zui-card") === mounted).toBe(true);
+	expect(gui.select(".entry-text").textContent).toContain("尾文 99。");
+	const nextBody = '{"v":1,"type":"text","text":"新卡片"}';
+	emitSnapshot(`\`\`\`z9t-ui\n${nextBody}\n\`\`\`\n尾文 99。`);
+	expect(gui.select(".zui-card").textContent).toContain("新卡片");
 });
 
 test("streaming renders completed blocks immediately and keeps an unclosed fence as plain text", async () => {

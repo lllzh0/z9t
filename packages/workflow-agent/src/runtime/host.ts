@@ -35,6 +35,8 @@ import { TemporaryAccess, type AccessApprover } from "./temporary-access";
 import { TemporarySkills } from "../skills/temporary";
 import { TemporaryMcp } from "../mcp/temporary";
 import runtimeSystemTemplate from "../prompts/runtime-system.md" with { type: "text" };
+import intelligentUiTemplate from "../prompts/intelligent-ui.md" with { type: "text" };
+import type { UiMode } from "@z9t/workflow-ui-protocol";
 import { readSessionSnapshot } from "./session-snapshot";
 import { PreparedTranscript } from "../presets/prepared-transcript";
 import type { ProductUI } from "../control/interactions";
@@ -65,11 +67,15 @@ export interface HostOptions {
 	prepared?: boolean;
 	/** Non-terminal interaction surface; absent keeps the original terminal behavior. */
 	ui?: ProductUI;
+	/** Effective answer-card mode for the main workbench; terminal hosts leave it unset. */
+	answerUi?: UiMode;
 }
 export interface Host extends CreateAgentSessionResult {
 	state: RunState;
 	closed: Promise<void>;
 	setResumeUI(handler: ResumeUI | undefined): void;
+	/** Toggle card rules for one background turn and refresh the cached system prompt. */
+	setAnswerUiSuppressed(suppressed: boolean): Promise<void>;
 	activate(): Promise<void>;
 	dispose(): Promise<void>;
 }
@@ -85,6 +91,9 @@ export async function openHost(options: HostOptions): Promise<Host> {
 		options.preset && options.preset !== "legacy" ? await resolvePreset(home, cwd, options.preset, base) : undefined;
 	const config = preset?.config ?? base;
 	const light = preset?.light ?? options.light === true;
+	const answerUi: UiMode | undefined = options.ui
+		? (options.answerUi ?? base.workbench?.answerUi ?? "auto")
+		: undefined;
 	if (config.model?.authPath)
 		throw new Error("本入口暂只使用密钥环境变量，不直接导入旧 Pi 凭据文件；请移除 model.authPath。");
 	const explicit = explicitConnections(config);
@@ -200,6 +209,7 @@ export async function openHost(options: HostOptions): Promise<Host> {
 			codeMode: new CodeModeControl(preset?.definition.codeMode),
 			snapshotWritable: false,
 			ui: options.ui,
+			...(answerUi ? { answerUi } : {}),
 		};
 		const closed = Promise.withResolvers<void>();
 		state.traces = new ModelTraces(() => state);
@@ -342,6 +352,10 @@ export async function openHost(options: HostOptions): Promise<Host> {
 					prompt.render(runtimeSystemTemplate, {
 						base: state.resources.systemPrompt,
 						collaboration: state.team ? collaborationPrompt : undefined,
+						intelligentUi:
+							state.ui && answerUi && state.answerUiSuppressed !== true
+								? prompt.render(intelligentUiTemplate, { mode: answerUi })
+								: undefined,
 						projectRules: state.projectRules,
 						skills: (state.skillAccess?.effectiveSkills() ?? []).filter(
 							skill => !skill.hide && !state.resources.skills.some(base => base.name === skill.name),
@@ -498,6 +512,7 @@ export async function openHost(options: HostOptions): Promise<Host> {
 			if (snapshot) await models.select(snapshot.model.model, snapshot.model.effort);
 			if (snapshot?.plan || options.plan) state.policy.mode = "plan";
 			created.session.setSubmissionGuard(() => {
+				if (state.answerUiRestorePending) throw new Error("回答展示策略尚未恢复，未发送请求。请重新提交。");
 				if (options.prepared && state.snapshotWritable === false)
 					throw new Error("预设尚未激活，不能提交模型请求。");
 				sessions!.assertSubmissionAllowed();
@@ -597,6 +612,20 @@ export async function openHost(options: HostOptions): Promise<Host> {
 				state,
 				closed: closed.promise,
 				setResumeUI: handler => sessions!.setUI(handler),
+				async setAnswerUiSuppressed(suppressed: boolean) {
+					const next = suppressed ? true : undefined;
+					if (!state.answerUiRestorePending && state.answerUiSuppressed === next) return;
+					const previous = state.answerUiSuppressed;
+					state.answerUiSuppressed = next;
+					try {
+						await session.refreshBaseSystemPrompt();
+						state.answerUiRestorePending = undefined;
+					} catch (error) {
+						state.answerUiSuppressed = previous;
+						if (!suppressed) state.answerUiRestorePending = true;
+						throw error;
+					}
+				},
 				async activate() {
 					await preparedTranscript?.activate(manager);
 				},

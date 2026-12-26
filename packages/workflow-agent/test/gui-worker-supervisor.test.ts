@@ -213,7 +213,10 @@ test("switching workspaces replaces the worker only after validating a directory
 		expect(clients).toHaveLength(1);
 		expect((await supervisor.execute(command)).ok).toBe(true);
 		expect(clients[1]?.optionsSeen.permissions).toBeUndefined();
-		expect((await supervisor.snapshot()).workspace).toMatchObject({ projectId: "two", cwd: second });
+		expect((await supervisor.snapshot()).workspace).toMatchObject({
+			projectId: "two",
+			cwd: await fs.realpath(second),
+		});
 		expect((await supervisor.execute(command)).code).toBe("stale_scope");
 	} finally {
 		await supervisor.close();

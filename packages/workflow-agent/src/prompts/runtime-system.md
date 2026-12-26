@@ -1,4 +1,7 @@
 {{base}}
+{{#if intelligentUi}}
+{{{intelligentUi}}}
+{{/if}}
 {{#if collaboration}}
 {{{collaboration}}}
 {{/if}}

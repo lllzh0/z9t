@@ -28,6 +28,7 @@ import { ProjectStore } from "../src/project/store";
 import { ChangeJournal } from "../src/changes/journal";
 import { sessionStateDirectory } from "../src/runtime/session-state";
 import { fixture, HOST_TEST_TIMEOUT } from "./helpers";
+import { expectAutoPolicy, systemPromptText } from "./intelligent-ui-policy";
 import { insertFileReference } from "../../workflow-web/src/attachments";
 
 test(
@@ -1498,6 +1499,11 @@ test(
 			);
 			expect(workRequests.length).toBeGreaterThan(0);
 			expect(JSON.stringify(workRequests)).toContain("SYNTHETIC_WORK_RULE");
+			const workSystems = workRequests.flatMap(request =>
+				request.messages.filter(message => message.role === "system"),
+			);
+			expect(JSON.stringify(workSystems)).not.toContain("回答展示策略");
+			expect(JSON.stringify(workSystems)).not.toContain("z9t-ui");
 			expect(JSON.stringify(workRequests)).not.toContain("SYNTHETIC_CHAT");
 			expect(JSON.stringify(workRequests)).not.toMatch(/chat_soul|SYNTHETIC_STYLED_HISTORY/);
 			expect(JSON.stringify(workRequests)).not.toContain("只留在聊天窗的私人开场");
@@ -1532,6 +1538,33 @@ test(
 			expect(after.ok, after.message).toBe(true);
 			expect(JSON.stringify(f.requests.at(-1)?.messages ?? [])).not.toContain("SYNTHETIC_CHAT");
 			expect(JSON.stringify(f.requests.at(-1)?.messages ?? [])).toContain("chat_soul");
+
+			// After the background dispatch ends, the main session gets its card policy back.
+			const restoreMark = f.requests.length;
+			const restoredMain = await client.execute({
+				...base,
+				commandId: "restore-main-policy",
+				type: "chat.submit",
+				text: "恢复主回答，请讲解 ## 回答展示策略（auto）、智能回答卡片和 ```z9t-ui。",
+			});
+			expect(restoredMain.ok, restoredMain.message).toBe(true);
+			let restoredRequest: (typeof f.requests)[number] | undefined;
+			for (let attempt = 0; attempt < 250 && !restoredRequest; attempt++) {
+				restoredRequest = f.requests
+					.slice(restoreMark)
+					.find(request =>
+						JSON.stringify(request.messages.findLast(message => message.role === "user")?.content).includes(
+							"恢复主回答",
+						),
+					);
+				if (!restoredRequest) await Bun.sleep(20);
+			}
+			if (!restoredRequest) throw new Error("No model request for the restored main turn");
+			expectAutoPolicy(systemPromptText(restoredRequest));
+			for (let attempt = 0; attempt < 250; attempt++) {
+				if ((await client.snapshot()).runtime?.status === "idle") break;
+				await Bun.sleep(20);
+			}
 		} finally {
 			await client.close();
 			if (keyBefore === undefined) delete process.env.PRODUCT_TEST_KEY;

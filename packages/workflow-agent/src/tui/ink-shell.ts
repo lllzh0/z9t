@@ -8,7 +8,7 @@ import { theme } from "@oh-my-pi/pi-tui/theme";
 import { appKey, editorKey, interruptKey } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
 import { formatKeyHint } from "@oh-my-pi/pi-tui/app-keybindings";
 import { isNativeRendering } from "@oh-my-pi/pi-tui/native/state";
-import { runInputHint } from "@z9t/workflow-ui-protocol";
+import { projectIntelligentUiText, runInputHint } from "@z9t/workflow-ui-protocol";
 import type { RunState } from "../runtime/state";
 import type { ProductSessionInfo, SessionArchiveMode } from "../runtime/sessions";
 import { formatSessionTime, sessionDisplayTitle } from "../runtime/session-organization";
@@ -102,12 +102,13 @@ function messageText(content: unknown): string {
 }
 
 /** Read only the requested transcript, without taking a writer lock or resolving images. */
-async function sessionPreview(info: ProductSessionInfo): Promise<string> {
+export async function sessionPreview(info: ProductSessionInfo): Promise<string> {
 	const messages = await loadSessionMessagesReadOnly(info.path, { hydrateImages: false });
 	const excerpt = (role: "user" | "assistant") => {
 		const message = messages.findLast(item => item.role === role);
 		if (!message || message.role !== role) return "";
-		const text = messageText(message.content).replace(/\s+/g, " ").trim();
+		const source = messageText(message.content);
+		const text = (role === "assistant" ? projectIntelligentUiText(source) : source).replace(/\s+/g, " ").trim();
 		return truncateToWidth(formatPreviewText(text), TRUNCATE_LENGTHS.LINE);
 	};
 	return [`最近提问：${excerpt("user") || "无文字"}`, `最近回复：${excerpt("assistant") || "无文字"}`].join("\n");

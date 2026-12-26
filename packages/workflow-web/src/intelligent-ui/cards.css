@@ -1,0 +1,653 @@
+/* Intelligent UI cards: scoped to .zui-* and the shared Material 3 theme. */
+
+.zui-answer {
+	display: block;
+	min-width: 0;
+}
+.zui-answer > .zui-md {
+	margin: 0.35rem 0 0;
+}
+.zui-answer > .zui-md:empty {
+	display: none;
+}
+.zui-mount {
+	margin: 12px 0 16px;
+	min-width: 0;
+	max-width: 100%;
+}
+
+.zui-card {
+	box-sizing: border-box;
+	display: grid;
+	gap: 12px;
+	width: 100%;
+	min-width: 0;
+	max-width: 100%;
+	padding: 16px;
+	background: var(--md-sys-color-surface-container-low);
+	color: var(--md-sys-color-on-surface);
+	border: 1px solid var(--md-sys-color-outline-variant);
+	border-radius: var(--md-sys-shape-corner-medium);
+	font: var(--md-sys-typescale-body-medium);
+	container-type: inline-size;
+	overflow: visible;
+	position: relative;
+	text-align: left;
+}
+.zui-card [hidden] {
+	display: none !important;
+}
+.zui-card-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	min-height: 40px;
+}
+.zui-card-title {
+	margin: 0;
+	font: var(--md-sys-typescale-title-medium);
+	color: var(--md-sys-color-on-surface);
+	overflow-wrap: anywhere;
+}
+.zui-card-actions {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	flex: 0 0 auto;
+	margin-left: auto;
+}
+.zui-card md-text-button {
+	--md-text-button-label-text-color: var(--md-sys-color-primary);
+	--md-text-button-label-text-font: var(--md-ref-typeface-plain);
+}
+.zui-card .zui-reset,
+.zui-card .zui-copy-button,
+.zui-card .zui-copy-raw {
+	min-height: 40px;
+}
+.zui-card-body {
+	min-width: 0;
+}
+
+/* Overflow menu (theme-constrained details/summary). */
+.zui-menu {
+	position: relative;
+}
+.zui-menu-summary {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 48px;
+	height: 48px;
+	border-radius: var(--md-sys-shape-corner-full);
+	color: var(--md-sys-color-on-surface-variant);
+	cursor: pointer;
+	list-style: none;
+}
+.zui-menu-summary::-webkit-details-marker {
+	display: none;
+}
+.zui-menu-summary:hover {
+	background: var(--md-sys-color-surface-container-high);
+}
+.zui-menu-summary:focus-visible {
+	outline: 2px solid var(--md-sys-color-primary);
+	outline-offset: 2px;
+}
+.zui-menu-panel {
+	position: absolute;
+	top: 48px;
+	right: 0;
+	z-index: 30;
+	min-width: 10rem;
+	padding: 4px 0;
+	background: var(--md-sys-color-surface-container-high);
+	color: var(--md-sys-color-on-surface);
+	border: 1px solid var(--md-sys-color-outline-variant);
+	border-radius: var(--md-sys-shape-corner-small);
+}
+.zui-menu-item {
+	display: flex;
+	align-items: center;
+	width: 100%;
+	min-height: 40px;
+	padding: 8px 12px;
+	border: 0;
+	background: transparent;
+	color: inherit;
+	font: var(--md-sys-typescale-label-large);
+	text-align: left;
+	cursor: pointer;
+}
+.zui-menu-item:hover,
+.zui-menu-item:focus-visible {
+	background: var(--md-sys-color-surface-container-highest);
+	outline: none;
+}
+
+/* Layout nodes are borderless inside the single root surface. */
+.zui-stack {
+	display: grid;
+	gap: 16px;
+	min-width: 0;
+}
+.zui-row {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	align-items: flex-start;
+	min-width: 0;
+}
+.zui-row > * {
+	flex: 1 1 160px;
+	min-width: 0;
+}
+.zui-grid {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr);
+	gap: 16px;
+	min-width: 0;
+}
+.zui-grid > * {
+	min-width: 0;
+}
+@container (min-width: 480px) {
+	.zui-grid[data-cols="2"],
+	.zui-grid[data-cols="3"] {
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+	}
+}
+@container (min-width: 720px) {
+	.zui-grid[data-cols="3"] {
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+	}
+}
+.zui-node {
+	display: grid;
+	gap: 8px;
+	min-width: 0;
+}
+.zui-node-title {
+	font: var(--md-sys-typescale-label-large);
+	color: var(--md-sys-color-on-surface-variant);
+	overflow-wrap: anywhere;
+}
+.zui-text {
+	margin: 0;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	color: var(--md-sys-color-on-surface);
+}
+
+/* Metric */
+.zui-metric {
+	display: grid;
+	gap: 4px;
+	min-width: 0;
+	padding: 12px;
+	border-radius: var(--md-sys-shape-corner-small);
+	background: var(--md-sys-color-secondary-container);
+	color: var(--md-sys-color-on-secondary-container);
+}
+.zui-metric-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	flex-wrap: wrap;
+}
+.zui-metric-label {
+	font: var(--md-sys-typescale-label-large);
+	overflow-wrap: anywhere;
+}
+.zui-metric .zui-copy-button {
+	--md-text-button-label-text-color: var(--md-sys-color-on-secondary-container);
+}
+.zui-metric-value {
+	display: flex;
+	align-items: baseline;
+	gap: 6px;
+	flex-wrap: wrap;
+}
+.zui-metric-number {
+	font: var(--md-sys-typescale-title-large);
+	font-variant-numeric: tabular-nums;
+	overflow-wrap: anywhere;
+}
+.zui-metric-unit {
+	font: var(--md-sys-typescale-label-large);
+	color: var(--md-sys-color-on-secondary-container);
+	opacity: 0.85;
+}
+.zui-metric-stale {
+	margin: 0;
+	font: var(--md-sys-typescale-body-small);
+	color: var(--md-sys-color-error);
+}
+
+/* Controls */
+.zui-control {
+	display: grid;
+	gap: 4px;
+	min-width: 0;
+}
+.zui-control-head {
+	display: flex;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: 8px;
+	flex-wrap: wrap;
+}
+.zui-control-label {
+	font: var(--md-sys-typescale-label-large);
+	overflow-wrap: anywhere;
+}
+.zui-control-value {
+	font: var(--md-sys-typescale-label-large);
+	font-variant-numeric: tabular-nums;
+}
+.zui-slider-input {
+	display: block;
+	width: 100%;
+	min-width: 0;
+}
+.zui-control-limits {
+	display: flex;
+	justify-content: space-between;
+	gap: 8px;
+	font: var(--md-sys-typescale-body-small);
+	color: var(--md-sys-color-on-surface-variant);
+	font-variant-numeric: tabular-nums;
+}
+.zui-number-field,
+.zui-select-input {
+	display: block;
+	width: 100%;
+	min-width: 0;
+}
+.zui-control-error {
+	margin: 0;
+	font: var(--md-sys-typescale-body-small);
+	color: var(--md-sys-color-error);
+	overflow-wrap: anywhere;
+}
+
+/* Tabs */
+.zui-tabs {
+	display: grid;
+	gap: 8px;
+	min-width: 0;
+}
+.zui-tab-bar {
+	width: 100%;
+	min-width: 0;
+}
+.zui-tabpanel {
+	min-width: 0;
+}
+.zui-tabpanel[hidden] {
+	display: none;
+}
+
+/* Collapse */
+.zui-collapse {
+	min-width: 0;
+	padding-top: 8px;
+	border-top: 1px solid var(--md-sys-color-outline-variant);
+}
+.zui-collapse-summary {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	min-height: 40px;
+	font: var(--md-sys-typescale-label-large);
+	color: var(--md-sys-color-on-surface);
+	cursor: pointer;
+}
+.zui-collapse-summary:focus-visible {
+	outline: 2px solid var(--md-sys-color-primary);
+	outline-offset: 2px;
+}
+.zui-collapse-content {
+	padding-top: 8px;
+}
+
+/* Charts */
+.zui-chart {
+	display: grid;
+	gap: 8px;
+	min-width: 0;
+	margin: 0;
+}
+.zui-bars {
+	display: grid;
+	gap: 8px;
+	min-width: 0;
+}
+.zui-bar-row {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+	grid-template-areas:
+		"label value"
+		"track track";
+	align-items: center;
+	gap: 4px 8px;
+	min-width: 0;
+}
+.zui-bar-label {
+	grid-area: label;
+	min-width: 0;
+	font: var(--md-sys-typescale-body-small);
+	color: var(--md-sys-color-on-surface-variant);
+	overflow-wrap: anywhere;
+}
+.zui-bar-track {
+	grid-area: track;
+	min-width: 0;
+	height: 20px;
+}
+.zui-bar-track svg {
+	display: block;
+	width: 100%;
+	height: 20px;
+}
+.zui-bar-value {
+	grid-area: value;
+	min-width: 0;
+	font: var(--md-sys-typescale-body-small);
+	font-variant-numeric: tabular-nums;
+	text-align: right;
+	overflow-wrap: anywhere;
+}
+@container (min-width: 480px) {
+	.zui-bar-row {
+		grid-template-columns: minmax(0, 28%) minmax(0, 1fr) minmax(0, 1fr);
+		grid-template-areas: "label track value";
+		gap: 8px;
+	}
+}
+.zui-chart-axis {
+	stroke: var(--md-sys-color-outline-variant);
+	vector-effect: non-scaling-stroke;
+}
+.zui-line-path {
+	stroke: var(--md-sys-color-primary);
+	stroke-width: 2;
+	vector-effect: non-scaling-stroke;
+}
+.zui-bar-positive {
+	fill: var(--md-sys-color-primary);
+}
+.zui-bar-negative {
+	fill: var(--md-sys-color-tertiary);
+}
+.zui-bar-zero {
+	stroke: var(--md-sys-color-outline);
+	stroke-width: 2.5;
+	vector-effect: non-scaling-stroke;
+}
+.zui-line-svg {
+	display: block;
+	width: 100%;
+	height: auto;
+	max-width: 100%;
+}
+.zui-line-point {
+	fill: var(--md-sys-color-primary);
+	stroke: var(--md-sys-color-surface);
+	stroke-width: 1;
+}
+.zui-line-labels {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px 8px;
+	font: var(--md-sys-typescale-body-small);
+	color: var(--md-sys-color-on-surface-variant);
+}
+.zui-line-label {
+	overflow-wrap: anywhere;
+}
+.zui-donut {
+	display: block;
+	width: 140px;
+	max-width: 45%;
+	height: auto;
+}
+.zui-donut-total {
+	fill: var(--md-sys-color-on-surface);
+	font: var(--md-sys-typescale-title-medium);
+}
+.zui-slice-0 {
+	stroke: var(--md-sys-color-primary);
+}
+.zui-slice-1 {
+	stroke: var(--md-sys-color-secondary);
+}
+.zui-slice-2 {
+	stroke: var(--md-sys-color-tertiary);
+}
+.zui-slice-3 {
+	stroke: color-mix(in srgb, var(--md-sys-color-primary) 62%, var(--md-sys-color-surface));
+}
+.zui-slice-4 {
+	stroke: color-mix(in srgb, var(--md-sys-color-secondary) 62%, var(--md-sys-color-surface));
+}
+.zui-slice-5 {
+	stroke: color-mix(in srgb, var(--md-sys-color-tertiary) 62%, var(--md-sys-color-surface));
+}
+.zui-slice-6 {
+	stroke: color-mix(in srgb, var(--md-sys-color-primary) 38%, var(--md-sys-color-surface));
+}
+.zui-slice-7 {
+	stroke: color-mix(in srgb, var(--md-sys-color-secondary) 38%, var(--md-sys-color-surface));
+}
+.zui-legend {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+	display: grid;
+	gap: 4px;
+}
+.zui-legend-item {
+	display: flex;
+	align-items: baseline;
+	gap: 8px;
+	flex-wrap: wrap;
+}
+.zui-legend-swatch {
+	display: inline-grid;
+	place-items: center;
+	flex: 0 0 auto;
+	width: 20px;
+	height: 20px;
+	border-radius: var(--md-sys-shape-corner-full);
+	font: var(--md-sys-typescale-label-small);
+	font-variant-numeric: tabular-nums;
+	background: var(--md-sys-color-primary);
+	color: var(--md-sys-color-on-primary);
+}
+.zui-legend-swatch.zui-slice-1 {
+	background: var(--md-sys-color-secondary);
+	color: var(--md-sys-color-on-secondary);
+}
+.zui-legend-swatch.zui-slice-2 {
+	background: var(--md-sys-color-tertiary);
+	color: var(--md-sys-color-on-tertiary);
+}
+.zui-legend-swatch.zui-slice-3 {
+	background: color-mix(in srgb, var(--md-sys-color-primary) 62%, var(--md-sys-color-surface));
+	color: var(--md-sys-color-on-surface);
+}
+.zui-legend-swatch.zui-slice-4 {
+	background: color-mix(in srgb, var(--md-sys-color-secondary) 62%, var(--md-sys-color-surface));
+	color: var(--md-sys-color-on-surface);
+}
+.zui-legend-swatch.zui-slice-5 {
+	background: color-mix(in srgb, var(--md-sys-color-tertiary) 62%, var(--md-sys-color-surface));
+	color: var(--md-sys-color-on-surface);
+}
+.zui-legend-swatch.zui-slice-6 {
+	background: color-mix(in srgb, var(--md-sys-color-primary) 38%, var(--md-sys-color-surface));
+	color: var(--md-sys-color-on-surface);
+}
+.zui-legend-swatch.zui-slice-7 {
+	background: color-mix(in srgb, var(--md-sys-color-secondary) 38%, var(--md-sys-color-surface));
+	color: var(--md-sys-color-on-surface);
+}
+.zui-legend-label {
+	font: var(--md-sys-typescale-body-small);
+	color: var(--md-sys-color-on-surface);
+	overflow-wrap: anywhere;
+}
+.zui-legend-value {
+	font: var(--md-sys-typescale-body-small);
+	color: var(--md-sys-color-on-surface-variant);
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+}
+.zui-chart-unit,
+.zui-chart-total,
+.zui-chart-empty {
+	margin: 0;
+	font: var(--md-sys-typescale-body-small);
+	color: var(--md-sys-color-on-surface-variant);
+	overflow-wrap: anywhere;
+}
+.zui-chart-total {
+	font: var(--md-sys-typescale-label-large);
+	color: var(--md-sys-color-on-surface);
+}
+
+/* Tables */
+.zui-table-scroll {
+	max-width: 100%;
+	overflow-x: auto;
+	min-width: 0;
+}
+.zui-table {
+	border-collapse: collapse;
+	width: 100%;
+	font: var(--md-sys-typescale-body-small);
+	color: var(--md-sys-color-on-surface);
+}
+.zui-table th,
+.zui-table td {
+	border: 1px solid var(--md-sys-color-outline-variant);
+	padding: 6px 10px;
+	text-align: left;
+	vertical-align: top;
+	overflow-wrap: anywhere;
+}
+.zui-table th {
+	background: var(--md-sys-color-surface-container);
+	font: var(--md-sys-typescale-label-large);
+}
+.zui-sortable th {
+	padding: 0;
+}
+.zui-sort-button {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+	width: 100%;
+	min-height: 44px;
+	padding: 8px 10px;
+	border: 0;
+	background: transparent;
+	color: inherit;
+	font: inherit;
+	text-align: left;
+	cursor: pointer;
+}
+.zui-sort-button:hover {
+	background: var(--md-sys-color-surface-container-high);
+}
+.zui-sort-button:focus-visible {
+	outline: 2px solid var(--md-sys-color-primary);
+	outline-offset: -2px;
+}
+.zui-sort-icon {
+	flex: 0 0 auto;
+	color: var(--md-sys-color-on-surface-variant);
+}
+.zui-data-table {
+	font: var(--md-sys-typescale-body-small);
+}
+.zui-data-table summary,
+.zui-invalid-details summary {
+	display: flex;
+	align-items: center;
+	min-height: 32px;
+	font: var(--md-sys-typescale-label-large);
+	color: var(--md-sys-color-primary);
+	cursor: pointer;
+}
+.zui-data-table summary:focus-visible,
+.zui-invalid-details summary:focus-visible {
+	outline: 2px solid var(--md-sys-color-primary);
+	outline-offset: 2px;
+}
+
+/* Text projection, raw source, placeholders and errors */
+.zui-text-output,
+.zui-raw-text {
+	margin: 0;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	font: var(--md-sys-typescale-body-medium);
+	color: var(--md-sys-color-on-surface);
+}
+.zui-raw-text {
+	max-height: 320px;
+	overflow: auto;
+	padding: 8px;
+	background: var(--md-sys-color-surface-container);
+	border-radius: var(--md-sys-shape-corner-small);
+}
+.zui-placeholder {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+	padding: 12px;
+	border: 1px dashed var(--md-sys-color-outline-variant);
+	border-radius: var(--md-sys-shape-corner-medium);
+	color: var(--md-sys-color-on-surface-variant);
+	font: var(--md-sys-typescale-body-medium);
+}
+.zui-progress {
+	flex: 1 1 120px;
+	max-width: 200px;
+}
+.zui-placeholder-text {
+	overflow-wrap: anywhere;
+}
+.zui-invalid {
+	display: grid;
+	gap: 8px;
+	padding: 12px;
+	border: 1px solid var(--md-sys-color-error);
+	border-radius: var(--md-sys-shape-corner-medium);
+	color: var(--md-sys-color-on-surface);
+}
+.zui-invalid-message {
+	margin: 0;
+	font: var(--md-sys-typescale-body-medium);
+	color: var(--md-sys-color-error);
+	overflow-wrap: anywhere;
+}
+.zui-live {
+	font: var(--md-sys-typescale-body-small);
+	color: var(--md-sys-color-on-surface-variant);
+}
+.zui-live:empty {
+	display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.zui-card * {
+		transition: none !important;
+		animation: none !important;
+	}
+}

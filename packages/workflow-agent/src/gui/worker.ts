@@ -109,6 +109,7 @@ import {
 } from "./approval-summary";
 import type { Request } from "../policy/policy";
 import { openHost, type Host } from "../runtime/host";
+import { readWorkbenchSettings } from "./workbench-settings";
 import { sessionStateDirectory } from "../runtime/session-state";
 import type { ModelBinding } from "../models/controller";
 import { redact, readJson } from "../storage";
@@ -437,9 +438,11 @@ export class WorkerRuntime implements RuntimePort {
 	#stopTask?: Promise<void>;
 	#stopTaskScope?: RuntimeScope;
 	#stopUnconfirmed = false;
-	#skillPreparation?: AbortController;
+	#inputPreparation?: AbortController;
 	#steeringRun?: { signal: AbortSignal; user?: AgentMessage; id: string };
 	#chatWorkRunning = false;
+	/** Invalidates dispatches already waiting for this session or refreshing its policy. */
+	#chatWorkGeneration = 0;
 	readonly #sidechat: SideChatService;
 	readonly #activity: RuntimeActivityTracker;
 	#manualCompaction?: { since: number };
@@ -666,6 +669,7 @@ export class WorkerRuntime implements RuntimePort {
 		recoveryId?: string,
 		replayCallIds?: readonly string[],
 	): Promise<{ started: true; mode: "continue" | "replay"; calls: { callId: string; name: string }[] }> {
+		if (this.#host.state.answerUiRestorePending) await this.#restoreMainPrompt();
 		if (recoveryId !== undefined && recoveryId !== this.latestRecoveryId())
 			throw new Error("待重试的回答已变化，请重新核对最近消息。");
 		if (this.#manualCompaction) throw new Error("正在整理上下文；请等待完成后再重试。");
@@ -758,6 +762,22 @@ export class WorkerRuntime implements RuntimePort {
 		return this.#submitContent(text, imageContents, steeringRunId);
 	}
 
+	/** The SDK cannot cancel a retry that has not reached its submission guard yet. */
+	async #restoreMainPrompt(): Promise<void> {
+		if (this.#chatWorkRunning || this.#inputPreparation || this.#stopTask)
+			throw new Error("正在处理其他任务，消息未发送。");
+		const origin = this.scope();
+		const preparation = new AbortController();
+		this.#inputPreparation = preparation;
+		try {
+			await this.#host.setAnswerUiSuppressed(false);
+			preparation.signal.throwIfAborted();
+			if (!sameRuntimeScope(origin, this.scope())) throw new Error("会话已切换，消息未发送。");
+		} finally {
+			this.#inputPreparation = undefined;
+		}
+	}
+
 	/** A resumed message already has validated image blocks from the agent queue. */
 	async #submitContent(
 		text: string,
@@ -786,7 +806,14 @@ export class WorkerRuntime implements RuntimePort {
 			}
 		}
 		if (this.#chatWorkRunning) return { admitted: false, error: "正在处理聊天窗派来的任务；这个输入已保留。" };
-		if (this.#skillPreparation) return { admitted: false, error: "正在准备技能，请等本次操作完成。" };
+		if (this.#inputPreparation) return { admitted: false, error: "正在准备输入，请等本次操作完成。" };
+		if (this.#host.state.answerUiRestorePending) {
+			try {
+				await this.#restoreMainPrompt();
+			} catch (error) {
+				return { admitted: false, error: String(redact(error instanceof Error ? error.message : error)) };
+			}
+		}
 		const decision = classifyProductInput(
 			{ text: promptText, source: "interactive" },
 			{
@@ -825,7 +852,7 @@ export class WorkerRuntime implements RuntimePort {
 				const state = this.#host.state;
 				const origin = this.scope();
 				const preparation = new AbortController();
-				this.#skillPreparation = preparation;
+				this.#inputPreparation = preparation;
 				let prepared: PreparedSkill | undefined;
 				let accepted = false;
 				try {
@@ -867,7 +894,7 @@ export class WorkerRuntime implements RuntimePort {
 					return { admitted: false, error: error instanceof Error ? error.message : String(error) };
 				} finally {
 					if (!accepted) prepared?.releaseOnce?.();
-					if (this.#skillPreparation === preparation) this.#skillPreparation = undefined;
+					if (this.#inputPreparation === preparation) this.#inputPreparation = undefined;
 				}
 			}
 			case "prompt": {
@@ -898,44 +925,66 @@ export class WorkerRuntime implements RuntimePort {
 		}
 	}
 
-	async runChatWork({
-		id,
-		scope,
-		channelId,
-		task,
-		mode,
-		approvalMode,
-		onStarted,
-	}: ChatWorkInput): Promise<ChatWorkOutcome> {
+	async runChatWork(input: ChatWorkInput): Promise<ChatWorkOutcome> {
+		const { scope, mode, approvalMode } = input;
 		const { state, session } = this.#host;
+		const generation = this.#chatWorkGeneration;
 		const current = () =>
-			sameChatScope(scope, this.scope()) && !state.sessions?.closed && !state.sessions?.busy && !state.handoff?.busy;
-		while (
-			current() &&
-			(this.#skillPreparation ||
-				session.isStreaming ||
-				session.isRetrying ||
-				session.isCompacting ||
-				session.isSessionTransitioning ||
-				session.hasPendingAsyncWork() ||
-				session.hasAdmittedSubmission ||
-				session.hasPostPromptWork ||
-				session.queuedMessageCount)
-		)
-			await Bun.sleep(150);
+			generation === this.#chatWorkGeneration &&
+			sameChatScope(scope, this.scope()) &&
+			!state.sessions?.closed &&
+			!state.sessions?.busy &&
+			!state.handoff?.busy;
+		const busy = () =>
+			this.#stopTask !== undefined ||
+			this.#inputPreparation !== undefined ||
+			session.isStreaming ||
+			session.isRetrying ||
+			session.isCompacting ||
+			session.isSessionTransitioning ||
+			session.hasPendingAsyncWork() ||
+			session.hasAdmittedSubmission ||
+			session.hasPostPromptWork ||
+			session.queuedMessageCount > 0;
+		while (current() && (this.#chatWorkRunning || busy())) await Bun.sleep(150);
 		if (!current()) return { status: "interrupted" };
 		// A queued proposal was reviewed under a specific policy. Never start it under a new one.
-		if (
-			state.policy.mode !== mode ||
-			state.policy.approvalMode !== approvalMode ||
-			state.light ||
-			session.getGoalModeState()?.enabled
-		)
-			return { status: "failed" };
+		const allowed = () =>
+			state.policy.mode === mode &&
+			state.policy.approvalMode === approvalMode &&
+			!state.light &&
+			!session.getGoalModeState()?.enabled;
+		if (!allowed()) return { status: "failed" };
 		assertSurfaceAccepting(state);
 		state.sessions?.assertSubmissionAllowed();
 		this.#chatWorkRunning = true;
-		this.#changed();
+		try {
+			this.#changed();
+			// The session cannot abort a submission it has not received yet.
+			await this.#host.setAnswerUiSuppressed(true);
+			let result: ChatWorkOutcome;
+			try {
+				if (!current() || busy()) return { status: "interrupted" };
+				result = allowed() ? await this.#dispatchChatWork(input) : { status: "failed" };
+			} finally {
+				// The host blocks main requests until recovery. Cleanup must not
+				// replace the dispatch outcome or hide its original error.
+				await this.#host.setAnswerUiSuppressed(false).catch(() => {
+					this.#notify("error", "未能恢复主会话的回答展示策略，下次发送前会重新尝试。");
+				});
+			}
+			return current() ? result : { status: "interrupted" };
+		} catch (error) {
+			if (!current()) return { status: "interrupted" };
+			throw error;
+		} finally {
+			this.#chatWorkRunning = false;
+			this.#changed();
+		}
+	}
+
+	async #dispatchChatWork({ id, channelId, task, onStarted }: ChatWorkInput): Promise<ChatWorkOutcome> {
+		const { state, session } = this.#host;
 		let started = false;
 		let answer: AssistantMessage | undefined;
 		const unsubscribe = session.subscribe(event => {
@@ -943,7 +992,6 @@ export class WorkerRuntime implements RuntimePort {
 				answer = event.messages.findLast((message): message is AssistantMessage => message.role === "assistant");
 		});
 		try {
-			state.policy.setUserTask(task);
 			const accepted = await chatWorkOrigin.run(channelId, () =>
 				session.promptCustomMessage(
 					{
@@ -958,20 +1006,19 @@ export class WorkerRuntime implements RuntimePort {
 					{
 						onPromptDispatched: () => {
 							started = true;
+							state.policy.setUserTask(task);
 							onStarted();
 						},
 					},
 				),
 			);
 			await session.waitForIdle();
-			if (!accepted || !started || !current() || answer?.stopReason === "aborted") return { status: "interrupted" };
+			if (!accepted || !started || answer?.stopReason === "aborted") return { status: "interrupted" };
 			if (answer?.stopReason !== "stop") return { status: "failed" };
 			const text = answer.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
 			return { status: "completed", receipt: chatReceipt(text) };
 		} finally {
 			unsubscribe();
-			this.#chatWorkRunning = false;
-			this.#changed();
 		}
 	}
 
@@ -1091,7 +1138,8 @@ export class WorkerRuntime implements RuntimePort {
 			assertCurrent();
 		}
 		const task = (async () => {
-			this.#skillPreparation?.abort(new Error("技能调用已取消"));
+			this.#chatWorkGeneration++;
+			this.#inputPreparation?.abort(new Error("输入已取消"));
 			this.#capturePausedMessages(target);
 			let overtaken = false;
 			const result = await this.#actions.stop(() => {
@@ -1316,6 +1364,7 @@ export class WorkerRuntime implements RuntimePort {
 	}
 
 	async resumeGoal(): Promise<void> {
+		if (this.#host.state.answerUiRestorePending) await this.#restoreMainPrompt();
 		if (this.#goalResumePending) throw new Error("目标正在继续处理中；请勿重复点击。");
 		const session = this.#host.session;
 		const current = session.getGoalModeState();
@@ -1324,7 +1373,7 @@ export class WorkerRuntime implements RuntimePort {
 		if (this.status() !== "idle")
 			throw new Error("回答仍在运行或正在整理上下文；先停止或等待完成后再继续目标。");
 		if (
-			this.#skillPreparation ||
+			this.#inputPreparation ||
 			session.queuedMessageCount > 0 ||
 			session.hasAdmittedSubmission ||
 			session.hasPostPromptWork ||
@@ -2294,10 +2343,12 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 				settings.resumeSessionId,
 			)
 		: settings.resume;
+	const answerUi = (await readWorkbenchSettings(settings.home).catch(() => undefined))?.answerUi ?? "auto";
 	const host = await openHost({
 		home: settings.home,
 		cwd: settings.cwd,
 		collaboration: true,
+		answerUi,
 		...(settings.preset ? { preset: settings.preset } : {}),
 		...(resume ? { resume } : {}),
 		...(settings.light ? { light: true } : {}),
@@ -2490,6 +2541,7 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 			stopUnconfirmed: runtime.stopUnconfirmed(),
 			...(modelAccess ? { modelAccess } : {}),
 			...(runtime.goal() ? { goal: runtime.goal() } : {}),
+			...(host.state.answerUi ? { answerUi: host.state.answerUi } : {}),
 			...(usage ? { usage } : {}),
 			...(compaction ? { compaction } : {}),
 			...(retry ? { retry } : {}),

@@ -62,6 +62,7 @@ import type {
 	SessionSearchHit,
 	SessionSearchPage,
 	TranscriptMatch,
+	UiMode,
 	SideChatGroupWire,
 	SideChatHistoryWire,
 	SideChatRecordWire,
@@ -194,6 +195,27 @@ import { backdropTarget, choosePanelLayout, type PanelLayout } from "./layout";
 import { renderPanelDisclosure, renderPanelHeader, type WorkbenchPanelHeader } from "./panel-shell";
 import { renderTranscript } from "./transcript-tools";
 import { taskDraftChoiceLabels, type TaskDraftVersion } from "./task-draft";
+import {
+	clearIntelligentUiAnswerCache,
+	forgetIntelligentUiAnswer,
+	hasCardMarker,
+	intelligentUiKeyPrefix,
+	pruneIntelligentUiAnswerCache,
+	renderAssistantAnswer,
+	type AnswerRenderOptions,
+	type MountBlock,
+} from "./intelligent-ui/answer";
+import { patchAnswerEntry } from "./intelligent-ui/patch";
+import {
+	captureIntelligentUiFocus,
+	confirmedCardStates,
+	disposeIntelligentUiWithin,
+	hydrateIntelligentUi,
+	IntelligentUiStore,
+	isIntelligentUiInteracting,
+	reconcileConfirmedCardStates,
+	restoreIntelligentUiFocus,
+} from "./intelligent-ui/runtime";
 
 type PanelId =
 	| "project"
@@ -354,6 +376,76 @@ let settings: WorkbenchSettingsWire | undefined;
 let settingsDraft: WorkbenchSettingsValues | undefined;
 let settingsBusy = false;
 let settingsFeedback: { text: string; error?: boolean } | undefined;
+const intelligentUiStore = new IntelligentUiStore();
+// Only the current render owns these descriptors. Hydration consumes them
+// synchronously, so even a large transcript needs no long-lived registry.
+const intelligentUiBlocks = new Map<string, MountBlock>();
+let intelligentUiDeferredRender = false;
+let intelligentUiDeferredUrgency = "";
+let intelligentUiFlushTimer: number | undefined;
+let intelligentUiStopPending = false;
+
+/** Display mode comes from the running worker; old workers omit it and keep card rendering. */
+function intelligentUiDisplayMode(): "plain" | "auto" | "rich" {
+	return state.runtime?.answerUi ?? "auto";
+}
+
+function answerUiModeLabel(mode: UiMode | undefined): string {
+	switch (mode) {
+		case "plain":
+			return "纯文本（不生成卡片）";
+		case "rich":
+			return "丰富交互（有数据和交互时优先卡片）";
+		default:
+			return "自动（适合时使用卡片）";
+	}
+}
+
+/** Permission requests, an active stop, control loss, disconnects and new error notices still render during card interaction. */
+function intelligentUiUrgency(): string {
+	const pending = state.pending.map(item => item.requestId).join(",");
+	const errors = state.notices.filter(item => !item.dismissed && item.level === "error").length;
+	// Completion (running -> idle) is not urgent: it can wait until the drag/edit ends.
+	// A stop outcome is urgent even when the server reports running -> idle directly.
+	const outcome =
+		state.runtime?.outcome === "aborted" || state.runtime?.outcome === "interrupted" ? state.runtime.outcome : "";
+	const stopping = intelligentUiStopPending
+		? `stop-pending:${state.runtime?.status ?? "unknown"}`
+		: state.runtime?.status === "stopping"
+			? "stopping"
+			: state.runtime?.stopUnconfirmed
+				? `${outcome}-unconfirmed`
+				: outcome;
+	const connection = state.status === "open" ? "" : state.status;
+	const readonly = control === false ? "readonly" : "";
+	return `${pending}|${errors}|${stopping}|${connection}|${readonly}`;
+}
+
+function intelligentUiInteractionChanged(): void {
+	if (!intelligentUiDeferredRender || isIntelligentUiInteracting() || intelligentUiFlushTimer !== undefined) return;
+	// Let the current pointerup/click sequence finish on the still-attached card
+	// before the deferred full render replaces the shell.
+	intelligentUiFlushTimer = window.setTimeout(() => {
+		intelligentUiFlushTimer = undefined;
+		if (intelligentUiDeferredRender && !isIntelligentUiInteracting()) {
+			intelligentUiDeferredRender = false;
+			render();
+		}
+	}, 0);
+}
+
+function hydrateIntelligentUiRoot(root: ParentNode, pruneStore: boolean): void {
+	hydrateIntelligentUi(root, {
+		doc: document,
+		store: intelligentUiStore,
+		resolve: key => intelligentUiBlocks.get(key),
+		plainMode: intelligentUiDisplayMode() === "plain",
+		copyText: text => copyText(text),
+		onInteractionChange: intelligentUiInteractionChanged,
+		pruneStore,
+	});
+	intelligentUiBlocks.clear();
+}
 /** Capability preview selected from the preset dropdown but not yet switched. */
 let presetPreview: string | undefined;
 let accountConfirm:
@@ -642,22 +734,29 @@ interface TranscriptScrollOrigin {
 	scrollTop: number;
 	atBottom: boolean;
 }
-interface ExpandedEntryState {
+interface EntryRead {
+	source: TranscriptEntry;
+}
+interface ExpandedEntryState extends EntryRead {
 	offset: number;
 	text: string;
 	totalLength: number;
 	complete: boolean;
 	loading?: boolean;
 }
-/** Full text loaded on demand for one entry, keyed by session and entry id. */
+/** Clipboard and download reads do not create a visible expansion. */
+const liveTextReads = new Set<EntryRead>();
+/** Full text loaded on demand for one entry, keyed by session, surface and entry id. */
 const expandedEntries = new Map<string, ExpandedEntryState>();
 /** Clears cached full text; a scope switch must never paint another session's text. */
-function clearExpandedEntries(session?: SessionKey): void {
+function clearExpandedEntries(session?: SessionKey, surface?: EntrySurface): void {
 	if (!session) {
+		liveTextReads.clear();
 		expandedEntries.clear();
 		return;
 	}
-	const prefix = `${session.presetId}\u0000${session.sessionId}\u0000`;
+	if (surface !== "preview" && sameSession(session, state.session)) liveTextReads.clear();
+	const prefix = entryPrefix(session, surface);
 	for (const key of expandedEntries.keys()) if (key.startsWith(prefix)) expandedEntries.delete(key);
 }
 let expandedScopeProject: string | undefined;
@@ -666,6 +765,7 @@ function syncExpandedScope(): void {
 	const session = state.session ? `${state.session.presetId}\u0000${state.session.sessionId}` : undefined;
 	if (state.projectId === expandedScopeProject && session === expandedScopeSession) return;
 	clearExpandedEntries();
+	clearIntelligentUiAnswerCache();
 	expandedScopeProject = state.projectId;
 	expandedScopeSession = session;
 }
@@ -836,6 +936,7 @@ function receive(raw: unknown): void {
 			return;
 		}
 		const eventType = event.type;
+		const previousState = state;
 		const next = applyEvent(state, event);
 		const changed = next !== state;
 		const projectChanged = next.projectId !== state.projectId;
@@ -862,7 +963,18 @@ function receive(raw: unknown): void {
 			next.epoch !== state.epoch;
 		const recovered = !!replay && changed && (event.type === "snapshot" || next.cursor >= replay.through);
 		if (recovered) finishReplay();
-		const transcriptChanged = next.transcript !== state.transcript;
+		const transcriptChanged = next.transcript !== previousState.transcript;
+		if (previousState.session) {
+			const sameScope = !memoryContextChanged && sameSession(previousState.session, next.session);
+			if (transcriptChanged) {
+				const incoming = new Map(sameScope ? next.transcript.map(entry => [entry.id, entry]) : []);
+				// Check the displayed text before dropping any expanded suffix.
+				invalidateWithdrawnCards(previousState, incoming);
+				if (sameScope && (expandedEntries.size || liveTextReads.size))
+					pruneLiveExpansions(previousState.session, incoming);
+			}
+			if (!sameScope) clearExpandedEntries(previousState.session, "main");
+		}
 		const traceScopeChanged = traceScopeKey(next) !== traceScopeKey(state);
 		if (next.runtime?.scope.generation !== state.runtime?.scope.generation || next.epoch !== state.epoch) {
 			clearPermissionNotice();
@@ -1208,6 +1320,12 @@ function send(command: unknown): boolean {
 	}
 	try {
 		socket.send(JSON.stringify({ type: "command", command }));
+		if (
+			typeof command === "object" &&
+			command !== null &&
+			(command as { type?: unknown }).type === "chat.stop"
+		)
+			intelligentUiStopPending = true;
 		return true;
 	} catch {
 		pushNotice("error", "连接已断开，命令未发送。");
@@ -1398,6 +1516,7 @@ function handleResult(result: CommandResult): void {
 						? { ...current, cursor: page.cursor, entries: [...page.entries, ...current.entries] }
 						: { ...current, newerCursor: page.newerCursor, entries: [...current.entries, ...page.entries] };
 			} else {
+				if (previewSession) clearExpandedEntries(previewSession, "preview");
 				previewSession = page.session;
 				previewPage = page;
 				previewTitle = title;
@@ -3293,26 +3412,90 @@ function liveTranscriptContent(): string {
 }
 
 function renderLiveEntry(entry: TranscriptEntry): string {
-	return renderEntry(entry, undefined, false, state.session, { live: true });
+	return renderEntry(entry, undefined, false, state.session, { live: true, surface: "main" });
+}
+
+function answerOptions(
+	projectId: string | undefined,
+	session: SessionKey,
+	entry: TranscriptEntry,
+	surface: EntrySurface,
+): AnswerRenderOptions {
+	return {
+		projectId: projectId ?? "",
+		presetId: session.presetId,
+		sessionId: session.sessionId,
+		surface,
+		entryId: entry.id,
+		streaming: !!entry.streaming,
+		truncated: !!entry.truncated,
+		shownOffset: entry.shownOffset ?? 0,
+	};
+}
+
+/** A deferred rebuild can hide a withdrawal. Even an immediate rebuild can
+ * reuse a key and card signature for a different persisted message. */
+function invalidateWithdrawnCards(before: WorkbenchState, incoming: ReadonlyMap<string, TranscriptEntry>): void {
+	const session = before.session;
+	if (!session) return;
+	const deferred = composing || renderPending || isIntelligentUiInteracting();
+	for (const source of before.transcript) {
+		if (source.role !== "assistant") continue;
+		const next = incoming.get(source.id);
+		if (source === next) continue;
+		const replaced = !!next && !sameEntrySource(source, next);
+		if (!replaced && (!deferred || sameEntryText(source, next))) continue;
+		const previous = displayEntry(session, source);
+		if (!hasCardMarker(previous.text)) continue;
+		const scope = answerOptions(before.projectId, session, next ?? previous, "main");
+		const confirmed = new Map<string, string>();
+		if (replaced || next?.role !== "assistant") {
+			forgetIntelligentUiAnswer(scope);
+			intelligentUiStore.pruneScope(intelligentUiKeyPrefix(scope), confirmed);
+			continue;
+		}
+		// A plain append after a newline cannot change a confirmed card.
+		if (
+			!previous.truncated &&
+			!next.truncated &&
+			previous.text.endsWith("\n") &&
+			next.text.startsWith(previous.text)
+		)
+			continue;
+		const answer = renderAssistantAnswer(entryVisibleText(next), scope);
+		for (const block of answer.mountBlocks) if (block.kind === "card") confirmed.set(block.key, block.sig);
+		intelligentUiStore.pruneScope(intelligentUiKeyPrefix(scope), confirmed);
+	}
 }
 
 function renderLiveEntries(updates: TranscriptEntry[]): boolean {
 	const transcript = appRoot.querySelector<HTMLElement>(".chat > .transcript");
 	if (!transcript || renderPending) return false;
 	if (!updates.length) return true;
+	const fullRebuild =
+		updates.some(entry => entry.role === "tool" || entry.role === "user") ||
+		!!transcript.lastElementChild?.matches(".turn-changes");
+	if (fullRebuild && isIntelligentUiInteracting()) {
+		// Defer the whole-transcript rebuild until the drag/edit/menu ends.
+		intelligentUiDeferredRender = true;
+		return true;
+	}
 	const follow = atTranscriptEnd(transcript);
 	const top = transcript.scrollTop;
 	const anchor = follow ? undefined : captureTranscriptAnchor(transcript);
-	if (
-		updates.some(entry => entry.role === "tool" || entry.role === "user") ||
-		transcript.lastElementChild?.matches(".turn-changes")
-	) {
+	if (fullRebuild) {
 		const position = toolReadingPosition(transcript);
 		const active = document.activeElement;
 		const focused = transcript.contains(active) ? active?.getAttribute("data-entry-id") : undefined;
 		const id = transcript.contains(active) ? active?.id : undefined;
+		const cardFocus = captureIntelligentUiFocus(document, transcript);
+		const previousCards = confirmedCardStates(transcript);
+		disposeIntelligentUiWithin(transcript);
 		transcript.innerHTML = liveTranscriptContent();
+		reconcileConfirmedCardStates(intelligentUiStore, previousCards, confirmedCardStates(transcript));
 		restoreToolReadingPosition(transcript, position);
+		hydrateIntelligentUiRoot(transcript, false);
+		restoreIntelligentUiFocus(document, transcript, cardFocus);
 		if (id) document.getElementById(id)?.focus({ preventScroll: true });
 		else if (focused)
 			transcript
@@ -3325,16 +3508,41 @@ function renderLiveEntries(updates: TranscriptEntry[]): boolean {
 		for (const entry of state.transcript) {
 			if (!changedIds.has(entry.id)) continue;
 			const displayed = displayEntry(state.session, entry);
+			const html = renderLiveEntry(displayed);
 			const selector = `[data-entry-id="${CSS.escape(entry.id)}"]`;
-			const current = transcript.querySelector(selector);
+			const current = transcript.querySelector<HTMLElement>(selector);
 			if (current) {
 				const focused = current === document.activeElement;
-				current.outerHTML = renderLiveEntry(displayed);
+				const container = document.createElement("div");
+				container.innerHTML = html;
+				const nextEntry = container.firstElementChild as HTMLElement | null;
+				const cardFocus = captureIntelligentUiFocus(document, current);
+				const answer = nextEntry ? patchAnswerEntry(current, nextEntry, intelligentUiStore) : undefined;
+				if (answer) {
+					// Kept card nodes stay in place; only new placeholders are hydrated.
+					hydrateIntelligentUiRoot(answer, false);
+					restoreIntelligentUiFocus(document, answer, cardFocus);
+				} else {
+					disposeIntelligentUiWithin(current);
+					current.outerHTML = html;
+					const inserted = transcript.querySelector<HTMLElement>(selector);
+					if (inserted) {
+						hydrateIntelligentUiRoot(inserted, false);
+						restoreIntelligentUiFocus(document, inserted, cardFocus);
+					}
+				}
 				if (focused) transcript.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true });
-			} else transcript.insertAdjacentHTML("beforeend", renderLiveEntry(displayed));
+			} else {
+				transcript.insertAdjacentHTML("beforeend", html);
+				const inserted = transcript.lastElementChild as HTMLElement | null;
+				if (inserted?.matches(selector)) {
+					hydrateIntelligentUiRoot(inserted, false);
+				}
+			}
 		}
 		if (!follow && !restoreTranscriptAnchor(transcript, anchor)) transcript.scrollTop = top;
 	}
+	pruneIntelligentUiAnswerCacheFromRoot(appRoot);
 	if (follow) transcript.scrollTop = transcript.scrollHeight;
 	updateNewMessages(!follow);
 	updateReplyStatus();
@@ -3532,6 +3740,16 @@ function jumpToReplyActivity(): void {
 
 function render(): void {
 	if (firstLoginVisible) return;
+	const urgency = intelligentUiUrgency();
+	if (isIntelligentUiInteracting() && urgency === intelligentUiDeferredUrgency) {
+		intelligentUiDeferredRender = true;
+		return;
+	}
+	intelligentUiDeferredUrgency = urgency;
+	if (intelligentUiStopPending && state.runtime?.status !== "running") {
+		intelligentUiStopPending = false;
+		intelligentUiDeferredUrgency = intelligentUiUrgency();
+	}
 	syncExpandedScope();
 	// Losing the lease (takeover, disconnect, expired credential) while the
 	// full-access confirmation is open must remove the doomed confirm action.
@@ -3610,6 +3828,8 @@ function render(): void {
 	const skillTop = appRoot.querySelector("#skill-list")?.scrollTop;
 	const jobsTop = appRoot.querySelector(".sidebar")?.scrollTop;
 	syncPanelLayout();
+	const cardFocus = captureIntelligentUiFocus(document, appRoot);
+	disposeIntelligentUiWithin(appRoot);
 	appRoot.innerHTML = shell();
 	// Docked panels start below all rows of the top app bar, even when it wraps.
 	const topbar = appRoot.querySelector<HTMLElement>(".topbar");
@@ -3626,6 +3846,9 @@ function render(): void {
 		if (element) element.scrollTop = top;
 	}
 	bind();
+	hydrateIntelligentUiRoot(appRoot, true);
+	pruneIntelligentUiAnswerCacheFromRoot(appRoot);
+	restoreIntelligentUiFocus(document, appRoot, cardFocus);
 	updateReplyStatus();
 	const transcriptAfter = appRoot.querySelector<HTMLElement>(".transcript");
 	if (transcriptAfter) {
@@ -3947,8 +4170,13 @@ async function readOrSaveSettings(values?: WorkbenchSettingsValues): Promise<voi
 	const next = result?.data?.settings as WorkbenchSettingsWire | undefined;
 	if (result?.ok && next) {
 		settings = next;
-		settingsDraft = { approval: next.approval, searchLimit: next.searchLimit };
-		if (values) settingsFeedback = { text: "默认值已保存。" };
+		settingsDraft = { approval: next.approval, searchLimit: next.searchLimit, answerUi: next.answerUi ?? "auto" };
+		if (values) {
+			const answerUiPending = values.answerUi !== undefined && values.answerUi !== state.runtime?.answerUi;
+			settingsFeedback = {
+				text: answerUiPending ? "默认值已保存；回答展示的新模式将在下次启动工作台后生效。" : "默认值已保存。",
+			};
+		}
 	} else settingsFeedback = { text: result?.message ?? "未收到设置结果，请重新读取。", error: true };
 	render();
 }
@@ -5205,20 +5433,20 @@ function renderPreview(): string {
 	const displayedSources = new Set<string>();
 	const entries =
 		renderTranscript(
-			(previewPage?.entries ?? []).map(entry => displayEntry(previewSession, entry)),
+			(previewPage?.entries ?? []).map(entry => displayEntry(previewSession, entry, "preview")),
 			entry => {
 				const firstPart = entry.sourceId !== undefined && !displayedSources.has(entry.sourceId);
 				if (entry.sourceId !== undefined) displayedSources.add(entry.sourceId);
 				let focus = previewPage?.focus;
 				if (focus && previewSession) {
-					const expanded = expandedEntries.get(entryKey(previewSession, entry.id));
+					const expanded = expandedEntries.get(entryKey(previewSession, entry.id, "preview"));
 					const original = previewPage?.entries.find(item => item.id === entry.id);
 					if (expanded && original && focus.entryId === entry.id) {
 						const delta = (original.shownOffset ?? 0) - expanded.offset;
 						focus = { ...focus, start: focus.start + delta, end: focus.end + delta };
 					}
 				}
-				return renderEntry(entry, focus, firstPart, previewSession);
+				return renderEntry(entry, focus, firstPart, previewSession, { surface: "preview" });
 			},
 			{ showTrailingChanges: !previewPage?.newerCursor, showChangeRestore: false },
 		) || '<p class="empty">这个会话还没有可显示的记录。</p>';
@@ -6669,6 +6897,12 @@ function renderRuntimePanel(): string {
 			? `<form id="workbench-settings-form">
 				<label class="runtime-row">默认审批方式 <select id="settings-approval" ${settingsBusy || !canSend() ? "disabled" : ""}><option value="manual" ${settingsDraft.approval === "manual" ? "selected" : ""}>${esc(approvalModeLabel("manual"))}</option><option value="auto" ${settingsDraft.approval === "auto" ? "selected" : ""}>${esc(approvalModeLabel("auto"))}</option></select></label>
 				<label class="runtime-row">每次搜索的结果上限 <input id="settings-search-limit" type="number" min="1" max="10" required value="${settingsDraft.searchLimit || ""}" ${settingsBusy || !canSend() ? "disabled" : ""} /></label>
+				<label class="runtime-row">回答展示 <select id="settings-answer-ui" ${settingsBusy || !canSend() ? "disabled" : ""}>
+					<option value="plain" ${settingsDraft.answerUi === "plain" ? "selected" : ""}>${esc(answerUiModeLabel("plain"))}</option>
+					<option value="auto" ${(settingsDraft.answerUi ?? "auto") === "auto" ? "selected" : ""}>${esc(answerUiModeLabel("auto"))}</option>
+					<option value="rich" ${settingsDraft.answerUi === "rich" ? "selected" : ""}>${esc(answerUiModeLabel("rich"))}</option>
+				</select></label>
+				<p class="hint" id="settings-answer-ui-hint">当前生效：${esc(runtime?.answerUi ? answerUiModeLabel(runtime.answerUi) : "旧工作台未提供（按自动兼容）")}。新模式保存后将在下次启动工作台（或切换工作区/预设重启工作进程）时生效，运行中不会切换。</p>
 				<p class="hint">保存到共享配置，下次启动或切换工作区时应用。预设可覆盖默认值。</p>
 				<button type="submit" class="primary" ${settingsBusy || !canSend() ? "disabled" : ""}>保存默认值</button>
 			</form>`
@@ -7144,21 +7378,68 @@ function submitTaskForm(form: TaskForm): void {
 	}
 }
 
-const TRUNCATION_MARKER = "\n…（已截断）";
-
 /** Live rows prefix the history index with `history:`; search ids do not. */
 function normalizedEntryId(id: string): string {
 	return id.startsWith("history:") ? id.slice("history:".length) : id;
 }
 
-function entryKey(session: SessionKey, entryId: string): string {
-	return `${session.presetId}\u0000${session.sessionId}\u0000${entryId}`;
+type EntrySurface = "main" | "preview";
+
+function entryPrefix(session: SessionKey, surface?: EntrySurface): string {
+	const key = `${session.presetId}\u0000${session.sessionId}\u0000`;
+	return surface ? `${key}${surface}\u0000` : key;
+}
+
+function entryKey(session: SessionKey, entryId: string, surface: EntrySurface = "main"): string {
+	return entryPrefix(session, surface) + entryId;
+}
+
+/** A replay can add the persisted ID. Once known it must not change or disappear. */
+function sameEntrySource(source: TranscriptEntry, entry: TranscriptEntry): boolean {
+	return source.sourceId === undefined || entry.sourceId === source.sourceId;
+}
+
+function sameEntryText(source: TranscriptEntry, entry: TranscriptEntry | undefined): boolean {
+	return (
+		source === entry ||
+		(!!entry &&
+			entry.role === source.role &&
+			entry.at === source.at &&
+			entry.text === source.text &&
+			sameEntrySource(source, entry) &&
+			!!entry.streaming === !!source.streaming &&
+			!!entry.truncated === !!source.truncated &&
+			entry.totalLength === source.totalLength &&
+			entry.shownOffset === source.shownOffset &&
+			entry.shownLength === source.shownLength)
+	);
+}
+
+/** Follow a continuous row across replays. Removal ends its lifetime even if the same ID returns. */
+function pruneLiveExpansions(session: SessionKey, live: ReadonlyMap<string, TranscriptEntry>): void {
+	const prefix = entryPrefix(session, "main");
+	const retain = (read: EntryRead) => {
+		const entry = live.get(read.source.id);
+		if (!entry || !sameEntryText(read.source, entry)) return false;
+		read.source = entry;
+		return true;
+	};
+	for (const [key, expanded] of expandedEntries) {
+		if (key.startsWith(prefix) && !retain(expanded)) expandedEntries.delete(key);
+	}
+	for (const read of liveTextReads) {
+		if (!retain(read)) liveTextReads.delete(read);
+	}
 }
 
 /** Applies text loaded on demand over the bounded projection row. */
-function displayEntry(session: SessionKey | undefined, entry: TranscriptEntry): TranscriptEntry {
+function displayEntry(
+	session: SessionKey | undefined,
+	entry: TranscriptEntry,
+	surface: EntrySurface = "main",
+): TranscriptEntry {
 	if (!session) return entry;
-	const expanded = expandedEntries.get(entryKey(session, entry.id));
+	const expanded = expandedEntries.get(entryKey(session, entry.id, surface));
 	if (!expanded) return entry;
 	return {
 		...entry,
@@ -7168,6 +7449,32 @@ function displayEntry(session: SessionKey | undefined, entry: TranscriptEntry): 
 		shownOffset: expanded.offset,
 		shownLength: expanded.text.length,
 	};
+}
+
+/**
+ * The actual original text visible for an entry. A clipped projection row
+ * carries a display hint after `shownLength`; that hint must never be parsed as
+ * Markdown or as a fence-closing newline.
+ */
+function entryVisibleText(entry: TranscriptEntry): string {
+	if (entry.truncated && entry.shownLength !== undefined)
+		return entry.text.slice(0, Math.max(0, Math.min(entry.shownLength, entry.text.length)));
+	return entry.text;
+}
+
+/** Display-only truncation hint appended to a clipped row, rendered separately. */
+function entryHintText(entry: TranscriptEntry, visible: string): string {
+	if (!entry.truncated || entry.shownLength === undefined || entry.text.length <= visible.length) return "";
+	return entry.text.slice(visible.length);
+}
+
+function pruneIntelligentUiAnswerCacheFromRoot(root: ParentNode): void {
+	const activeScopes = new Set<string>();
+	for (const answer of root.querySelectorAll<HTMLElement>("[data-zui-answer]")) {
+		const scope = answer.getAttribute("data-zui-scope");
+		if (scope) activeScopes.add(scope);
+	}
+	pruneIntelligentUiAnswerCache(activeScopes);
 }
 
 function entryRangeLabel(entry: TranscriptEntry): string {
@@ -7301,6 +7608,8 @@ function renderRecoveryBlock(entry: TranscriptEntry): string {
 interface EntryRenderOptions {
 	/** Only the live transcript offers recovery actions; previews stay read-only. */
 	live?: boolean;
+	/** Display context in the card state key: main transcript or read-only preview. */
+	surface?: EntrySurface;
 }
 
 function transcriptSession(): SessionKey | undefined {
@@ -7422,7 +7731,7 @@ function renderEntry(
 	const execution = entry.execution
 		? `<span class="entry-source" title="本次执行的来源">${esc(entry.execution.label)}</span>`
 		: "";
-	const expanded = session ? expandedEntries.get(entryKey(session, entry.id)) : undefined;
+	const expanded = session ? expandedEntries.get(entryKey(session, entry.id, options.surface)) : undefined;
 	const shownEnd = (entry.shownOffset ?? 0) + (entry.shownLength ?? entry.text.length);
 	const hasMoreAfter = entry.truncated && (entry.totalLength === undefined || shownEnd < entry.totalLength);
 	const actions =
@@ -7437,13 +7746,31 @@ function renderEntry(
 				<button type="button" data-entry-action="export">导出全文</button>
 			</span>`
 			: "";
-	const matched = !!highlight && highlight.start < highlight.end && highlight.start < entry.text.length;
-	const plain = `<pre class="entry-text">${matched ? highlighted(entry.text, highlight.start, Math.min(highlight.end, entry.text.length)) : esc(entry.text)}</pre>`;
+	const visibleText = entryVisibleText(entry);
+	const hintText = entryHintText(entry, visibleText);
+	const truncationHint = hintText ? `<span class="entry-truncation-hint">${esc(hintText)}</span>` : "";
+	const matched = !!highlight && highlight.start < highlight.end && highlight.start < visibleText.length;
+	const plain = `<pre class="entry-text">${matched ? highlighted(visibleText, highlight.start, Math.min(highlight.end, visibleText.length)) : esc(visibleText)}${truncationHint}</pre>`;
 	let body = plain;
-	if (entry.role === "assistant" && !matched)
-		body = entry.streaming
-			? `<div class="entry-text markdown streaming">${renderStreamingMarkdown(entry.text)}</div>`
-			: `<div class="entry-text markdown">${renderMarkdown(entry.text)}</div>`;
+	if (entry.role === "assistant" && !matched) {
+		const cardSession = session ?? state.session;
+		const answer = cardSession
+			? renderAssistantAnswer(
+					visibleText,
+					answerOptions(state.projectId, cardSession, entry, options.surface ?? "main"),
+				)
+			: undefined;
+		if (answer?.cardAnswer) {
+			for (const block of answer.mountBlocks) intelligentUiBlocks.set(block.key, block);
+			body = `${answer.html}${truncationHint}`;
+		} else if (answer) {
+			body = `<div class="entry-text markdown${entry.streaming ? " streaming" : ""}">${answer.html}${truncationHint}</div>`;
+		} else {
+			body = entry.streaming
+				? `<div class="entry-text markdown streaming">${renderStreamingMarkdown(visibleText)}${truncationHint}</div>`
+				: `<div class="entry-text markdown">${renderMarkdown(visibleText)}${truncationHint}</div>`;
+		}
+	}
 	const recovery = options.live ? renderRecoveryBlock(entry) : "";
 	const images = entry.images?.length
 		? `<div class="entry-images">${entry.images.map(image => renderHistoryImage(entry, image)).join("")}</div>`
@@ -8512,7 +8839,7 @@ function cancelTaskFragmentRead(): void {
 
 function closePreview(): void {
 	navigationVersion++;
-	if (previewSession && !sameSession(previewSession, state.session)) clearExpandedEntries(previewSession);
+	if (previewSession) clearExpandedEntries(previewSession, "preview");
 	previewCommand = undefined;
 	previewSession = undefined;
 	previewPage = undefined;
@@ -9038,9 +9365,8 @@ function openHit(hit: SessionSearchHit): void {
 	else openSearchHitPreview(hit);
 }
 
-function findEntryForActions(session: SessionKey, entryId: string): TranscriptEntry | undefined {
-	if (sameSession(session, previewSession)) return previewPage?.entries.find(entry => entry.id === entryId);
-	if (sameSession(session, state.session)) return state.transcript.find(entry => entry.id === entryId);
+function rejectChangedEntry(): undefined {
+	pushNotice("error", "消息内容已变化，请刷新后重试");
 	return undefined;
 }
 
@@ -9048,13 +9374,14 @@ async function requestEntrySlice(
 	session: SessionKey,
 	entry: TranscriptEntry,
 	offset: number,
+	projectId: string,
+	current: () => boolean,
 ): Promise<TranscriptEntryText | undefined> {
-	if (!state.projectId) return undefined;
 	const result = await awaitCommand(
 		manualCommand(
 			{
 				type: "sessions.entry",
-				target: { kind: "workspace", projectId: state.projectId },
+				target: { kind: "workspace", projectId },
 				session,
 				entryId: entry.id,
 				...(entry.sourceId ? { sourceId: entry.sourceId } : {}),
@@ -9065,7 +9392,36 @@ async function requestEntrySlice(
 		120_000,
 	);
 	const slice = result?.ok ? (result.data as { entry?: TranscriptEntryText } | undefined)?.entry : undefined;
-	if (!slice) pushNotice("error", result?.message ?? "读取完整消息失败，请重试");
+	if (!current()) return undefined;
+	if (!slice) {
+		pushNotice("error", result?.message ?? "读取完整消息失败，请重试");
+		return undefined;
+	}
+	if (
+		slice.v !== 1 ||
+		!slice.session ||
+		slice.session.presetId !== session.presetId ||
+		slice.session.sessionId !== session.sessionId ||
+		slice.entryId !== entry.id ||
+		!Number.isSafeInteger(slice.length) ||
+		slice.length < 0 ||
+		slice.offset !== offset ||
+		typeof slice.text !== "string" ||
+		typeof slice.revision !== "string" ||
+		!slice.revision
+	)
+		return rejectChangedEntry();
+	const textEnd = offset + slice.text.length;
+	if (
+		textEnd > slice.length ||
+		(slice.nextOffset !== undefined
+			? !Number.isSafeInteger(slice.nextOffset) ||
+				slice.nextOffset <= offset ||
+				slice.nextOffset > slice.length ||
+				slice.nextOffset !== textEnd
+			: textEnd !== slice.length)
+	)
+		return rejectChangedEntry();
 	return slice;
 }
 
@@ -9074,21 +9430,24 @@ async function fetchEntryText(
 	session: SessionKey,
 	entry: TranscriptEntry,
 	start: number,
+	current: () => boolean,
 ): Promise<{ offset: number; text: string; totalLength: number } | undefined> {
+	const projectId = state.projectId;
+	if (!projectId) return undefined;
 	let offset = start;
 	let text = "";
-	let totalLength = entry.totalLength ?? start;
+	let totalLength = entry.totalLength;
+	let revision: string | undefined;
 	for (let chunks = 0; ; chunks++) {
-		const slice = await requestEntrySlice(session, entry, offset);
-		if (!slice) return undefined;
-		if (slice.offset !== offset) {
-			pushNotice("error", "消息内容已变化，请刷新后重试");
-			return undefined;
-		}
-		text += slice.text;
+		const slice = await requestEntrySlice(session, entry, offset, projectId, current);
+		if (!slice || !current()) return undefined;
+		if (revision !== undefined && slice.revision !== revision) return rejectChangedEntry();
+		if (totalLength !== undefined && slice.length !== totalLength) return rejectChangedEntry();
+		revision = slice.revision;
 		totalLength = slice.length;
+		text += slice.text;
 		if (slice.nextOffset === undefined) return { offset: start, text, totalLength };
-		if (slice.nextOffset <= offset || chunks >= 512) {
+		if (chunks >= 512) {
 			pushNotice("error", "消息过长，未能加载完整内容");
 			return undefined;
 		}
@@ -9100,22 +9459,37 @@ async function entryTextAction(
 	action: "all" | "more" | "copy" | "export",
 	session: SessionKey,
 	entryId: string,
+	surface: EntrySurface,
 ): Promise<void> {
-	const entry = findEntryForActions(session, entryId);
+	const projectId = state.projectId;
+	const findEntry = () => {
+		const preview = surface === "preview";
+		if (state.projectId !== projectId || !sameSession(session, preview ? previewSession : state.session)) return;
+		return (preview ? previewPage?.entries : state.transcript)?.find(item => item.id === entryId);
+	};
+	const entry = findEntry();
 	if (!entry) return;
-	const key = entryKey(session, entry.id);
+	const key = entryKey(session, entry.id, surface);
 	const expanded = expandedEntries.get(key);
 	if (expanded?.loading) return;
 	if (action === "copy" || action === "export") {
-		const fetched = await fetchEntryText(session, entry, 0);
-		if (!fetched) return;
-		if (action === "copy") {
-			const copied = await copyText(fetched.text);
-			pushNotice(
-				copied ? "success" : "warning",
-				copied ? "已复制完整消息。" : "浏览器未允许自动复制，请加载全文后手动选择。",
-			);
-		} else exportText(entry, fetched.text);
+		const read = { source: entry };
+		if (surface === "main") liveTextReads.add(read);
+		const current = () => (surface === "preview" || liveTextReads.has(read)) && findEntry() === read.source;
+		try {
+			const fetched = await fetchEntryText(session, entry, 0, current);
+			if (!fetched || !current()) return;
+			if (action === "copy") {
+				const copied = await copyText(fetched.text);
+				if (!current()) return;
+				pushNotice(
+					copied ? "success" : "warning",
+					copied ? "已复制完整消息。" : "浏览器未允许自动复制，请加载全文后手动选择。",
+				);
+			} else exportText(entry, fetched.text);
+		} finally {
+			liveTextReads.delete(read);
+		}
 		return;
 	}
 	const start =
@@ -9124,34 +9498,36 @@ async function entryTextAction(
 			: expanded
 				? expanded.offset + expanded.text.length
 				: (entry.shownOffset ?? 0) + (entry.shownLength ?? entry.text.length);
-	const initialText =
-		action === "all"
-			? ""
-			: expanded
-				? expanded.text
-				: entry.text.endsWith(TRUNCATION_MARKER)
-					? entry.text.slice(0, -TRUNCATION_MARKER.length)
-					: entry.text;
+	const initialText = action === "all" ? "" : expanded ? expanded.text : entryVisibleText(entry);
 	const initialOffset = action === "all" ? 0 : expanded ? expanded.offset : (entry.shownOffset ?? 0);
 	const previous = expanded;
-	expandedEntries.set(key, {
+	const pendingState: ExpandedEntryState = {
+		source: entry,
 		offset: initialOffset,
 		text: initialText,
 		totalLength: expanded?.totalLength ?? entry.totalLength ?? start + initialText.length,
 		complete: false,
 		loading: true,
-	});
+	};
+	expandedEntries.set(key, pendingState);
 	render();
-	const fetched = await fetchEntryText(session, entry, start);
+	const current = () => expandedEntries.get(key) === pendingState && findEntry() === pendingState.source;
+	const fetched = await fetchEntryText(session, entry, start, current);
+	if (expandedEntries.get(key) !== pendingState) return;
+	if (!current()) {
+		expandedEntries.delete(key);
+		render();
+		return;
+	}
 	if (!fetched) {
-		// A failed load must keep the text that was already on screen; a failed
-		// "load from start" reverts to the original clipped row instead of blanking it.
-		if (previous) expandedEntries.set(key, previous);
+		// Revert only the request that still owns the row.
+		if (previous) expandedEntries.set(key, { ...previous, source: pendingState.source });
 		else expandedEntries.delete(key);
 		render();
 		return;
 	}
 	expandedEntries.set(key, {
+		source: pendingState.source,
 		offset: initialOffset,
 		text: initialText + fetched.text,
 		totalLength: fetched.totalLength,
@@ -9353,6 +9729,10 @@ function bind(): void {
 	});
 	appRoot.querySelector("#settings-search-limit")?.addEventListener("input", event => {
 		if (settingsDraft) settingsDraft.searchLimit = Number((event.currentTarget as HTMLInputElement).value);
+	});
+	appRoot.querySelector("#settings-answer-ui")?.addEventListener("change", event => {
+		const value = (event.currentTarget as HTMLSelectElement).value;
+		if (settingsDraft && (value === "plain" || value === "auto" || value === "rich")) settingsDraft.answerUi = value;
 	});
 	appRoot.querySelector("#workbench-settings-form")?.addEventListener("submit", event => {
 		event.preventDefault();
@@ -10898,14 +11278,15 @@ appRoot.addEventListener("click", event => {
 	const entryAction = target.closest<HTMLButtonElement>("[data-entry-action]");
 	if (entryAction) {
 		const article = entryAction.closest<HTMLElement>("[data-entry-id]");
-		const session = entryAction.closest(".preview-transcript") ? previewSession : state.session;
+		const preview = entryAction.closest(".preview-transcript");
+		const session = preview ? previewSession : state.session;
 		const action = entryAction.dataset.entryAction;
 		if (
 			article?.dataset.entryId &&
 			session &&
 			(action === "more" || action === "all" || action === "copy" || action === "export")
 		)
-			void entryTextAction(action, session, article.dataset.entryId);
+			void entryTextAction(action, session, article.dataset.entryId, preview ? "preview" : "main");
 		return;
 	}
 	const button = target.closest<HTMLButtonElement>("[data-copy-code]");

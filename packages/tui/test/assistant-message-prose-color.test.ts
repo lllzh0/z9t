@@ -203,4 +203,18 @@ describe("assistant prose theme token", () => {
 		expect(rendered).toContain(`${green}link`);
 		expect(rendered).toContain(`${green}plain paragraph with`);
 	});
+
+	it("projects settled assistant prose through the product display transform", () => {
+		const raw = "开头结论。\n\n```z9t-ui\n{\"v\":1,\"type\":\"metric\"}\n```\n\n结尾。";
+		const component = new AssistantMessageComponent();
+		component.setAssistantTextTransform(text =>
+			text.replace(/```z9t-ui[\s\S]*?```/g, "预计费用：20 USD"),
+		);
+		component.updateContent(assistantMessage(raw));
+		const rendered = Bun.stripANSI(component.render(RENDER_WIDTH).join("\n"));
+		expect(rendered).toContain("开头结论。");
+		expect(rendered).toContain("预计费用：20 USD");
+		expect(rendered).toContain("结尾。");
+		expect(rendered).not.toContain("z9t-ui");
+	});
 });

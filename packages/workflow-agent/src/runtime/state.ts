@@ -23,6 +23,7 @@ import type { TemporaryMcp } from "../mcp/temporary";
 import type { ProductUI } from "../control/interactions";
 import type { Collaboration } from "../collaboration/controller";
 import type { ProjectMemoryStore } from "../project/memory";
+import type { UiMode } from "@z9t/workflow-ui-protocol";
 
 export interface ProjectRulesInfo {
 	path: string;
@@ -66,6 +67,12 @@ export interface RunState {
 	codeMode?: CodeModeControl;
 	/** Non-terminal interaction surface; absent keeps the original terminal behavior. */
 	ui?: ProductUI;
+	/** Effective answer-card mode frozen when the workbench host is created. */
+	answerUi?: UiMode;
+	/** True while a background chat-window dispatch reuses the main session; cards stay off. */
+	answerUiSuppressed?: boolean;
+	/** A failed restore left the cached prompt suppressed. Do not submit until a refresh succeeds. */
+	answerUiRestorePending?: boolean;
 	/** Terminal approval overlay phase; the shell header describes Esc from this. */
 	approvalUi?: { pending: number; detail: number };
 	/** Process-local editor drafts, used to keep draft-bearing sessions visible. */

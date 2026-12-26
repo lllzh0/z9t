@@ -3,6 +3,7 @@
 @import "./turn-changes.css";
 @import "./changes.css";
 @import "./workbench-panels.css";
+@import "./intelligent-ui/cards.css";
 
 * {
 	box-sizing: border-box;
