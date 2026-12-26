@@ -1,8 +1,16 @@
 # 多角色协作与独立裁决
 
-> 分支状态（2026-11-15 归档）：实现位于 `codex/team-scheduler-wait`（含存档提交 `fb10cf214a`），**未进 main**；本文自该分支归档，代码描述反映分支当时状态。恢复投入前的移植路径与修改建议见[方案比较文档的 2026-11-15 增补](workflow-agent-collaboration-comparison-2026-10-19.md)。
+## 当前工作台协作
 
-2026-12-08 的双窗口协作与长期记忆已合入 `main`。工作 Agent 与常规协作成员读取项目约束，主工作 Agent 按需搜索项目记忆。后续的聊天分组风格切换和提示词精简在 `codex/team-workbench`。 [当前工作台记忆说明](workflow-agent-memory.md)
+在仓库根目录运行 `bun run z9t --gui`，进入普通工作模式。在主工作区检查执行结果、文件变更和任务记录。聊天窗能在独立聊天分组里讨论问题，也能把明确的任务交给工作区。后台需要审批时回到发起分组处理，完整过程和文件差异在工作区。聊天的停止按钮只停止聊天回复，终止执行请使用工作区的停止按钮。
+
+- 需要并行调查时，可以这样要求：“请分别检查恢复逻辑和来源记录，各自给出证据，最后由你核对遗漏”。主 Agent 根据任务与可用工具决定如何分派。
+- 有未决争议时，在**浏览器工作区主输入框**用 `/team list` 列出案件，`/team read 案件ID` 看双方观点。决定后使用 `/team resolve 案件ID A 原因`。也可以选 `B` 或 `alternative` 并写清替代做法。该决定仍受工具权限和操作审批约束。
+- 终端默认运行单 Agent。工作台使用轻量模式、执行持续目标或选择完整授权时，聊天窗只聊天。分组说话风格、个人偏好和项目记忆各有单独的生效范围，见[工作台记忆](workflow-agent-memory.md)。
+
+## 早期协作分支记录
+
+下文保留 2026 年 10 月的首版设计和测试。`codex/team-scheduler-wait` 的归档说明、模型工具参数、预算样本以及旧版 `/team` 子命令用于复查当时的实现。实际操作以本页开头、[工作台命令表](../packages/workflow-web/src/slash-commands.ts)与[当前工具实现](../packages/workflow-agent/src/collaboration/tools.ts)为准。[早期方案比较](workflow-agent-collaboration-comparison-2026-10-19.md)
 
 2026-10-17，基于当前 fork 的 OMP 18.10.3。实现位于 `packages/workflow-agent/src/collaboration`。这是可进行真实模型试用的首版；本轮只使用本机模拟模型，尚未证明实际任务质量、费用或速度优于单代理。
 

@@ -2,11 +2,13 @@
 
 z9t（全名 zellosagent，原 My Agent）是基于 Oh My Pi（OMP）的本地编程和资料研究工作台，有浏览器和终端两种界面。
 
+**[z9t 文档目录](docs/README.md)** · [日常操作](packages/workflow-agent/README.md) · [Windows](docs/workflow-agent-windows.md) · [版本变化](packages/workflow-agent/CHANGELOG.md) · [开发交接](HANDOFF.md)
+
 ## 从源码试用
 
 当前从源码运行，需要 Bun 1.3.14 或更新版本。没装 Bun 的机器可以先安装，也可以解压官方的 Bun 可执行文件，只在当前终端临时加到 `PATH`。z9t 的源码准备支持 Apple 芯片 Mac 和 Windows x64/ARM64。 [Bun 安装与下载](https://bun.com/docs/installation) · [便携 Bun 准备步骤](docs/workflow-agent-delivery.md#没有安装-bun-时)
 
-拿到源码后，在仓库根目录运行。
+首次准备需要联网。进入含有根目录 `package.json` 的源码目录，执行下面两条命令。
 
 ```sh
 bun run z9t:prepare
@@ -26,13 +28,20 @@ z9t --help
 
 源码位于 GitHub。已有的本地克隆可继续使用，也可以更新 `origin` 到新地址。 [lllzh0/z9t](https://github.com/lllzh0/z9t)
 
-- [完整用法和旧数据兼容](packages/workflow-agent/README.md)
-- [Windows 准备与命令隔离](docs/workflow-agent-windows.md)
-- [开发交接与验证记录](HANDOFF.md)
+## 在自己的项目里使用
+
+去掉 `--demo`，首次启动时按界面提示登录供应商，再选择模型。下面两条命令分别启动工作台和终端，任选一条。把示例路径换成自己的项目目录。
+
+```sh
+bun run z9t --gui --cwd "/path/to/project"
+bun run z9t --cwd "/path/to/project"
+```
+
+在工作台输入 `/help` 查看浏览器命令，终端用 `/agent` 打开菜单。遇到登录或依赖问题，先运行 `bun run z9t doctor`。使用过 `--home` 时，检查和启动要指向同一数据目录。 [模型登录与显式连接](packages/workflow-agent/README.md#配置真实服务) · [找回旧会话](docs/workflow-agent-resume.md) · [项目记忆与个人偏好](docs/workflow-agent-memory.md)
 
 ## 上游 Oh My Pi（OMP）
 
-以下是 Oh My Pi 的上游介绍。z9t 的使用说明见上方。
+以下保留了 OMP 的英文文档。这里的安装脚本、`omp` 命令和插件说明适用于上游工具。要使用 z9t 的工作台，请按上面的源码步骤启动。
 
 <p align="center">
   <img src="https://github.com/can1357/oh-my-pi/blob/main/assets/hero.png?raw=true" alt="omp">

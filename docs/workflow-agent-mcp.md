@@ -10,7 +10,9 @@ MCP 是让 agent 调用其他程序工具的协议。本次复用 OMP 现有客�
 
 ## 怎样使用
 
-1. 在 fork 中运行 `bun run z9t --demo` 检查菜单；真实模型运行时去掉 `--demo`。
+终端可直接输入 `/mcp`。需要临时使用命名预设里未开启的特定工具时，先看[运行期授权](workflow-agent-presets.md#临时使用-skill-和-mcp)。Windows 的普通隔离模式支持 HTTP MCP，本地 stdio 服务需要系统支持，具体边界见 [Windows 说明](workflow-agent-windows.md)。
+
+1. 在仓库根目录运行 `bun run z9t --demo` 检查菜单；真实模型运行时去掉 `--demo`。
 2. 输入 `/agent`，选择“MCP 外部工具”，添加远程 HTTP 或本地 stdio 服务。stdio 表示通过本地程序的输入输出通信，程序需预先安装。
 3. 如需认证，只填写环境变量名；在自己的启动终端设置该变量。菜单不会接收或保存真实密钥。
 4. 退出并重启。选择“连接并查看工具”，核对目标后批准连接。模型也可以通过 `mcp_list` 请求连接；每次业务调用由 `mcp_call` 按完整参数单独授权。

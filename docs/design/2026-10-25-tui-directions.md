@@ -10,8 +10,7 @@ My Agent 的核心用途是编程与资料研究，并重视资源选择、操�
 
 已核对以下材料，并以现有源码修正文档中的历史状态：
 
-- 原第一阶段方案：`/Users/ly/Desktop/my_agent/docs/superpowers/plans/2026-10-11-phase-1-agent-implementation.md`。编程、研究和恢复是三条日常流程，业务状态应与终端展示分开。
-- `docs/workflow-agent-phase1-scope.md`：面向有编程基础的人，允许命令和配置文件，不必把所有操作做成配置向导。
+- 第一阶段面向有编程基础的用户，允许使用命令和配置文件。编程、研究和恢复是三条日常流程，业务状态与终端展示分开。现行入口见[终端操作](../../packages/workflow-agent/README.md#终端操作)。
 - `packages/workflow-agent/README.md` 与当前 `src/tui/`：已有资源热切换、外部技能导入、模型切换、恢复、差异与审查、请求轨迹；`/` 和 `$` 已分开。
 - `docs/superpowers/specs/2026-10-20-phase2-presets-design.md`：命名工作流预设仍为提案；不能把预设切换画成当前已经可用的能力。当前主线是单 agent，团队分支不混入这次默认界面。
 - `src/runtime/state.ts`：任务、文件修改、来源、后台命令、权限、会话、资源和请求轨迹已有各自状态。展示尽量读取这些已有状态，不从模型叙述猜测执行成功。

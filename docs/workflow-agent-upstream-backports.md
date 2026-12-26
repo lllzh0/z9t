@@ -2,13 +2,29 @@
 
 ## 2026-12-26 批次
 
+对应 z9t `fd0bbb08a1`，含 24 个文件。 [用户能观察到的变化](../packages/workflow-agent/README.md#断流重试和上下文压缩) · [压缩流程](compaction.md) · [会话恢复策略](non-compaction-retry-policy.md)
+
 基于本地 `51e8deec94` 适配 OMP [`af39403e89`](https://github.com/can1357/oh-my-pi/commit/af39403e89) 中的三组修复，沿用仓库锁定的 OMP 18.10.3。
 
 - **会话压缩**。逐段检查历史摘要和拆分轮次的前半段摘要。空白、仅推理或中止的结果会终止本次压缩，避免其他段落的有效文本掩盖历史缺失。可选的展示短摘要仍可单独省略。[`4e3f111e10`](https://github.com/can1357/oh-my-pi/commit/4e3f111e10) · [`84d93c1664`](https://github.com/can1357/oh-my-pi/commit/84d93c1664)
 - **中途断流**。识别流内 `server_error`、HTTP/2 中转错误、临时 WebSocket 断连、隧道截断和 Codex 的 `upstream_stream_truncated`。推理期间遇到 Codex 截断且还有重试次数时，先给原模型一次机会。已交付的文本、已执行的工具和用户取消继续受原有保护。[`e22e9b5d74`](https://github.com/can1357/oh-my-pi/commit/e22e9b5d74) · [`7f5e4b9229`](https://github.com/can1357/oh-my-pi/commit/7f5e4b9229) · [`68c2355940`](https://github.com/can1357/oh-my-pi/commit/68c2355940) · [`00b5b1107a`](https://github.com/can1357/oh-my-pi/commit/00b5b1107a) · [`21e3e5a033`](https://github.com/can1357/oh-my-pi/commit/21e3e5a033)
 - **等待上限**。Chat Completions、Responses、Azure Responses 和兼容适配器遵守 `retry.maxDelayMs`。服务端要求的等待超过上限时，保留 429 和原始等待提示交由会话处理。传输层已结束的重试不会被流式包装层重新启动。[`818d587ca4`](https://github.com/can1357/oh-my-pi/commit/818d587ca4) · [`7c6642a39d`](https://github.com/can1357/oh-my-pi/commit/7c6642a39d)
 
-本地回归覆盖压缩、流式请求、会话恢复和 HTTP 重试，1,024 项通过，4 项需要真实模型的压缩测试跳过。工作台产品层首轮 1,330 项通过，17 项跳过，1 项因外层环境禁止 macOS 启动沙箱而失败。允许启动系统沙箱后单独复跑 `gui-changes.test.ts`，10 项全部通过。
+| 回归范围 | 当时结果 |
+| --- | --- |
+| 压缩、流式接口、会话恢复、HTTP 重试 | 199 + 330 + 458 + 37 = 1,024 项通过。4 项依赖真实模型的压缩测试跳过 |
+| 产品层 | 1,330 项通过，17 项跳过。macOS 受限环境阻止嵌套沙箱的 1 项在允许启动系统隔离后复跑通过，`gui-changes.test.ts` 全部 10 项通过 |
+| 静态检查 | agent、ai、coding-agent 和产品包类型检查通过。20 个改动的 TypeScript 文件格式与静态检查通过。产品整包 `check` 仍报告 66 个既有文件格式问题 |
+
+在仓库根目录复跑针对这三个问题的最小集合。下列命令选取直接关联的用例，表中数字还包含其他相邻测试。
+
+```sh
+bun --no-env-file test packages/agent/test/compaction-error-status.test.ts packages/agent/test/compaction-oversized-input.test.ts packages/agent/test/compaction-short-summary.test.ts
+bun --no-env-file test packages/ai/test/openai-codex-stream.test.ts packages/ai/test/openai-completions-error-finish-reason.test.ts packages/ai/test/error-id.test.ts packages/ai/test/openai-transport-retry-delay-cap.test.ts
+bun --no-env-file test packages/coding-agent/test/agent-session-retry-recovery.test.ts packages/coding-agent/test/turn-recovery-replay-unsafe.test.ts
+```
+
+等待上限测试核对实际 POST 次数、会话收到的原始等待提示、等于上限和关闭上限的行为。断流测试另查已有输出、已交付的工具调用和用户取消。没有调用真实供应商，未在 Windows 实机复跑。
 
 ## 2026-12-04 批次
 
@@ -50,7 +66,7 @@ macOS 离线定向回归 236 项通过，覆盖流错误分类、手动重试、
 - 短摘要失败隔离：`649b095b9514` → `8b47294e21`。完整摘要保留，普通可选失败省略展示摘要；取消仍中止。
 - 队列恢复：`27ff9369b700 0e884e58320b 470fcb26c281 318144430141` → `96af7dbb60`，审查补正 `d9e187fa60`。只回收本次具体消息，保留其它来源、较新压缩输入和掉落技能，避免已接收首条重发；没有采用中间时间标记方案或捎带后台唤醒重构。
 
-最终产品 **359 pass / 16 skip / 0 fail**，真实 Mac 沙箱与终端专项 **10 pass / 0 fail**；文件专项 75 pass / 1 skip、摘要 189 pass、队列去重 242 项通过，三包 check 与独立整批审查通过。这些分组存在重叠，不累加为总测试数。唯一非阻断加固项为格式化器移除 BOM/CRLF 后提示不误报的回归；该轮未做 Windows 实机、真实服务与新增队列时序的人工终端验收；后续 Windows 复验见 [批次 1](verification/batch1-cross-platform-2026-10-29.md)。完整命令、红绿证据及限制见 [本批验收](verification/upstream-stability-2026-10-28.md) 和 [计划](superpowers/plans/2026-10-28-upstream-stability-123.md)。
+最终产品 **359 pass / 16 skip / 0 fail**，真实 Mac 沙箱与终端专项 **10 pass / 0 fail**；文件专项 75 pass / 1 skip、摘要 189 pass、队列去重 242 项通过，三包 check 与独立整批审查通过。这些分组存在重叠，不累加为总测试数。唯一非阻断加固项为格式化器移除 BOM/CRLF 后提示不误报的回归；该轮未做 Windows 实机、真实服务与新增队列时序的人工终端验收；后续 Windows 复验见 [批次 1](verification/batch1-cross-platform-2026-10-29.md)。完整命令、红绿证据及限制见 [本批验收](verification/upstream-stability-2026-10-28.md)。
 
 ## 2026-10-21 历史批次
 
@@ -69,7 +85,7 @@ macOS 离线定向回归 236 项通过，覆盖流错误分类、手动重试、
 
 测试先于修复：上游模型/parser/error 回归出现 22 项失败；文件写盘的 ENOSPC 回归揭示旧内容被替换；默认 Go 请求地址回归捕获旧 `/zen/go/v1`；fetch cause 回归也先失败。修复后复用同一组测试验收，额外确认显式自定义模型地址保持优先。
 
-该历史批次的实施及最终结果见 [实施计划](superpowers/plans/2026-10-21-upstream-stability.md) 和下方记录；后续状态以上方 2026-10-28—29 追加及当前交付说明为准。
+本批的改动和验证结果见下文。后续修复见上方 2026-10-28—29 追加记录，当前的安装和运行范围见[交付说明](workflow-agent-delivery.md)。
 
 第一批验证：模型相关 175 项、Go usage/endpoint 10 项、fetch 37 项、会话写盘 1 项、产品 model-host 8 项通过；AI/catalog/utils/产品的 lint、格式和类型检查通过。均为离线或本地模拟测试。
 

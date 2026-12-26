@@ -315,6 +315,8 @@ Final stored summary is merged as:
 
 Oversized local-summary input is folded through budgeted conversation windows, carrying each summary into the next update. Provider context-overflow rejections halve and re-plan the rejected window down to a minimum input budget; other failures surface normally.
 
+Every required window of a generated text summary must contain non-whitespace answer text. An empty or reasoning-only result stops the fold before the next window. When a turn is split, the history and turn prefix must each pass validation before joining. A cancelled or length-limited reply cannot replace either part. Failure leaves the previous history in place. The optional short display summary may be omitted if it fails or is blank. Cancellation still cancels compaction. See [summary status tests](../packages/agent/test/compaction-error-status.test.ts) and [display summary tests](../packages/agent/test/compaction-short-summary.test.ts).
+
 Prompt selection:
 
 - first compaction: `compaction-summary.md`

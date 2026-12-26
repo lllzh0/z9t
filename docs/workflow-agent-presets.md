@@ -1,29 +1,25 @@
 # 命名工作流预设与管理
 
-更新：2026-10-29。已提供创建/复制、终端草稿编辑、资源选择、默认绑定与终端内切换。未设置默认时，不带 --preset 仍为 legacy。Win/Mac 共用存储、编译、编辑器和交接逻辑；Windows 已有真实模型与终端证据，Mac 本轮补充了受控模型下的实际 PTY 管理/交接，见 [Mac 验收](verification/mac-preset-handoff-2026-10-29.md)。
+预设把模型选择、工具、权限、技能和指令保存成一份可复用的清单。终端用 `/preset` 管理，工作台在「设置 → 当前运行」切换。没有显式选择、工作区绑定或全局默认时，产品沿用共享配置（`legacy`）。
 
 ## 开始使用
 
-先配置好模型和 MCP，再创建清单：
+在仓库根目录先查看内置预设。试用可以加 `--demo`。按需创建自己的预设，绑定和设置默认值会影响后续启动，下文单列。
 
 ```sh
-bun run z9t setup --defaults
 bun run z9t preset list
 bun run z9t preset create work --template coding
 bun run z9t preset create research --template research
 bun run z9t preset show work
 bun run z9t preset check work
 bun run z9t preset copy work work-lite
-bun run z9t preset bind work
-bun run z9t preset default work
-bun run z9t preset default
 bun run z9t --preset work
 bun run z9t --preset chat --demo
 ```
 
-管理命令在轻量 launcher 中执行，不启动 SDK、模型或 MCP。`check` 只验证格式、路径和连接引用，不证明模型连通、技能元数据正确或沙箱可运行。当前运行平台包括已准备的 macOS arm64 与 Windows x64；Windows 命令隔离仍为 alpha，并有本地 stdio MCP 限制，见 [Windows 说明](workflow-agent-windows.md)。跨平台更新源码后需运行 `z9t:prepare` 补齐基础依赖和生成资源；准备行为与平台证据见 [当前交付](workflow-agent-delivery.md)。
+管理命令在轻量 launcher 中执行，不启动 SDK、模型或 MCP。`check` 只验证格式、路径和连接引用，不证明模型连通、技能元数据正确或沙箱可运行。当前运行平台包括已准备的 macOS arm64 与 Windows x64；Windows 命令隔离仍为 alpha，并有本地 stdio MCP 限制，见 [Windows 说明](workflow-agent-windows.md)。跨平台更新源码后需运行 `bun run z9t:prepare` 补齐基础依赖和生成资源；准备行为与平台证据见 [当前交付](workflow-agent-delivery.md)。
 
-`chat` 为纯聊天；`bare` 含常用产品工具，但没有工作流指令、技能或 MCP。两者不可覆盖。`coding` 和 `research` 是创建模板，不自动选择本机 AGENTS 或技能。`research` 初始没有直接文件编辑、命令和 goal，可保存研究报告。创建不会覆盖同名目录或清单。
+`chat` 适合纯聊天。`bare` 保留读写、命令等常用工具，排除工作流指令、技能和 MCP。两者不可覆盖。`coding` 和 `research` 是创建模板，不自动选择本机 AGENTS 或技能。`research` 初始没有直接文件编辑、命令和 goal，可保存研究报告。创建不会覆盖同名目录或清单。
 
 清单保存在 `<数据目录>/presets/<ID>/preset.json`，日常可用下文菜单编辑；以下 JSON 仅说明格式，保存后下次启动生效：
 
@@ -33,7 +29,7 @@ bun run z9t --preset chat --demo
   "id": "research",
   "name": "资料研究",
   "mode": "agent",
-  "model": { "default": "primary", "allowed": ["primary"] },
+  "model": { "default": "custom", "allowed": ["custom"] },
   "resources": {
     "instructions": [{ "base": "workspace", "path": "research.md" }],
     "skills": [{ "base": "absolute", "path": "/path/to/skill/SKILL.md" }],
@@ -44,7 +40,7 @@ bun run z9t --preset chat --demo
 }
 ```
 
-`primary` 必须对应共享 config.json 中的连接 key；未填写 model 时只使用当前默认连接。未选模型不进入候选；不复制密钥值。MCP 同样只引用已配置、已启用的名称，连接及业务调用继续经过现有批准。
+示例中的 `model` 字段仅用于在共享 `config.json` 中定义了显式连接的用户，`custom` 必须匹配连接 key。使用原生登录时省略整个 `model` 字段，启动后用 `/model` 选择模型。同一 `--home` 内共用登录凭据，每个命名预设可记住自己的模型选择。MCP 只引用已配置、已启用的服务名称，连接和业务调用仍须通过审批。 示例连接参见[显式配置](workflow-agent-daily-use.md#模型连接)。
 
 路径基准支持 workspace、preset、absolute。前两者解析链接后不得超出相应根目录。技能逐个引用 SKILL.md，不引用会自动扩大扫描范围的目录。空数组明确表示不加载；不会叠加旧配置中的资源、附加提示词或 MCP。
 
@@ -64,6 +60,16 @@ bun run z9t --preset chat --demo
 
 ## 工作区绑定与全局默认
 
+从源码目录给其他项目绑定时，启动和管理都显式传相同的 `--cwd`。只想这一次使用某个预设，传 `--preset work` 即可，省略绑定操作。
+
+```sh
+bun run z9t --cwd "/项目的绝对路径" --preset work
+bun run z9t preset bind work --cwd "/项目的绝对路径"
+bun run z9t preset unbind --cwd "/项目的绝对路径"
+```
+
+下面的示例在当前目录操作。
+
 ```sh
 bun run z9t preset bind work
 bun run z9t preset unbind
@@ -79,6 +85,8 @@ bun run z9t preset default
 未指定 --preset 的 --resume 按原会话所在受控目录确定预设，忽略新默认；显式选择另一预设不能绕过宿主身份检查。默认文件不是恢复授权，也不保存 full。菜单和设置只能由用户主动调用，模型发出的 /preset 管理命令会被拦截。
 
 ## 当前会话与恢复
+
+在工作台中，等任务空闲后从「设置 → 当前运行」选择目标预设并确认。工作台会启动新的工作进程。要继续原会话，可从历史列表选择它，工作台会按所属预设打开。下面的 `/preset` 菜单、`/preset use` 和 Esc 取消交接适用于交互终端。
 
 `/preset` 打开管理菜单；`/preset use ID` 切换独立运行环境，有历史时明确选择新建或恢复；`/preset use ID --new` 明确新建。同 ID、定义和资源未变时不重复打开，改动后先展示快照并要求新建。准备时输入冻结，Esc 可取消；准备失败保留源会话，关闭/激活失败尝试恢复源记录。
 
@@ -118,6 +126,6 @@ MCP 候选只来自共享配置中有效且未设 `enabled: false` 的服务。�
 
 三类临时授权共用同一人工审批队列，只保留在当前 Host（本次运行的宿主进程）内。同进程 `/new`、`/resume` 保留运行期授权；退出、重启、冷恢复和预设交接清空，预设文件和配置不修改。轻量模式没有这些申请入口；非交互运行默认拒绝，SDK 可显式提供 `approveResource`，旧 `approveTool` 接口继续可用。验收范围见 [临时技能与 MCP 验证](verification/temporary-resources-2026-10-29.md)。
 
-交接、取消、失败回退和真实 Go / DeepSeek max A/B/A 记录见 [批次 3 验证](verification/batch3-terminal-handoff-2026-10-29.md)。Mac 已补实际终端管理、同窗口恢复、准备取消和目标引用错误保护；完整 Windows 回归及其原生命令隔离仍有缺口。其余故障阶段与长期行为按各平台验收记录保留边界；尚未实现可移植预设包或 GUI。
+交接、取消、失败回退和真实 Go / DeepSeek max A/B/A 记录见 [批次 3 验证](verification/batch3-terminal-handoff-2026-10-29.md)。Mac 已补实际终端管理、同窗口恢复、准备取消和目标引用错误保护；完整 Windows 回归及其原生命令隔离仍有缺口。其余故障阶段与长期行为按各平台验收记录保留边界。浏览器已支持切换预设和恢复目标预设的历史会话。[工作台切换与恢复](verification/gui-worker-recovery-preset-2026-11-14.md)
 
 macOS 的实际请求隔离、A→B→A 冷恢复与终端 `$` 技能调用证据见 [Mac 历史验收](verification/mac-preset-2026-10-28.md)。Windows 新增真实 OpenCode Go / DeepSeek V4.1 Flash max 开源源码任务、默认绑定和 A/B/A 冷恢复，见 [10-29 真实验收](verification/preset-real-agent-2026-10-29.md)；该 Windows 冷恢复记录不包含 Mac、原生命令隔离或运行中交接的通过结论；后续交接与 Mac 验收以本页上文链接为准。

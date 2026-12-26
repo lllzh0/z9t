@@ -4,7 +4,18 @@ z9t（zellosagent，原 My Agent）0.2.0 的源码入口在 `packages/workflow-a
 
 ## 当前源码与 Git 状态
 
-z9t 版本包含双窗口协作、本机长期记忆、精简提示词和按聊天分组切换说话风格。启动命令为 `bun run z9t`，旧命令和已有的 `~/.my-agent-omp` 可以继续使用。 [工作台记忆和风格说明](docs/workflow-agent-memory.md) · [工作区改名和旧会话](packages/workflow-agent/README.md#工作目录改名后继续使用旧会话)
+本页核对到 `fd0bbb08a1`。接手前先运行 `git status -sb` 和 `git log -1 --oneline`，核对当前分支和本地改动。下方按日期保存的提交、测试数和环境只描述相应批次。
+
+| 改哪部分 | 先核对的入口 |
+| --- | --- |
+| 启动、目录、登录与预设 | [启动器](packages/workflow-agent/src/launcher.ts) 解析工作目录、数据目录与预设。[路径优先级](packages/workflow-agent/src/config/paths.ts) · [模型切换](docs/workflow-agent-daily-use.md) · [预设与冷恢复](docs/workflow-agent-presets.md) |
+| 两端命令 | [终端注册](packages/workflow-agent/src/tui/commands.ts)和[工作台注册](packages/workflow-web/src/slash-commands.ts)各有命令表。添加命令后同步补全、分发、帮助和[两端对照](docs/workflow-agent-daily-use.md)。 |
+| 工作台 | [本地服务](packages/workflow-agent/src/gui)、[消息协议](packages/workflow-ui-protocol/src)、[浏览器客户端](packages/workflow-web/src)分别负责执行、校验和显示。`51e8deec94` 已合入智能卡片和两轮复审修复。[用法](packages/workflow-agent/README.md#浏览器智能回答卡片) · [复测记录](docs/superpowers/plans/2026-12-22-intelligent-ui-repairs.md) |
+| 会话恢复和模型网络 | `fd0bbb08a1` 适配了摘要保护、临时断流和重试等待上限。排查先区分传输层、模型输出流和会话恢复三处是否分别重发。[上游移植](docs/workflow-agent-upstream-backports.md) · [会话恢复](docs/workflow-agent-resume.md) |
+
+[文档目录](docs/README.md) · [启动与验证](docs/workflow-agent-delivery.md) · [产品变更记录](packages/workflow-agent/CHANGELOG.md)
+
+## 早期提交与分支基线
 
 2026-12-05 的核对记录中，本地产品基线为 `29f305bee4`，当时的远端 `origin/main` 为 `7c30c61c7d`，`origin/win` 为 `2b8a00c2c7`。现在的同步状态以 `git status -sb` 为准。
 
@@ -32,14 +43,15 @@ Windows 的锁文件、工作台构建、系统 tar 和测试修正见 [交付�
 - 全局命令：`bun run z9t:link` 把 `z9t` 安装到 Bun 全局 bin（默认 `~/.bun/bin`，Windows 同时生成 `z9t.cmd`），任意目录的 bash/PowerShell 可直接运行；移动仓库后重跑，`--uninstall` 移除。
 - 模型配置：同一数据目录的原生登录跨命名预设共享（`z9t login [provider]`、终端内 `/login` / `/logout`）。原生模式不会回退到环境变量密钥，`/model` 可搜索并切换模型，`doctor` 离线报告本地凭据状态。显式 API-key 连接继续由 `config.json` 的 `model` / `models` 和 `apiKeyEnv` 管理。 [登录与旧配置切换](packages/workflow-agent/README.md#配置真实服务)
 - 项目任务按 `queued / active / review / done` 保存，最多关注三项；完成须人工验收和非空依据。任务支持关联整个会话，也可从只读历史手动收录分散的已保存消息。任务卡按原文时间排列片段，可跳转原文、返回阅读位置或移除关联。
-- Code Mode 默认关闭。TUI 用 `/code-mode off|on|auto`，GUI 在「运行时」面板切换。脚本可串联预设已允许的 `find`、`grep`、`read`。Auto 优先在首次请求或普通搜索后做一次批处理，证据正文最多 4 KiB，查空后最多修正一次。 [操作与实测记录](docs/verification/code-mode-2026-12-05.md)
+- Code Mode 默认关闭。TUI 用 `/code-mode off|on|auto`，GUI 在「设置 → 当前运行」切换。脚本可串联预设已允许的 `find`、`grep`、`read`。Auto 优先在首次请求或普通搜索后做一次批处理，证据正文最多 4 KiB，查空后最多修正一次。 [操作与实测记录](docs/verification/code-mode-2026-12-05.md)
 - `/trace` 记录实际传输尝试和 payload/响应头/首个 SSE 阶段。已捕获连接失败与重试造成长等待的证据；未证明唯一根因，不更改默认 max 思考或连接复用设置。
 
 ## 最新验证与边界
 
+- 2026-12-26 三组稳定性修复专项通过 1,024 项，4 项真实模型用例跳过。产品层首轮 1,330 项通过、17 项跳过，外层环境阻止 macOS 嵌套沙箱的 1 项在单独复跑时通过。该轮产品包检查发现 66 个既有格式问题，独立类型检查通过。见[本批边界](docs/workflow-agent-upstream-backports.md)。
 - 2026-12-26 智能回答卡片第二轮复审已完成，修复已合入本地 `main`。修复后台回执、长消息重发、试算状态、输入法选字期间的撤回、数字精度及列表示例识别。最终工作台回归 895 项、Edge 本地模拟模型检查 137 项及五包类型检查通过。详见[第二轮修复与复审记录](docs/superpowers/plans/2026-12-22-intelligent-ui-repairs.md#2026-12-26-第二轮复审与修复)。
-- 2026-12-26 智能回答卡片第一轮复审修复已写入主工作区。修复后台派工停止与提示词恢复、卡片交互和数值、长消息与大视图状态、围栏识别和流式复用。主工作区已重新构建，工作台回归 860 项、Edge 本地模拟模型验收 136 项和五包类型检查通过。详见[修复与验收记录](docs/superpowers/plans/2026-12-22-intelligent-ui-repairs.md#2026-12-26-复审修复与验收)，包括更大范围首次回归的失败、跳过项及未测环境。
-- 2026-12-23 智能回答卡片（Intelligent UI）修复 A–E 批完成（内部集成 `c7c3d304ec`；修复文件已同步回当前工作区并保持未提交）。协议/运行时/流式/宿主/终端/设置分组回归 170 项通过；工作台回归 807 项通过、1 项既有失败（`gui-worker-supervisor.test.ts` 的 macOS `/var`→`/private/var` 路径规范化差异，修复未触及该文件）；macOS Edge 离线端到端连续 3 次 136/136 通过（含真实鼠标拖动/卡外松手/工具结果时序、320/480px 消息宽度柱状图换行、200% 缩放与明暗对比度）。五个包 `tsgo --noEmit` 与前端构建通过；本机 `oxlint/oxfmt` 原生绑定缺失，lint/格式检查未运行。真实模型选卡频率与质量、Windows/非 Edge 浏览器、原生浏览器缩放、屏幕阅读器与真实中文输入法待人工验收。计划与验收记录见 [修复计划](docs/superpowers/plans/2026-12-22-intelligent-ui-repairs.md) · [GUI 自动化验收](docs/verification/local-gui-automated-checks.md)。
+- 2026-12-26 智能回答卡片第一轮复审修复在集成前完成，后续随第二轮修复合入。修复后台派工停止与提示词恢复、卡片交互和数值、长消息与大视图状态、围栏识别和流式复用。主工作区已重新构建，工作台回归 860 项、Edge 本地模拟模型验收 136 项和五包类型检查通过。详见[修复与验收记录](docs/superpowers/plans/2026-12-22-intelligent-ui-repairs.md#2026-12-26-复审修复与验收)，包括更大范围首次回归的失败、跳过项及未测环境。
+- 2026-12-23 智能回答卡片（Intelligent UI）修复 A–E 批完成（内部集成 `c7c3d304ec`，随后随卡片功能一同合入）。协议/运行时/流式/宿主/终端/设置分组回归 170 项通过；工作台回归 807 项通过、1 项既有失败（`gui-worker-supervisor.test.ts` 的 macOS `/var`→`/private/var` 路径规范化差异，修复未触及该文件）；macOS Edge 离线端到端连续 3 次 136/136 通过（含真实鼠标拖动/卡外松手/工具结果时序、320/480px 消息宽度柱状图换行、200% 缩放与明暗对比度）。五个包 `tsgo --noEmit` 与前端构建通过；本机 `oxlint/oxfmt` 原生绑定缺失，lint/格式检查未运行。真实模型选卡频率与质量、Windows/非 Edge 浏览器、原生浏览器缩放、屏幕阅读器与真实中文输入法待人工验收。计划与验收记录见 [修复计划](docs/superpowers/plans/2026-12-22-intelligent-ui-repairs.md) · [GUI 自动化验收](docs/verification/local-gui-automated-checks.md)。
 - 2026-12-09 工作台收尾。产品测试 763 项通过、17 项跳过，macOS Edge 离线端到端 58 项通过。用临时项目走通了任务卡开会话、审批文件差异、继续原会话、送审和保存依据。另用解压后的 Bun 在干净的 macOS arm64 源码副本完成准备与离线启动。Windows 实机和真实模型待复测。 [工作台验收](docs/verification/local-gui-automated-checks.md) · [便携 Bun](docs/workflow-agent-delivery.md#没有安装-bun-时)
 
 - 2026-12-09 z9t 改名验证，产品测试 730 项通过、17 项跳过，macOS Edge 离线端到端 55 项通过。另验证了预设的跨进程会话锁、改名后任务与草稿的继承、旧路径再次使用的隔离。Windows 实机和真实模型未在改名批次复测。
@@ -76,12 +88,25 @@ Windows 的锁文件、工作台构建、系统 tar 和测试修正见 [交付�
 
 Code Mode 的下一步是用相同的 Vite 批量题复测空查找修复，检查修正后的脚本是否实际拿到证据，再比较普通模式、旧 Auto 和当前 Auto 的请求数及 token。Windows 实机验证也待补。
 
-1. GUI 实机验收包括 Windows 和 Mac 的隔离工具审批、取消和退出清理，以及中文输入法、焦点、刷新与草稿、窄窗和长历史性能。DOM 与快照并发测试已补齐。流式回答显示纯文本，结束后渲染 Markdown。[并发测试记录](docs/verification/gui-concurrency-tests-2026-11-14.md) · [人工清单](docs/verification/local-gui-manual-checklist.md)
+1. GUI 实机验收包括 Windows 和 Mac 的隔离工具审批、取消和退出清理，以及中文输入法、焦点、刷新与草稿、窄窗和长历史性能。DOM 与快照并发测试已补齐。检查流式 Markdown、回答卡片交互与文字回退，重点复测长内容、输入法、焦点和窄屏。[并发测试记录](docs/verification/gui-concurrency-tests-2026-11-14.md) · [人工清单](docs/verification/local-gui-manual-checklist.md)
 2. 用真实项目会话验收手动收录片段、聚合预览与返回阅读位置，再评估模型辅助分类。
 3. Windows stdio MCP 隔离（上游 srt-win alpha 能力缺口，已有 HTTP MCP / 显式 full 出路）、依赖重装后的 Low 标签（单机环境问题，反应式处理）、win32-arm64 实机验收（已构建、缺硬件）继续单列。真实 Tavily/复杂研究、长期/断网/限流、大历史和真实交接故障继续单列。完成模型连通不等于任务质量或用户验收。
-4. 后续独立范围：侧聊持久化列表、安装包/升级迁移、Tauri/WebView2/高 DPI 桌面封装。
-5. ZCode GUI 参考与 Gen UI 分期方案见 [ZCode 参考调研](docs/verification/local-gui-zcode-reference-2026-11-14.md)。
+4. 后续独立范围：安装包/升级迁移、Tauri/WebView2/高 DPI 桌面封装。
+5. 智能卡片的设计和实现状态见[卡片说明](docs/workflow-agent-intelligent-ui.md)。后续实机检查包括模型选卡效果、屏幕阅读器、原生缩放和窄屏输入法。
 6. 在 Windows 上用最新主线复测工作台的会话管理、记忆隔离、下载、模型授权及聊天分组风格。用真实模型验证说话风格，并对照协作与记忆带来的重复解释、返工和调用成本。 [长期记忆验证](docs/workflow-agent-memory.md#验证记录) · [早期协作设计](docs/workflow-agent-collaboration.md)
+
+## 复核本地改动
+
+先复跑受影响用例，再按改动范围扩大。以下命令均在仓库根目录执行。
+
+```sh
+bun --no-env-file test packages/workflow-web/test packages/workflow-ui-protocol/test
+bun --no-env-file test packages/workflow-agent/test
+bun --no-env-file run --cwd packages/workflow-agent check
+git diff --check
+```
+
+本机模拟、真实供应商、浏览器交互与系统隔离分别留证。报告受限环境失败时写明失败原因和单独复跑范围。[浏览器自动化](docs/verification/local-gui-automated-checks.md) · [人工验收](docs/verification/local-gui-manual-checklist.md)
 
 ## 开发约束
 

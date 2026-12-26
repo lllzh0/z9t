@@ -1,6 +1,8 @@
 # z9t 智能回答卡片开发与验收说明
 
-本文供下一位开发 Agent 直接接手。核对基线为 z9t 仓库 `2dd79bc5ac`，仓库根目录是含 `packages/workflow-web` 的那一层。**目前只有设计文档，未实现、未跑功能验收。** 文中“现有”来自该版本源码，“新增”“建议”和 v1 规则是本次交接方案。若代码已前移，先按函数名核对，保留其他人的修改。
+> **实现状态**：主工作台已经支持 v1 智能回答卡片，功能及复审修复合入 `51e8deec94`。在仓库根目录运行 `bun run z9t --gui --demo`，在主输入框发送“演示智能卡片”。实际用法见[卡片说明](../packages/workflow-agent/README.md#浏览器智能回答卡片)，复测范围见[修复与验收记录](superpowers/plans/2026-12-22-intelligent-ui-repairs.md)。
+
+以下保留最初的设计目标、用例、建议上限和分批交付清单，便于复查当时的取舍。维护时先核对[协议和限制](../packages/workflow-ui-protocol/src/intelligent-ui/contract.ts)、[主机处理](../packages/workflow-agent/src/gui)和[浏览器渲染](../packages/workflow-web/src/intelligent-ui)。
 
 ## 1. 交付目标与范围
 
@@ -442,6 +444,6 @@ MY_AGENT_TEST_BROWSER='/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft
 3. **解析器或运行时自身故障**　在前端入口保留直接调用旧 Markdown 路径的总开关，并禁止后端注入组件提示。这个应急路径可见原始围栏，但不运行卡片逻辑。无需重新写入历史或删除用户配置。
 4. **交付给用户**　列出实现的组件与未支持项，给一条可复现试算问题、设置入口和生效条件。附自动化命令、浏览器报告、明暗截图、已测模型及未验证项目。不要把模拟响应描述为真实模型表现，也不要把技术验收写成人工验收。
 
-### 可直接交给下一位 Agent 的任务说明
+### 首版实现任务（历史原文）
 
-> 在 z9t 仓库阅读 AGENTS.md 和 docs/workflow-agent-intelligent-ui.md，按第 9 节顺序完成 P0～P2。已选自定义组件协议和与现有 GUI 一致的 Google Material 3 风格。先核对当前代码与工作区，再从一条流式指标卡开始，逐步跑通第 3 节三个样例。实现后按第 10 节验证，特别检查流式输入不中断、长文加载、旧会话、终端文字、明暗主题和窄屏。保留现有权限和用户改动，不执行模型脚本，不接入 P3 动作，不自动提交或发布。最后报告实际通过和未覆盖的项目。
+原任务要求按 AGENTS.md 和本文第 9 节依次落地三批功能。维护时以已合入的协议和测试为准，上述未勾选项保留为初始验收标准。

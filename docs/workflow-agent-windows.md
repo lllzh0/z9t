@@ -1,8 +1,8 @@
 # 原生 Windows：启动与命令隔离
 
-更新：2026-10-30。Windows x64 已接入 OMP 18.10.3 组件、PowerShell、进程树取消、诊断及恢复。HTTP MCP 可用；本地 stdio MCP 仅显式 full 可直接执行，普通隔离权限拒绝。Windows arm64 的包选择路径已接入，尚未实机验证。Linux/WSL 不属于本批。
+Windows 同一套源码支持终端和浏览器工作台。Windows x64 已接入 OMP 18.10.3 组件、PowerShell、进程树取消、诊断及恢复。HTTP MCP 可用；本地 stdio MCP 仅显式 full 可直接执行，普通隔离权限拒绝。Windows arm64 的包选择路径已接入，尚未实机验证。Linux/WSL 不属于本批。
 
-本机 10-29 的 `.acl-init.lock` 拒绝访问已定位并修复：helper 继承了工作目录的 Low 完整性标签，仅将该文件改为 Medium 后正常恢复成功；同时修复 PowerShell 在私有祖先目录下回退到 `C:\` 的问题。10-30 原产品路径真实隔离专项通过，完整 Windows 产品回归仍待补齐，见 [最新验收与边界](verification/windows-isolation-2026-10-30.md)。
+本机 10-29 的 `.acl-init.lock` 拒绝访问已定位并修复：helper 继承了工作目录的 Low 完整性标签，仅将该文件改为 Medium 后正常恢复成功；同时修复 PowerShell 在私有祖先目录下回退到 `C:\` 的问题。10-30 原产品路径真实隔离专项通过，完整 Windows 产品回归仍待补齐，见 [原生隔离专项](verification/windows-isolation-2026-10-30.md)。
 
 ## 准备
 
@@ -14,7 +14,7 @@ bun run z9t:sandbox status
 bun run z9t --demo --print --prompt '确认可以离线启动'
 ```
 
-prepare 从官方 registry 按锁文件安装基础依赖，跳过安装脚本并降低下载并发，生成工具视图并校验同版本原生组件；不安装系统沙箱。Windows x64 使用官方包中的 baseline 组件，不要求 AVX2。现有 macOS arm64 路径保留。本轮新目录准备与回归见 [批次 1](verification/batch1-cross-platform-2026-10-29.md)。
+`bun run z9t:prepare` 从官方 npm registry 按锁文件安装基础依赖，跳过安装脚本并降低下载并发，生成工具视图并校验同版本原生组件；不安装系统沙箱。Windows x64 使用官方包中的 baseline 组件，不要求 AVX2。现有 macOS arm64 路径保留。早期新目录准备与回归见 [批次 1](verification/batch1-cross-platform-2026-10-29.md)。
 
 命令隔离需要主动进行一次系统安装：
 
@@ -32,14 +32,15 @@ Windows 专用依赖精确固定为 `@anthropic-ai/sandbox-runtime@0.0.81`（别
 
 若管理员执行 `acl recover` 仍在 `.acl-init.lock` 报拒绝访问，先检查 helper 的完整性标签；仓库目录继承 Low 时，管理员身份也不能使 Low 进程写入 Medium 状态文件。本次仅修正单个 helper 为 Medium，操作及证据见上述验收记录；不应降低锁文件/状态库保护或递归重置目录 ACL。标签不由 Git 保存，重装依赖后可能需要重新检查。
 
-配置真实服务时，在自己的 PowerShell 中登录模型供应商，再检查并启动：
+首次使用也可以运行 `bun run z9t --gui`，进入供应商登录入口。想先做离线核对，再通过 PowerShell 登录时可用下面的命令。若另选了 `--home`，请在每条命令里指定相同路径。
 
 ```powershell
 bun run z9t login
-$env:TAVILY_API_KEY = '你的密钥'
 bun run z9t doctor
 bun run z9t --cwd E:\your-project
 ```
+
+只有使用内置网页搜索时才需给当前 PowerShell 设置 `TAVILY_API_KEY`，模型登录与搜索分别配置。账号或模型切换后，用 `/model` 核对选择。
 
 在同一 `--home` 下，命名预设共享原生登录。只有显式模型连接才从 `apiKeyEnv` 指定的变量读取模型密钥。旧配置的用法和切换步骤见 [配置真实服务](../packages/workflow-agent/README.md#配置真实服务)。
 
@@ -59,6 +60,9 @@ bun run z9t --cwd E:\your-project
 本机实际探针也报告匿名令牌的 loopback 残余路径。另需注意，Windows 文件 glob 在初始化时展开，新出现的匹配路径不会自动获得限制；不要把敏感文件名匹配当作持续监控或完整防泄露机制。`env.local` 已同时纳入文件工具、命令隔离和 Git 忽略规则。
 
 ## 验证
+
+[Windows 回归与跳过项](verification/windows-fixture-recheck-2026-11-14.md)及[源码构建](verification/gui-delivery-baseline-2026-11-10.md)记录了后续实测。更新后请用[浏览器验收清单](verification/local-gui-manual-checklist.md)单独验证界面、命令隔离和进程退出。以下保留 10 月的复跑入口与当期结果。
+
 
 普通验证不修改系统账户或网络规则：
 

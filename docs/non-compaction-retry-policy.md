@@ -35,6 +35,12 @@ Automatic request-body-timeout recovery elides only eligible tool-result text. I
 
 This is not context-overflow or payload-rejection handling and does not establish a provider byte limit or gateway cause. It never walks configured compaction methods, so it does not select remote compaction, handoff, or snapcompact; ordinary 408/429/5xx retries remain unchanged.
 
+## Transport retries before session recovery
+
+OpenAI-compatible Chat Completions, Responses, Azure Responses and the OpenAI route of the Anthropic shim pass `maxRetryDelayMs` to the [HTTP transport](../packages/ai/src/utils/openai-http.ts). A server hint above the cap returns the original error and wait hint for session recovery immediately. Equality is allowed. At the transport layer, omitting the option keeps the 60-second fetch default. Non-positive values disable this delay cap. The attempt count and cancellation signal still apply.
+
+Chat Completions and Azure mark transient HTTP failures whose transport retries ended or were declined. The [stream wrapper](../packages/ai/src/utils/empty-completion-retry.ts) skips another round of requests for these failures. An error event inside HTTP 200 can still use a bounded retry before output is committed. A numeric client error takes precedence over a generic `server_error` label. [Request-count and wait-boundary tests](../packages/ai/test/openai-transport-retry-delay-cap.test.ts)
+
 ## Retry classification
 
 `TurnRecovery.isRetryableError(...)` requires all of the following:
@@ -52,6 +58,8 @@ Retry classification runs through `AIError.classifyMessage(...)`, using the pers
 Retry additionally requires no replay-unsafe output: committed non-whitespace visible text, images, tool calls, and Anthropic server-tool blocks normally prevent replay. Thinking-only and whitespace-only partials are safe to discard and retry. Classifier refusals use the same veto.
 
 There is one proven-unexecuted-tool exception for classifier refusals, malformed-function responses, and retryable failures: every emitted call must have a later synthetic result with `details.executed === false`, with no images, server tools, or committed text. Any real result or missing proof retains the veto. Recovery preserves these assistant/result pairs so continuation can reissue the unexecuted calls.
+
+HTTP/2 relay failures (`upstream_http2_stream_error`), temporary WebSocket close codes 1001, 1006, 1012 and 1013, and truncated tunnel responses may signal an interrupted stream. Terminal client errors and user cancellation still take precedence. Codex marks `upstream_stream_truncated` as transient. If reasoning has started and the retry budget and replay guards allow it, session recovery gives the original model one more attempt before fallback. A failure before progress follows the ordinary fallback path.
 
 Current retryable categories include:
 
