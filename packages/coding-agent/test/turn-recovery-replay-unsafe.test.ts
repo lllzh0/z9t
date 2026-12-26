@@ -710,6 +710,8 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 	// classifier refusal is, so the configured retry/fallback policy gets its
 	// chance instead of surfacing the socket error as terminal.
 	describe.each([
+		["transient WebSocket disconnect", "websocket closed (1006)"],
+		["HTTP/2 relay drop", "upstream_http2_stream_error: Upstream HTTP/2 stream failed"],
 		[
 			"socket close",
 			"The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()",

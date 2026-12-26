@@ -2614,6 +2614,10 @@ describe("openai-codex streaming", () => {
 
 	it.each([
 		[
+			"upstream stream truncation",
+			{ type: "error", code: "upstream_stream_truncated", message: "This turn may be incomplete." },
+		],
+		[
 			"model_error",
 			{
 				type: "error",
@@ -2775,6 +2779,20 @@ describe("openai-codex streaming", () => {
 			expect(result.errorMessage).toContain("incomplete chunked read");
 		},
 	);
+
+	it("surfaces retryable Codex truncation after streamed tool output without replaying the call", async () => {
+		const item = { type: "function_call", id: "fc_partial", call_id: "call_partial", name: "test", arguments: "{}" };
+		const { result, eventTypes, fetchMock } = await runCodexSseEvents([
+			{ type: "response.output_item.added", item: { ...item, arguments: "" } },
+			{ type: "response.output_item.done", item },
+			{ type: "error", code: "upstream_stream_truncated", message: "This turn may be incomplete." },
+		]);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(eventTypes.filter(type => type === "toolcall_end")).toHaveLength(1);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("code=upstream_stream_truncated");
+		expect(AIError.retriable(result.errorId)).toBe(true);
+	});
 
 	it("retries a pre-response watchdog timeout with a fresh attempt signal", async () => {
 		const tempDir = TempDir.createSync("@pi-codex-stream-");

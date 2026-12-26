@@ -12,6 +12,8 @@
 
 ### Fixed
 
+- Skip compaction when a history window or split-turn prefix returns blank or aborted output, preserving the conversation ([#24351](https://github.com/can1357/oh-my-pi/pull/24351) by [@iFwu](https://github.com/iFwu)).
+
 - Reject incomplete compaction, turn-prefix, handoff, and branch summaries instead of using truncated context; omit incomplete display summaries while keeping the completed full summary ([#17499](https://github.com/can1357/oh-my-pi/pull/17499) by [@Xytronix](https://github.com/Xytronix), follow-up by [@H4vC](https://github.com/H4vC)).
 
 - Compaction now keeps its completed summary when the optional display summary fails or is empty; cancellation still cancels compaction ([#16942](https://github.com/can1357/oh-my-pi/pull/16942) by [@Mouriya-Emma](https://github.com/Mouriya-Emma)).

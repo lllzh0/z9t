@@ -162,6 +162,66 @@ describe("compaction error-status propagation", () => {
 });
 
 describe("incomplete local summaries", () => {
+	test("does not replace an earlier summary with blank text", async () => {
+		const run = compact(
+			makePreparation({ messagesToSummarize: [], previousSummary: "Keep the prior decision." }),
+			getAnthropicModel(),
+			"key",
+			undefined,
+			undefined,
+			{
+				completeImpl: async (_model, context) =>
+					makeAssistantStop([
+						{
+							type: "text",
+							text: JSON.stringify(context.messages).includes("turn prefix msg") ? "Progress." : " \t\n",
+						},
+					]),
+			},
+		);
+		await expect(run).rejects.toThrow(/empty summary/i);
+	});
+
+	test("rejects a reasoning-only history even if the split turn has a valid prefix", async () => {
+		const run = compact(makePreparation(), getAnthropicModel(), "key", undefined, undefined, {
+			completeImpl: async (_model, context) =>
+				JSON.stringify(context.messages).includes("history msg")
+					? makeAssistantStop([{ type: "thinking", thinking: "Planning" }])
+					: makeAssistantStop([{ type: "text", text: "Progress." }]),
+		});
+		await expect(run).rejects.toThrow(/empty summary/i);
+	});
+
+	test("rejects whitespace in a split-turn prefix before joining it to a valid history", async () => {
+		const run = compact(makePreparation(), getAnthropicModel(), "key", undefined, undefined, {
+			completeImpl: async (_model, context) =>
+				makeAssistantStop([
+					{
+						type: "text",
+						text: JSON.stringify(context.messages).includes("turn prefix msg") ? " \n\t" : "History.",
+					},
+				]),
+		});
+		await expect(run).rejects.toThrow(/empty summary/i);
+	});
+
+	test("a provider-aborted split-turn prefix never commits partial text as a summary", async () => {
+		const run = compact(
+			makePreparation({ messagesToSummarize: [] }),
+			getAnthropicModel(),
+			"key",
+			undefined,
+			undefined,
+			{
+				completeImpl: async (_model, context) =>
+					JSON.stringify(context.messages).includes("turn prefix msg")
+						? { ...makeAssistantStop([{ type: "text", text: "Partial" }]), stopReason: "aborted" }
+						: makeAssistantStop([{ type: "text", text: "Display summary." }]),
+			},
+		);
+		await expect(run).rejects.toBeInstanceOf(AIError.AbortError);
+	});
+
 	function incompleteReply(content: AssistantMessage["content"]): AssistantMessage {
 		return {
 			...makeAssistantStop(content),

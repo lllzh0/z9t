@@ -286,6 +286,7 @@ const CODEX_RETRYABLE_EVENT_CODES = new Set([
 	"model_error",
 	"server_error",
 	"internal_error",
+	"upstream_stream_truncated",
 	AIError.CODEX_NATIVE_LANE_STEER_REJECTED_CODE,
 ]);
 const CODEX_RETRYABLE_EVENT_MESSAGE =

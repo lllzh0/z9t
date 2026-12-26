@@ -1111,7 +1111,7 @@ export function isTransientStreamParseError(error: unknown): boolean {
  * non-terminal status treat it as transient (#11805).
  */
 const STREAM_DROP_PATTERN =
-	/stream disconnected before completion|stream closed before response\.completed|stream (?:was )?interrupted|stream ended before terminal (?:chunk|completion event)|socket disconnected before secure tls connection/i;
+	/stream disconnected before completion|(?:stream|websocket) closed before response\.completed|websocket closed \((?:1001|1006|1012|1013)\)|tunnel (?:closed before the response ended|response was cut short)|stream (?:was )?interrupted|stream ended before terminal (?:chunk|completion event)|socket disconnected before secure tls connection|\bupstream_http2_stream_error\b|upstream http\/2 stream failed/i;
 
 /**
  * Transport stream-drop diagnostic (see {@link STREAM_DROP_PATTERN}). Unlike

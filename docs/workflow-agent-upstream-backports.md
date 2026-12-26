@@ -1,5 +1,15 @@
 # OMP 上游稳定性修复移植
 
+## 2026-12-26 批次
+
+基于本地 `51e8deec94` 适配 OMP [`af39403e89`](https://github.com/can1357/oh-my-pi/commit/af39403e89) 中的三组修复，沿用仓库锁定的 OMP 18.10.3。
+
+- **会话压缩**。逐段检查历史摘要和拆分轮次的前半段摘要。空白、仅推理或中止的结果会终止本次压缩，避免其他段落的有效文本掩盖历史缺失。可选的展示短摘要仍可单独省略。[`4e3f111e10`](https://github.com/can1357/oh-my-pi/commit/4e3f111e10) · [`84d93c1664`](https://github.com/can1357/oh-my-pi/commit/84d93c1664)
+- **中途断流**。识别流内 `server_error`、HTTP/2 中转错误、临时 WebSocket 断连、隧道截断和 Codex 的 `upstream_stream_truncated`。推理期间遇到 Codex 截断且还有重试次数时，先给原模型一次机会。已交付的文本、已执行的工具和用户取消继续受原有保护。[`e22e9b5d74`](https://github.com/can1357/oh-my-pi/commit/e22e9b5d74) · [`7f5e4b9229`](https://github.com/can1357/oh-my-pi/commit/7f5e4b9229) · [`68c2355940`](https://github.com/can1357/oh-my-pi/commit/68c2355940) · [`00b5b1107a`](https://github.com/can1357/oh-my-pi/commit/00b5b1107a) · [`21e3e5a033`](https://github.com/can1357/oh-my-pi/commit/21e3e5a033)
+- **等待上限**。Chat Completions、Responses、Azure Responses 和兼容适配器遵守 `retry.maxDelayMs`。服务端要求的等待超过上限时，保留 429 和原始等待提示交由会话处理。传输层已结束的重试不会被流式包装层重新启动。[`818d587ca4`](https://github.com/can1357/oh-my-pi/commit/818d587ca4) · [`7c6642a39d`](https://github.com/can1357/oh-my-pi/commit/7c6642a39d)
+
+本地回归覆盖压缩、流式请求、会话恢复和 HTTP 重试，1,024 项通过，4 项需要真实模型的压缩测试跳过。工作台产品层首轮 1,330 项通过，17 项跳过，1 项因外层环境禁止 macOS 启动沙箱而失败。允许启动系统沙箱后单独复跑 `gui-changes.test.ts`，10 项全部通过。
+
 ## 2026-12-04 批次
 
 对照 OMP 上游快照 [`3e1db36223`](https://github.com/can1357/oh-my-pi/commit/3e1db3622399bfb194bed1d1b3ba60899aab0890)，基于本地 `12e52b5d02` 适配，继续使用 OMP 18.10.3 和现有锁定依赖。

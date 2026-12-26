@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import * as path from "node:path";
 import { Agent, AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import type { ApiKey, AssistantMessage, AssistantRetryRecovery, Model, Usage } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -682,6 +683,47 @@ describe("AgentSession retry recovery", () => {
 		primary: getBundledModel("openai-codex", "gpt-6-astra"),
 		fallback: getBundledModel("openai-codex", "gpt-6.1-sol"),
 	};
+	function truncated(content: MockResponse["content"]): MockResponse {
+		return {
+			content,
+			stopReason: "error",
+			errorId: AIError.create(AIError.Flag.Transient),
+			errorMessage: "Codex error event: this turn may be incomplete (code=upstream_stream_truncated)",
+		};
+	}
+
+	it("tries the primary once after Codex reasoning is truncated, then uses the fallback", async () => {
+		const drop = truncated([{ type: "thinking", thinking: "Checking recent changes" }]);
+		const { requestedModels, primary, fallback } = await runFallbackChainRecovery(
+			[drop, drop, { content: ["recovered"] }],
+			2,
+			codexModels,
+		);
+		expect(requestedModels).toEqual([primary, primary, fallback]);
+	});
+
+	it("keeps the immediate fallback when Codex is truncated before any progress", async () => {
+		const { requestedModels, primary, fallback } = await runFallbackChainRecovery(
+			[truncated([]), { content: ["fallback reply"] }],
+			2,
+			codexModels,
+		);
+		expect(requestedModels).toEqual([primary, fallback]);
+	});
+
+	it("does not replay committed text after Codex reports an upstream truncation", async () => {
+		const { requestedModels, primary, sessionManager } = await runFallbackChainRecovery(
+			[truncated(["Visible partial answer"]), { content: ["duplicate"] }],
+			2,
+			codexModels,
+		);
+		expect(requestedModels).toEqual([primary]);
+		const errors = assistantEntries(sessionManager).filter(entry => entry.message.stopReason === "error");
+		expect(errors.map(entry => entry.message.content)).toEqual([
+			[expect.objectContaining({ text: "Visible partial answer" })],
+		]);
+	});
+
 	const steerRejectedAfterThinking: MockResponse = {
 		content: [{ type: "thinking", thinking: "planning the next tool call" }],
 		stopReason: "error",

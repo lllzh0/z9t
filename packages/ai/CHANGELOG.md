@@ -12,6 +12,10 @@
 
 ### Fixed
 
+- Recover from in-stream Chat Completions `server_error` events, upstream HTTP/2 resets and truncated Codex responses when replay is safe ([#23444](https://github.com/can1357/oh-my-pi/issues/23444), [#23487](https://github.com/can1357/oh-my-pi/issues/23487)).
+- Retry transient WebSocket disconnects and incomplete tunnel responses ([#23817](https://github.com/can1357/oh-my-pi/pull/23817) by [@joshrzemien](https://github.com/joshrzemien)).
+- OpenAI-compatible requests now surface excessive server waits to session recovery without a second round of transport retries ([#23550](https://github.com/can1357/oh-my-pi/issues/23550)).
+
 - Retry temporary socket failures reported by a relay, including `ETIMEDOUT`, while preserving terminal HTTP responses ([#21111](https://github.com/can1357/oh-my-pi/pull/21111) by [@Maziar123](https://github.com/Maziar123)).
 - Detect repetitive Chinese reasoning without aborting healthy paragraphs that reuse English tool names ([#20096](https://github.com/can1357/oh-my-pi/issues/20096)).
 - Stop requests cancelled before they reach the network, including when a custom fetch ignores the cancellation signal ([#20673](https://github.com/can1357/oh-my-pi/pull/20673) by [@sjawhar](https://github.com/sjawhar)).

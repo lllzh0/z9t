@@ -150,6 +150,15 @@ describe("error-id classification", () => {
 		"Upstream stream failed before the response completed. (transport: ETIMEDOUT)",
 		"Upstream stream failed before the response completed. (transport: UND_ERR_SOCKET)",
 		"Upstream stream ended before terminal chunk",
+		"Error Code upstream_http2_stream_error",
+		"Upstream HTTP/2 stream failed",
+		"WebSocket closed before response.completed",
+		"websocket closed (1001)",
+		"websocket closed (1006)",
+		"websocket closed (1012)",
+		"websocket closed (1013)",
+		"tunnel closed before the response ended",
+		"tunnel response was cut short",
 		"Client network socket disconnected before secure TLS connection was established",
 	])("classifies statusless stream-drop families as transient + retryable on both paths: %s", errorMessage => {
 		const id = AIError.classifyMessage(message({ errorMessage }));
@@ -158,15 +167,24 @@ describe("error-id classification", () => {
 		expect(AIError.isProviderRetryableError(new Error(errorMessage))).toBe(true);
 	});
 
-	it.each(["stream closed before response.completed", "Provider error: stream interrupted"])(
-		"keeps a stream-drop phrase riding on a terminal 4xx terminal: %s",
+	it.each(["websocket closed (1000)", "websocket closed (4001)", "websocket closed (released)"])(
+		"does not retry normal, policy or deliberate closes: %s",
 		errorMessage => {
-			const id = AIError.classifyMessage(message({ errorStatus: 400, errorMessage }));
-			expect(AIError.is(id, AIError.Flag.Transient)).toBe(false);
-			expect(AIError.retriable(id)).toBe(false);
-			expect(AIError.isProviderRetryableError(new AIError.ProviderHttpError(errorMessage, 400))).toBe(false);
+			expect(AIError.retriable(AIError.classifyMessage(message({ errorMessage })))).toBe(false);
 		},
 	);
+
+	it.each([
+		"stream closed before response.completed",
+		"Provider error: stream interrupted",
+		"upstream_http2_stream_error",
+		"websocket closed (1006)",
+	])("keeps a stream-drop phrase riding on a terminal 4xx terminal: %s", errorMessage => {
+		const id = AIError.classifyMessage(message({ errorStatus: 400, errorMessage }));
+		expect(AIError.is(id, AIError.Flag.Transient)).toBe(false);
+		expect(AIError.retriable(id)).toBe(false);
+		expect(AIError.isProviderRetryableError(new AIError.ProviderHttpError(errorMessage, 400))).toBe(false);
+	});
 
 	it("keeps transport wording on a terminal 4xx terminal while 408/429/5xx stay retryable (#13807)", () => {
 		const body =

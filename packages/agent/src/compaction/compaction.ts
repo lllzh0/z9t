@@ -949,6 +949,9 @@ export async function generateSummary(
 			);
 			continue;
 		}
+		// Never carry a blank window forward: a later window or a split-turn
+		// heading could otherwise mask the missing history in the final result.
+		if (!carriedSummary.trim()) throw new Error("Summarization failed: empty summary");
 		pending.shift();
 	}
 	return carriedSummary ?? "";
@@ -1030,19 +1033,23 @@ async function summarizeConversationWindow(
 		},
 	);
 
+	return readCompactionSummary(response, "Summarization", signal);
+}
+
+function readCompactionSummary(response: AssistantMessage, operation: string, signal?: AbortSignal): string {
+	if (response.stopReason === "aborted" || signal?.aborted) {
+		throw new AIError.AbortError(`${operation} aborted`, { cause: signal?.reason });
+	}
 	if (response.stopReason === "error") {
-		throw createSummarizationError("Summarization failed", response);
+		throw createSummarizationError(`${operation} failed`, response);
 	}
 	if (response.stopReason === "length") {
-		throw new Error(incompleteOutputError("Summarization failed"));
+		throw new Error(incompleteOutputError(`${operation} failed`));
 	}
-
-	const textContent = response.content
+	return response.content
 		.filter((c): c is { type: "text"; text: string } => c.type === "text")
 		.map(c => c.text)
 		.join("\n");
-
-	return textContent;
 }
 
 // ============================================================================
@@ -2266,15 +2273,7 @@ async function generateTurnPrefixSummary(
 		},
 	);
 
-	if (response.stopReason === "error") {
-		throw createSummarizationError("Turn prefix summarization failed", response);
-	}
-	if (response.stopReason === "length") {
-		throw new Error(incompleteOutputError("Turn prefix summarization failed"));
-	}
-
-	return response.content
-		.filter((c): c is { type: "text"; text: string } => c.type === "text")
-		.map(c => c.text)
-		.join("\n");
+	const summary = readCompactionSummary(response, "Turn prefix summarization", signal);
+	if (!summary.trim()) throw new Error("Turn prefix summarization failed: empty summary");
+	return summary;
 }

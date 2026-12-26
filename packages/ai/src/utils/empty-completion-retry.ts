@@ -57,6 +57,13 @@ function isMeaningfulCompletionEvent(event: AssistantMessageEvent): boolean {
 	}
 }
 
+/**
+ * The HTTP transport already exhausted or declined these retries (e.g. an
+ * over-budget Retry-After). Do not restart its budget in the stream wrapper.
+ * Errors carried inside a successful HTTP stream still get their usual replay.
+ */
+export const transportExhaustedMessages = new WeakSet<AssistantMessage>();
+
 interface StreamRetryOptions {
 	signal?: AbortSignal;
 	providerRetryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
@@ -154,6 +161,7 @@ export function withReplaySafeStreamRetry<M, O extends StreamRetryOptions>(
 				failedMessage?.stopReason === "error" &&
 				failedMessage.errorMessage !== undefined &&
 				providerErrorRetries < (policy.maxProviderErrorRetries ?? 0) &&
+				!transportExhaustedMessages.has(failedMessage) &&
 				AIError.isProviderRetryableError(
 					new FinalizedProviderStreamError(failedMessage.errorMessage, failedMessage.errorStatus),
 				);

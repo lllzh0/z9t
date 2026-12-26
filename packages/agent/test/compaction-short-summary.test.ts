@@ -192,6 +192,14 @@ describe("compaction short summary isolation on a remote summarization endpoint"
 		return async () => (++calls === 1 ? Response.json({ summary: FULL_SUMMARY }) : shortResponse());
 	}
 
+	test("a blank remote full summary prevents compaction even if the display summary would succeed", async () => {
+		const run = compact(makePreparation(remote), remoteModel, "key", undefined, undefined, {
+			fetch: async () => Response.json({ summary: " \n\t" }),
+			oneshotRetry: false,
+		});
+		await expect(run).rejects.toThrow(/empty summary/i);
+	});
+
 	test("a failed remote short summary keeps the full summary and omits shortSummary", async () => {
 		const result = await compact(makePreparation(remote), remoteModel, "key", undefined, undefined, {
 			fetch: remoteFetch(() => new Response("upstream down", { status: 503 })),

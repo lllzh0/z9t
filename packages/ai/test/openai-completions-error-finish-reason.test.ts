@@ -198,6 +198,34 @@ describe("finish_reason: error", () => {
 });
 
 describe("in-band SSE error envelope", () => {
+	it("allows recovery after reasoning and an in-band server_error without a numeric status", async () => {
+		const result = await streamOpenAICompletions(completionsModel, baseContext(), {
+			apiKey: "test-key",
+			fetch: createSseFetch([
+				completionChunk({ choices: [{ index: 0, delta: { reasoning_content: "Checking the tests." } }] }),
+				{
+					error: {
+						code: "stream_interrupted",
+						message: "The model returned a malformed answer.",
+						type: "server_error",
+					},
+				},
+			]),
+		}).result();
+		expect(result.errorStatus).toBe(500);
+		expect(result.errorMessage).toContain("The model returned a malformed answer.");
+		expect(AIError.retriable(AIError.classifyMessage(result))).toBe(true);
+	});
+
+	it("keeps a numeric client rejection terminal even with a server_error label", async () => {
+		const result = await streamOpenAICompletions(completionsModel, baseContext(), {
+			apiKey: "test-key",
+			fetch: createSseFetch([{ error: { code: 400, message: "Invalid input", type: "server_error" } }]),
+		}).result();
+		expect(result.errorStatus).toBe(400);
+		expect(AIError.retriable(AIError.classifyMessage(result))).toBe(false);
+	});
+
 	it("surfaces a queue-full error carried inside a successful HTTP stream", async () => {
 		const fetchMock = createSseFetch([
 			{

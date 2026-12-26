@@ -92,6 +92,19 @@ describe("summarization input budget", () => {
 		}
 	});
 
+	test("stops at a blank intermediate window before a later summary can hide lost history", async () => {
+		const completeImpl = vi.fn(async () => createAssistantMessage("Later summary"));
+		completeImpl
+			.mockResolvedValueOnce(createAssistantMessage("First summary"))
+			.mockResolvedValueOnce(createAssistantMessage(" \t"));
+		const messages = Array.from({ length: 12 }, (_, i) => turn(i, 4_000)).flat();
+		const run = generateSummary(messages, getModel(40_000), 16_384, "test-key", undefined, undefined, undefined, {
+			completeImpl,
+		});
+		await expect(run).rejects.toThrow(/empty summary/i);
+		expect(completeImpl).toHaveBeenCalledTimes(2);
+	});
+
 	test("shrinks windows when the provider rejects a prompt the catalog said would fit", async () => {
 		// claude-sonnet-4-5 advertises a 1M window but is beta-gated to 200k on
 		// OAuth credentials (`anthropic.ts` never advertises the 1M beta), so the
