@@ -4,7 +4,7 @@ z9t（zellosagent，原 My Agent）0.2.0 的源码入口在 `packages/workflow-a
 
 ## 当前源码与 Git 状态
 
-本页核对到 `fd0bbb08a1`。接手前先运行 `git status -sb` 和 `git log -1 --oneline`，核对当前分支和本地改动。下方按日期保存的提交、测试数和环境只描述相应批次。
+TUI 与 GUI 的复查基线为 `34424a2caf`。接手前先运行 `git status -sb` 和 `git log -1 --oneline`，核对当前分支和本地改动。下方按日期保存的提交、测试数和环境只描述相应批次。
 
 | 改哪部分 | 先核对的入口 |
 | --- | --- |
@@ -85,6 +85,8 @@ Windows 的锁文件、工作台构建、系统 tar 和测试修正见 [交付�
 - [临时工具](docs/verification/temporary-tools-2026-10-29.md)、[临时技能与 MCP](docs/verification/temporary-resources-2026-10-29.md)、[终端交接](docs/verification/batch3-terminal-handoff-2026-10-29.md)、[Mac 交接](docs/verification/mac-preset-handoff-2026-10-29.md)、[Windows 真实模型预设任务](docs/verification/preset-real-agent-2026-10-29.md) 保留原始测试数字和边界，各组有重叠，不累加。
 
 ## 接下来处理
+
+**2026-12-28 · TUI 与 GUI 复查**　见[三批修复交接与验收条件](docs/verification/tui-gui-handoff-2026-12-28.md)。13 个场景中 5 项达到核心验收条件，8 项仍有缺口。14 项后续工作中，优先核对终端预览与实际发送内容、备用连接影响旧会话恢复、编辑连接覆写原协议和能力三项。文档记录的是复查时的结果。
 
 Code Mode 的下一步是用相同的 Vite 批量题复测空查找修复，检查修正后的脚本是否实际拿到证据，再比较普通模式、旧 Auto 和当前 Auto 的请求数及 token。Windows 实机验证也待补。
 

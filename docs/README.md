@@ -42,6 +42,7 @@ bun run z9t diagnose
 
 ## 开发与验收
 
+- [TUI 与 GUI 修复交接（2026-12-28）](verification/tui-gui-handoff-2026-12-28.md) 列出 13 个场景的复查结果、14 项后续工作、分批顺序与复测方法。
 - [交接与待验证事项](../HANDOFF.md) 记录当前实现、测试范围和开发约束。[产品更新记录](../packages/workflow-agent/CHANGELOG.md) 按版本列出用户能感知的变化。
 - 工作台代码分布在 [产品入口与本地服务](../packages/workflow-agent/src)、[浏览器界面](../packages/workflow-web/src) 和 [共享消息协议](../packages/workflow-ui-protocol/src)。界面改动先读 [GUI 规范](../AGENTS.md)，再按[自动化检查](verification/local-gui-automated-checks.md)和[人工清单](verification/local-gui-manual-checklist.md)验证。
 - [智能卡片设计](workflow-agent-intelligent-ui.md) 和 [两轮修复记录](superpowers/plans/2026-12-22-intelligent-ui-repairs.md) 保留设计及复测依据。协议实现见 [v1 类型与上限](../packages/workflow-ui-protocol/src/intelligent-ui/contract.ts)。
