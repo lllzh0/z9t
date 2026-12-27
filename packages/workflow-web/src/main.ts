@@ -1,4 +1,7 @@
+import { renderTerminal, previewLocalPage, type TerminalState } from "./user-terminal";
+import { renderPlanReview, type PlanReview } from "./plan-review";
 import {
+	MAX_CHAT_MESSAGE_CHARS,
 	APPROVAL_DURATION_LABELS,
 	APPROVAL_KIND_LABELS,
 	APPROVAL_RISK_LABELS,
@@ -36,6 +39,7 @@ import type {
 	FileApprovalPreview,
 	GuiCommand,
 	GuiInteractionAnswer,
+	ImageAttachmentWire,
 	JobSummary,
 	ModelAccessWire,
 	ModelLoginView,
@@ -158,8 +162,21 @@ import {
 	type StoredDraft,
 } from "./draft-ownership";
 import { ProjectScopedForm } from "./project-scoped-form";
+import { renderPreviewDraft } from "./preview-draft";
 import { escapeHtml as esc, renderMarkdown, renderStreamingMarkdown } from "./markdown";
+import { PausedEditor } from "./paused-editor";
+import {
+	ComposerReferences,
+	type DraftReference,
+	mentionRange,
+	pathReference,
+	quoteReference,
+	referenceMenu,
+	selectionIn,
+	sessionReference,
+} from "./composer-references";
 import { showFirstLogin } from "./first-login";
+import { openConnections } from "./connection-dialog";
 import { ModelLoginPanel } from "./model-login-panel";
 import { ModelPicker, modelSelectionKey, shortModelName, thinkingLabel } from "./model-picker";
 import { accountScopeText, modelsSurvivingProviderLogout } from "./provider-catalog";
@@ -170,14 +187,13 @@ import {
 	type WorkspaceSessionGroup,
 } from "./workspace-switcher";
 import { renderWorkspaceFiles, type WorkspaceFilePreviewView, type WorkspaceFilesView } from "./workspace-files";
-import { type GitInspection, renderGitInspection } from "./git-review";
+import { type GitInspection, renderGitInspection, validGitBase } from "./git-review";
 import { renderChangesPanel, type ChangesPanelState } from "./changes-panel";
 import {
 	composerAttachmentsSummary,
 	composerImageAddError,
 	formatAttachmentBytes,
 	imageAttachmentWire,
-	insertFileReference,
 	readComposerImage,
 	supportsImageInput,
 	type ComposerImage,
@@ -361,6 +377,7 @@ let submitPending:
 			key: DraftKeyWire | undefined;
 			projectId: string | undefined;
 			imageIds?: string[];
+			edited?: PausedEditor;
 			/** Only an explicit task start may move this task to active. */
 			taskId?: string;
 	  }
@@ -468,9 +485,14 @@ let fileRequest = 0;
 let changesPanel: ChangesPanelState = {};
 let changesRequest = 0;
 let changesPreviewRequest = 0;
+let planReview: PlanReview | undefined;
 let gitInspection: GitInspection = {};
 let showGitDiff = false;
 let fileReferenceMode = false;
+const references = new ComposerReferences();
+let checkingReferences = false;
+let referenceIndex = 0;
+let referenceHidden = false;
 let composerAttachments: ComposerAttachment[] = [];
 let composerAttachmentsDraftKey: string | undefined;
 const composerAttachmentDrafts = new ComposerAttachmentDraftStore();
@@ -569,6 +591,7 @@ const answerDrafts = new Map<string, string>();
 const submittingAnswers = new Set<string>();
 /** The approval card currently shown as a full-screen detail, if any. */
 let approvalExpanded: string | undefined;
+let terminalView: TerminalState = {};
 let jobLog: { id: string; text?: string; truncated?: boolean; loading: boolean; error?: string } | undefined;
 const stoppingJobs = new Set<string>();
 let hasNewMessages = false;
@@ -610,6 +633,8 @@ let workspaceRefreshNeeded = false;
 let composing = false;
 let renderPending = false;
 let previewSession: SessionKey | undefined;
+const previewSaves = new Set<string>();
+let previewFeedback: { key: string; message: string } | undefined;
 let previewPage: TranscriptPage | undefined;
 let previewTitle: string | undefined;
 let navigationVersion = 0;
@@ -902,6 +927,7 @@ async function connect(): Promise<void> {
 		const lostSubmitReceipt = submitPending !== undefined;
 		if (submitPending?.key)
 			unconfirmedSubmits.set(draftStorageKey(submitPending.key, submitPending.projectId), submitPending.commandId);
+		if (submitPending?.edited) submitPending.edited.busy = undefined;
 		submitPending = undefined;
 		taskStartIntent = undefined;
 		previewCommand = undefined;
@@ -953,6 +979,16 @@ function receive(raw: unknown): void {
 			next.runtime?.scope.sessionId !== state.runtime?.scope.sessionId ||
 			next.runtime?.scope.presetId !== state.runtime?.scope.presetId
 		) {
+			pausedEditor =
+				pendingForkEditor &&
+				pendingForkEditor.projectId === next.projectId &&
+				sameSession(pendingForkEditor.destination, next.session)
+					? pendingForkEditor.editor
+					: undefined;
+			pendingForkEditor = undefined;
+			planReview = undefined;
+			terminalView = {};
+			document.getElementById("local-preview")?.remove();
 			gitInspection = {};
 			showGitDiff = false;
 		}
@@ -1555,11 +1591,22 @@ function handleResult(result: CommandResult): void {
 	// generic notice after the scope was reset.
 	if (result.commandId.startsWith("traces-")) return;
 	if (submitPending && result.commandId === submitPending.commandId) {
-		const { text, key, projectId, imageIds, taskId } = submitPending;
+		const { text, key, projectId, imageIds, taskId, edited } = submitPending;
 		submitPending = undefined;
 		if (result.ok && taskId) void markTaskStarted(projectId, taskId);
 		if (key && result.code === "unconfirmed")
 			unconfirmedSubmits.set(draftStorageKey(key, projectId), result.commandId);
+		if (edited) {
+			// This message did not come from the main draft. Never consume that
+			// draft, even if it happens to have the same text as the edit.
+			if (pausedEditor === edited) {
+				edited.busy = undefined;
+				if (result.ok) pausedEditor = undefined;
+				else edited.error = result.message ?? "发送未确认，请先检查最近消息。";
+			}
+			render();
+			return;
+		}
 		if (result.ok && projectId && key && imageIds?.length)
 			clearSentComposerAttachments(projectId, { presetId: key.presetId, sessionId: key.sessionId }, imageIds);
 		if (state.projectId !== projectId || !sameSession(key, draftKey)) {
@@ -1573,6 +1620,7 @@ function handleResult(result: CommandResult): void {
 			// Only clear the box when the user has not typed something newer while
 			// the turn was being admitted.
 			if (draft === text) {
+				references.clear(currentComposerAttachmentKey());
 				// The sent brief is no longer being edited; a follow-up message must
 				// not be written into its page copy.
 				if (key) releaseTaskDraftVisible(key);
@@ -2769,7 +2817,7 @@ function hydrateTranscript(): void {
 	send(command);
 }
 
-function submit(delivery?: "steer"): void {
+function submit(delivery?: "steer", filesChecked = false): void {
 	if (unconfirmedSubmit()) {
 		pushNotice("warning", "上次发送结果未确认，请先查看最近消息，核对后再发送。");
 		return;
@@ -2821,6 +2869,21 @@ function submit(delivery?: "steer"): void {
 		!canSend()
 	)
 		return;
+	{
+		const items = references.forDraft(currentComposerAttachmentKey(), draft);
+		const missing = items.find(
+			item => item.session && !state.sessions.some(known => sameSession(known.key, item.session)),
+		);
+		if (missing) {
+			pushNotice("warning", missing.label + " 当前不可见，请移除引用或重新选择。");
+			return;
+		}
+		const files = items.flatMap(item => (item.file ? [item.file] : []));
+		if (!filesChecked && files.length) {
+			void checkQuotedFiles(files, delivery);
+			return;
+		}
+	}
 	const command = submitCommand(
 		state,
 		text,
@@ -2922,21 +2985,127 @@ async function attachComposerImages(files: readonly File[]): Promise<void> {
 	}
 }
 
-function insertFileReferenceIntoDraft(relativePath: string): void {
-	const access = mainDraftEdit();
-	if (!state.projectId || !access.allowed) {
-		pushMainDraftBlocked(access, "请先接管控制并处理草稿冲突，再插入文件引用。");
-		return;
-	}
-	draft = insertFileReference(draft, relativePath);
-	draftDirty = true;
-	scheduleDraftSave();
-	fileReferenceMode = false;
-	closePanel();
-	pushNotice("info", `已插入文件引用 ${relativePath}。只会发送这个相对路径，不会自动附带文件正文或其他文件。`);
+function activeMention() {
+	if (referenceHidden || !mainDraftEdit().allowed || slashHelpOpen || parseWorkbenchSlash(draft)) return;
+	return mentionRange(draft, skillCursor);
+}
+
+function renderMentions(): string {
+	const mention = activeMention();
+	if (!mention || activePanel || previewSession || submitPending) return "";
+	return referenceMenu(
+		state.sessions.filter(item => !sameSession(item.key, state.session)),
+		mention.query,
+		referenceIndex,
+	);
+}
+
+function moveDraftCursor(caret: number): void {
 	const textarea = appRoot.querySelector<HTMLTextAreaElement>("#draft");
 	textarea?.focus({ preventScroll: true });
-	textarea?.setSelectionRange(draft.length, draft.length);
+	textarea?.setSelectionRange(caret, caret);
+}
+
+function insertReference(reference: DraftReference): void {
+	const access = mainDraftEdit();
+	const key = currentComposerAttachmentKey();
+	if (!key || !access.allowed || submitPending || composing || checkingReferences) {
+		pushMainDraftBlocked(access, "请先接管控制并处理草稿冲突，再插入引用。");
+		return;
+	}
+	if (draft.length + reference.literal.length + 2 > MAX_CHAT_MESSAGE_CHARS) {
+		pushNotice("warning", "引用后会超过消息长度上限，请缩短选段。");
+		return;
+	}
+	const inserted = references.insert(key, draft, reference, activeMention());
+	draft = inserted.text;
+	draftDirty = true;
+	skillCursor = inserted.caret;
+	referenceHidden = true;
+	scheduleDraftSave();
+	if (previewSession) closePreview();
+	if (activePanel === "files") closePanel();
+	sidebarOpen = false;
+	render();
+	moveDraftCursor(inserted.caret);
+}
+
+function quoteFile(): void {
+	const preview = filesView.preview;
+	const excerpt = selectionIn(appRoot.querySelector(".files-preview code"));
+	if (
+		!preview ||
+		preview.modifiedAt === undefined ||
+		preview.stale ||
+		!excerpt ||
+		!preview.content?.includes(excerpt)
+	) {
+		pushNotice("warning", "请在当前文件预览中选择要引用的文字。如果文件已变化，请先刷新。");
+		return;
+	}
+	insertReference({
+		...quoteReference(preview.path, excerpt),
+		file: { path: preview.path, modifiedAt: preview.modifiedAt, size: preview.size },
+	});
+}
+
+function removeReference(index: number): void {
+	const key = currentComposerAttachmentKey();
+	if (!key || !mainDraftEdit().allowed || composing || submitPending) return;
+	draft = references.remove(key, draft, index);
+	draftDirty = true;
+	skillCursor = draft.length;
+	scheduleDraftSave();
+	render();
+	moveDraftCursor(draft.length);
+}
+
+async function checkQuotedFiles(files: NonNullable<DraftReference["file"]>[], delivery?: "steer"): Promise<void> {
+	if (checkingReferences) return;
+	const { projectId, session, epoch, runtime } = state;
+	const original = draft;
+	const attachmentIds = composerAttachments.map(item => item.id);
+	const current = () =>
+		projectId === state.projectId &&
+		epoch === state.epoch &&
+		sameSession(session, state.session) &&
+		original === draft &&
+		runtime?.scope.generation === state.runtime?.scope.generation &&
+		runtime?.steeringRunId === state.runtime?.steeringRunId &&
+		runtime?.status === state.runtime?.status &&
+		composerAttachments.length === attachmentIds.length &&
+		composerAttachments.every((item, i) => item.id === attachmentIds[i]);
+	checkingReferences = true;
+	render();
+	try {
+		for (const file of files) {
+			const result = await awaitCommand(
+				manualCommand(
+					{ type: "files.preview", path: file.path, target: { kind: "workspace", projectId } },
+					"files-",
+				),
+			);
+			if (!current()) {
+				pushNotice("warning", "草稿或当前任务已变化，请重新核对后发送。");
+				return;
+			}
+			const fresh = result?.data?.preview as WorkspaceFilePreviewView | undefined;
+			if (
+				!result?.ok ||
+				!fresh ||
+				fresh.path !== file.path ||
+				fresh.modifiedAt !== file.modifiedAt ||
+				fresh.size !== file.size
+			) {
+				pushNotice("warning", file.path + " 已变化或无法读取。草稿仍保留，请移除旧摘录并重新选择。");
+				return;
+			}
+		}
+		if (current()) submit(delivery, true);
+	} finally {
+		checkingReferences = false;
+		render();
+	}
 }
 
 function answer(requestId: string, answer: GuiInteractionAnswer): void {
@@ -3233,6 +3402,243 @@ async function runGoalAction(action: "pause" | "resume" | "drop"): Promise<void>
 			action === "pause" ? "目标已暂停；计划、模式和预设控件已恢复。" : action === "resume" ? "目标已继续，已提交本轮续跑请求；需要下一轮时请先暂停目标，再点击继续。" : "目标已放弃。",
 		);
 	render();
+}
+
+let pausedEditor: PausedEditor | undefined;
+
+function latestForkSource(): string | undefined {
+	return state.transcript.findLast(entry => entry.forkable && !entry.streaming && entry.sourceId)?.sourceId;
+}
+
+function latestRequest(): TranscriptEntry | undefined {
+	return state.transcript.findLast(entry => entry.role === "user" && !entry.steering);
+}
+
+async function editSentRequest(entry: TranscriptEntry): Promise<void> {
+	const session = state.session;
+	const projectId = state.projectId;
+	if (
+		!session ||
+		!projectId ||
+		pausedEditor ||
+		entry !== latestRequest() ||
+		!mainDraftEdit().allowed ||
+		submitPending ||
+		isRunning(state)
+	)
+		return;
+	const images = entry.images ?? [];
+	const editor = new PausedEditor({ id: entry.id, text: entry.text, imageCount: images.length }, "sent");
+	pausedEditor = editor;
+	if (entry.truncated) editor.busy = "loading";
+	render();
+	const current = () =>
+		pausedEditor === editor && sameSession(session, state.session) && projectId === state.projectId;
+	try {
+		if (entry.truncated) {
+			if ((entry.totalLength ?? 0) > MAX_CHAT_MESSAGE_CHARS) throw new Error("原请求过长，请引用需要的段落。");
+			const fetched = await fetchEntryText(session, entry, 0, current);
+			if (!current()) return;
+			if (!fetched || fetched.text.length > MAX_CHAT_MESSAGE_CHARS)
+				throw new Error("无法载入完整原文，请引用需要的段落。");
+			editor.text = fetched.text;
+		}
+		const original: ImageAttachmentWire[] = [];
+		for (const image of images) {
+			if (!image.available || !entry.sourceId) throw new Error("原图尚未保存或已不可用，未载入不完整的请求。");
+			const result = await awaitCommand(
+				manualCommand(
+					{
+						type: "attachments.read",
+						target: { kind: "workspace", projectId },
+						session,
+						sourceId: entry.sourceId,
+						imageIndex: image.imageIndex,
+					},
+					"attachment-",
+				),
+			);
+			if (!current()) return;
+			const originalImage = (result?.data?.attachment as { image?: AttachmentImageWire } | undefined)?.image;
+			const prefix = originalImage && "data:" + originalImage.mimeType + ";base64,";
+			if (!result?.ok || !originalImage || !prefix || !originalImage.dataUrl.startsWith(prefix))
+				throw new Error(result?.message ?? "图片读取失败，未载入不完整的请求。");
+			original.push({ mimeType: originalImage.mimeType, data: originalImage.dataUrl.slice(prefix.length) });
+		}
+		if (!sameEntryText(entry, latestRequest())) throw new Error("最近请求已变化，请重新选择。");
+		editor.load(original, images.length);
+		render();
+		appRoot.querySelector<HTMLTextAreaElement>("#edited-request")?.focus();
+	} catch (error) {
+		if (!current()) return;
+		pausedEditor = undefined;
+		pushNotice("warning", error instanceof Error ? error.message : "原请求读取失败。");
+		render();
+	}
+}
+
+function sendEditedRequest(editor: PausedEditor): void {
+	if (editor !== pausedEditor || editor.kind !== "sent" || editor.busy || composing || submitPending || !canSend())
+		return;
+	const images = editor.images.map(imageAttachmentWire);
+	const command = submitCommand(state, editor.text, context(), undefined, images.length ? images : undefined);
+	if (
+		switchingSession ||
+		isRunning(state) ||
+		state.runtime?.reviewRunning ||
+		modelChangePending ||
+		!mainDraftEdit().allowed
+	)
+		editor.error = "请先处理主草稿冲突并等待当前任务完成。";
+	else if (unconfirmedSubmit()) editor.error = "上次发送未确认，请先核对历史。";
+	else if (editor.images.length && !currentModelSupportsImages()) editor.error = "当前模型不支持图片。";
+	else if (parseWorkbenchSlash(editor.text) || /^\s*\$\S/.test(editor.text))
+		editor.error = "命令和技能请在主输入框单独发起。";
+	else if (!command) editor.error = "请输入消息或添加图片。";
+	else if (send(command)) {
+		editor.busy = "saving";
+		editor.error = undefined;
+		submitPending = {
+			commandId: command.commandId,
+			text: editor.text,
+			key: draftKey,
+			projectId: state.projectId,
+			edited: editor,
+		};
+	}
+	render();
+}
+
+let pendingForkEditor: { editor: PausedEditor; projectId: string; destination: SessionKey } | undefined;
+
+async function forkEditedRequest(editor: PausedEditor): Promise<void> {
+	const source = latestForkSource();
+	const session = state.session;
+	const projectId = state.projectId;
+	if (
+		!session ||
+		!source ||
+		!projectId ||
+		editor !== pausedEditor ||
+		editor.kind !== "sent" ||
+		composing ||
+		editor.busy
+	)
+		return;
+	// The original draft remains owned by the old session. Only this independent
+	// buffer may follow a successful, explicitly requested fork.
+	pausedEditor = undefined;
+	const destination = await forkSession(session, source);
+	if (!canSend() || projectId !== state.projectId || pausedEditor) return;
+	if (!destination) {
+		if (sameSession(session, state.session)) pausedEditor = editor;
+	} else if (sameSession(destination, state.session)) pausedEditor = editor;
+	else if (sameSession(session, state.session)) pendingForkEditor = { editor, projectId, destination };
+	render();
+}
+
+async function openPausedEditor(id: string): Promise<void> {
+	const target = state.runtime?.scope;
+	const item = state.runtime?.pausedMessages?.find(entry => entry.id === id);
+	if (!target || !item || !canSend() || switchingSession || pausedEditor || draftPausedInFlight.has(id)) return;
+	const editor = new PausedEditor(item);
+	pausedEditor = editor;
+	render();
+	if (item.imageCount) {
+		const result = await awaitCommand(manualCommand({ type: "chat.paused.read", target, pauseId: id }));
+		if (pausedEditor !== editor) return;
+		try {
+			if (!result?.ok) throw new Error(result?.message ?? "暂停附件读取失败，请重试。");
+			editor.load(result.data?.images as ImageAttachmentWire[], item.imageCount);
+		} catch (error) {
+			pausedEditor = undefined;
+			pushNotice("warning", error instanceof Error ? error.message : "无法读取暂停附件。");
+		}
+		render();
+	}
+	appRoot.querySelector<HTMLTextAreaElement>("#paused-text")?.focus();
+}
+
+async function savePausedEditor(editor: PausedEditor): Promise<void> {
+	const target = state.runtime?.scope;
+	if (editor !== pausedEditor || editor.busy || !canSend() || !target || composing) return;
+	if (!editor.text.trim() && !editor.images.length) {
+		editor.error = "请输入消息或添加图片。";
+		render();
+		return;
+	}
+	editor.busy = "saving";
+	editor.error = undefined;
+	render();
+	const result = await awaitCommand(
+		manualCommand({
+			type: "chat.paused.edit",
+			target,
+			pauseId: editor.id,
+			text: editor.text,
+			...(editor.images.length ? { images: editor.images.map(imageAttachmentWire) } : {}),
+		}),
+	);
+	if (editor !== pausedEditor) return;
+	editor.busy = undefined;
+	if (result?.ok) pausedEditor = undefined;
+	else editor.error = result?.message ?? "保存结果未确认，请先核对暂停列表。";
+	render();
+}
+
+function bindPausedEditor(): void {
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-edit-paused]"))
+		button.addEventListener("click", () => void openPausedEditor(button.dataset.editPaused!));
+	const editor = pausedEditor;
+	if (!editor) return;
+	const field = appRoot.querySelector<HTMLTextAreaElement>(
+		editor.kind === "sent" ? "#edited-request" : "#paused-text",
+	);
+	if (!field) return;
+	field.addEventListener("input", () => {
+		editor.text = field.value;
+	});
+	field.addEventListener("compositionstart", () => {
+		composing = true;
+	});
+	field.addEventListener("compositionend", () => {
+		composing = false;
+		editor.text = field.value;
+		if (renderPending) {
+			renderPending = false;
+			render();
+		}
+	});
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-paused-remove]"))
+		button.addEventListener("click", () => {
+			if (pausedEditor !== editor || editor.busy) return;
+			editor.images.splice(Number(button.dataset.pausedRemove), 1);
+			render();
+		});
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-paused-pick]")) {
+		const index = Number(button.dataset.pausedPick);
+		const picker = appRoot.querySelector<HTMLInputElement>(`[data-paused-replace="${index}"]`)!;
+		button.addEventListener("click", () => picker.click());
+		picker.addEventListener("change", () => {
+			const file = picker.files?.[0];
+			if (pausedEditor !== editor || !file || editor.busy) return;
+			const pending = editor.attach(file, index);
+			render();
+			void pending.then(() => {
+				if (pausedEditor !== editor) return;
+				render();
+				appRoot.querySelector<HTMLButtonElement>("[data-paused-save]")?.focus();
+			});
+		});
+	}
+	appRoot.querySelector("[data-paused-cancel]")?.addEventListener("click", () => {
+		if (pausedEditor !== editor || editor.busy === "saving") return;
+		pausedEditor = undefined;
+		render();
+	});
+	appRoot.querySelector("[data-editor-send]")?.addEventListener("click", () => sendEditedRequest(editor));
+	appRoot.querySelector("[data-editor-fork]")?.addEventListener("click", () => void forkEditedRequest(editor));
+	appRoot.querySelector("[data-paused-save]")?.addEventListener("click", () => void savePausedEditor(editor));
 }
 
 async function resumePaused(id: string): Promise<void> {
@@ -3754,6 +4160,12 @@ function render(): void {
 	// Losing the lease (takeover, disconnect, expired credential) while the
 	// full-access confirmation is open must remove the doomed confirm action.
 	if (permissionConfirm && !canSend()) permissionConfirm = undefined;
+	if (
+		pausedEditor &&
+		(!control ||
+			(pausedEditor.kind === "paused" && !state.runtime?.pausedMessages?.some(item => item.id === pausedEditor?.id)))
+	)
+		pausedEditor = undefined;
 	// Drop deny-with-reason drafts once their request is settled so a re-used
 	// request id cannot resurrect a stale explanation.
 	if (denyReasonOpen.size || denyReasonDrafts.size) {
@@ -3906,7 +4318,7 @@ function render(): void {
 	const newQuestion = [...appRoot.querySelectorAll<HTMLElement>("[data-question-form]")].find(
 		form => !previousQuestions.has(form.dataset.questionForm),
 	);
-	if (newQuestion && canSend())
+	if (newQuestion && !previewSession && canSend())
 		newQuestion.querySelector<HTMLInputElement>("input.free-answer")?.focus({ preventScroll: true });
 	syncDrawerFocus();
 	syncSideWorkPoll();
@@ -4091,7 +4503,7 @@ async function switchWorkspace(path: string, session?: SessionKey): Promise<void
 	const projectId = state.projectId;
 	if (!projectId || !canSend() || switchingSession || workspaceLoading || composing) return;
 	if (presetSwitchBlocked()) {
-		pushNotice("warning", pausedMessageCount() ? pausedSwitchNotice() : "会话空闲后可切换工作区。");
+		pushNotice("warning", pausedSwitchBlocked() ? pausedSwitchNotice() : "会话空闲后可切换工作区。");
 		return;
 	}
 	switchingSession = true;
@@ -4511,7 +4923,7 @@ async function jumpToFile(raw: string, options: { notifyFailure?: boolean } = {}
 	render();
 }
 
-async function inspectGit(action: "diff" | "review" | "cancel"): Promise<void> {
+async function inspectGit(action: "diff" | "review" | "cancel" | "history"): Promise<void> {
 	const target = state.runtime?.scope;
 	if (!target || !canSend() || switchingSession || changesPanel.restorePending) return;
 	const view = gitInspection;
@@ -4524,35 +4936,133 @@ async function inspectGit(action: "diff" | "review" | "cancel"): Promise<void> {
 		}
 		return;
 	}
+	if (view.pending) return;
+	const base = view.base?.trim() ?? "";
+	if (action !== "history" && !validGitBase(base)) {
+		pushNotice("warning", "本地基准最多 512 个字符，不能包含控制字符。");
+		return;
+	}
 	if (
-		view.pending ||
-		(action === "review" && (view.review || state.runtime?.reviewRunning || !view.diff?.patch || isRunning(state)))
+		action === "review" &&
+		(view.review ||
+			state.runtime?.reviewRunning ||
+			!view.diff?.patch ||
+			isRunning(state) ||
+			base !== view.previewBase ||
+			view.checkComment)
 	)
 		return;
 	showGitDiff = true;
 	view.pending = action;
 	view.error = undefined;
-	view.review = undefined;
-	if (action === "diff") view.diff = undefined;
+	if (action === "history") view.historyOpen = true;
+	if (action === "diff") {
+		// Keep the prior report readable even if the new preview fails.
+		view.previous = view.review ?? view.previous;
+		view.review = undefined;
+		view.diff = undefined;
+		view.file = undefined;
+		view.previewBase = base;
+		view.checkComment = !!view.comment?.trim();
+	}
 	render();
-	const command =
-		action === "diff"
-			? manualCommand({ type: "project.diff", target })
-			: manualCommand({ type: "project.review", target, snapshotId: view.diff?.id, confirmed: true });
+	const range = {
+		...(base ? { base } : {}),
+		...(view.excludedPaths?.length ? { excludedPaths: view.excludedPaths } : {}),
+	};
+	const command = manualCommand(
+		action === "history"
+			? { type: "project.review.history", target }
+			: action === "diff"
+				? { type: "project.diff", target, ...range }
+				: {
+						type: "project.review",
+						target,
+						...range,
+						snapshotId: view.diff?.id,
+						confirmed: true,
+						...(view.comment?.trim() ? { comment: view.comment.trim() } : {}),
+					},
+		"changes-",
+	);
 	const result = await awaitCommand(command, 120_000);
 	if (view !== gitInspection) return;
 	view.pending = undefined;
 	if (!result?.ok) view.error = result?.message ?? "未收到结果，请核实当前任务状态。";
+	else if (action === "history") view.history = result.data?.reviews as GitInspection["history"];
 	else if (action === "diff") view.diff = result.data?.diff as GitInspection["diff"];
-	else view.review = result.data?.review as GitInspection["review"];
+	else {
+		view.review = result.data?.review as GitInspection["review"];
+		view.comment = undefined;
+		view.history = undefined;
+		view.historyOpen = false;
+	}
 	render();
 }
 
-function openGitDiff(review: boolean): void {
+function openGitDiff(review: boolean, base: string): void {
 	if (changesPanel.restorePending || !canSend()) return;
 	showGitDiff = true;
 	openWorkbenchPanel("changes", "draft");
-	if (!gitInspection.pending && !(review && gitInspection.review)) void inspectGit("diff");
+	if (gitInspection.pending) return;
+	if (review && base === "--history") {
+		void inspectGit("history");
+		return;
+	}
+	gitInspection.base = base;
+	gitInspection.historyOpen = false;
+	void inspectGit("diff");
+}
+
+function bindGitInspection(): void {
+	const view = gitInspection;
+	const base = appRoot.querySelector<HTMLInputElement>("#git-base");
+	if (!base) return;
+	base.addEventListener("input", () => {
+		view.base = base.value;
+		const confirm = appRoot.querySelector<HTMLButtonElement>("#review-confirm");
+		if (confirm)
+			confirm.disabled =
+				view.previewBase !== base.value.trim() ||
+				!!view.checkComment ||
+				!!view.pending ||
+				!canSend() ||
+				!!state.runtime?.reviewRunning ||
+				isRunning(state) ||
+				switchingSession;
+	});
+	base.addEventListener("keydown", event => {
+		if (!event.isComposing && event.key === "Enter") {
+			event.preventDefault();
+			void inspectGit("diff");
+		}
+	});
+	const comment = appRoot.querySelector<HTMLTextAreaElement>("#git-comment");
+	comment?.addEventListener("input", () => {
+		view.comment = comment.value;
+	});
+	const quote = appRoot.querySelector<HTMLButtonElement>("#git-quote");
+	quote?.addEventListener("mousedown", event => event.preventDefault());
+	quote?.addEventListener("click", () => {
+		const selected = window.getSelection?.();
+		const patch = appRoot.querySelector("#git-patch");
+		if (
+			!comment ||
+			!selected?.toString().trim() ||
+			!patch?.contains(selected.anchorNode) ||
+			!patch.contains(selected.focusNode)
+		) {
+			pushNotice("warning", "请先在本次差异中选中要引用的文字。");
+			return;
+		}
+		const next = [comment.value, view.file, selected.toString()].filter(Boolean).join("\n");
+		if (next.length > 4000) {
+			pushNotice("warning", "附言最多 4000 字，请缩短选段。");
+			return;
+		}
+		view.comment = comment.value = next;
+		comment.focus();
+	});
 }
 
 async function loadChanges(previewLatest = false): Promise<void> {
@@ -4668,10 +5178,10 @@ async function restoreChangeSelection(turn: string, path?: string): Promise<void
 	render();
 }
 
-async function forkSession(session: SessionKey, sourceId?: string): Promise<void> {
+async function forkSession(session: SessionKey, sourceId?: string): Promise<SessionKey | undefined> {
 	const projectId = state.projectId;
 	if (!projectId || !canSend() || switchingSession || presetSwitchBlocked()) {
-		if (pausedMessageCount()) pushNotice("warning", "当前会话还有已暂停的消息；请先继续或丢弃，再创建分支。");
+		if (pausedSwitchBlocked()) pushNotice("warning", pausedSwitchNotice());
 		return;
 	}
 	switchingSession = true;
@@ -4696,7 +5206,8 @@ async function forkSession(session: SessionKey, sourceId?: string): Promise<void
 			sessionForm = undefined;
 			showArchivedSessions = false;
 			sidebarOpen = false;
-			pushNotice("success", "已打开分支会话。");
+			pushNotice("success", "已打开分支会话。仅复制对话，文件仍在同一个工作目录。");
+			return result.data?.session as SessionKey | undefined;
 		} else pushNotice("warning", result?.message ?? "分支创建结果未确认，请检查会话列表。");
 	} finally {
 		switchingSession = false;
@@ -5029,11 +5540,61 @@ function noticeScopeLabel(item: Notice): string {
 	return `${project} · ${conversation}`;
 }
 
+async function openPlan(id = state.runtime?.latestPlan?.id): Promise<void> {
+	const target = state.runtime?.scope;
+	if (!id || !target || !canSend() || switchingSession) return;
+	const view: PlanReview = { pending: "reading" };
+	planReview = view;
+	render();
+	const result = await awaitCommand(manualCommand({ type: "plan.read", id, target }));
+	if (view !== planReview) return;
+	view.pending = undefined;
+	if (result?.ok && result.data?.document) {
+		view.document = result.data.document as PlanReview["document"];
+		view.versions = result.data.versions as PlanReview["versions"];
+	} else view.error = result?.message ?? "读取失败，请重新打开计划。";
+	render();
+	document.getElementById("plan-document")?.focus();
+}
+
+async function executeReviewedPlan(): Promise<void> {
+	const view = planReview;
+	const runtime = state.runtime;
+	const id = view?.document?.id;
+	if (
+		!view ||
+		view.pending ||
+		view.error ||
+		!id ||
+		!runtime?.plan ||
+		runtime.latestPlan?.id !== id ||
+		!canSend() ||
+		switchingSession ||
+		isRunning(state)
+	)
+		return;
+	view.pending = "executing";
+	render();
+	const result = await awaitCommand(
+		manualCommand({ type: "plan.execute", id, confirmed: true, target: runtime.scope }),
+	);
+	if (view !== planReview) return;
+	if (result?.ok) planReview = undefined;
+	else {
+		view.pending = undefined;
+		view.error = result?.message ?? "未收到回执，请核对对话和任务状态。";
+	}
+	render();
+}
+
 function runningInputHint(): string {
 	if (state.runtime?.chatWorkRunning) return "正在处理聊天派单，主任务暂不接收消息。草稿未排队，按 Esc 可停止派单。";
 	const queue = terminalKeys ? "Ctrl+Q" : "Enter";
 	if (!state.runtime?.steeringRunId) return `Esc 停止 · ${queue} 排队（当前任务结束后） · 当前步骤暂不接收引导`;
-	return runInputHint({ stop: "Esc", steer: terminalKeys ? "Enter" : "Ctrl/⌘+Enter", queue });
+	return (
+		(terminalKeys ? "终端键位 · " : "工作台键位 · ") +
+		runInputHint({ stop: "Esc", steer: terminalKeys ? "Enter" : "Ctrl/⌘+Enter", queue })
+	);
 }
 
 function shell(): string {
@@ -5152,34 +5713,46 @@ function shell(): string {
 				runtime?.pausedMessages?.length
 					? `<section class="message-queue paused-queue" aria-label="已暂停的消息">
 				<strong>已暂停${runtime.stopUnconfirmed ? "（停止未确认）" : ""} · 待你决定 · ${runtime.pausedMessages.length}</strong>
-				<p class="paused-hint">${runtime.stopUnconfirmed ? "停止未确认，回答可能仍在运行。" : ""}这些消息不会自动执行。继续会把该消息作为新消息发送${isRunning(state) ? "（排在当前回答之后）" : ""}；转为草稿只放回输入框，不发送。暂停项与图片保存在本机会话目录的 paused-messages.json 中，每个会话最多保存 20 条、合计 32 MiB。超出部分仅保留在当前进程中，重启后无法恢复。已保存的消息重启后仍保持暂停，继续、丢弃或删除会话后清除。</p>
+				<p class="paused-hint">${runtime.stopUnconfirmed ? "停止未确认，回答可能仍在运行。" : ""}这些消息不会自动执行。继续会把该消息作为新消息发送${isRunning(state) ? "（排在当前回答之后）" : ""}；编辑后仍暂停，原输入框草稿保持不变。暂停项与图片保存在本机会话目录的 paused-messages.json 中，每个会话最多保存 20 条、合计 32 MiB。超出部分仅保留在当前进程中，重启后无法恢复。已保存的消息重启后仍保持暂停，继续、丢弃或删除会话后清除。</p>
 				<ul>${runtime.pausedMessages
-					.map(
-						item => `<li data-paused-id="${esc(item.id)}">
-					<div class="paused-content"><span class="paused-label">${item.queue === "steer" ? "引导未送达" : "后续已暂停"}</span><span class="paused-text">${esc(item.text)}</span>${item.imageCount ? `<span>含 ${item.imageCount} 张图片，继续会保留图片。文字草稿不支持图片。</span>` : ""}</div>
-					<div class="paused-actions"><button type="button" data-resume-paused="${esc(item.id)}" ${canSend() ? "" : "disabled"}>继续</button><button type="button" data-draft-paused="${esc(item.id)}" ${canSend() && !item.imageCount && !taskDraftChoicePending() && !draftConflict && !draftConflictRead && !draftNeedsServer ? "" : "disabled"}>转为草稿</button><button type="button" data-discard-paused="${esc(item.id)}" ${canSend() ? "" : "disabled"}>丢弃</button></div>
+					.map(item =>
+						pausedEditor?.kind === "paused" && pausedEditor.id === item.id
+							? `<li data-paused-id="${esc(item.id)}">${pausedEditor.render()}</li>`
+							: `<li data-paused-id="${esc(item.id)}">
+					<div class="paused-content"><span class="paused-label">${item.queue === "steer" ? "引导未送达" : "后续已暂停"}${item.memoryOnly ? " · 尚未保存，切换前请先处理" : ""}</span><span class="paused-text">${esc(item.text)}</span>${item.imageCount ? `<span>含 ${item.imageCount} 张图片</span>` : ""}</div>
+					<div class="paused-actions">
+						<button type="button" data-resume-paused="${esc(item.id)}" ${canSend() && !pausedEditor ? "" : "disabled"}>继续</button>
+						<button type="button" data-edit-paused="${esc(item.id)}" ${canSend() && !pausedEditor ? "" : "disabled"}>编辑${item.imageCount ? "及换图" : ""}</button>
+						${item.imageCount ? "" : `<button type="button" data-draft-paused="${esc(item.id)}" ${canSend() && !pausedEditor && !taskDraftChoicePending() && !draftConflict && !draftConflictRead && !draftNeedsServer ? "" : "disabled"}>转为草稿</button>`}
+						<button type="button" data-discard-paused="${esc(item.id)}" ${canSend() && !pausedEditor ? "" : "disabled"}>丢弃</button>
+					</div>
 				</li>`,
 					)
 					.join("")}</ul>
 				${
-					runtime.pausedMessages.length > 1
+					runtime.pausedMessages.length > 1 && !pausedEditor
 						? `<div class="paused-bulk"><button type="button" data-resume-all-paused ${canSend() ? "" : "disabled"}>全部继续</button><button type="button" data-discard-all-paused ${canSend() ? "" : "disabled"}>全部丢弃</button></div>`
 						: ""
 				}
 			</section>`
 					: ""
 			}
+			${pausedEditor?.kind === "sent" ? `<section class="message-queue paused-queue">${pausedEditor.render(!!latestForkSource())}</section>` : ""}
 			${renderRuntimeStrip()}
 			<form class="composer" id="composer">
 				${renderWorkbenchCommands()}
 				${renderSkills()}
+				${renderMentions()}
+				${checkingReferences ? '<p class="run-input-hint" role="status">正在核对摘录来源…</p>' : ""}
+				${references.render(currentComposerAttachmentKey(), draft, !mainDraftEdit().allowed || !!submitPending)}
 				${renderDraftConflict()}
+				${runtime?.latestPlan && planReview ? renderPlanReview(planReview, runtime.latestPlan, runtime.plan, canSend() && !running && !runtime.reviewRunning && !switchingSession && !submitPending && !goalBlocksControls) : ""}
 				${renderTaskDraftChoice()}
 				${control === false ? `<p class="readonly-explanation" role="note">当前页只读：输入框不可编辑，审批和回答也需先<button type="button" data-take-control>接管控制</button>。历史、搜索和文件预览仍可查看。</p>` : ""}
 				${renderComposerImages()}
 				<textarea id="draft" rows="2" aria-label="输入任务" aria-autocomplete="list" ${!state.session || mainDraftEdit({ allowUnclaimed: true }).readonly ? "readonly" : ""}
-					aria-controls="${visibleWorkbenchCommands().length ? "slash-list" : "skill-list"}"
-					placeholder="${control === false ? "只读窗口；接管控制后可输入" : "输入任务，/ 命令，$ 技能，Shift+Enter 换行"}"></textarea>
+					aria-controls="${visibleWorkbenchCommands().length ? "slash-list" : activeMention() ? "reference-list" : "skill-list"}"
+					placeholder="${control === false ? "只读窗口；接管控制后可输入" : "输入任务，@ 引用，/ 命令，$ 技能，Shift+Enter 换行"}"></textarea>
 				${runtime?.reviewRunning ? `<div class="run-input-hint" role="status">正在只读审查，草稿暂不发送。${canSend() ? '<button type="button" id="stop-review">取消审查</button>' : ""}</div>` : ""}
 				${taskStartIntent && !running && !submitPending && mainDraftEdit().allowed ? '<p class="run-input-hint" id="task-start-hint" role="status" hidden></p>' : ""}
 				${running && canSend() ? `<p class="run-input-hint" id="run-input-hint" role="note">${esc(runningInputHint())}</p>` : ""}
@@ -5188,6 +5761,7 @@ function shell(): string {
 					${renderPermissionControl()}
 					<div class="composer-actions">
 						<button type="button" id="insert-file" aria-expanded="${activePanel === "files" && fileReferenceMode}" ${mainDraftEdit().allowed ? "" : "disabled"}>插入文件</button>
+						${runtime?.latestPlan ? `<button type="button" id="open-plan" ${!canSend() || switchingSession || planReview?.pending ? "disabled" : ""}>${runtime.latestPlan.started || !runtime.plan ? "查看计划" : "审阅计划"} · v${runtime.latestPlan.version}</button>` : ""}
 						<button type="button" id="open-history" ${state.session && canRead() && !previewCommand ? "" : "disabled"}>历史消息</button>
 						<button type="button" id="find-in-session" aria-keyshortcuts="Control+F Meta+F" ${state.session && canRead() ? "" : "disabled"}>查找本会话</button>
 						${runtime?.jobs.length ? `<button type="button" id="open-job-logs" data-panel="jobs" aria-expanded="${activePanel === "jobs"}">命令日志</button>` : ""}
@@ -5197,7 +5771,7 @@ function shell(): string {
 					<div class="composer-send">
 						<span class="draft-status">${draftConflict ? "请先处理草稿冲突" : control !== true && draftDirty ? "草稿仅保存在本标签页（未接管）" : draftStatus === "saved" ? "草稿已保存" : draftStatus === "saving" ? "保存中…" : draftStatus === "failed" ? "草稿尚未保存" : ""}</span>
 						${running && runtime?.steeringRunId && !runtime.chatWorkRunning ? `<button type="button" id="steer-current-task" aria-keyshortcuts="${terminalKeys ? "Enter" : "Control+Enter Meta+Enter"}" title="在当前任务的下一次可接收时机应用这条消息" ${canSend() && !unconfirmedSubmit() && !submitPending && !switchingSession && !modelChangePending && !draftConflict && !taskDraftChoicePending() ? "" : "disabled"}>引导当前任务</button>` : ""}
-						<button type="submit" class="primary" ${runtime && canSend() && !unconfirmedSubmit() && !submitPending && !switchingSession && !modelChangePending && !runtime.reviewRunning && !runtime.chatWorkRunning && !draftConflict && !taskDraftChoicePending() ? "" : "disabled"}>${submitPending ? "发送中…" : runtime?.reviewRunning ? "审查中" : runtime?.chatWorkRunning ? "正在处理聊天派单" : running ? "排队发送" : "发送"}</button>
+						<button type="submit" class="primary" aria-keyshortcuts="${running && terminalKeys ? "Control+Q" : "Enter"}" title="${running ? (terminalKeys ? "Ctrl+Q" : "Enter") + " · 当前任务结束后发送" : "Enter 发送"}" ${runtime && canSend() && !unconfirmedSubmit() && !submitPending && !switchingSession && !modelChangePending && !runtime.reviewRunning && !runtime.chatWorkRunning && !draftConflict && !taskDraftChoicePending() ? "" : "disabled"}>${submitPending ? "发送中…" : runtime?.reviewRunning ? "审查中" : runtime?.chatWorkRunning ? "正在处理聊天派单" : running ? "排队发送" : "发送"}</button>
 					</div>
 				</div>
 			</form>
@@ -5229,7 +5803,7 @@ function renderSession(item: WorkbenchState["sessions"][number]): string {
 	</button>${
 		active
 			? ""
-			: `<button type="button" class="session-continue" data-continue-preset="${esc(item.key.presetId)}" data-continue-session="${esc(item.key.sessionId)}" aria-label="继续会话 ${esc(item.title)}" title="${cannotContinue ? "当前会话忙；点标题可先预览历史" : "继续这个会话"}" ${cannotContinue ? "disabled" : ""}>继续</button>`
+			: `<button type="button" class="session-continue" data-continue-preset="${esc(item.key.presetId)}" data-continue-session="${esc(item.key.sessionId)}" aria-label="继续会话 ${esc(item.title)}" title="${cannotContinue ? "当前会话忙；点标题可先预览和起草" : "继续这个会话"}" ${cannotContinue ? "disabled" : ""}>继续</button>`
 	}<button type="button" class="session-menu-button" id="${esc(id)}-menu" data-manage-preset="${esc(item.key.presetId)}" data-manage-session="${esc(item.key.sessionId)}" aria-label="管理会话 ${esc(item.title)}" aria-expanded="${menuOpen}" ${canSend() ? "" : "disabled"}>⋯</button></div>
 	${menuOpen ? renderSessionActions(item, active) : ""}</li>`;
 }
@@ -5276,6 +5850,7 @@ function renameSession(key: SessionKey): void {
 }
 
 function forgetLocalSessionCopies(projectId: string, key: SessionKey): boolean {
+	references.clear(composerDraftKey(projectId, key));
 	unconfirmedSubmits.delete(draftStorageKey({ ...key, channelId: "main" }, projectId));
 	const draftPrefix = "my-agent-draft:";
 	const keys = new Set(unsavedDrafts.keys());
@@ -5379,12 +5954,11 @@ function forgetLocalSessionCopies(projectId: string, key: SessionKey): boolean {
 async function organizeSession(key: SessionKey, action: SessionOrganizationAction): Promise<void> {
 	const projectId = state.projectId;
 	if (!projectId || !canSend() || sessionOrganizationPending || switchingSession) return;
-	if (action.kind === "delete" && pausedMessageCount()) {
-		pushNotice("warning", "当前会话还有已暂停的消息；请先继续或丢弃，再删除会话。");
+	const command = organizeSessionCommand(state, key, action, context());
+	if (!command) {
+		if (action.kind === "delete") pushNotice("warning", "该会话还有已暂停的消息；请先继续或丢弃，再删除会话。");
 		return;
 	}
-	const command = organizeSessionCommand(state, key, action, context());
-	if (!command) return;
 	const deletingActive = action.kind === "delete" && sameSession(state.session, key);
 	sessionOrganizationPending = true;
 	if (deletingActive) switchingSession = true;
@@ -5426,6 +6000,131 @@ function renderSessionTasks(session: SessionKey | undefined): string {
 	</div>`;
 }
 
+function sideDraftMarkup(session: SessionKey): string {
+	const key = mainDraftKey(session);
+	const storage = draftStorageKey(key);
+	const owner = state.sessions.find(item => sameSession(item.key, state.session))?.title ?? "当前会话";
+	return renderPreviewDraft({
+		owner,
+		pending: runtimePending(state).length,
+		busy: presetSwitchBlocked(),
+		canEdit: canSend() && !switchingSession,
+		saving: previewSaves.has(storage),
+		feedback: previewFeedback?.key === storage ? previewFeedback.message : undefined,
+		local: localDraft(key),
+		serverText: draftFor(state, key) ?? "",
+		serverRevision: state.ui?.revision ?? 0,
+	});
+}
+
+async function savePreviewDraft(session: SessionKey): Promise<void> {
+	const project = state.projectId;
+	const key = mainDraftKey(session);
+	const storage = draftStorageKey(key);
+	const local = localDraft(key);
+	if (
+		!project ||
+		!canSend() ||
+		sameSession(session, state.session) ||
+		switchingSession ||
+		composing ||
+		previewSaves.has(storage)
+	)
+		return;
+	if (!local) {
+		previewFeedback = { key: storage, message: "没有尚未保存的修改。" };
+		render();
+		return;
+	}
+	const decision = decideDraftTakeover({
+		local,
+		serverText: draftFor(state, key) ?? "",
+		serverRevision: state.ui?.revision ?? 0,
+	});
+	if (decision.kind === "conflict") return;
+	if (decision.kind === "adopt-server") {
+		cacheDraft(key);
+		previewFeedback = { key: storage, message: "已保存到此会话。" };
+		render();
+		return;
+	}
+	const command = uiSaveCommand(state, { drafts: [{ key, text: local.text || null }] }, context());
+	if (!command) return;
+	previewSaves.add(storage);
+	render();
+	try {
+		const reply = await awaitCommand(command, 4000);
+		if (state.projectId !== project) return;
+		const read = reply?.code === "conflict" && canRead() ? uiReadCommand(state, context()) : undefined;
+		const result = read ? await awaitCommand(read, 4000) : reply;
+		if (state.projectId !== project) return;
+		const ui = result?.ok ? (result.data?.ui as WorkbenchState["ui"]) : undefined;
+		if (ui && acceptDraftUiRevision(project, state.projectId, ui.revision, state.ui?.revision ?? 0)) {
+			state = { ...state, ui };
+			if (draftDirty) noteServerDraftChange();
+			else syncDraftFromServer();
+		}
+		if (reply?.ok && ui && (draftFor(state, key) ?? "") === local.text) {
+			if (localDraft(key, project)?.text === local.text) cacheDraft(key, undefined, undefined, project);
+			previewFeedback = { key: storage, message: "已保存到此会话。" };
+		} else previewFeedback = { key: storage, message: "保存未确认，已暂存在本页。请核对版本后重试。" };
+	} finally {
+		previewSaves.delete(storage);
+		render();
+	}
+}
+
+function bindPreviewDraft(): void {
+	const field = appRoot.querySelector<HTMLTextAreaElement>("#preview-draft");
+	const session = previewSession;
+	const project = state.projectId;
+	if (!field || !session || !project || sameSession(session, state.session)) return;
+	const key = mainDraftKey(session);
+	const local = localDraft(key, project);
+	const serverText = draftFor(state, key) ?? "";
+	const serverRevision = state.ui?.revision ?? 0;
+	const decision = decideDraftTakeover({ local, serverText, serverRevision });
+	field.value = decision.kind === "conflict" ? decision.local.text : decision.text;
+	const base =
+		local && (decision.kind === "keep-local" || decision.kind === "conflict")
+			? { text: local.baseText, revision: local.baseRevision }
+			: { text: serverText, revision: serverRevision };
+	const store = () => {
+		if (
+			!appRoot.contains(field) ||
+			field.readOnly ||
+			project !== state.projectId ||
+			sameSession(session, state.session)
+		)
+			return;
+		previewFeedback = undefined;
+		cacheDraft(key, field.value, base, project);
+		const status = document.getElementById("preview-draft-status");
+		if (status && decision.kind !== "conflict") status.textContent = "已暂存在本页";
+	};
+	field.addEventListener("input", store);
+	field.addEventListener("compositionstart", () => {
+		composing = true;
+	});
+	field.addEventListener("compositionend", () => {
+		composing = false;
+		store();
+		if (renderPending) {
+			renderPending = false;
+			render();
+		}
+	});
+	appRoot.querySelector("#save-preview-draft")?.addEventListener("click", () => void savePreviewDraft(session));
+	appRoot.querySelector("#return-to-owner")?.addEventListener("click", () => {
+		closePreview();
+		sidebarOpen = false;
+		render();
+		const target = appRoot.querySelector<HTMLElement>(runtimePending(state).length ? ".interactions" : "#draft");
+		target?.focus({ preventScroll: true });
+		target?.scrollIntoView?.({ block: "nearest" });
+	});
+}
+
 function renderPreview(): string {
 	const title = previewTitle ?? state.sessions.find(item => sameSession(item.key, previewSession))?.title;
 	const resume = previewSession && !sameSession(previewSession, state.session) ? previewSession : undefined;
@@ -5455,7 +6154,7 @@ function renderPreview(): string {
 		titleId: "preview-title",
 		primary:
 			control && resume
-				? `<button type="button" id="preview-activate" ${switchingSession || !canSend() || (crossPreset ? presetSwitchBlocked() : isRunning(state)) ? "disabled" : ""}>${crossPreset ? `切换到 ${esc(presetLabel(resume.presetId))} 并继续` : "在此继续"}</button>`
+				? `<button type="button" id="preview-activate" ${switchingSession || !canSend() || presetSwitchBlocked() || previewSaves.has(draftStorageKey(mainDraftKey(resume))) ? "disabled" : ""}>${crossPreset ? `切换到 ${esc(presetLabel(resume.presetId))} 并继续` : "在此继续"}</button>`
 				: undefined,
 		close: taskReadingPosition
 			? { id: "close-preview", label: "返回任务", text: "返回任务" }
@@ -5477,6 +6176,7 @@ function renderPreview(): string {
 			${entries}
 			${previewPage?.newerCursor ? `<button id="preview-newer" ${previewCommand ? "disabled" : ""}>更新消息</button>` : ""}
 		</div>
+		${resume && control ? sideDraftMarkup(resume) : ""}
 	</section>`;
 }
 
@@ -5734,6 +6434,22 @@ function runWorkbenchCommand(name: string, args = "", consume = false): void {
 			break;
 		}
 		case "plan":
+			if (args === "review") {
+				finish();
+				render();
+				if (state.runtime?.latestPlan) void openPlan();
+				else pushNotice("info", "暂无计划。用 /plan on 开启只读模式，再请模型提出方案。");
+				break;
+			}
+			if (args === "status") {
+				finish();
+				pushNotice(
+					"info",
+					!state.runtime ? "运行状态尚未就绪。" : state.runtime.plan ? "当前模式为只读计划。" : "当前模式为执行。",
+				);
+				render();
+				break;
+			}
 			if (args && args !== "on" && args !== "off") return usage();
 			dispatch(setPlanCommand(state, args ? args === "on" : !state.runtime?.plan, context()));
 			break;
@@ -5775,6 +6491,7 @@ function runWorkbenchCommand(name: string, args = "", consume = false): void {
 		case "diff":
 		case "review":
 		case "undo":
+			if (item.name !== "undo" && !validGitBase(args)) return usage();
 			if (switchingSession || !canSend() || changesPanel.restorePending) {
 				pushNotice("warning", "请先取得控制权并等待会话切换或文件恢复完成。");
 				break;
@@ -5783,7 +6500,7 @@ function runWorkbenchCommand(name: string, args = "", consume = false): void {
 			if (item.name === "undo") {
 				showGitDiff = false;
 				openWorkbenchPanel("changes", "draft", true);
-			} else openGitDiff(item.name === "review");
+			} else openGitDiff(item.name === "review", args);
 			break;
 		case "trace":
 			finish();
@@ -5815,7 +6532,7 @@ const secondaryDestinations = [
 	["memory", "记忆", "description"],
 	["sources", "研究来源", "search"],
 	["trace", "轨迹", "history"],
-	["jobs", "日志", "terminal"],
+	["jobs", "终端", "terminal"],
 ] as const;
 
 function destinationContent(label: string, icon: string): string {
@@ -6095,7 +6812,10 @@ function panelHeading(panel: PanelId): WorkbenchPanelHeader {
 				more: panelButton("load-traces", traceListLoading ? "刷新中…" : "刷新列表", !canSend() || traceListLoading),
 			};
 		case "jobs":
-			return { title: "命令日志", back: jobLog ? { id: "back-to-job-logs", label: "返回命令列表" } : undefined };
+			return {
+				title: "终端与命令日志",
+				back: jobLog ? { id: "back-to-job-logs", label: "返回命令列表" } : undefined,
+			};
 		case "workspaces":
 			return { title: "切换工作区" };
 		case "sidechat":
@@ -6177,7 +6897,8 @@ function panelContent(): string {
 			return (
 				(changesPanel.preview || changesPanel.restore || changesPanel.previewLoading
 					? ""
-					: `<div class="task-actions"><strong>本会话</strong><button type="button" id="open-git-diff" ${canSend() ? "" : 'disabled title="接管后可查看"'}>${gitInspection.pending === "review" ? "查看正在进行的审查" : "查看 Git 工作区差异"}</button></div>`) +
+					: `<div class="task-actions"><strong>本会话</strong><button type="button" id="open-git-diff" ${canSend() ? "" : 'disabled title="接管后可查看"'}>${gitInspection.pending === "review" ? "查看正在进行的审查" : "查看 Git 工作区差异"}</button>
+						<button type="button" id="review-history" ${canSend() && !gitInspection.pending ? "" : "disabled"}>审查历史</button></div>`) +
 				renderChangesPanel(changesPanel, {
 					readOnly: !canSend(),
 					boundaryOpen: panelDisclosures.get("changes-scope"),
@@ -6562,7 +7283,7 @@ const jobStatusLabels: Record<JobSummary["status"], string> = {
 
 function renderJob(job: JobSummary): string {
 	return `<div class="job job-${job.status}">
-		<span class="job-command" title="${esc(job.command)}">${esc(job.command)}</span>
+		<span class="job-command" title="${esc(job.command)}">${job.interactive ? "本人 · " : ""}${esc(job.command)}</span>
 		<span>${stoppingJobs.has(job.id) ? "停止中…" : jobStatusLabels[job.status]}</span>
 		<div class="task-actions">
 			<button id="job-log-${esc(job.id)}" data-job-output="${esc(job.id)}" ${canSend() ? "" : "disabled"}>查看日志</button>
@@ -6577,9 +7298,22 @@ function renderStopJob(job: JobSummary): string {
 		: "";
 }
 
+function terminalControls(job?: JobSummary): string {
+	if (!canSend() || !state.runtime) return "";
+	return renderTerminal(
+		terminalView,
+		state.cwd ?? "",
+		!!(isRunning(state) || state.runtime.plan || state.runtime.reviewRunning || switchingSession),
+		state.runtime.permissions === "full",
+		job,
+		jobLog?.text,
+	);
+}
+
 function renderJobs(): string {
 	const jobs = state.runtime?.jobs ?? [];
 	return `${!canSend() ? '<p class="task-meta">只读窗口：日志读取和停止任务需要先接管控制。</p>' : ""}
+		${terminalControls()}
 		${jobs.length ? `<div class="jobs">${jobs.toReversed().map(renderJob).join("")}</div>` : '<p class="empty">暂无命令记录。</p>'}`;
 }
 
@@ -6594,7 +7328,8 @@ function renderJobLog(): string {
 		${jobLog.loading ? '<p role="status">正在读取…</p>' : ""}
 		${jobLog.error ? `<p role="alert">${esc(jobLog.error)}</p>` : ""}
 		${jobLog.truncated ? '<p class="hint">较早的日志已截断。</p>' : ""}
-		<pre class="job-log">${esc(jobLog.text || "暂无输出")}</pre>`;
+		<pre class="job-log" id="terminal-output">${esc(jobLog.text || "暂无输出")}</pre>
+		${terminalControls(job)}`;
 }
 
 function canChangeModel(): boolean {
@@ -6862,6 +7597,7 @@ function renderModelAccountSection(): string {
 		${currentWarning}
 	</div>
 	<div class="task-actions">
+		<button type="button" id="settings-connections" aria-haspopup="dialog" ${!canSend() || !controlToken || state.demo ? "disabled" : ""}>自定义模型服务</button>
 		<button type="button" id="settings-model" aria-haspopup="dialog" ${canChangeModel() && !confirm ? "" : "disabled"}>切换模型</button>
 		<button type="button" id="settings-add-provider" ${canAddProvider ? "" : "disabled"}>新增供应商/登录</button>
 	</div>
@@ -6942,14 +7678,14 @@ function renderRuntimePanel(): string {
 		})()}
 		<label class="runtime-row"><input type="checkbox" id="terminal-keys" ${terminalKeys ? "checked" : ""}> 使用终端默认快捷键（运行中 Enter 引导，Ctrl+Q 排队，仅此浏览器）</label>
 		<div class="runtime-row">计划模式：${runtime?.plan ? "开" : "关"} · 权限：${runtime ? esc(approvalModeLabel(runtime.permissions)) : "-"}（授权可在输入框下方切换${runtime?.permissions === "full" ? "；完整授权仅本会话" : ""}）</div>
-		<div class="runtime-row">预设：<select id="preset-select" title="${esc(presetSwitchBlocked() ? (runtime?.compaction?.running ? "正在整理上下文；完成或停止后可切换" : runtime?.retry ? "正在自动重试模型请求；完成或停止后可切换" : pausedMessageCount() ? "还有已暂停消息：先「继续」或「丢弃」，再切换" : "当前会话忙，结束后可切换") : "切换会重启工作进程并载入新预设")}" ${canSend() && !switchingSession && !presetSwitchBlocked() ? "" : "disabled"}>${state.presets
+		<div class="runtime-row">预设：<select id="preset-select" title="${esc(presetSwitchBlocked() ? (runtime?.compaction?.running ? "正在整理上下文；完成或停止后可切换" : runtime?.retry ? "正在自动重试模型请求；完成或停止后可切换" : pausedSwitchBlocked() ? pausedSwitchNotice() : "当前会话忙，结束后可切换") : "切换会重启工作进程并载入新预设")}" ${canSend() && !switchingSession && !presetSwitchBlocked() ? "" : "disabled"}>${state.presets
 			.map(
 				item =>
 					`<option value="${esc(item.id)}" ${item.id === runtime?.scope.presetId ? "selected" : ""}>${esc(item.label || item.id)}</option>`,
 			)
 			.join(
 				"",
-			)}</select>（${presetSwitchBlocked() ? (pausedMessageCount() ? "还有已暂停消息：先「继续」或「丢弃」，再切换" : runtime?.compaction?.running ? "正在整理上下文，结束后可切换" : runtime?.retry ? "正在自动重试，结束后可切换" : "当前会话忙，结束后可切换") : "选择后先预览能力，再确认切换"}）</div>
+			)}</select>（${presetSwitchBlocked() ? (pausedSwitchBlocked() ? pausedSwitchNotice() : runtime?.compaction?.running ? "正在整理上下文，结束后可切换" : runtime?.retry ? "正在自动重试，结束后可切换" : "当前会话忙，结束后可切换") : "选择后先预览能力，再确认切换"}）</div>
 		${renderPresetPreview()}`;
 	return `${!canSend() ? '<p class="task-meta">只读窗口：设置读取和修改需要先接管控制。<button type="button" data-take-control>接管控制</button></p>' : ""}
 		${panelSection("runtime-account", "模型与账号", renderModelAccountSection(), { defaultOpen: true, forceOpen: !!accountConfirm })}
@@ -7719,7 +8455,7 @@ function renderEntry(
 			? `<button class="fragment-attach" data-attach-fragment="${esc(entry.sourceId)}" ${fragmentBusy ? "disabled" : ""}>添加到任务</button>`
 			: "";
 	const fork =
-		offerFragment && entry.forkable && entry.sourceId && canSend()
+		(offerFragment || options.live) && entry.forkable && entry.sourceId && canSend() && !entry.streaming
 			? `<button type="button" data-fork-source="${esc(entry.sourceId)}" ${switchingSession || presetSwitchBlocked() ? "disabled" : ""}>从此回复分支</button>`
 			: "";
 	const range = entry.truncated ? entryRangeLabel(entry) : "";
@@ -7735,15 +8471,15 @@ function renderEntry(
 	const shownEnd = (entry.shownOffset ?? 0) + (entry.shownLength ?? entry.text.length);
 	const hasMoreAfter = entry.truncated && (entry.totalLength === undefined || shownEnd < entry.totalLength);
 	const actions =
-		session &&
-		!entry.streaming &&
-		(entry.role === "user" || entry.role === "assistant") &&
-		(entry.truncated || expanded !== undefined)
+		session && !entry.streaming && (entry.role === "user" || entry.role === "assistant")
 			? `<span class="entry-actions">
 				${entry.truncated && (entry.shownOffset ?? 0) > 0 ? `<button type="button" data-entry-action="all" ${expanded?.loading ? "disabled" : ""}>从头加载</button>` : ""}
 				${entry.truncated && hasMoreAfter ? `<button type="button" data-entry-action="more" ${expanded?.loading ? "disabled" : ""}>${expanded?.loading ? "加载中…" : "加载后续内容"}</button>` : ""}
+				${attach}${fork}
 				<button type="button" data-entry-action="copy">复制全文</button>
-				<button type="button" data-entry-action="export">导出全文</button>
+				${entry.truncated || expanded ? '<button type="button" data-entry-action="export">导出全文</button>' : ""}
+				${canSend() ? '<button type="button" data-entry-action="quote" title="选中文字后只引用选段，不选择则引用整条消息">引用</button>' : ""}
+				${options.live && entry.role === "user" && entry.id === latestRequest()?.id && canSend() ? `<button type="button" data-entry-action="edit" ${pausedEditor || submitPending || isRunning(state) ? "disabled" : ""}>编辑请求</button>` : ""}
 			</span>`
 			: "";
 	const visibleText = entryVisibleText(entry);
@@ -7776,7 +8512,7 @@ function renderEntry(
 		? `<div class="entry-images">${entry.images.map(image => renderHistoryImage(entry, image)).join("")}</div>`
 		: "";
 	return `<article data-entry-id="${esc(entry.id)}" tabindex="-1" class="entry role-${entry.role}${entry.error ? " is-error" : ""}${fragmentFocused ? " entry-focused" : ""}"${entry.truncated ? ' data-entry-truncated="true"' : ""}>
-		<div class="entry-head"><span class="role">${roleLabel(entry.role)}</span>${execution}${steering}${streaming}${truncated}<time>${new Date(entry.at || Date.now()).toLocaleTimeString()}</time>${attach}${fork}</div>
+		<div class="entry-head"><span class="role">${roleLabel(entry.role)}</span>${execution}${steering}${streaming}${truncated}<time>${new Date(entry.at || Date.now()).toLocaleTimeString()}</time></div>
 		${images}${body}${actions}${recovery}
 	</article>`;
 }
@@ -8200,9 +8936,174 @@ function bindMemoryPanel(): void {
 	}
 }
 
+async function terminalAction(kind: "run" | "input" | "editor", job?: JobSummary): Promise<void> {
+	const view = terminalView;
+	const target = state.runtime?.scope;
+	if (!target || !canSend() || switchingSession || view.pending) return;
+	const command = view.command?.trim();
+	if (kind === "run") {
+		if (!command) return pushNotice("warning", "请输入要运行的命令。");
+		if (view.confirm !== command) {
+			view.confirm = command;
+			render();
+			return;
+		}
+		view.confirm = undefined;
+	}
+	if (kind === "input" && (!job?.interactive || job.status !== "running")) return;
+	view.pending = true;
+	render();
+	const request =
+		kind === "run"
+			? { type: "terminal.run", target, command, confirmed: true }
+			: kind === "input"
+				? { type: "terminal.input", target, jobId: job!.id, line: view.lines?.get(job!.id) ?? "" }
+				: { type: "files.openRoot", target: { kind: "workspace", projectId: target.projectId } };
+	const result = await awaitCommand(manualCommand(request), 120000);
+	if (view !== terminalView) return;
+	view.pending = false;
+	if (!result?.ok) pushNotice("warning", result?.message ?? "未收到回执，请先检查命令列表，避免重复执行。");
+	else if (kind === "run" && typeof result.data?.jobId === "string") {
+		view.command = "";
+		if (activePanel === "jobs") return readJobLog(result.data.jobId);
+		pushNotice("info", "命令已启动，在终端中查看进度。");
+	} else if (kind === "input" && job) {
+		view.lines?.delete(job.id);
+		if (activePanel === "jobs" && jobLog?.id === job.id) return readJobLog(job.id);
+	}
+	render();
+}
+
+function bindTerminal(): void {
+	if (activePanel !== "jobs" || !canSend()) return;
+	const view = terminalView;
+	const job = state.runtime?.jobs.find(item => item.id === jobLog?.id);
+	const command = document.querySelector<HTMLTextAreaElement>("#terminal-command");
+	command?.addEventListener("input", () => {
+		view.command = command.value;
+		if (view.confirm) {
+			view.confirm = undefined;
+			render();
+		}
+	});
+	document.getElementById("terminal-run")?.addEventListener("click", () => void terminalAction("run"));
+	document.getElementById("open-project-editor")?.addEventListener("click", () => void terminalAction("editor"));
+	const preview = (text: string) => {
+		if (!previewLocalPage(text)) pushNotice("warning", "仅支持带端口的 localhost 或 127.0.0.1 开发地址。");
+	};
+	const url = document.querySelector<HTMLInputElement>("#local-address");
+	url?.addEventListener("input", () => {
+		view.url = url.value;
+	});
+	document.getElementById("preview-url")?.addEventListener("click", () => preview(url?.value ?? ""));
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-local-preview]"))
+		button.addEventListener("click", () => preview(button.dataset.localPreview!));
+	if (!job) return;
+	document.getElementById("use-command")?.addEventListener("click", () => {
+		if (view.command && view.command !== job.command && !window.confirm("替换尚未运行的命令？")) return;
+		view.command = job.command;
+		view.confirm = undefined;
+		render();
+		document.getElementById("terminal-command")?.focus();
+	});
+	document.getElementById("copy-command")?.addEventListener("click", async () => {
+		const copied = await copyText(job.command);
+		pushNotice(copied ? "info" : "warning", copied ? "已复制命令。" : "复制失败，请手动选择命令。");
+	});
+	const line = document.querySelector<HTMLInputElement>("#terminal-input");
+	line?.addEventListener("input", () => {
+		(view.lines ??= new Map()).set(job.id, line.value);
+	});
+	line?.addEventListener("keydown", event => {
+		if (event.key === "Enter" && !event.isComposing && !event.repeat) {
+			event.preventDefault();
+			void terminalAction("input", job);
+		}
+	});
+	document.getElementById("terminal-send")?.addEventListener("click", () => void terminalAction("input", job));
+	const excerpt = document.querySelector<HTMLTextAreaElement>("#log-excerpt");
+	excerpt?.addEventListener("input", () => {
+		(view.excerpts ??= new Map()).set(job.id, excerpt.value);
+	});
+	const select = document.getElementById("select-log");
+	select?.addEventListener("mousedown", event => event.preventDefault());
+	select?.addEventListener("click", () => {
+		const selection = window.getSelection();
+		const output = document.getElementById("terminal-output");
+		if (
+			!selection ||
+			!output?.contains(selection.anchorNode) ||
+			!output.contains(selection.focusNode) ||
+			!selection.toString().trim() ||
+			!excerpt
+		)
+			return pushNotice("info", "请先在命令输出里选中要反馈的内容。");
+		excerpt.value = selection.toString().slice(0, 8000);
+		(view.excerpts ??= new Map()).set(job.id, excerpt.value);
+		excerpt.focus();
+	});
+	document.getElementById("insert-log")?.addEventListener("click", () => {
+		const access = mainDraftEdit();
+		if (!access.allowed) return pushMainDraftBlocked(access);
+		if (!excerpt?.value.trim()) return;
+		const text = (draft ? draft + "\n\n" : "") + quoteReference("命令输出", excerpt.value).literal;
+		if (text.length > MAX_CHAT_MESSAGE_CHARS) return pushNotice("warning", "草稿过长，请缩短反馈片段。");
+		draft = text;
+		draftDirty = true;
+		scheduleDraftSave();
+		closePanel();
+		document.getElementById("draft")?.focus();
+	});
+}
+
+// Poll only the open terminal. A response for another panel, job or
+// session must never replace typed input or pull the user back to the log.
+function jobRunning(id: string): boolean {
+	return state.runtime?.jobs.some(item => item.id === id && item.status === "running") ?? false;
+}
+
+function watchJobOutput(log: NonNullable<typeof jobLog>, cursor: number, wasRunning: boolean): void {
+	// If the job finished during a request, fetch its last output once more.
+	if (!wasRunning && !jobRunning(log.id)) return;
+	const open = () => jobLog === log && activePanel === "jobs" && canSend();
+	setTimeout(async () => {
+		const projectId = state.projectId;
+		if (!projectId || !open()) return;
+		const running = jobRunning(log.id);
+		const result = await awaitCommand(
+			manualCommand({ type: "jobs.output", target: { kind: "workspace", projectId }, jobId: log.id, cursor }),
+		);
+		if (!open()) return;
+		const next = result?.data?.cursor;
+		if (!result?.ok || typeof next !== "number" || next < cursor) {
+			log.error = result?.message ?? "自动刷新已暂停，请手动刷新。";
+			render();
+			return;
+		}
+		const delta = String(result.data?.text ?? "");
+		if (delta || result.data?.truncated) {
+			const combined = (result.data?.truncated ? "" : (log.text ?? "")) + delta;
+			log.text = combined.slice(-256000);
+			log.truncated = log.truncated || !!result.data?.truncated || combined.length > 256000;
+			const output = document.getElementById("terminal-output");
+			if (output) {
+				const follow = output.scrollHeight - output.scrollTop - output.clientHeight < 20;
+				output.textContent = log.text || "暂无输出";
+				if (follow) output.scrollTop = output.scrollHeight;
+			}
+			const excerpt = document.querySelector<HTMLTextAreaElement>("#log-excerpt");
+			if (excerpt && document.activeElement !== excerpt && !terminalView.excerpts?.has(log.id))
+				excerpt.value = log.text.slice(-2000);
+			if (!excerpt || log.truncated || /https?:\/\//i.test(delta)) render();
+		}
+		watchJobOutput(log, next, running);
+	}, 900);
+}
+
 async function readJobLog(id: string, opener = `job-log-${id}`): Promise<void> {
 	const projectId = state.projectId;
 	if (!projectId || !canSend()) return;
+	const running = jobRunning(id);
 	const previous = jobLog?.id === id ? jobLog : undefined;
 	const reading = { id, text: previous?.text, truncated: previous?.truncated, loading: true };
 	jobLog = reading;
@@ -8217,6 +9118,7 @@ async function readJobLog(id: string, opener = `job-log-${id}`): Promise<void> {
 	jobLog = result?.ok
 		? { id, loading: false, text: String(result.data?.text ?? ""), truncated: result.data?.truncated === true }
 		: { ...reading, loading: false, error: result?.message ?? "日志读取未完成，请重试。" };
+	if (result?.ok && typeof result.data?.cursor === "number") watchJobOutput(jobLog, result.data.cursor, running);
 	render();
 }
 
@@ -8935,13 +9837,22 @@ function taskFragment(button: HTMLButtonElement, taskId: string | undefined): Pr
 	return state.project?.tasks.find(task => task.id === taskId)?.fragments?.[Number(button.dataset.fragmentIndex)];
 }
 
-function pausedMessageCount(): number {
-	return state.runtime?.pausedMessages?.length ?? 0;
+function pausedSwitchBlocked(): boolean {
+	return (
+		!!pausedEditor ||
+		!!state.runtime?.pausedCleanupPending ||
+		!!state.runtime?.pausedMessages?.some(item => item.memoryOnly)
+	);
 }
 
-/** Names the paused messages and the two actions that unblock a switch. */
 function pausedSwitchNotice(): string {
-	return `还有 ${pausedMessageCount()} 条已暂停消息：请先「继续」或「丢弃」，再切换会话、预设或工作区。`;
+	if (state.runtime?.pausedCleanupPending) return "正在重试清理已发送的暂停消息，完成后可切换。";
+	if (pausedEditor)
+		return pausedEditor.kind === "sent"
+			? "请先发送或取消编辑最近请求，再切换。"
+			: "请先保存或取消当前暂停消息的编辑，再切换。";
+	const count = state.runtime?.pausedMessages?.filter(item => item.memoryOnly).length ?? 0;
+	return `还有 ${count} 条已暂停消息尚未保存。请等待保存或选择「继续」「丢弃」，再切换会话、预设或工作区。`;
 }
 
 function presetSwitchBlocked(): boolean {
@@ -8956,7 +9867,7 @@ function presetSwitchBlocked(): boolean {
 		(runtime &&
 			(runtime.status !== "idle" ||
 				runtime.queuedMessages?.length ||
-				runtime.pausedMessages?.length ||
+				pausedSwitchBlocked() ||
 				runtime.goal?.status === "active" ||
 				runtime.goal?.status === "budget-limited" ||
 				runtime.jobs.some(job => job.status === "running")))
@@ -9008,6 +9919,10 @@ async function startPresetSwitch(review: NonNullable<typeof presetSwitchReview>)
  * restarting the worker. Same-preset switches keep their direct path.
  */
 function requestSessionSwitch(key: SessionKey, onSwitched?: () => void): void {
+	if (previewSaves.has(draftStorageKey(mainDraftKey(key)))) {
+		pushNotice("warning", "该会话的草稿正在保存，请稍后再切换。");
+		return;
+	}
 	if (key.presetId === state.session?.presetId) {
 		void switchSession(key).then(ok => {
 			if (ok) onSwitched?.();
@@ -9085,7 +10000,7 @@ async function switchSession(
 		pushNotice("warning", "上一次切换结果未确认；先核对当前实际预设，再决定是否重试。");
 		return;
 	}
-	if (pausedMessageCount()) {
+	if (pausedSwitchBlocked()) {
 		pushNotice("warning", pausedSwitchNotice());
 		return;
 	}
@@ -9477,7 +10392,8 @@ async function entryTextAction(
 		if (surface === "main") liveTextReads.add(read);
 		const current = () => (surface === "preview" || liveTextReads.has(read)) && findEntry() === read.source;
 		try {
-			const fetched = await fetchEntryText(session, entry, 0, current);
+			const fetched =
+				entry.truncated || expanded ? await fetchEntryText(session, entry, 0, current) : { text: entry.text };
 			if (!fetched || !current()) return;
 			if (action === "copy") {
 				const copied = await copyText(fetched.text);
@@ -9585,7 +10501,9 @@ function selectSkill(index: number): void {
 }
 
 function updateSkillCursor(textarea: HTMLTextAreaElement): void {
-	skillCursor = textarea.selectionStart;
+	skillCursor = textarea.selectionStart ?? textarea.value.length;
+	referenceIndex = 0;
+	referenceHidden = false;
 	skillIndex = 0;
 	skillHidden = false;
 }
@@ -9671,6 +10589,7 @@ function bindSessionOrganization(): void {
 }
 
 function bind(): void {
+	if (showGitDiff) bindGitInspection();
 	bindSessionOrganization();
 	appRoot.querySelector("#choose-workspace")?.addEventListener("click", () => {
 		workspaceDirectoryView = undefined;
@@ -9690,6 +10609,9 @@ function bind(): void {
 		if (action === "browse") void browseWorkspace(path);
 		else void switchWorkspace(path);
 	});
+	appRoot
+		.querySelector("#settings-connections")
+		?.addEventListener("click", () => openConnections(sessionToken, () => controlToken));
 	appRoot.querySelector("#settings-model")?.addEventListener("click", () => openModelPicker("settings-model"));
 	appRoot.querySelector("#settings-add-provider")?.addEventListener("click", openProviderLoginDialog);
 	appRoot.querySelector("#settings-refresh-accounts")?.addEventListener("click", () => void refreshModelAccounts());
@@ -9837,6 +10759,7 @@ function bind(): void {
 		if (transcript) transcript.scrollTop = transcript.scrollHeight;
 		updateNewMessages(false);
 	});
+	bindTerminal();
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-job-output]"))
 		button.addEventListener("click", () => {
 			void readJobLog(button.dataset.jobOutput!);
@@ -10390,9 +11313,11 @@ function bind(): void {
 		event.preventDefault();
 		if (!event.isComposing && !composing && event.keyCode !== 229) navigateSearch(event.shiftKey ? -1 : 1, true);
 	});
+	bindPreviewDraft();
 	appRoot.querySelector("#close-preview")?.addEventListener("click", closeHistory);
 	appRoot.querySelector("#preview-activate")?.addEventListener("click", () => {
-		if (previewSession) requestSessionSwitch(previewSession);
+		if (previewSession && !presetSwitchBlocked() && !previewSaves.has(draftStorageKey(mainDraftKey(previewSession))))
+			requestSessionSwitch(previewSession);
 	});
 	for (const direction of ["older", "newer"] as const)
 		appRoot.querySelector(`#preview-${direction}`)?.addEventListener("click", () => {
@@ -10405,6 +11330,17 @@ function bind(): void {
 		if (mode !== "on" && mode !== "auto" && mode !== "off") return;
 		const command = setCodeModeCommand(state, mode, context());
 		if (command) send(command);
+	});
+	appRoot.querySelector("#open-plan")?.addEventListener("click", () => void openPlan());
+	appRoot.querySelector("#latest-plan")?.addEventListener("click", () => void openPlan());
+	appRoot
+		.querySelector("#plan-version")
+		?.addEventListener("change", event => void openPlan((event.target as HTMLSelectElement).value));
+	appRoot.querySelector("#execute-plan")?.addEventListener("click", () => void executeReviewedPlan());
+	appRoot.querySelector("#close-plan")?.addEventListener("click", () => {
+		planReview = undefined;
+		render();
+		document.getElementById("draft")?.focus();
 	});
 	appRoot.querySelector("#plan-toggle")?.addEventListener("change", event => {
 		const command = setPlanCommand(state, (event.target as HTMLInputElement).checked, context());
@@ -10530,6 +11466,7 @@ function bind(): void {
 			textarea.value = draft;
 			return;
 		}
+		references.edit(currentComposerAttachmentKey(), draft, textarea.value);
 		draft = textarea.value;
 		if (!draft.trim()) {
 			releaseTaskDraftVisible(draftKey);
@@ -10541,14 +11478,43 @@ function bind(): void {
 		slashIndex = 0;
 		draftDirty = true;
 		scheduleDraftSave();
-		if (visibleWorkbenchCommands().length || currentSkills().length || appRoot.querySelector(".skill-menu")) render();
+		if (
+			visibleWorkbenchCommands().length ||
+			currentSkills().length ||
+			activeMention() ||
+			appRoot.querySelector(".skill-menu,.composer-references")
+		)
+			render();
 	});
 	textarea?.addEventListener("click", () => {
 		updateSkillCursor(textarea);
-		if (currentSkills().length || appRoot.querySelector(".skill-menu")) render();
+		if (currentSkills().length || activeMention() || appRoot.querySelector(".skill-menu")) render();
 	});
 	textarea?.addEventListener("keydown", event => {
 		if (event.isComposing || composing || event.keyCode === 229) return;
+		const mentions = appRoot.querySelectorAll<HTMLButtonElement>("#reference-list button");
+		if (mentions.length && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
+			if (event.key === "Escape") {
+				event.preventDefault();
+				referenceHidden = true;
+				render();
+				return;
+			}
+			if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+				event.preventDefault();
+				referenceIndex = (referenceIndex + (event.key === "ArrowUp" ? -1 : 1) + mentions.length) % mentions.length;
+				render();
+				appRoot
+					.querySelector<HTMLElement>("#reference-list [aria-selected=true]")
+					?.scrollIntoView?.({ block: "nearest" });
+				return;
+			}
+			if (event.key === "Enter" || event.key === "Tab") {
+				event.preventDefault();
+				if (!event.repeat) mentions[referenceIndex]?.click();
+				return;
+			}
+		}
 		if (
 			terminalKeys &&
 			isRunning(state) &&
@@ -10692,6 +11658,7 @@ function bind(): void {
 		if (
 			renderPending ||
 			visibleWorkbenchCommands().length ||
+			activeMention() ||
 			currentSkills().length ||
 			appRoot.querySelector(".skill-menu")
 		) {
@@ -10789,6 +11756,7 @@ function bind(): void {
 			if (command) send(command);
 		});
 	}
+	bindPausedEditor();
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-resume-paused]")) {
 		button.addEventListener("click", () => {
 			const pauseId = button.dataset.resumePaused;
@@ -10987,6 +11955,13 @@ function bind(): void {
 	}
 }
 
+// Preserve an existing selection through the mouse-down that would otherwise
+// move focus to the quote button and collapse the highlighted text.
+appRoot.addEventListener("mousedown", event => {
+	if (event.target instanceof Element && event.target.closest('[data-entry-action="quote"],[data-quote-file]'))
+		event.preventDefault();
+});
+
 // Transcript deltas replace their own elements without rebuilding the whole shell.
 appRoot.addEventListener("click", event => {
 	const target = event.target instanceof Element ? event.target.closest<HTMLButtonElement>("button") : null;
@@ -11007,8 +11982,10 @@ appRoot.addEventListener("click", event => {
 		const imageIndex = Number(data.historyImageIndex);
 		if (sourceId && presetId && sessionId && Number.isSafeInteger(imageIndex))
 			loadHistoryImage(data.historyImage, { presetId, sessionId }, sourceId, imageIndex);
-	} else if (data.forkSource && previewSession) void forkSession(previewSession, data.forkSource);
-	else if (data.changesRestoreTurn !== undefined) {
+	} else if (data.forkSource) {
+		const session = target.closest(".preview-transcript") ? previewSession : state.session;
+		if (session) void forkSession(session, data.forkSource);
+	} else if (data.changesRestoreTurn !== undefined) {
 		event.preventDefault();
 		void restoreChangeSelection(data.changesRestoreTurn, data.changesRestorePath);
 	} else if (data.changesPreviewTurn !== undefined) {
@@ -11024,11 +12001,53 @@ appRoot.addEventListener("click", event => {
 		showGitDiff = true;
 		if (gitInspection.pending || gitInspection.review) render();
 		else void inspectGit("diff");
+	} else if (target.id === "review-history") void inspectGit("history");
+	else if (target.id === "close-review-history") {
+		gitInspection.historyOpen = false;
+		render();
+	} else if (data.gitFile !== undefined || target.id === "git-show-all") {
+		gitInspection.file = data.gitFile;
+		render();
+		document.getElementById("git-patch")?.focus();
+	} else if (data.gitExclude !== undefined || data.gitInclude !== undefined || target.id === "git-include-all") {
+		if (gitInspection.pending || !canSend() || switchingSession || changesPanel.restorePending) return;
+		if (!validGitBase(gitInspection.base ?? "")) {
+			pushNotice("warning", "请先修正本地基准，再调整文件范围。");
+			return;
+		}
+		const excluded = new Set(gitInspection.excludedPaths);
+		if (data.gitExclude !== undefined) excluded.add(data.gitExclude);
+		else if (data.gitInclude !== undefined) excluded.delete(data.gitInclude);
+		else excluded.clear();
+		if (excluded.size > 1000) {
+			pushNotice("warning", "最多手动排除 1000 个文件。");
+			return;
+		}
+		gitInspection.excludedPaths = [...excluded];
+		void inspectGit("diff");
+	} else if (target.id === "git-check-comment") {
+		gitInspection.checkComment = false;
+		render();
 	} else if (target.id === "refresh-git-diff") void inspectGit("diff");
 	else if (target.id === "review-confirm") void inspectGit("review");
 	else if (target.id === "review-cancel" || target.id === "stop-review") void inspectGit("cancel");
-	else if (data.fileReference !== undefined) insertFileReferenceIntoDraft(data.fileReference);
-	else if (data.researchMore !== undefined) void loadResearchList(Number(data.researchMore), true);
+	else if (data.fileReference !== undefined) insertReference(pathReference(data.fileReference));
+	else if (data.quoteFile !== undefined) quoteFile();
+	else if (data.removeReference !== undefined) removeReference(Number(data.removeReference));
+	else if (data.referenceSession !== undefined) {
+		const item = state.sessions.find(
+			item => item.key.sessionId === data.referenceSession && item.key.presetId === data.referencePreset,
+		);
+		if (item) insertReference(sessionReference(item));
+	} else if (data.referenceFiles !== undefined && mainDraftEdit().allowed) {
+		const query = activeMention()?.query;
+		fileReferenceMode = true;
+		if (query) {
+			filesView = { searchDraft: query };
+			void fileAction("files.list", "", { query });
+		}
+		openWorkbenchPanel("files", "insert-file");
+	} else if (data.researchMore !== undefined) void loadResearchList(Number(data.researchMore), true);
 	else if (data.researchSource !== undefined) {
 		panelDetailOpener = target.id;
 		void loadResearchSource(data.researchSource);
@@ -11281,6 +12300,36 @@ appRoot.addEventListener("click", event => {
 		const preview = entryAction.closest(".preview-transcript");
 		const session = preview ? previewSession : state.session;
 		const action = entryAction.dataset.entryAction;
+		if (action === "quote" && article && session) {
+			const source = (preview ? previewPage?.entries : state.transcript)?.find(
+				item => item.id === article.dataset.entryId,
+			);
+			if (!source || source.streaming) return;
+			const entry = displayEntry(session, source, preview ? "preview" : "main");
+			const selected = selectionIn(article);
+			const selection = window.getSelection?.();
+			if (selection && !selection.isCollapsed && !selected) {
+				pushNotice("warning", "请在同一条消息内选择需要的文字，或取消选择后引用全文。");
+				return;
+			}
+			if (!selected && entry.truncated) {
+				pushNotice("warning", "消息只显示了一部分。请选中需要的段落或先加载全文。");
+				return;
+			}
+			const name = state.sessions.find(item => sameSession(item.key, session))?.title;
+			const excerpt = quoteReference(
+				[name, roleLabel(entry.role), "#" + session.sessionId.slice(-8)].filter(Boolean).join(" · "),
+				selected ?? entryVisibleText(entry),
+			);
+			if (!sameSession(session, state.session) && name) excerpt.session = session;
+			insertReference(excerpt);
+			return;
+		}
+		if (action === "edit" && !preview) {
+			const entry = latestRequest();
+			if (entry && entry.id === article?.dataset.entryId) void editSentRequest(entry);
+			return;
+		}
 		if (
 			article?.dataset.entryId &&
 			session &&

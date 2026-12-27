@@ -313,6 +313,12 @@ test("worktree reads and review confirmation bind a runtime and the inspected pa
 	expect(parseGuiCommand(command({ type: "project.diff", target: runtime })).type).toBe("project.diff");
 	const review = command({ type: "project.review", target: runtime, snapshotId: "patch", confirmed: true });
 	expect(parseGuiCommand(review)).toEqual(review);
+	const selected = { ...review, base: "topic", excludedPaths: ["a b.ts"], comment: "src:2\n看这里" };
+	expect(parseGuiCommand(selected)).toEqual(selected);
+	expectProtocolError(() => parseGuiCommand({ ...selected, base: "topic\n" }), "bad_field");
+	expectProtocolError(() => parseGuiCommand({ ...selected, excludedPaths: ["a", 5] }), "bad_field");
+	expectProtocolError(() => parseGuiCommand({ ...selected, comment: "a".repeat(4001) }), "bad_field");
+	expectProtocolError(() => parseGuiCommand({ ...selected, type: "project.review.history" }), "bad_field");
 	expectProtocolError(() => parseGuiCommand({ ...review, confirmed: false }), "bad_field");
 	expectProtocolError(() => parseGuiCommand({ ...review, snapshotId: "" }), "bad_field");
 	expect(() => parseGuiCommand({ ...review, target: workspace })).toThrow();
@@ -1169,4 +1175,15 @@ test("approval timeouts keep sub-second precision and use whole units only when 
 	expect(formatApprovalTimeout(1500)).toBe("1500 毫秒");
 	expect(formatApprovalTimeout(61000)).toBe("61 秒");
 	expect(formatApprovalTimeout(120000)).toBe("2 分钟");
+});
+
+test("user terminal rejects stale target classes, missing consent and multiline keystrokes", () => {
+	const run = command({ target: runtime, type: "terminal.run", command: "bun test", confirmed: true });
+	expect(parseGuiCommand(run)).toMatchObject({ type: "terminal.run", target: runtime });
+	expectProtocolError(() => parseGuiCommand({ ...run, confirmed: false }));
+	expectProtocolError(() => parseGuiCommand({ ...run, target: workspace }));
+	const send = command({ target: runtime, type: "terminal.input", jobId: "j", line: "" });
+	expect(parseGuiCommand(send)).toMatchObject({ line: "" });
+	expectProtocolError(() => parseGuiCommand({ ...send, line: "a\nb" }));
+	expectProtocolError(() => parseGuiCommand({ ...send, jobId: "" }));
 });

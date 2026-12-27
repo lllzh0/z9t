@@ -34,9 +34,13 @@ test("extension-origin text never becomes the user task", () => {
 test("model-origin guarded commands stay handled and never reach the model", () => {
 	for (const text of [
 		"/model deepseek",
+		"/connections",
+		"/plan off",
+		"/agent-plan",
 		"/preset use x",
 		"/resume",
 		"/new",
+		"/fork",
 		"/goal 继续",
 		"/permissions full",
 		"/code-mode on",

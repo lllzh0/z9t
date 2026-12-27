@@ -92,6 +92,10 @@ export class Policy {
 	#grants = new Set<string>();
 	#approvalMode: ApprovalMode = "manual";
 	#revision = 0;
+	#terminalRevision = 0;
+	get terminalRevision(): number {
+		return this.#terminalRevision;
+	}
 	#reviewer?: Reviewer;
 	userTask = "";
 	readonly reviewUsage = { requests: 0, tokens: 0, cost: 0 };
@@ -136,12 +140,17 @@ export class Policy {
 	}
 	setUserTask(text: string): void {
 		this.userTask = text;
-		this.clearGrants();
+		// A new model task expires tool grants, but the user still owns their running commands.
+		this.#clearTaskGrants();
 	}
 	steerUserTask(text: string): void {
 		this.setUserTask(this.userTask.trim() ? `${this.userTask}\n\n用户运行中引导：${text}` : text);
 	}
 	clearGrants(): void {
+		this.#terminalRevision++;
+		this.#clearTaskGrants();
+	}
+	#clearTaskGrants(): void {
 		this.#grants.clear();
 		this.#revision++;
 	}

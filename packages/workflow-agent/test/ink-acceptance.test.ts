@@ -89,6 +89,81 @@ function openTerminal(
 }
 
 test.skipIf(process.platform === "win32")(
+	"terminal forking an earlier completed answer preserves files and omits later turns from the new conversation",
+	async () => {
+		const f = await fixture();
+		await saveConfig(f.home, f.config);
+		const file = path.join(f.cwd, "manual.txt");
+		await Bun.write(file, "KEEP_MANUAL_TEXT");
+		f.respond(() => ({ text: `REPLY_${f.requests.length}` }));
+		const ui = openTerminal(f.home, f.cwd);
+		try {
+			await ui.ready();
+			ui.send("FIRST_QUESTION\r");
+			await ui.wait(() => ui.idle() && ui.screen().includes("REPLY_1"), "first reply");
+			ui.send("LATER_QUESTION\r");
+			await ui.wait(() => ui.idle() && ui.screen().includes("REPLY_2"), "second reply");
+			ui.send("/fork\r");
+			await ui.wait(() => ui.screen().includes("选择已完成的回复"), "branch picker");
+			ui.send("\x1b[B\r");
+			await ui.wait(() => ui.screen().includes("仅从此处创建对话分支"), "branch confirmation");
+			ui.send("\r");
+			await ui.wait(() => ui.idle() && ui.screen().includes("已创建对话分支"), "branch opened");
+			expect(ui.screen()).not.toContain("已开始空白会话");
+			expect(f.requests).toHaveLength(2);
+			expect(await Bun.file(file).text()).toBe("KEEP_MANUAL_TEXT");
+			ui.send("BRANCH_QUESTION\r");
+			await ui.wait(() => ui.idle() && ui.screen().includes("REPLY_3"), "new branch prompt");
+			const payload = JSON.stringify(f.requests[2]?.messages);
+			expect(payload).toContain("FIRST_QUESTION");
+			expect(payload).not.toContain("LATER_QUESTION");
+			expect(payload).toContain("BRANCH_QUESTION");
+		} finally {
+			await ui.close();
+			await f.close();
+		}
+	},
+	35_000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"interactive review waits for explicit consent and rejects changed data before sending",
+	async () => {
+		const f = await fixture();
+		await saveConfig(f.home, f.config);
+		f.respond(() => ({ text: "MOCK_FINDING" }));
+		const ui = openTerminal(f.home, f.cwd);
+		try {
+			expect(await Bun.spawn(["git", "init", "-b", "main"], { cwd: f.cwd, stdout: "ignore" }).exited).toBe(0);
+			const file = path.join(f.cwd, "change.ts");
+			await Bun.write(file, "ORIGINAL");
+			await ui.ready();
+			ui.send("/review\r");
+			await ui.wait(() => ui.screen().includes("确认发送"), "review consent menu");
+			expect(f.requests).toHaveLength(0);
+			ui.send("\x1b");
+			await ui.wait(() => !ui.screen().includes("确认发送") && ui.idle(), "cancel without sending");
+			ui.send("/review\r");
+			await ui.wait(() => ui.screen().includes("确认发送"), "review after cancel");
+			await Bun.write(file, "CHANGED");
+			ui.send("\x1b[B\r");
+			await ui.wait(() => ui.screen().includes("重新查看"), "changed snapshot refused");
+			expect(f.requests).toHaveLength(0);
+			ui.send("/review\r");
+			await ui.wait(() => ui.screen().includes("确认发送"), "review after refresh");
+			ui.send("\x1b[B\r");
+			await ui.wait(() => ui.screen().includes("MOCK_FINDING"), "confirmed review");
+			expect(f.requests).toHaveLength(1);
+			expect(JSON.stringify(f.requests[0]?.messages)).toContain("CHANGED");
+		} finally {
+			await ui.close();
+			await f.close();
+		}
+	},
+	35_000,
+);
+
+test.skipIf(process.platform === "win32")(
 	"an empty native profile opens the terminal login picker",
 	async () => {
 		const f = await fixture();
@@ -145,6 +220,16 @@ test.skipIf(process.platform === "win32")(
 			await ui.wait(() => ui.screen().includes("已开始空白会话") && ui.idle(), "switch to a new conversation");
 			ui.send("/find 单元.a\r");
 			await ui.wait(() => ui.screen().includes("当前会话没有找到"), "no results from previous conversation");
+			ui.send("/resume --text 单元.a\r");
+			await ui.wait(() => ui.screen().includes("回答 单元.a"), "preview an older match by message content");
+			ui.send("\x1b");
+			await ui.wait(() => ui.idle() && !ui.screen().includes("回答 单元.a"), "cancel without switching");
+			ui.send("/resume --text 单元.a\r");
+			await ui.wait(() => ui.screen().includes("回答 单元.a"), "reopen previous results");
+			ui.send("\r");
+			await ui.wait(() => ui.screen().includes("恢复此会话"), "confirm exact conversation");
+			ui.send("\r");
+			await ui.wait(() => ui.idle() && ui.screen().includes("回答 单元.a"), "resume chosen conversation");
 			expect(f.requests).toHaveLength(1);
 			await ui.quit();
 		} finally {
@@ -1372,8 +1457,12 @@ for (const size of [
 				await ui.ready();
 				ui.send("/help\r");
 				await ui.wait(
-					() => ui.screen().includes("命令帮助") && ui.screen().includes("/help — 显示当前产品支持的命令"),
-					"help starts at the first command",
+					// A terminal frame can arrive in several chunks. Wait for both rows before checking their order.
+					() => {
+						const page = ui.screen();
+						return page.includes("命令帮助") && page.includes("/help — 显示当前产品支持的命令") && page.includes("/retry");
+					},
+					"help shows the first command and retry on the first page",
 				);
 				const first = ui.screen();
 				expect(first.indexOf("/help — 显示当前产品支持的命令")).toBeGreaterThanOrEqual(0);
@@ -1643,4 +1732,156 @@ test.skipIf(process.platform === "win32")(
 		}
 	},
 	60_000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"review a plan before sending an approved version in the terminal",
+	async () => {
+		const f = await fixture();
+		await saveConfig(f.home, f.config);
+		f.respond(() => ({ text: f.requests.length === 1 ? "PLAN_TEXT_ONLY" : "PLAN_STARTED" }));
+		const ui = openTerminal(f.home, f.cwd);
+		try {
+			await ui.ready();
+			ui.send("/plan on\r");
+			await ui.wait(() => ui.screen().includes("禁止写入") && ui.idle(), "plan on");
+			ui.send("只读方案\r");
+			await ui.wait(() => ui.screen().includes("PLAN_TEXT_ONLY") && ui.idle(), "plan created");
+			ui.send("/plan review\r");
+			await ui.wait(() => ui.screen().includes("计划 · 第 1 版"), "read plan");
+			ui.send("\x1b");
+			await ui.wait(() => ui.screen().includes("确认并执行第 1 版"), "review decisions");
+			expect(f.requests).toHaveLength(1);
+			ui.send("\x1b[B\r");
+			await ui.wait(() => ui.screen().includes("PLAN_STARTED") && ui.idle(), "execution");
+			expect(JSON.stringify(f.requests[1]?.messages.at(-1))).toContain("PLAN_TEXT_ONLY");
+			await ui.quit();
+		} finally {
+			await ui.close();
+			await f.close();
+		}
+	},
+	40000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"terminal /undo --history previews an older file without changing either file when cancelled",
+	async () => {
+		const f = await fixture();
+		await saveConfig(f.home, f.config);
+		f.respond(request => {
+			if (request.messages.at(-1)?.role === "tool") return { text: "WRITE_DONE_" + f.requests.length };
+			const path = f.requests.length === 1 ? "earlier.txt" : "newer.txt";
+			return { call: { name: "write", arguments: { path, content: "content of " + path } } };
+		});
+		const ui = openTerminal(f.home, f.cwd);
+		try {
+			await ui.ready();
+			for (const i of [1, 2]) {
+				ui.send("WRITE_" + i + "\r");
+				await ui.wait(() => ui.screen().includes("仅本次允许"), "confirm write");
+				ui.send("\x1b[B\r");
+				await ui.wait(() => ui.idle() && ui.screen().includes("WRITE_DONE_" + i * 2), "write complete");
+			}
+			ui.send("/fork\r");
+			await ui.wait(() => ui.screen().includes("选择已完成的回复"), "branch picker");
+			ui.send("\x1b[B\r");
+			await ui.wait(
+				() => ui.screen().includes("预览文件恢复") && ui.screen().includes("earlier.txt"),
+				"linked file",
+			);
+			ui.send("\x1b");
+			await ui.wait(() => ui.idle() && !ui.screen().includes("仅从此处创建对话分支"), "cancel branch");
+			ui.send("/undo --history\r");
+			await ui.wait(() => ui.screen().includes("文件修改与恢复"), "turn selector");
+			ui.send("\r");
+			await ui.wait(() => ui.screen().includes("恢复预览") && ui.screen().includes("earlier.txt"), "older preview");
+			ui.send("\x1b");
+			await ui.wait(() => ui.idle() && ui.screen().includes("已取消恢复"), "cancel preview");
+			for (const file of ["earlier.txt", "newer.txt"])
+				expect(await Bun.file(path.join(f.cwd, file)).text()).toContain("content of " + file);
+			expect(f.requests).toHaveLength(4);
+		} finally {
+			await ui.close();
+			await f.close();
+		}
+	},
+	35_000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"custom service setup can be cancelled before login and from a conversation without sending a message",
+	async () => {
+		const f = await fixture();
+		try {
+			await saveConfig(f.home, f.config);
+			const setup = openTerminal(f.home, f.cwd, ["connections"]);
+			try {
+				await setup.wait(() => setup.screen().includes("添加自定义连接"), "connection wizard");
+				setup.send("\x1b");
+				expect(await setup.exited).toBe(0);
+			} finally {
+				await setup.close();
+			}
+			const ui = openTerminal(f.home, f.cwd);
+			try {
+				await ui.ready();
+				ui.send("/connections\r");
+				await ui.wait(() => ui.screen().includes("添加自定义连接"), "open settings");
+				ui.send("\x1b");
+				await ui.wait(() => ui.idle() && !ui.screen().includes("添加自定义连接"), "dismiss");
+				await ui.quit();
+			} finally {
+				await ui.close();
+			}
+			expect(f.requests).toHaveLength(0);
+		} finally {
+			await f.close();
+		}
+	},
+	25000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"busy F2 parks a draft in the previewed session without sending it into a running request",
+	async () => {
+		const f = await fixture();
+		await saveConfig(f.home, f.config);
+		f.respond(() => (f.requests.length === 1 ? { text: "PREVIEW_REPLY" } : { text: "RUN_DONE", delayMs: 4500 }));
+		const ui = openTerminal(f.home, f.cwd);
+		try {
+			await ui.ready();
+			ui.send("PREVIEW_QUESTION\r");
+			await ui.wait(() => ui.idle() && ui.screen().includes("PREVIEW_REPLY"), "saved session");
+			ui.send("/new\r");
+			await ui.wait(() => ui.idle() && ui.screen().includes("已开始空白会话"), "new session");
+			ui.send("ACTIVE_REQUEST\r");
+			await ui.wait(() => f.requests.length === 2, "running request");
+			ui.send("PRESERVE_ACTIVE_DRAFT");
+			await ui.wait(() => ui.screen().includes("PRESERVE_ACTIVE_DRAFT"), "current draft");
+			ui.send("\x1bOQ");
+			await ui.wait(() => ui.screen().includes("会话 · 当前工作区"), "busy session list");
+			ui.send("\x1b[B\r");
+			await ui.wait(() => ui.screen().includes("PREVIEW_REPLY") && ui.screen().includes("起草"), "preview draft");
+			ui.send("DRAFT_FOR_PREVIEW\r");
+			await ui.wait(
+				() => ui.screen().includes("PRESERVE_ACTIVE_DRAFT") && !ui.screen().includes("DRAFT_FOR_PREVIEW"),
+				"back to owner",
+			);
+			await ui.wait(() => ui.idle() && ui.screen().includes("RUN_DONE"), "finished");
+			ui.send("\x1bOQ");
+			await ui.wait(() => ui.screen().includes("会话 · 当前工作区"), "select after completion");
+			ui.send("\x1b[B\r");
+			await ui.wait(
+				() => ui.idle() && ui.screen().includes("DRAFT_FOR_PREVIEW") && ui.screen().includes("PREVIEW_REPLY"),
+				"draft restored",
+			);
+			expect(f.requests).toHaveLength(2);
+			expect(ui.screen()).not.toContain("PRESERVE_ACTIVE_DRAFT");
+		} finally {
+			await ui.close();
+			await f.close();
+		}
+	},
+	35_000,
 );

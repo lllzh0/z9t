@@ -585,6 +585,8 @@ export function organizeSessionCommand(
 	context: CommandContext,
 ): GuiCommand | undefined {
 	if (!state.projectId) return undefined;
+	if (action.kind === "delete" && sameSession(state.session, session) && state.runtime?.pausedMessages?.length)
+		return undefined;
 	return {
 		...meta(context),
 		type: "sessions.organize",

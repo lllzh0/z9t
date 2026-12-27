@@ -12,6 +12,8 @@ import { type WorkerSpawnOptions } from "./worker-client";
 import { GuiWorkerSupervisor } from "./worker-supervisor";
 import { resolveProductCwd, resolveProductHome } from "../config/paths";
 import { DEFAULT_GUI_PORT } from "../cli-options";
+import { loadConfig } from "../config/config";
+import { manageConnections } from "../models/connections";
 import { rememberWorkspace } from "./workspaces";
 import { ModelLoginRequiredError } from "../models/login-required";
 
@@ -96,6 +98,10 @@ try {
 	const { providerCatalogWithStatus } = await import("../models/providers");
 	let providers = await providerCatalogWithStatus(home);
 	const modelLogin: Parameters<typeof startGuiServer>[0]["modelLogin"] = {
+		initialNotice:
+			!worker && (await loadConfig(home)).model
+				? "自定义模型缺少凭据。请打开“自定义模型服务”核对密钥环境变量、切换连接或切回原生登录，然后重启。"
+				: undefined,
 		get providers() {
 			return providers;
 		},
@@ -106,7 +112,14 @@ try {
 			return providers;
 		},
 	};
-	server = await startGuiServer({ worker, modelLogin, port, title: "z9t — 本地工作台", webAssets });
+	server = await startGuiServer({
+		worker,
+		modelLogin,
+		connections: request => manageConnections(home, request),
+		port,
+		title: "z9t — 本地工作台",
+		webAssets,
+	});
 	await rememberWorkspace(home, cwd).catch(() => {});
 	process.stdout.write(`${server.url}\n`);
 } catch (error) {

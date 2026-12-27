@@ -486,10 +486,27 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 		case "settings.read":
 		case "memory.read":
 		case "ui.read":
+		case "files.openRoot":
 		case "jobs.list":
 		case "sessions.new":
 			requireTarget(input, "workspace");
 			break;
+		case "terminal.run": {
+			requireTarget(input, "runtime");
+			requireOnlyKeys(input, ["v", "type", "commandId", "controllerId", "target", "command", "confirmed"], "");
+			const text = requireText(input, "command", "", 16000);
+			if (CHAT_UNSAFE_CHARS.test(text) || /\r/.test(text)) fail("bad_field", "command", "命令含不可显示的字符");
+			if (input.confirmed !== true) fail("bad_field", "confirmed", "请核对命令后再执行");
+			break;
+		}
+		case "terminal.input": {
+			requireTarget(input, "runtime");
+			requireOnlyKeys(input, ["v", "type", "commandId", "controllerId", "target", "jobId", "line"], "");
+			requireString(input, "jobId", "", MAX_ID_CHARS);
+			const line = requireBoundedText(input, "line", "", 4096);
+			if (CHAT_UNSAFE_CHARS.test(line) || /[\r\n]/.test(line)) fail("bad_field", "line", "每次只能输入一行");
+			break;
+		}
 		case "workspaces.browse":
 		case "workspaces.select":
 		case "workspaces.sessions":
@@ -768,6 +785,14 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 			requireString(input, "pauseId", "", MAX_ID_CHARS);
 			requireNonNegativeInteger(input, "expectedRevision", "");
 			break;
+		case "chat.paused.edit": {
+			requireTarget(input, "runtime");
+			requireString(input, "pauseId", "", MAX_ID_CHARS);
+			const imageCount = parseImageAttachments(input, "");
+			requireChatText(input, "text", "", MAX_MESSAGE_CHARS, imageCount > 0);
+			break;
+		}
+		case "chat.paused.read":
 		case "chat.paused.resume":
 		case "chat.paused.discard":
 			requireTarget(input, "runtime");
@@ -792,13 +817,27 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 			requireTarget(input, "runtime");
 			requireString(input, "recoveryId", "", MAX_ID_CHARS);
 			break;
-		case "project.review":
-			requireTarget(input, "runtime");
-			requireOnlyKeys(input, ["v", "type", "commandId", "controllerId", "target", "snapshotId", "confirmed"], "");
-			requireString(input, "snapshotId", "", MAX_ID_CHARS);
-			if (input.confirmed !== true) fail("bad_field", "confirmed", "发送项目差异到当前模型前需要确认");
-			break;
 		case "project.diff":
+		case "project.review": {
+			requireTarget(input, "runtime");
+			const keys = ["v", "type", "commandId", "controllerId", "target", "base", "excludedPaths"];
+			if (input.type === "project.review") {
+				keys.push("snapshotId", "confirmed", "comment");
+				requireString(input, "snapshotId", "", MAX_ID_CHARS);
+				if (input.confirmed !== true) fail("bad_field", "confirmed", "发送项目差异到当前模型前需要确认");
+				if (input.comment !== undefined) requireChatText(input, "comment", "", 4000, false);
+			}
+			requireOnlyKeys(input, keys, "");
+			if (input.base !== undefined) requireString(input, "base", "", 512);
+			if (input.excludedPaths !== undefined) {
+				const paths = input.excludedPaths;
+				if (!Array.isArray(paths) || paths.length > 1000)
+					fail("bad_field", "excludedPaths", "排除清单须为最多 1000 项的数组");
+				for (const item of paths) requireString({ item }, "item", "excludedPaths", MAX_WORKSPACE_PATH_CHARS);
+			}
+			break;
+		}
+		case "project.review.history":
 		case "project.review.cancel":
 			requireTarget(input, "runtime");
 			requireOnlyKeys(input, ["v", "type", "commandId", "controllerId", "target"], "");
@@ -849,6 +888,18 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 			requireTarget(input, "runtime");
 			requireModel(input, "");
 			break;
+		case "plan.read":
+		case "plan.execute": {
+			requireTarget(input, "runtime");
+			requireString(input, "id", "", MAX_ID_CHARS);
+			const keys = ["v", "type", "commandId", "controllerId", "target", "id"];
+			if (input.type === "plan.execute") {
+				keys.push("confirmed");
+				if (input.confirmed !== true) fail("bad_field", "confirmed", "请确认要执行的版本");
+			}
+			requireOnlyKeys(input, keys, "");
+			break;
+		}
 		case "mode.setPlan":
 			requireTarget(input, "runtime");
 			requireBoolean(input, "plan", "");

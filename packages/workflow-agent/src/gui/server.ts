@@ -34,6 +34,7 @@ export interface GuiWorkerHandle {
 
 export interface GuiServerOptions {
 	worker?: GuiWorkerHandle;
+	connections?(request: unknown): Promise<unknown>;
 	modelLogin?: GuiModelLoginOptions & { startWorker(): Promise<GuiWorkerHandle> };
 	port?: number;
 	ticketTtlMs?: number;
@@ -107,7 +108,14 @@ function bearer(req: Request): string | undefined {
 }
 
 /** Large binary/text payloads stay out of the result cache to bound server memory. */
-const UNCACHED_RESULT_COMMANDS = new Set(["attachments.read", "files.preview"]);
+const UNCACHED_RESULT_COMMANDS = new Set([
+	"attachments.read",
+	"files.preview",
+	"chat.paused.read",
+	"plan.read",
+	"project.review.history",
+	"jobs.output",
+]);
 
 const CONTENT_TYPES: Record<string, string> = {
 	".html": "text/html; charset=utf-8",
@@ -129,7 +137,7 @@ const CONTENT_TYPES: Record<string, string> = {
 const SECURITY_HEADERS: Record<string, string> = {
 	// Bun inlines the bundled Material Symbols font into the local CSS.
 	"content-security-policy":
-		"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self' ws://127.0.0.1:*; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+		"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self' ws://127.0.0.1:*; frame-src http://127.0.0.1:* http://localhost:* https://localhost:* https://127.0.0.1:*; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
 	"x-content-type-options": "nosniff",
 	"referrer-policy": "no-referrer",
 };
@@ -180,6 +188,7 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 		loginOptions &&
 		new GuiModelLogin(
 			{
+				initialNotice: loginOptions.initialNotice,
 				get providers() {
 					return loginOptions.providers;
 				},
@@ -405,8 +414,12 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 			...(!worker && modelLogin ? { modelLoginRequired: true } : {}),
 		});
 	};
-	const handleModelLogin = async (req: Request, origin: string | null, host: string): Promise<Response> => {
-		if (!modelLogin) return json({ error: "无需首次登录。" }, 404);
+	const handleModelLogin = async (
+		req: Request,
+		origin: string | null,
+		host: string,
+		connections = false,
+	): Promise<Response> => {
 		if (origin !== `http://${host.toLowerCase()}`) return new Response("forbidden", { status: 403 });
 		const token = bearer(req);
 		if (!token || !auth.authorize(token)) return json({ error: "页面连接已过期，请刷新。" }, 401);
@@ -420,6 +433,17 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 		} catch {
 			return json({ error: "无效的登录请求。" }, 400);
 		}
+		if (connections) {
+			if (!options.connections) return json({ error: "当前服务不支持管理连接。" }, 404);
+			if (worker && (!controlToken || req.headers.get("x-z9t-control") !== controlToken))
+				return json({ error: "请先接管工作台，再管理连接。" }, 403);
+			try {
+				return json(await options.connections(body));
+			} catch (error) {
+				return json({ error: error instanceof Error ? error.message : "操作未完成，请重新读取连接。" }, 400);
+			}
+		}
+		if (!modelLogin) return json({ error: "无需首次登录。" }, 404);
 		const request = (body && typeof body === "object" && !Array.isArray(body) ? body : {}) as Record<string, unknown>;
 		// First-login read/start/answer stay available before any control lease
 		// exists. Manage-mode login, refresh and logout mutate the shared
@@ -465,6 +489,8 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 			}
 			if (url.pathname === "/healthz") return new Response("ok");
 			if (url.pathname === "/api/session" && req.method === "POST") return openSession(req, origin, host);
+			if (url.pathname === "/api/connections" && req.method === "POST")
+				return handleModelLogin(req, origin, host, true);
 			if (url.pathname === "/api/model-login" && req.method === "POST") return handleModelLogin(req, origin, host);
 			if (url.pathname === "/api/ticket" && req.method === "POST") {
 				if (!auth.authorize(bearer(req))) return json({ error: "unauthorized" }, 401);

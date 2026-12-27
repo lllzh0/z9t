@@ -2,8 +2,12 @@
 export const MODEL_LOGIN_REQUIRED_EXIT = 42;
 
 export class ModelLoginRequiredError extends Error {
-	constructor() {
-		super("未配置可用模型。请运行 z9t login 或打开浏览器工作台登录供应商。--demo 可离线试用。");
+	constructor(readonly missingApiKeyEnv?: string) {
+		super(
+			missingApiKeyEnv
+				? `缺少模型密钥环境变量 ${missingApiKeyEnv}。请设置后重启，或选择“管理自定义模型服务”（z9t connections）切换连接。`
+				: "未配置可用模型。请运行 z9t login 或打开浏览器工作台登录供应商。--demo 可离线试用。",
+		);
 	}
 }
 

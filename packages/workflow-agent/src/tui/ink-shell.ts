@@ -19,6 +19,8 @@ import { formatPreviewText } from "./operation-preview";
 import { InkQueue } from "./ink-queue";
 import { InkLayout } from "./ink-layout";
 import { InkPicker, type InkChoice } from "./ink-picker";
+import { PreviewDraftEditor } from "./preview-draft";
+import type { SessionDrafts } from "./session-drafts";
 import { InkDocument } from "./ink-document";
 import { inkPickerHeight, showInkOverlay } from "./ink-overlay";
 import { browseResearchSources } from "./research-source";
@@ -145,6 +147,7 @@ export class InkShell {
 	constructor(
 		readonly mode: InteractiveMode,
 		readonly state: RunState,
+		readonly drafts: SessionDrafts,
 	) {
 		this.#queue = new InkQueue(mode, () => {
 			if (!this.#busy && !this.#disposed) void this.#run("queue");
@@ -327,6 +330,45 @@ export class InkShell {
 		const result = await this.mode.session.extensionRunner?.emitInput(command, undefined, "interactive");
 		if (!result?.handled) throw new Error("此操作尚未接入产品命令，请返回输入区操作。");
 	}
+	#sessionOccupied(): boolean {
+		const session = this.mode.session;
+		return !!(
+			session.isStreaming ||
+			session.isCompacting ||
+			session.isRetrying ||
+			session.hasAdmittedSubmission ||
+			session.hasPostPromptWork ||
+			session.queuedMessageCount ||
+			session.getGoalModeState()?.enabled ||
+			this.state.jobs.hasActiveJobs ||
+			this.state.review?.busy
+		);
+	}
+
+	async #parkDraft(info: ProductSessionInfo): Promise<void> {
+		const preview = await sessionPreview(info);
+		const initial = this.drafts.parkedText(info.id);
+		if (initial === undefined) {
+			await this.#document("此会话草稿含附件，请在任务结束后进入原会话编辑。", preview);
+			return;
+		}
+		await this.#overlay(
+			done =>
+				new PreviewDraftEditor(
+					this.#sessionLabel(info),
+					preview,
+					() =>
+						this.#sessionOccupied()
+							? "当前任务仍在运行，审批将在原会话处理。"
+							: "当前任务已结束，返回后按 F2 切换到草稿。",
+					() => done(undefined),
+					this.mode.ui.terminal.rows,
+					initial,
+					value => this.drafts.saveParkedText(info.id, value),
+				),
+		);
+	}
+
 	async #run(initial: string): Promise<void> {
 		this.#busy = true;
 		try {
@@ -362,39 +404,49 @@ export class InkShell {
 					// Each F2 visit starts on the default (non-archived) view; the
 					// archived view is an explicit, temporary inspection mode.
 					let archiveMode: SessionArchiveMode = "hide";
+					// Keep Enter bound to the advertised action even if the run ends while reading.
+					const occupied = this.#sessionOccupied();
 					for (;;) {
 						await this.refreshSessions(archiveMode);
 						const archivedCount =
 							archiveMode === "only"
 								? this.#sessions.length
 								: ((await this.state.sessions?.list({ archived: "only" })) ?? []).length;
-						const toggleLabel =
-							archiveMode === "only" ? "返回未归档会话" : "查看已归档会话";
-						id = await this.#choose(`会话 · 当前工作区 · 当前 #${this.#shortId()} · Tab 预览`, [
-							...(archiveMode === "only"
-								? []
-								: [{ value: "new", label: "+ 新建会话", description: "保存当前聊天与草稿" }]),
-							...this.#sessions.map(info => ({
-								value: info.id,
-								label: this.#sessionLabel(info),
-								preview: () => sessionPreview(info),
-								description: `${info.archived ? "已归档 · " : ""}${info.messageCount} 条消息 · ${formatSessionTime(info.modified)}`,
-							})),
-							{
-								value: "toggle-archived",
-								label: toggleLabel,
-								description:
-									archiveMode === "hide"
-										? archivedCount
-											? `列出 ${archivedCount} 个已归档会话`
-											: "没有已归档会话"
-										: "回到未归档列表",
-							},
-						]);
+						const toggleLabel = archiveMode === "only" ? "返回未归档会话" : "查看已归档会话";
+						id = await this.#choose(
+							`会话 · 当前工作区 · 当前 #${this.#shortId()} · Tab 预览${occupied ? " · Enter 起草" : ""}`,
+							[
+								...(archiveMode === "only"
+									? []
+									: occupied
+										? [{ value: "return", label: "返回当前任务", description: "选择下方会话可独立起草" }]
+										: [{ value: "new", label: "+ 新建会话", description: "保存当前聊天与草稿" }]),
+								...this.#sessions.map(info => ({
+									value: info.id,
+									label: (this.drafts.hasDraft(info.id) ? "草稿 · " : "") + this.#sessionLabel(info),
+									preview: () => sessionPreview(info),
+									description: `${info.archived ? "已归档 · " : ""}${info.messageCount} 条消息 · ${formatSessionTime(info.modified)}`,
+								})),
+								{
+									value: "toggle-archived",
+									label: toggleLabel,
+									description:
+										archiveMode === "hide"
+											? archivedCount
+												? `列出 ${archivedCount} 个已归档会话`
+												: "没有已归档会话"
+											: "回到未归档列表",
+								},
+							],
+						);
 						if (id !== "toggle-archived") break;
 						archiveMode = archiveMode === "hide" ? "only" : "hide";
 					}
-					if (id) await this.#dispatch(id === "new" ? "/new" : `/resume ${id}`);
+					if (id && id !== "return") {
+						const selected = this.#sessions.find(item => item.id === id);
+						if (selected && (occupied || this.#sessionOccupied())) await this.#parkDraft(selected);
+						else await this.#dispatch(id === "new" ? "/new" : `/resume ${id}`);
+					}
 					await this.refreshSessions();
 					break;
 				}

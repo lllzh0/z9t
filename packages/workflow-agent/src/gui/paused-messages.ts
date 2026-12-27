@@ -86,18 +86,22 @@ async function validateEntry(value: unknown, expectedScopeKey: string): Promise<
 
 /** Reading never submits messages or changes the file. */
 export async function loadPausedEntries(home: string, scope: RuntimeScope): Promise<PausedEntry[]> {
+	const file = pausedMessagesFile(home, scope.sessionId);
+	const unreadable = new Error("无法读取本地暂停记录，已保护原文件。请检查文件和权限，修复后重新打开会话。");
 	let parsed: unknown;
+	const stat = await fs.lstat(file).catch(error => {
+		if (error.code === "ENOENT") return undefined;
+		throw unreadable;
+	});
+	if (!stat) return [];
+	if (!stat.isFile() || stat.size > MAX_PAUSED_FILE_BYTES + LEGACY_INDENTATION_BYTES) throw unreadable;
 	try {
-		const file = pausedMessagesFile(home, scope.sessionId);
-		const stat = await fs.stat(file);
-		if (!stat.isFile() || stat.size > MAX_PAUSED_FILE_BYTES + LEGACY_INDENTATION_BYTES) return [];
 		parsed = await Bun.file(file).json();
-		if (stat.size > MAX_PAUSED_FILE_BYTES && Buffer.byteLength(JSON.stringify(parsed)) > MAX_PAUSED_FILE_BYTES)
-			return [];
 	} catch {
-		return [];
+		throw unreadable;
 	}
 	if (
+		(stat.size > MAX_PAUSED_FILE_BYTES && Buffer.byteLength(JSON.stringify(parsed)) > MAX_PAUSED_FILE_BYTES) ||
 		!isRecord(parsed) ||
 		parsed.version !== PAUSED_MESSAGES_VERSION ||
 		parsed.projectId !== scope.projectId ||
@@ -105,7 +109,7 @@ export async function loadPausedEntries(home: string, scope: RuntimeScope): Prom
 		parsed.sessionId !== scope.sessionId ||
 		!Array.isArray(parsed.entries)
 	)
-		return [];
+		throw unreadable;
 	const scopeKey = pauseScopeKey(scope);
 	const seen = new Set<string>();
 	const entries: PausedEntry[] = [];
@@ -116,6 +120,7 @@ export async function loadPausedEntries(home: string, scope: RuntimeScope): Prom
 		seen.add(entry.id);
 		entries.push(entry);
 	}
+	if (parsed.entries.length && !entries.length) throw unreadable;
 	return entries;
 }
 
@@ -127,6 +132,7 @@ export async function savePausedEntries(
 	home: string,
 	scope: RuntimeScope,
 	entries: readonly PausedEntry[],
+	requireAll = false,
 ): Promise<number[]> {
 	const file = pausedMessagesFile(home, scope.sessionId);
 	const scopeKey = pauseScopeKey(scope);
@@ -159,6 +165,8 @@ export async function savePausedEntries(
 		selected.push(entry);
 		bytes += size;
 	}
+	// Editing may grow an item. Never overwrite a good queue with a truncated one.
+	if (requireAll && unsaved.length) throw new Error("暂停列表超过本地存储上限，请减小附件或先处理其他暂停消息。");
 	if (!selected.length) {
 		await fs.rm(file, { force: true });
 	} else {

@@ -20,6 +20,7 @@ export interface ReviewUsage {
 	elapsedMs: number;
 }
 export interface ProductReviewResult {
+	model?: string;
 	snapshot: ProductDiffSnapshot;
 	output: string;
 	requests: number;
@@ -29,6 +30,11 @@ export interface ProductReviewResult {
 	partial: boolean;
 	cancelled: boolean;
 	error?: string;
+}
+
+interface ReviewOptions {
+	excludedPaths?: readonly string[];
+	comment?: string;
 }
 
 const READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
@@ -72,7 +78,12 @@ export class ProductReview {
 	cancel(): void {
 		this.#controller?.abort();
 	}
-	run(base?: string, signal?: AbortSignal, expectedSnapshotId?: string): Promise<ProductReviewResult> {
+	run(
+		base?: string,
+		signal?: AbortSignal,
+		expectedSnapshotId?: string,
+		options: ReviewOptions = {},
+	): Promise<ProductReviewResult> {
 		this.#state.liveResources?.assertSubmissionAllowed();
 		this.assertSubmissionAllowed();
 		const state = this.#state;
@@ -97,7 +108,7 @@ export class ProductReview {
 			throw new Error("会话、目标或后台任务仍在运行；停止后再审查。");
 		this.#controller = new AbortController();
 		const operation = AbortSignal.any([this.#controller.signal, ...(signal ? [signal] : [])]);
-		this.#pending = this.#run(base, operation, expectedSnapshotId).finally(() => {
+		this.#pending = this.#run(base, operation, expectedSnapshotId, options).finally(() => {
 			this.#controller = undefined;
 			this.#pending = undefined;
 		});
@@ -106,11 +117,12 @@ export class ProductReview {
 	async #run(
 		base: string | undefined,
 		signal: AbortSignal,
-		expectedSnapshotId?: string,
+		expectedSnapshotId: string | undefined,
+		options: ReviewOptions,
 	): Promise<ProductReviewResult> {
 		const state = this.#state;
 		const started = Date.now();
-		const snapshot = await collectProductDiff(state, base, signal);
+		const snapshot = await collectProductDiff(state, base, signal, options);
 		if (expectedSnapshotId !== undefined && snapshot.id !== expectedSnapshotId)
 			throw new Error("工作区差异已变化，请重新查看后再确认审查。");
 		if (!snapshot.files.length)
@@ -141,9 +153,13 @@ export class ProductReview {
 			hasEditTool: false,
 		};
 		const childState: RunState = { ...state, policy };
-		const tools = productTools(childState, context).filter(
-			tool => READ_TOOLS.has(tool.name) && !resourceDisabled(state.config, `tool:${tool.name}`),
-		);
+		// A user exclusion applies to both the patch and all secondary file reads.
+		const restricted = Boolean(options.excludedPaths?.length);
+		const tools = restricted
+			? []
+			: productTools(childState, context).filter(
+					tool => READ_TOOLS.has(tool.name) && !resourceDisabled(state.config, `tool:${tool.name}`),
+				);
 		const cleanups: Promise<void>[] = [];
 		let startedRequests = 0;
 		let exhausted = false;
@@ -153,7 +169,17 @@ export class ProductReview {
 				id: Bun.randomUUIDv7(),
 				index: 0,
 				description: "只读代码审查",
-				task: prompt.render(taskPrompt, { snapshot: JSON.stringify(snapshot) }),
+				task: prompt.render(taskPrompt, {
+					comment: options.comment,
+					snapshot: JSON.stringify(
+						restricted
+							? {
+									...snapshot,
+									excluded: snapshot.excluded.filter(item => item.reason !== "user"),
+								}
+							: snapshot,
+					),
+				}),
 				agent: {
 					name: "product-review",
 					description: "只读代码审查",
@@ -207,6 +233,7 @@ export class ProductReview {
 			});
 			const result: ProductReviewResult = {
 				snapshot,
+				model: binding.choice.key,
 				output: String(redact(output.output)),
 				requests: Math.min(startedRequests, output.requests ?? 0),
 				tokens: output.tokens ?? 0,

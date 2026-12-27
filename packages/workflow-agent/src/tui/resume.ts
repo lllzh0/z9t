@@ -1,6 +1,9 @@
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionSelectorComponent } from "@oh-my-pi/pi-tui/overlays/session-selector";
+import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { SessionSearch } from "../gui/search";
+import { workspaceSessionRoot } from "../gui/history";
 import type { RunState } from "../runtime/state";
 import { updateProductStatus } from "./permissions";
 import { listPresets } from "../presets/store";
@@ -17,6 +20,63 @@ export function resumeNeedsPresetTransition(
 	currentPreset: string | undefined,
 ): boolean {
 	return !!target && !!handoff && target.preset !== (currentPreset ?? "legacy");
+}
+
+async function pickByContent(
+	state: RunState,
+	ctx: ExtensionContext,
+	sessions: PresetSessionInfo[],
+	query: string,
+): Promise<string | undefined> {
+	if (!ctx.hasUI) throw new Error("请在交互终端搜索会话正文。");
+	if (!query) throw new Error("用法 /resume --text 关键词");
+	const active = state.preset?.id ?? "legacy";
+	const roots = [...new Set(sessions.map(item => item.preset))].map(presetId => ({
+		root: workspaceSessionRoot(
+			state.home,
+			state.cwd,
+			presetId,
+			presetId === active ? state.sessionDirectory : undefined,
+		),
+		presetId,
+	}));
+	const byId = new Map(sessions.map(item => [JSON.stringify([item.preset, item.id]), item]));
+	const search = new SessionSearch();
+	const pages: (string | undefined)[] = [undefined];
+	while (!ctx.signal?.aborted) {
+		const page = await search.search(roots, query, pages.at(-1), undefined, key =>
+			byId.has(JSON.stringify([key.presetId, key.sessionId])),
+		);
+		if (page.unreadable) ctx.ui.notify("部分会话无法读取，结果可能不完整。", "warning");
+		if (!page.hits.length) {
+			ctx.ui.notify("没有找到含这个关键词的旧会话正文。可加 --archived 查归档会话。", "info");
+			return;
+		}
+		const results = page.hits.map((hit, index) => {
+			const info = byId.get(JSON.stringify([hit.session.presetId, hit.session.sessionId]))!;
+			const source = sanitizeText(info.title ?? hit.title).replace(/\s+/g, " ");
+			const excerpt = sanitizeText(hit.snippet).replace(/\s+/g, " ");
+			const date = info.modified.toLocaleString("zh-CN");
+			return { info, label: [index + 1, excerpt, source, date].join(" · "), source, excerpt, date };
+		});
+		const choices = results.map(item => item.label);
+		if (page.cursor) choices.push("下一页");
+		if (pages.length > 1) choices.push("上一页");
+		const picked = await ctx.ui.select("旧会话正文 · 选择片段预览", choices);
+		if (!picked) return;
+		if (picked === "下一页" && page.cursor) pages.push(page.cursor);
+		else if (picked === "上一页") pages.pop();
+		else {
+			const target = results.find(item => item.label === picked);
+			if (!target) return;
+			const open = await ctx.ui.select([target.source, target.date, target.excerpt].join("\n"), [
+				"恢复此会话",
+				"返回结果",
+			]);
+			if (open === "恢复此会话") return target.info.path;
+			if (!open) return;
+		}
+	}
 }
 
 export async function resumeFromCommand(
@@ -73,7 +133,10 @@ export async function resumeFromCommand(
 		if (archived.length) ctx.ui.notify(`另有 ${archived.length} 个已归档会话；用 /resume --archived 查看。`, "info");
 	}
 	let selected: string | undefined;
-	if (query) {
+	if (query === "--text" || query.startsWith("--text ")) {
+		selected = await pickByContent(state, ctx, sessions, query.slice(6).trim());
+		if (!selected) return;
+	} else if (query) {
 		const exact = lookupSessions.filter(session => session.id === query);
 		const matches = exact.length
 			? exact

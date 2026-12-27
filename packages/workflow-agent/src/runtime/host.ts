@@ -1,3 +1,4 @@
+import { recordPlan } from "./plan-documents";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
@@ -522,7 +523,15 @@ export async function openHost(options: HostOptions): Promise<Host> {
 			});
 			if (created.session.extensionRunner) created.session.extensionRunner.inputFailurePolicy = "handled";
 			const streamBuffer = created.session.rawSseDebugBuffer;
+			let planningSession: string | undefined;
 			created.session.subscribe(event => {
+				if (event.type === "message_start" && event.message.role === "user" && !event.message.synthetic)
+					planningSession = state.policy.mode === "plan" ? state.sessionId : undefined;
+				if (event.type === "agent_end" && event.isTerminal !== false) {
+					if (planningSession === state.sessionId && state.policy.mode === "plan" && created)
+						recordPlan(created.session.sessionManager);
+					planningSession = undefined;
+				}
 				if (event.type === "agent_end") state.skillAccess?.finishTurn();
 				if (event.type === "message_end" && event.message.role === "assistant") {
 					const call = budgetCall;

@@ -95,8 +95,8 @@ for (const control of ["escape", "palette"] as const)
 				await pick("恢复 引导");
 				await wait(() => screen().includes("已有草稿"), "protect draft");
 				expect(screen()).toContain("› UNSENT_DRAFT");
-				send("\x15");
-				await wait(() => !screen().includes("› UNSENT_DRAFT"), "clear draft");
+				await pick("暂存当前草稿");
+				await wait(() => !screen().includes("› UNSENT_DRAFT") && screen().includes("暂存草稿"), "stash draft");
 				if (control === "escape") {
 					send("/new\r");
 					await wait(() => screen().includes("已开始空白会话"), "new session");
@@ -110,6 +110,13 @@ for (const control of ["escape", "palette"] as const)
 				await wait(() => screen().includes(follow ? "› QUEUED_TASK_EDITED" : "› STEER_NOW"), "restore one");
 				expect(screen()).toContain(follow ? "暂存引导" : "暂存后续");
 				expect(screen()).not.toContain(follow ? "暂存后续" : "暂存引导");
+				send("\x15");
+				await wait(
+					() => !screen().includes(follow ? "› QUEUED_TASK_EDITED" : "› STEER_NOW"),
+					"clear restored input",
+				);
+				await pick("取回暂存草稿");
+				await wait(() => screen().includes("› UNSENT_DRAFT"), "restore draft");
 				expect(f.requests).toHaveLength(1);
 			} finally {
 				child.kill();

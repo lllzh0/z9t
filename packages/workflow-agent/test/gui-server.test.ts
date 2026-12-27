@@ -981,6 +981,7 @@ test("first login is available before the worker and resumes the same workbench 
 	let startups = 0;
 	const server = await startGuiServer({
 		modelLogin: {
+			initialNotice: "请核对自定义模型服务中的凭据。",
 			providers: [
 				{
 					id: "fixture",
@@ -1022,6 +1023,9 @@ test("first login is available before the worker and resumes the same workbench 
 		const first = await signIn();
 		const second = await signIn();
 		expect(first.modelLoginRequired).toBe(true);
+		expect(await (await request(first.token, { action: "read" })).json()).toMatchObject({
+			message: "请核对自定义模型服务中的凭据。",
+		});
 		const start = { action: "start", provider: "fixture" };
 		expect((await request(first.token, start, "https://foreign.test")).status).toBe(403);
 		expect((await request("invalid", start)).status).toBe(401);
@@ -1633,6 +1637,33 @@ test("a supervising worker's recovery resets the epoch and re-snapshots connecte
 			client.close();
 		}
 	} finally {
+		await server.stop();
+	}
+});
+
+test("custom connections reject forged leases and can be listed only by the controlling workbench", async () => {
+	const worker = new FakeWorker();
+	const server = await startGuiServer({ worker, connections: async () => ({ mode: "native" }) });
+	const { token } = (await (await redeem(server, originOf(server))).json()) as { token: string };
+	const client = await connect("ws://127.0.0.1:" + server.port + "/ws", ["gui.v1", token]);
+	try {
+		const hello = await client.next(frame => frame.type === "hello");
+		const call = (control: string, origin = originOf(server)) =>
+			fetch(new URL("/api/connections", server.url), {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					origin,
+					authorization: "Bearer " + token,
+					"x-z9t-control": control,
+				},
+				body: JSON.stringify({ action: "read" }),
+			});
+		expect((await call("fake")).status).toBe(403);
+		expect((await call(String(hello.controlToken), "https://foreign.test")).status).toBe(403);
+		expect(await (await call(String(hello.controlToken))).json()).toEqual({ mode: "native" });
+	} finally {
+		client.close();
 		await server.stop();
 	}
 });

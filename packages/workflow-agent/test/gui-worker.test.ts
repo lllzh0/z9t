@@ -86,6 +86,71 @@ test(
 );
 
 test(
+	"committed branch changes can be reviewed by path and history reopens without another request",
+	async () => {
+		const f = await fixture();
+		const restoreKey = await setFixtureKey();
+		try {
+			await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+			const git = async (...args: string[]) => {
+				const cmd = [
+					"git",
+					"-c",
+					"user.name=Test",
+					"-c",
+					"user.email=local@example.test",
+					"-c",
+					"commit.gpgsign=false",
+				];
+				expect(await Bun.spawn([...cmd, ...args], { cwd: f.cwd, stdout: "ignore" }).exited).toBe(0);
+			};
+			await git("init", "-b", "main");
+			await git("commit", "--allow-empty", "-m", "start");
+			await git("switch", "-c", "feature");
+			await Bun.write(path.join(f.cwd, "selected.ts"), "KEEP_IN_REVIEW");
+			await Bun.write(path.join(f.cwd, "skip.ts"), "OMIT_FROM_REVIEW");
+			await git("add", ".");
+			await git("commit", "-m", "feature");
+			f.respond(() => ({ text: "SAVED_FINDING" }));
+			const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+			try {
+				const { runtime: target } = await client.waitReady();
+				const meta = () =>
+					({ v: GUI_PROTOCOL_VERSION, controllerId: "git-test", target, commandId: Bun.randomUUIDv7() }) as const;
+				const selection = { base: "main", excludedPaths: ["skip.ts"] };
+				const preview = await client.execute({ ...meta(), type: "project.diff", ...selection });
+				expect(preview.ok, preview.message).toBe(true);
+				const diff = preview.data?.diff as { id: string; patch: string; files: { path: string }[] };
+				expect(diff.patch).toContain("KEEP_IN_REVIEW");
+				expect(diff.files.map(file => file.path)).toEqual(["selected.ts"]);
+				const response = await client.execute({
+					...meta(),
+					type: "project.review",
+					...selection,
+					snapshotId: diff.id,
+					confirmed: true,
+					comment: "CHECK_THIS_LINE",
+				});
+				expect(response.ok, response.message).toBe(true);
+				const history = await client.execute({ ...meta(), type: "project.review.history" });
+				expect(history.ok, history.message).toBe(true);
+				expect(history.data?.reviews).toMatchObject([{ output: "SAVED_FINDING" }]);
+				expect(f.requests).toHaveLength(1);
+				expect(JSON.stringify(f.requests[0]?.messages)).toContain("CHECK_THIS_LINE");
+				expect(JSON.stringify(f.requests[0]?.messages)).not.toContain("OMIT_FROM_REVIEW");
+				expect(f.requests[0]?.tools ?? []).toHaveLength(0);
+			} finally {
+				await client.close();
+			}
+		} finally {
+			restoreKey();
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
 	"workbench path references never inject the selected file or an unrelated prefix into the model request",
 	async () => {
 		const f = await fixture();
@@ -1004,18 +1069,6 @@ test(
 				.map(entry => entry.text.trim());
 			expect(userTexts).not.toContain(steer);
 			expect(userTexts).not.toContain(followUp);
-
-			// A session switch would make runtime-local paused ids unaddressable; refuse it
-			// instead of silently dropping them.
-			const blocked = await client.execute({
-				v: GUI_PROTOCOL_VERSION,
-				commandId: Bun.randomUUIDv7(),
-				controllerId: "pause-test",
-				type: "sessions.new",
-				target: workspaceTarget,
-			});
-			expect(blocked.ok).toBe(false);
-			expect(blocked.message).toContain("已暂停");
 
 			// New prompt C runs first; paused B/S never auto-run after it.
 			expect((await submit(later)).ok).toBe(true);
@@ -2622,6 +2675,7 @@ test(
 				await Bun.sleep(10);
 			}
 			expect(entry, "the finalized assistant entry must gain its persisted source id").toBeDefined();
+			expect(entry!.forkable).toBe(true);
 			expect(entry!.truncated).toBe(true);
 			expect(entry!.totalLength).toBeGreaterThan(8_000);
 			expect(entry!.shownLength).toBeLessThan(entry!.totalLength!);
@@ -3382,6 +3436,114 @@ test(
 		} finally {
 			await client.close();
 			restoreKey();
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
+	"versioned plans reject superseded approvals and execute the reviewed content only once",
+	async () => {
+		const f = await fixture();
+		const restore = await setFixtureKey();
+		try {
+			await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+			await Bun.write(path.join(f.cwd, "plan-private.txt"), "PRIVATE_PLAN_ATTACHMENT");
+			f.respond(() => ({ text: "步骤-" + f.requests.length + (f.requests.length === 2 ? " @plan-private.txt" : "") }));
+			const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+			try {
+				const { runtime: target } = await client.waitReady();
+				const meta = () =>
+					({ v: GUI_PROTOCOL_VERSION, controllerId: "plan", target, commandId: Bun.randomUUIDv7() }) as const;
+				expect((await client.execute({ ...meta(), type: "mode.setPlan", plan: true })).ok).toBe(true);
+				const propose = async (text: string, n: number) => {
+					expect((await client.execute({ ...meta(), type: "chat.submit", text })).ok).toBe(true);
+					for (let i = 0; i < 150; i++) {
+						const runtime = (await client.snapshot()).runtime;
+						if (runtime?.latestPlan?.version === n && runtime.status === "idle") return runtime.latestPlan.id;
+						await Bun.sleep(20);
+					}
+					throw new Error("计划未出现在会话快照");
+				};
+				const first = await propose("先检查方案", 1);
+				const next = await propose("缩小范围", 2);
+				const read = await client.execute({ ...meta(), type: "plan.read", id: first });
+				expect(read.data?.document).toMatchObject({ version: 1, text: "步骤-1" });
+				const execute = (id: string) => client.execute({ ...meta(), type: "plan.execute", id, confirmed: true });
+				expect((await execute(first)).ok).toBe(false);
+				expect((await client.snapshot()).runtime?.plan).toBe(true);
+				expect(f.requests).toHaveLength(2);
+				const result = await execute(next);
+				expect(result.ok, result.message).toBe(true);
+				expect((await execute(next)).ok).toBe(false);
+				for (let i = 0; i < 150 && f.requests.length < 3; i++) await Bun.sleep(20);
+				expect(JSON.stringify(f.requests[2]?.messages)).not.toContain("PRIVATE_PLAN_ATTACHMENT");
+				expect(JSON.stringify(f.requests[2]?.messages.at(-1))).toContain("步骤-2");
+				expect((await client.snapshot()).runtime).toMatchObject({ plan: false, permissions: "manual" });
+			} finally {
+				await client.close();
+			}
+		} finally {
+			restore();
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test.skipIf(process.platform === "win32")(
+	"user terminal worker scopes input, returns actual output and blocks new commands in plan mode",
+	async () => {
+		const f = await fixture();
+		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, demo: true, readyTimeoutMs: HOST_TEST_TIMEOUT });
+		try {
+			const { runtime: target } = await client.waitReady();
+			const meta = () =>
+				({
+					v: GUI_PROTOCOL_VERSION,
+					commandId: Bun.randomUUIDv7(),
+					controllerId: "terminal-test",
+					target,
+				}) as const;
+			const full = await client.execute({ ...meta(), type: "permissions.set", mode: "full", confirmed: true });
+			expect(full.ok, full.message).toBe(true);
+			const run = () =>
+				client.execute({ ...meta(), type: "terminal.run", command: "read a; echo terminal-$a", confirmed: true });
+			const result = await run();
+			expect(result.ok, result.message).toBe(true);
+			const jobId = result.data?.jobId as string;
+			const stale = await client.execute({
+				...meta(),
+				target: { ...target, generation: target.generation + 1 },
+				type: "terminal.input",
+				jobId,
+				line: "wrong",
+			});
+			expect(stale.ok).toBe(false);
+			const sent = await client.execute({ ...meta(), type: "terminal.input", jobId, line: "ok" });
+			expect(sent.ok, sent.message).toBe(true);
+			for (let i = 0; i < 100; i++) {
+				if (
+					(await client.snapshot()).runtime?.jobs.some(
+						j => j.id === jobId && j.status === "succeeded" && j.interactive,
+					)
+				)
+					break;
+				await Bun.sleep(20);
+			}
+			const log = await client.execute({
+				...meta(),
+				target: { kind: "workspace", projectId: target.projectId },
+				type: "jobs.output",
+				jobId,
+			});
+			expect(log.data?.text).toContain("terminal-ok");
+			expect((await client.execute({ ...meta(), type: "mode.setPlan", plan: true })).ok).toBe(true);
+			expect((await run()).ok).toBe(false);
+			expect(f.requests).toHaveLength(0);
+		} finally {
+			await client.close();
 			await f.close();
 		}
 	},

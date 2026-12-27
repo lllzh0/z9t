@@ -114,6 +114,7 @@ function renderPreview(
 					? `<button type="button" data-file-reference="${esc(path)}" ${disabled || (referenceDisabled ? "disabled" : "")} title="插入这个文件的相对路径；不会自动附加正文">插入引用</button>`
 					: ""
 			}
+			${preview.content && preview.modifiedAt !== undefined && !preview.stale ? `<button type="button" data-quote-file ${disabled || (referenceDisabled ? "disabled" : "")}>引用选中文字</button>` : ""}
 			<button type="button" data-files-open="${esc(path)}" ${disabled || openDisabled} title="${openDisabled ? "在编辑器中打开文件需要接管控制" : "在编辑器中打开"}">在编辑器中打开</button></div></div>
 		${preview.stale ? `<p class="files-warning" role="status">${esc(preview.staleReason ?? "文件可能已被删除或移走。")} 下面保留上次读取的内容。</p>` : ""}
 		${unavailable}
@@ -141,10 +142,9 @@ export function renderWorkspaceFiles(
 		.map(entry => {
 			const name = esc(entry.name);
 			const directory = entry.kind === "directory";
-			const reference =
-				options.referenceMode && !directory
-					? ` <button type="button" data-file-reference="${esc(entry.path)}" title="插入相对路径引用" ${referenceDisabled}>引用</button>`
-					: "";
+			const reference = options.referenceMode
+				? ` <button type="button" data-file-reference="${esc(directory ? entry.path + "/" : entry.path)}" title="插入相对路径引用" ${referenceDisabled}>引用</button>`
+				: "";
 			return `<li><button type="button" id="file-row-${esc(entry.path)}" data-files-${directory ? "dir" : "preview"}="${esc(entry.path)}"
 			aria-label="${directory ? "打开文件夹" : "预览文件"} ${name}" ${disabled}>
 			<span class="files-icon files-icon-${entry.kind}" aria-hidden="true"></span><span dir="auto">${name}</span>

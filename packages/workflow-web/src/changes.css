@@ -123,6 +123,50 @@
 	white-space: pre-wrap;
 }
 
+#git-diff label {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr);
+	gap: 0.35rem;
+	font: var(--md-sys-typescale-label-large);
+}
+
+#git-base,
+#git-comment {
+	width: 100%;
+	min-width: 0;
+	padding: 0.65rem;
+	border: 1px solid var(--border);
+	border-radius: var(--md-sys-shape-corner-small);
+	background: var(--panel);
+	color: var(--text);
+	font: var(--md-sys-typescale-body-medium);
+}
+
+#git-comment {
+	resize: vertical;
+}
+
+#git-diff .git-files {
+	max-height: 14rem;
+	overflow: auto;
+}
+
+#git-diff .git-files button {
+	max-width: 100%;
+	white-space: normal;
+	overflow-wrap: anywhere;
+}
+
+#git-diff [data-git-file][aria-pressed="true"] {
+	background: var(--md-sys-color-secondary-container);
+	color: var(--md-sys-color-on-secondary-container);
+}
+
+#git-history summary {
+	cursor: pointer;
+	font: var(--md-sys-typescale-label-large);
+}
+
 .change-diff pre,
 #git-diff pre {
 	max-height: 18rem;

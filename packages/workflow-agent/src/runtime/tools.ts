@@ -674,6 +674,8 @@ export function productTools(state: RunState, context: ToolSession, includeCodeM
 		description: toolDescriptions.description8,
 		parameters: Type.Object({ id: Type.String(), cursor: Type.Optional(Type.Number()) }),
 		async execute(_id, input) {
+			if (state.jobs.list().some(job => job.id === input.id && job.interactive))
+				throw new Error("用户终端的输出仅供本人查看。");
 			const output = state.jobs.output(input.id, input.cursor);
 			const job = state.jobs.list().find(job => job.id === input.id);
 			return {
@@ -692,8 +694,10 @@ export function productTools(state: RunState, context: ToolSession, includeCodeM
 		description: toolDescriptions.description9,
 		parameters: Type.Object({ id: Type.String() }),
 		async execute(_id, input) {
+			if (state.jobs.list().some(job => job.id === input.id && job.interactive))
+				throw new Error("用户终端仅可由本人停止。");
 			await state.jobs.stop(input.id);
-			const jobs = state.jobs.list();
+			const jobs = state.jobs.list().filter(item => !item.interactive);
 			const job = jobs.find(job => job.id === input.id);
 			const visible =
 				resourceDisabled(state.config, "tool:job_stop") && !state.toolAccess?.allows("job_stop")

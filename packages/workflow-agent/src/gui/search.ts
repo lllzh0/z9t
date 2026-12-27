@@ -26,6 +26,7 @@ export class SessionSearch {
 		rawQuery: string,
 		cursor?: string,
 		session?: SessionKey,
+		bodyFilter?: (key: SessionKey) => boolean,
 	): Promise<SessionSearchPage> {
 		const query = rawQuery.trim();
 		if (!query || query.length > 200) throw new Error("请输入 1 到 200 字的搜索词");
@@ -38,7 +39,9 @@ export class SessionSearch {
 			)
 		)
 			.flat()
-			.filter(({ summary, empty }) => (session ? summary.key.sessionId === session.sessionId : !empty))
+			.filter(({ summary, empty }) =>
+				session ? summary.key.sessionId === session.sessionId : !empty && (!bodyFilter || bodyFilter(summary.key)),
+			)
 			.sort((a, b) => b.summary.updatedAt - a.summary.updatedAt || a.file.localeCompare(b.file));
 
 		const [previous, rawOffset] = cursor?.split("|") ?? [];
@@ -113,7 +116,7 @@ export class SessionSearch {
 						add(text, matches[0]!, position, 1, matches.length, entry);
 					}
 				}
-				if (!session && before === count) {
+				if (!session && !bodyFilter && before === count) {
 					pattern.lastIndex = 0;
 					const id = summary.key.sessionId;
 					const short =

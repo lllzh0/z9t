@@ -389,7 +389,7 @@ test("a preset select while a swap is already in flight is rejected instead of q
 	await supervisor.close();
 });
 
-test("a preset switch is refused while paused messages await a decision", async () => {
+test("a preset switch cannot drop paused messages kept only in memory", async () => {
 	const { supervisor, clients } = supervise();
 	try {
 		await supervisor.waitReady();
@@ -403,7 +403,7 @@ test("a preset switch is refused while paused messages await a decision", async 
 				plan: false,
 				permissions: "manual",
 				jobs: [],
-				pausedMessages: [{ id: "pause-1", text: "排队 B", queue: "followUp", pausedAt: 1 }],
+				pausedMessages: [{ id: "pause-1", text: "排队 B", queue: "followUp", pausedAt: 1, memoryOnly: true }],
 			},
 		};
 		await expect(supervisor.execute(selectCommand("paused-preset", "alpha"))).rejects.toThrow(/已暂停/);

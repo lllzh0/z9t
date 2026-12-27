@@ -527,6 +527,34 @@ button.primary:hover:not(:disabled) {
 	font-size: 0.7rem;
 	color: var(--muted);
 }
+.composer-references {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.4rem;
+	max-height: min(24vh, 14rem);
+	overflow: auto;
+}
+.composer-references details {
+	max-width: 100%;
+	min-width: 0;
+	padding: 0.25rem 0.6rem;
+	border: 1px solid var(--border);
+	border-radius: var(--md-sys-shape-corner-medium);
+	background: var(--md-sys-color-surface-container);
+	font-size: 0.8rem;
+	overflow-wrap: anywhere;
+}
+.composer-references summary {
+	cursor: pointer;
+}
+.composer-references pre {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+.composer-references small {
+	color: var(--muted);
+	align-self: center;
+}
 .entry-actions {
 	display: flex;
 	flex-wrap: wrap;
@@ -1277,6 +1305,43 @@ button.primary:hover:not(:disabled) {
 
 .paused-queue li {
 	align-items: flex-start;
+	flex-wrap: wrap;
+}
+.paused-queue:has(.paused-editor) {
+	max-height: 42vh;
+}
+.paused-editor {
+	display: grid;
+	width: 100%;
+	min-width: 0;
+	gap: 0.5rem;
+	padding: 0.65rem;
+	background: var(--md-sys-color-surface-container);
+	border-radius: var(--md-sys-shape-corner-medium);
+}
+.paused-editor textarea {
+	resize: vertical;
+	min-width: 0;
+}
+.paused-image {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 0.5rem;
+}
+.paused-image img {
+	width: 5rem;
+	height: 4rem;
+	object-fit: contain;
+	border: 1px solid var(--border);
+	border-radius: var(--md-sys-shape-corner-small);
+}
+.paused-editor [role="alert"] {
+	color: var(--md-sys-color-error);
+}
+.paused-queue .paused-actions {
+	flex-wrap: wrap;
+	max-width: 100%;
 }
 
 .paused-queue .paused-content {
@@ -1284,7 +1349,7 @@ button.primary:hover:not(:disabled) {
 	flex-direction: column;
 	gap: 0.15rem;
 	min-width: 0;
-	flex: 1;
+	flex: 1 1 12rem;
 }
 
 .paused-queue .paused-label {
@@ -2552,9 +2617,138 @@ button.primary:hover:not(:disabled) {
 	max-height: 90vh;
 	overflow-y: auto;
 }
+.connection-dialog {
+	width: min(38rem, 94vw);
+	overflow-wrap: anywhere;
+}
+.connection-dialog .connection-preview {
+	white-space: pre-wrap;
+	max-height: 35vh;
+	overflow-y: auto;
+}
+.connection-dialog .model-login-form label {
+	display: grid;
+	gap: 0.3rem;
+}
+.connection-dialog .model-login-form label:has(input[type="checkbox"]) {
+	display: flex;
+	align-items: center;
+}
+.connection-dialog .model-login-form :is(input, select) {
+	min-width: 0;
+	max-width: 100%;
+}
 .model-login-dialog header {
 	display: flex;
 	justify-content: space-between;
 	align-items: center;
 	gap: 1rem;
+}
+
+.plan-review {
+	grid-column: 1 / -1;
+	border: 1px solid var(--border);
+	border-radius: 16px;
+	padding: 12px;
+	overflow: auto;
+	max-height: min(42dvh, 420px);
+	background: var(--surface);
+}
+.plan-review header,
+.plan-review footer {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+	justify-content: space-between;
+}
+.plan-review footer span {
+	flex: 1 1 200px;
+	color: var(--muted);
+	font-size: 0.85rem;
+}
+.plan-review pre {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	font: inherit;
+}
+
+.user-terminal {
+	display: grid;
+	gap: 0.6rem;
+	margin-block: 1rem;
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+.user-terminal textarea,
+.user-terminal input {
+	display: block;
+	width: 100%;
+	min-width: 0;
+	font: inherit;
+}
+.user-terminal .task-actions input {
+	flex: 1 1 150px;
+}
+#terminal-output {
+	max-height: 36dvh;
+	overflow: auto;
+	padding: 10px;
+	background: var(--surface);
+	border-radius: 12px;
+}
+#local-preview {
+	background: var(--surface);
+	color: var(--text);
+	border-radius: 20px;
+	border: 0;
+	width: min(92vw, 1200px);
+	overflow-wrap: anywhere;
+}
+#local-preview::backdrop {
+	background: rgb(0 0 0 / 0.5);
+}
+#local-preview header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+}
+#local-preview iframe {
+	width: 100%;
+	height: 65dvh;
+	border: 0;
+	background: white;
+}
+
+.preview-draft-card {
+	display: grid;
+	gap: 0.4rem;
+	padding: 0.65rem;
+	background: var(--surface);
+	border: 1px solid var(--border);
+	border-radius: var(--md-sys-shape-corner-medium);
+	overflow: auto;
+	flex: 0 1 auto;
+	max-height: min(38vh, 22rem);
+	overflow-wrap: anywhere;
+}
+.preview-draft-card textarea {
+	width: 100%;
+	min-width: 0;
+	padding: 0.5rem;
+	color: inherit;
+	background: var(--bg);
+	border: 1px solid var(--border);
+	border-radius: var(--md-sys-shape-corner-small);
+	resize: vertical;
+}
+.preview-draft-card #return-to-owner {
+	white-space: normal;
+	min-width: 0;
+}
+.preview-draft-card label,
+.preview-draft-card small,
+#preview-draft-status {
+	font-size: 0.8rem;
+	color: var(--muted);
 }

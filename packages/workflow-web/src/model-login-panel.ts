@@ -1,4 +1,5 @@
 import type { ModelLoginRequest, ModelLoginView } from "@z9t/workflow-ui-protocol";
+import { openConnections } from "./connection-dialog";
 import { OFFLINE_DEMO_ENTRY } from "@z9t/workflow-ui-protocol";
 import { escapeHtml as esc } from "./markdown";
 import { groupProviderChoices, pickProvider } from "./provider-catalog";
@@ -106,9 +107,15 @@ export class ModelLoginPanel {
 			<section class="provider-detail" data-provider-detail aria-live="polite"></section>
 			<div class="task-actions">
 				<button type="submit" class="primary" data-provider-submit disabled>登录</button>
+				<button type="button" data-connection-manager>自定义模型服务</button>
 				${view.canRetry ? '<button type="button" data-model-login-retry>重试打开工作台</button>' : ""}
 			</div>
 		</form>`;
+		this.#controls
+			.querySelector("[data-connection-manager]")
+			?.addEventListener("click", () =>
+				openConnections(this.#options.token, this.#options.manage ? this.#options.controlToken : undefined),
+			);
 		const query = this.#controls.querySelector<HTMLInputElement>("[data-provider-query]")!;
 		query.addEventListener("input", () => {
 			this.#query = query.value;

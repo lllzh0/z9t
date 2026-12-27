@@ -289,8 +289,8 @@ function editorArgv(): string[] | undefined {
 	return [executable, ...args];
 }
 
-export async function openWorkspaceFile(cwd: string, relativePath: string): Promise<void> {
-	const { target } = await resolveEntry(cwd, relativePath, "file");
+export async function openWorkspaceFile(cwd: string, relativePath?: string): Promise<void> {
+	const target = relativePath === undefined ? cwd : (await resolveEntry(cwd, relativePath, "file")).target;
 	try {
 		const editor = editorArgv();
 		if (!editor) throw new Error();

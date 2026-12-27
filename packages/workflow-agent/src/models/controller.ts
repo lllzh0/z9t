@@ -679,7 +679,7 @@ export class ProductModels {
 		if (!choice) throw new Error(`未配置模型连接 ${key}`);
 		const config = this.#configs.find(config => (config.key ?? `${config.provider}/${config.id}`) === key)!;
 		const secret = this.#demoKey ?? process.env[config.apiKeyEnv];
-		if (!secret?.trim()) throw new Error(`缺少模型密钥环境变量 ${config.apiKeyEnv}`);
+		if (!secret?.trim()) throw new ModelLoginRequiredError(config.apiKeyEnv);
 		const model = modelMetadata(config);
 		const effort = selection?.effort;
 		validateEffort(model, effort);

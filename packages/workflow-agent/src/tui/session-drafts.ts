@@ -10,7 +10,7 @@ import {
 	writeHandoffBundle,
 } from "./handoff-draft";
 
-interface Draft {
+export interface Draft {
 	text: string;
 	images: ImageContent[];
 	links: (string | undefined)[];
@@ -29,7 +29,7 @@ function moveCursor(editor: CustomEditor, text: string, cursor: { line: number; 
 	editor.moveToExpandedOffset(offset);
 }
 
-function snapshot(editor: CustomEditor): Draft {
+export function snapshotEditorDraft(editor: CustomEditor): Draft {
 	// Large pastes are stored expanded: submit content stays exact, but a restored
 	// draft shows the pasted body instead of a `[Paste #N]` chip (the editor has no
 	// public API to restore its private paste table/counter).
@@ -50,7 +50,7 @@ function entry(draft: RestorableDraft): HandoffDraftEntry {
 	};
 }
 
-function apply(editor: CustomEditor, draft: RestorableDraft | undefined): void {
+export function applyEditorDraft(editor: CustomEditor, draft: RestorableDraft | undefined): void {
 	editor.clearDraft();
 	if (!draft) return;
 	editor.setDraft(draft.text, draft.images);
@@ -73,9 +73,20 @@ export class SessionDrafts {
 		const draft = this.#drafts.get(sessionId);
 		return !!draft && (draft.text.trim().length > 0 || draft.images.length > 0);
 	}
+	/** Keep parked images and their placeholders together until the real composer opens. */
+	parkedText(sessionId: string): string | undefined {
+		const draft = this.#drafts.get(sessionId);
+		if (sessionId === this.sessionKey() || draft?.images.length || draft?.links.length) return undefined;
+		return draft?.text ?? "";
+	}
+	saveParkedText(sessionId: string, text: string): void {
+		if (this.parkedText(sessionId) === undefined) return;
+		if (text) this.#drafts.set(sessionId, { text, images: [], links: [] });
+		else this.#drafts.delete(sessionId);
+	}
 	async switch(operation: () => Promise<void>): Promise<void> {
 		const editor = this.editor();
-		this.#drafts.set(this.sessionKey(), snapshot(editor));
+		this.#drafts.set(this.sessionKey(), snapshotEditorDraft(editor));
 		let discarded = false;
 		const releaseInput = this.tui.addInputListener(() => {
 			discarded = true;
@@ -85,7 +96,7 @@ export class SessionDrafts {
 			await operation();
 		} finally {
 			try {
-				apply(this.editor(), this.#drafts.get(this.sessionKey()));
+				applyEditorDraft(this.editor(), this.#drafts.get(this.sessionKey()));
 			} finally {
 				this.tui.terminal.discardPendingInput?.();
 				releaseInput();
@@ -103,7 +114,7 @@ export class SessionDrafts {
 	}): Promise<string> {
 		const drafts: Record<string, HandoffDraftEntry> = {};
 		for (const [key, draft] of this.#drafts) drafts[key] = entry(draft);
-		drafts[input.activeSession] = entry(snapshot(this.editor()));
+		drafts[input.activeSession] = entry(snapshotEditorDraft(this.editor()));
 		return writeHandoffBundle(input.home, input.requestId, {
 			sourcePreset: input.sourcePreset,
 			cwd: input.cwd,
@@ -152,7 +163,7 @@ export class SessionDrafts {
 			this.#drafts.set(key, draft);
 			if (key === input.activeSession) {
 				if (draft.text.trim() || draft.images.length) {
-					apply(this.editor(), draft);
+					applyEditorDraft(this.editor(), draft);
 					restoredActive = true;
 				}
 			}

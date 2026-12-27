@@ -4,6 +4,7 @@ import { loginErrorMessage, type ModelLoginCallbacks } from "../models/login";
 import { ModelLoginBrokerError, ModelLoginRequiredError } from "../models/login-required";
 
 export interface GuiModelLoginOptions {
+	initialNotice?: string;
 	/** Live provider catalog; a getter lets the server swap in connected/account labels. */
 	providers: readonly ModelProviderWire[];
 	signIn(provider: string, flow: ModelLoginCallbacks): Promise<void>;
@@ -95,6 +96,7 @@ export class GuiModelLogin {
 		return {
 			status: "choose",
 			providers,
+			...(!manage && !this.#isReady() && this.options.initialNotice ? { message: this.options.initialNotice } : {}),
 			...(notice?.message && !completed ? { message: notice.message } : {}),
 			...(notice?.canRetry && !completed ? { canRetry: true } : {}),
 			...(notice?.provider ? { provider: notice.provider } : {}),

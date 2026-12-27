@@ -170,8 +170,13 @@ export class ProductSessions {
 	async startNew(signal?: AbortSignal): Promise<ResumeResult> {
 		return this.#start(signal);
 	}
-	async fork(sourceFile: string, sourceSessionId: string, sourceId?: string): Promise<ResumeResult> {
-		return this.#start(undefined, { sourceFile, sourceSessionId, sourceId });
+	async fork(
+		sourceFile: string,
+		sourceSessionId: string,
+		sourceId?: string,
+		signal?: AbortSignal,
+	): Promise<ResumeResult> {
+		return this.#start(signal, { sourceFile, sourceSessionId, sourceId });
 	}
 	async #start(signal?: AbortSignal, fork?: ForkRequest): Promise<ResumeResult> {
 		this.assertSubmissionAllowed();

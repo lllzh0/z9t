@@ -22,6 +22,7 @@ export interface ExecutionBackend {
 	close(): Promise<void>;
 }
 export interface Job {
+	interactive?: boolean;
 	id: string;
 	command: string;
 	cwd: string;
@@ -34,6 +35,7 @@ export interface Job {
 	dropped: number;
 }
 interface Running {
+	inputRevision?: number;
 	child: ChildProcess;
 	finished: Promise<void>;
 	finish: () => void;
@@ -106,7 +108,13 @@ export class Supervisor {
 	}
 	async start(
 		command: string,
-		options: { timeoutMs?: number; signal?: AbortSignal; startSignal?: AbortSignal; gitWrite?: boolean } = {},
+		options: {
+			timeoutMs?: number;
+			signal?: AbortSignal;
+			startSignal?: AbortSignal;
+			gitWrite?: boolean;
+			interactive?: boolean;
+		} = {},
 	): Promise<Job> {
 		if (this.#closed) throw new Error("命令管理器已关闭");
 		if (!command.trim() || command.length > 16_000) throw new Error("命令为空或过长");
@@ -120,7 +128,13 @@ export class Supervisor {
 	}
 	async #start(
 		command: string,
-		options: { timeoutMs?: number; signal?: AbortSignal; startSignal?: AbortSignal; gitWrite?: boolean },
+		options: {
+			timeoutMs?: number;
+			signal?: AbortSignal;
+			startSignal?: AbortSignal;
+			gitWrite?: boolean;
+			interactive?: boolean;
+		},
 	): Promise<Job> {
 		const startSignal = options.startSignal ?? options.signal;
 		this.assertExecutionAllowed?.();
@@ -135,7 +149,11 @@ export class Supervisor {
 				tool: "bash",
 				kind: "execute",
 				target: command,
-				parameters: { timeoutMs, ...(options.gitWrite ? { gitWrite: true } : {}) },
+				parameters: {
+					timeoutMs,
+					...(options.interactive ? { interactive: true } : {}),
+					...(options.gitWrite ? { gitWrite: true } : {}),
+				},
 			},
 			startSignal,
 		);
@@ -166,9 +184,12 @@ export class Supervisor {
 			env: { ...env, ...prepared.env },
 			detached: process.platform !== "win32",
 			windowsHide: true,
-			stdio: ["ignore", "pipe", "pipe"],
+			stdio: [options.interactive ? "pipe" : "ignore", "pipe", "pipe"],
 		});
+		// A process may close its input early. Writes also report errors via their callback.
+		child.stdin?.on("error", () => child.stdin?.destroy());
 		const job: Job = {
+			...(options.interactive ? { interactive: true } : {}),
 			id: randomUUID(),
 			command: String(redact(command)),
 			cwd: this.cwd,
@@ -180,6 +201,7 @@ export class Supervisor {
 		};
 		const { promise: finished, resolve: finish } = Promise.withResolvers<void>();
 		const running: Running = {
+			inputRevision: options.interactive ? this.policy.terminalRevision : undefined,
 			child,
 			finished,
 			finish,
@@ -252,6 +274,29 @@ export class Supervisor {
 		await this.#persist();
 		return { ...job };
 	}
+	async input(id: string, line: string): Promise<void> {
+		const active = this.#running.get(id);
+		const job = this.#jobs.find(item => item.id === id);
+		const pipe = active?.child.stdin;
+		if (
+			!active ||
+			active.inputRevision === undefined ||
+			!job?.interactive ||
+			job.status !== "running" ||
+			!pipe?.writable
+		)
+			throw new Error("此命令已结束或不接受终端输入。");
+		if (line.length > 4096 || /[\r\n\0]/.test(line) || pipe.writableNeedDrain)
+			throw new Error("请等待程序接收输入，每次最多一行 4096 字。");
+		this.assertExecutionAllowed?.();
+		this.policy.checkMode({ tool: "bash", kind: "execute", target: job.command });
+		if (active.inputRevision !== this.policy.terminalRevision)
+			throw new Error("命令启动后授权状态已变更。请核对权限并重新启动命令。");
+		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		pipe.write(line + "\n", err => (err ? reject(new Error("命令未接收输入，请核实运行状态。")) : resolve()));
+		await promise;
+	}
+
 	async wait(id: string): Promise<Job> {
 		await this.#running.get(id)?.finished;
 		const job = this.#jobs.find(job => job.id === id);

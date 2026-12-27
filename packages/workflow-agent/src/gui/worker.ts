@@ -1,3 +1,4 @@
+import { latestPlan, readPlan, executionPrompt, markStarted } from "../runtime/plan-documents";
 /**
  * GUI worker: the process that owns the product Host and the SDK.
  *
@@ -9,6 +10,7 @@ import { realpath } from "node:fs/promises";
 import * as fs from "node:fs/promises";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { collectProductDiff } from "../review/diff";
+import { reviewRecord, reviewHistory } from "../review/history";
 import { codeMode, setCodeMode } from "../code-mode/control";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -17,6 +19,7 @@ import { prompt } from "@oh-my-pi/pi-utils";
 import chatWorkRequest from "../prompts/chat-work-request.md" with { type: "text" };
 import chatWorkDelivery from "../prompts/chat-work-delivery.md" with { type: "text" };
 import { buildSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
+import { isTerminalTextAssistantAnswer } from "@oh-my-pi/pi-coding-agent/session/queued-messages";
 import type { RestoredQueuedMessage } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -56,6 +59,7 @@ import type {
 	QueuedMessage,
 	ResourceSummary,
 	RetryPlanWire,
+	ReviewScopeOptions,
 	RuntimeScope,
 	RuntimeSnapshot,
 	RuntimeUsageSnapshot,
@@ -432,6 +436,9 @@ export class WorkerRuntime implements RuntimePort {
 	readonly #queued = new WeakMap<AgentMessage, { view: QueuedMessage; messages: readonly AgentMessage[] }>();
 	/** Stopped-but-undelivered user messages; never part of the agent queues. */
 	readonly #paused: PausedEntry[] = [];
+	readonly #durablePaused = new WeakSet<PausedEntry>();
+	readonly #unreadablePaused = new Set<string>();
+	readonly #pendingPausedCleanup = new Set<string>();
 	/** Ids whose explicit resume is still awaiting admission; they stay paused until admitted. */
 	readonly #pausedResuming = new Set<string>();
 	#pausedPersistTail: Promise<void> = Promise.resolve();
@@ -528,6 +535,44 @@ export class WorkerRuntime implements RuntimePort {
 
 	thinkingLevels(): string[] {
 		return this.#host.session.getAvailableEffortSelectors();
+	}
+
+	async runTerminal(command: string): Promise<string> {
+		const state = this.#host.state;
+		if (this.status() !== "idle" || this.#inputPreparation || this.#stopTask || this.reviewRunning())
+			throw new Error("请等待当前任务完成后再运行命令。");
+		state.sessions?.assertSubmissionAllowed();
+		return (await state.jobs.start(command, { interactive: true, timeoutMs: 1_200_000 })).id;
+	}
+
+	async writeTerminal(jobId: string, line: string): Promise<void> {
+		return this.#host.state.jobs.input(jobId, line);
+	}
+
+	latestPlan() {
+		return latestPlan(this.#host.session.sessionManager);
+	}
+
+	readPlan(id: string) {
+		return readPlan(this.#host.session.sessionManager, id);
+	}
+
+	async executePlan(id: string): Promise<void> {
+		if (!this.plan() || this.status() !== "idle" || this.#inputPreparation || this.#stopTask || this.reviewRunning())
+			throw new Error("请先进入计划模式并等待当前工作完成。");
+		const manager = this.#host.session.sessionManager;
+		const origin = this.scope();
+		const text = executionPrompt(manager, id);
+		this.setPlan(false);
+		try {
+			const receipt = await this.submit(text);
+			if (!receipt.admitted) throw new Error(receipt.error ?? "未能发送计划");
+		} catch (error) {
+			if (sameRuntimeScope(origin, this.scope())) this.setPlan(true);
+			throw error;
+		}
+		if (sameRuntimeScope(origin, this.scope())) markStarted(manager, id);
+		this.#changed();
 	}
 
 	plan(): boolean {
@@ -1030,23 +1075,28 @@ export class WorkerRuntime implements RuntimePort {
 		});
 	}
 
-	async projectDiff() {
-		const { id, patch, excluded, capturedAt, note } = await collectProductDiff(this.#host.state);
-		return { id, patch, excluded, capturedAt, note };
+	async projectDiff({ base, excludedPaths }: ReviewScopeOptions) {
+		return collectProductDiff(this.#host.state, base, undefined, { excludedPaths });
+	}
+
+	async reviewHistory() {
+		return reviewHistory(this.#host.state.stateDir);
 	}
 
 	reviewRunning(): boolean {
 		return this.#host.state.review?.busy ?? false;
 	}
 
-	async reviewProject(snapshotId: string) {
+	async reviewProject(
+		snapshotId: string,
+		{ base, excludedPaths, comment }: ReviewScopeOptions & { comment?: string },
+	) {
 		const review = this.#host.state.review;
 		if (!review) throw new Error("代码审查尚未初始化。");
-		const operation = review.run(undefined, AbortSignal.timeout(105_000), snapshotId);
+		const operation = review.run(base, AbortSignal.timeout(105_000), snapshotId, { excludedPaths, comment });
 		this.#changed();
 		try {
-			const { output, requests, tokens, cost, cancelled, partial, error } = await operation;
-			return { output, requests, tokens, cost, cancelled, partial, error };
+			return reviewRecord(await operation);
 		} finally {
 			this.#changed();
 		}
@@ -1105,6 +1155,7 @@ export class WorkerRuntime implements RuntimePort {
 				text: item.text,
 				queue: item.queue,
 				pausedAt: item.pausedAt,
+				...(!this.#durablePaused.has(item) ? { memoryOnly: true } : {}),
 				...(item.images?.length ? { imageCount: item.images.length } : {}),
 			}));
 	}
@@ -1204,18 +1255,62 @@ export class WorkerRuntime implements RuntimePort {
 		for (const message of captured.followUp) add(message, "followUp");
 	}
 
-	#persistPausedScope(scope: RuntimeScope): Promise<void> {
+	readPausedImages(id: string): ImageAttachmentWire[] | undefined {
+		const key = pauseScopeKey(this.scope());
+		const item = this.#paused.find(entry => entry.id === id && entry.sessionKey === key);
+		if (!item) return;
+		return (item.images ?? []).map(({ data, mimeType }) => ({ data, mimeType }));
+	}
+
+	async editPausedMessage(id: string, text: string, images?: ImageAttachmentWire[]): Promise<void> {
+		const scope = this.scope();
+		const key = pauseScopeKey(scope);
+		const original = this.#paused.find(item => item.id === id && item.sessionKey === key);
+		if (!original || this.#pausedResuming.has(id)) throw new Error("暂停消息已变化，请刷新后核对。");
+		const contents = await imageContentsFromWire(images);
+		if (!text.trim() && !contents.length) throw new Error("请输入消息或选择图片。");
+		const replacement: PausedEntry = {
+			...original,
+			// A delayed resume/discard targeting the old version must not touch the edit.
+			id: crypto.randomUUID(),
+			text: text.trim() ? text : "[图片]",
+			images: contents.length ? contents : undefined,
+		};
+		await this.#persistPausedScope(scope, { original, replacement });
+	}
+
+	#persistPausedScope(scope: RuntimeScope, edit?: { original: PausedEntry; replacement: PausedEntry }): Promise<void> {
 		const scopeKey = pauseScopeKey(scope);
-		const task = this.#pausedPersistTail.catch(() => {}).then(async () => {
-			const entries = this.#paused.filter(entry => entry.sessionKey === scopeKey);
-			const unsaved = await savePausedEntries(this.#host.state.home, scope, entries);
-			if (unsaved.length) {
-				this.#notify(
-					"warning",
-					`暂停列表第 ${unsaved.join("、")} 条因超出存储上限或内容无效仅保留在内存中，重启后会丢失。请在退出前处理。`,
-				);
-			}
-		});
+		const task = this.#pausedPersistTail
+			.catch(() => {})
+			.then(async () => {
+				if (this.#unreadablePaused.has(scopeKey))
+					throw new Error("原有暂停记录无法读取，未覆盖原文件。请检查文件和权限，修复后重新打开会话。");
+				const entries = this.#paused.filter(entry => entry.sessionKey === scopeKey);
+				if (edit) {
+					const index = entries.indexOf(edit.original);
+					if (index < 0 || !sameRuntimeScope(scope, this.scope()) || this.#pausedResuming.has(edit.original.id))
+						throw new Error("暂停消息已变化，请刷新后核对。");
+					entries[index] = edit.replacement;
+				}
+				const unsaved = await savePausedEntries(this.#host.state.home, scope, entries, !!edit);
+				if (edit) {
+					const index = this.#paused.indexOf(edit.original);
+					if (index >= 0) this.#paused[index] = edit.replacement;
+				}
+				for (const [index, entry] of entries.entries()) {
+					if (unsaved.includes(index + 1)) this.#durablePaused.delete(entry);
+					else this.#durablePaused.add(entry);
+				}
+				const cleaned = this.#pendingPausedCleanup.delete(scopeKey);
+				if (cleaned || entries.length) this.#changed();
+				if (unsaved.length) {
+					this.#notify(
+						"warning",
+						`暂停列表第 ${unsaved.join("、")} 条因超出存储上限或内容无效仅保留在内存中，重启后会丢失。请在退出前处理。`,
+					);
+				}
+			});
 		this.#pausedPersistTail = task.catch(() => {});
 		return task;
 	}
@@ -1242,14 +1337,28 @@ export class WorkerRuntime implements RuntimePort {
 	async restorePausedMessages(): Promise<number> {
 		const scope = this.scope();
 		const scopeKey = pauseScopeKey(scope);
-		const loaded = await loadPausedEntries(this.#host.state.home, scope);
+		// An admitted message may still be on disk. The in-memory queue is
+		// authoritative until its cleanup succeeds.
+		if (this.#pendingPausedCleanup.has(scopeKey)) return 0;
+		let loaded: PausedEntry[];
+		try {
+			loaded = await loadPausedEntries(this.#host.state.home, scope);
+		} catch {
+			if (sameRuntimeScope(scope, this.scope())) {
+				this.#unreadablePaused.add(scopeKey);
+				this.#notify("warning", "无法读取本地暂停记录，已保护原文件。请检查文件和权限，修复后重新打开会话。");
+			}
+			return 0;
+		}
 		if (!sameRuntimeScope(scope, this.scope()) || pauseScopeKey(this.scope()) !== scopeKey) return 0;
+		this.#unreadablePaused.delete(scopeKey);
 		if (!loaded.length) return 0;
 		const ids = new Set(this.#paused.map(entry => entry.id));
 		let restored = 0;
 		for (const entry of loaded) {
 			if (entry.sessionKey !== scopeKey || ids.has(entry.id)) continue;
 			this.#paused.push(entry);
+			this.#durablePaused.add(entry);
 			ids.add(entry.id);
 			restored++;
 		}
@@ -1296,14 +1405,20 @@ export class WorkerRuntime implements RuntimePort {
 			const currentIndex = this.#paused.findIndex(item => item.id === id && item.sessionKey === scopeKey);
 			if (currentIndex >= 0) this.#paused.splice(currentIndex, 1);
 			this.#changed();
+			if (this.#unreadablePaused.has(scopeKey) && !this.#durablePaused.has(entry)) return { status: "resumed" };
 			try {
 				await this.#persistPausedScopeWithRetry(scope);
 			} catch (error) {
-				// The message already reached the agent; never pretend it failed to
-				// send. Warn visibly so the user can discard any resurrected copy.
+				// Admission cannot be undone. Keep this worker alive and retry the
+				// queue write without ever replaying the submitted message.
+				if (!this.#pendingPausedCleanup.has(scopeKey)) {
+					this.#pendingPausedCleanup.add(scopeKey);
+					this.#retryPausedCleanup(scope);
+					this.#changed();
+				}
 				this.#notify(
 					"warning",
-					`消息已发送，但本地暂停记录未能删除（${error instanceof Error ? error.message : String(error)}）；重启工作台后这条消息可能再次出现，请核对后丢弃。`,
+					`消息已发送，但本地暂停记录未能删除（${error instanceof Error ? error.message : String(error)}）。正在重试，清理完成前暂不能切换。若此时退出，重启后请核对并丢弃重复消息。`,
 				);
 			}
 			return { status: "resumed" };
@@ -1323,6 +1438,7 @@ export class WorkerRuntime implements RuntimePort {
 		const entry = this.#paused[index]!;
 		this.#paused.splice(index, 1);
 		this.#changed();
+		if (this.#unreadablePaused.has(scopeKey) && !this.#durablePaused.has(entry)) return { status: "discarded" };
 		try {
 			await this.#persistPausedScopeWithRetry(scope);
 		} catch (error) {
@@ -1335,19 +1451,37 @@ export class WorkerRuntime implements RuntimePort {
 		return { status: "discarded" };
 	}
 
-	/** Paused messages pin their current session: switching away could strand them. */
+	pausedCleanupPending(): boolean {
+		return this.#pendingPausedCleanup.has(pauseScopeKey(this.scope()));
+	}
+
+	#retryPausedCleanup(scope: RuntimeScope, delay = 1_000): void {
+		setTimeout(() => {
+			if (!this.pausedCleanupPending() || !sameRuntimeScope(scope, this.scope())) return;
+			void this.#persistPausedScope(scope).catch(() => this.#retryPausedCleanup(scope, Math.min(delay * 2, 30_000)));
+		}, delay).unref();
+	}
+
+	/** Switching requires a fully saved queue; deletion protects all pauses. */
 	pausedMessagesPending(key?: SessionKey): number {
 		const scope = this.scope();
 		const scopeKey = key
 			? `${scope.projectId}\u0000${key.presetId}\u0000${key.sessionId}`
 			: pauseScopeKey(scope);
-		return this.#paused.filter(item => item.sessionKey === scopeKey).length;
+		if (this.#pendingPausedCleanup.has(scopeKey)) return 1;
+		return this.#paused.filter(item => item.sessionKey === scopeKey && (key || !this.#durablePaused.has(item)))
+			.length;
 	}
 
-	/** Load the activated session's paused entries and warn about stranded old-session pauses. */
+	/** Release inactive image bytes. A different worker may edit that session before we return. */
 	async sessionActivated(): Promise<void> {
-		const restored = await this.restorePausedMessages();
 		const scopeKey = pauseScopeKey(this.scope());
+		for (let i = this.#paused.length - 1; i >= 0; i--) {
+			const item = this.#paused[i]!;
+			if (item.sessionKey !== scopeKey && this.#durablePaused.has(item)) this.#paused.splice(i, 1);
+		}
+		const restored = await this.restorePausedMessages();
+		if (scopeKey !== pauseScopeKey(this.scope())) return;
 		const stale = this.#paused.filter(item => item.sessionKey !== scopeKey).length;
 		if (restored > 0)
 			this.#notify("info", `已恢复 ${restored} 条暂停消息；不会自动发送，请继续或丢弃。`);
@@ -1445,6 +1579,7 @@ export class WorkerRuntime implements RuntimePort {
 	}
 
 	setPlan(plan: boolean): void {
+		if (plan === this.plan()) return;
 		if (this.#chatWorkRunning) throw new Error("派单正在执行，请先停止或等待完成再切换计划模式。");
 		// A goal owns the objective across turns; switching the plan boundary
 		// mid-goal would let it silently bypass the read-only contract.
@@ -1644,17 +1779,13 @@ class WorkerWorkspace implements WorkspacePort {
 		this.#onActivated();
 	}
 
-	/**
-	 * Paused messages belong to the current session and cannot be addressed
-	 * after a session switch (their ids are runtime-local). Refuse the switch
-	 * instead of silently dropping them; the user resumes or discards first.
-	 */
+	/** Switching must not strand unsaved entries. Deleting must not discard any entry. */
 	#assertNoPausedMessages(key?: SessionKey): void {
 		if (this.pausedMessagesPending(key) > 0)
 			throw new Error(
 				key
 					? "该会话还有已暂停的消息；请先切回该会话继续或丢弃，再删除。"
-					: "当前会话还有已暂停的消息；请先继续或丢弃，再切换会话。",
+					: "当前会话还有已暂停的消息未保存；请先处理，再切换会话。",
 			);
 	}
 
@@ -1851,6 +1982,9 @@ class WorkerWorkspace implements WorkspacePort {
 			try {
 				// Re-check after the lock/claim awaits: a stop landing during them may
 				// have just paused messages in the session we are about to delete.
+				this.#assertNoPausedMessages(key);
+				const persisted = await loadPausedEntries(this.#host.state.home, { ...this.scope(), ...key });
+				if (persisted.length) throw new Error("该会话还有已暂停的消息；请先切回该会话继续或丢弃，再删除。");
 				this.#assertNoPausedMessages(key);
 				await storage.deleteSessionWithArtifacts(file);
 			} catch (error) {
@@ -2532,12 +2666,14 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 			...(runtime.model() ? { model: runtime.model() } : {}),
 			thinkingLevels: runtime.thinkingLevels(),
 			plan: runtime.plan(),
+			latestPlan: runtime.latestPlan(),
 			codeMode: runtime.codeMode(),
 			permissions: runtime.permissions(),
 			authorization: authorizationSnapshot(host.state, host.session),
 			jobs: workspace.jobs(),
 			queuedMessages: runtime.queuedMessages(),
 			pausedMessages: runtime.pausedMessages(),
+			...(runtime.pausedCleanupPending() ? { pausedCleanupPending: true } : {}),
 			stopUnconfirmed: runtime.stopUnconfirmed(),
 			...(modelAccess ? { modelAccess } : {}),
 			...(runtime.goal() ? { goal: runtime.goal() } : {}),
@@ -2662,7 +2798,13 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 			}
 		}
 		const projected = transcriptEntriesFromMessages(messages);
-		return remapEntries(prefix ? projected.filter(entry => entry.id.startsWith(prefix)) : projected, key);
+		const entries = remapEntries(prefix ? projected.filter(entry => entry.id.startsWith(prefix)) : projected, key);
+		// Live entries get their source ids in a second pass after persistence.
+		// Preserve the same completed-turn eligibility as the history projection.
+		if (isTerminalTextAssistantAnswer(message)) {
+			for (const entry of entries) if (entry.role === "assistant") entry.forkable = true;
+		}
+		return entries;
 	};
 	let partial: { generation: number; key: string; entries: TranscriptEntry[] } | undefined;
 	let completedEntries: TranscriptEntry[] = [];
@@ -2841,6 +2983,7 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 				channel.send({ type: "result", id: message.id, result });
 				if (
 					(message.command.type === "permissions.set" && result.ok) ||
+					message.command.type === "plan.execute" ||
 					message.command.type === "mode.setPlan" ||
 					message.command.type === "model.select" ||
 					message.command.type === "chat.stop" ||

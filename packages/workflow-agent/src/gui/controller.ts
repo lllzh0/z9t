@@ -8,6 +8,7 @@ import type {
 	CommandResult,
 	GoalSnapshot,
 	GuiCommand,
+	ReviewScopeOptions,
 	GuiInteractionAnswer,
 	GuiSnapshot,
 	JobSummary,
@@ -120,6 +121,11 @@ export interface RuntimePort {
 	model(): ModelSelection | undefined;
 	supportsImages?(): boolean;
 	thinkingLevels?(): string[];
+	runTerminal?(command: string): Promise<string>;
+	writeTerminal?(jobId: string, line: string): Promise<void>;
+	latestPlan?(): RuntimeSnapshot["latestPlan"];
+	readPlan?(id: string): Record<string, unknown>;
+	executePlan?(id: string): Promise<void>;
 	plan(): boolean;
 	codeMode?(): CodeMode | undefined;
 	permissions(): ApprovalMode;
@@ -154,14 +160,18 @@ export interface RuntimePort {
 	retryPlan?(recoveryId: string): Promise<RetryPlanWire>;
 	/** Manually compact the session, refusing a duplicate while one runs. */
 	compact?(): Promise<{ started: boolean }>;
-	projectDiff?(): Promise<unknown>;
-	reviewProject?(snapshotId: string): Promise<unknown>;
+	projectDiff?(options: ReviewScopeOptions): Promise<unknown>;
+	reviewProject?(snapshotId: string, options: ReviewScopeOptions & { comment?: string }): Promise<unknown>;
+	reviewHistory?(): Promise<unknown>;
 	cancelReview?(): void;
 	dismissRecovery?(entryId: string): void;
 	queuedMessages?(): NonNullable<RuntimeSnapshot["queuedMessages"]>;
 	pauseQueuedMessage?(id: string): Promise<boolean>;
 	removeQueuedMessage?(id: string): boolean;
 	pausedMessages?(): NonNullable<RuntimeSnapshot["pausedMessages"]>;
+	pausedCleanupPending?(): boolean;
+	readPausedImages?(id: string): ImageAttachmentWire[] | undefined;
+	editPausedMessage?(id: string, text: string, images?: ImageAttachmentWire[]): Promise<void>;
 	/** True while the last stop could not confirm the main turn stopped. */
 	stopUnconfirmed?(): boolean;
 	/** Resume a paused message as a new submission; repeated calls for the same id never send twice. */
@@ -268,6 +278,7 @@ export class GuiController {
 							...(runtime.model() ? { model: runtime.model() } : {}),
 							...(runtime.thinkingLevels ? { thinkingLevels: runtime.thinkingLevels() } : {}),
 							plan: runtime.plan(),
+							latestPlan: runtime.latestPlan?.(),
 							codeMode: runtime.codeMode?.(),
 							permissions: runtime.permissions(),
 							jobs: workspace.jobs(),
@@ -276,6 +287,7 @@ export class GuiController {
 								const paused = runtime.pausedMessages?.() ?? [];
 								return paused.length ? { pausedMessages: paused } : {};
 							})(),
+							...(runtime.pausedCleanupPending?.() ? { pausedCleanupPending: true } : {}),
 							...(runtime.stopUnconfirmed?.() ? { stopUnconfirmed: true } : {}),
 							...(runtime.goal() ? { goal: runtime.goal() } : {}),
 							...(() => {
@@ -346,11 +358,21 @@ export class GuiController {
 	async #dispatch(command: GuiCommand): Promise<Record<string, unknown> | undefined> {
 		if (command.target.kind === "workspace") {
 			this.#assertWorkspaceScope(command.target);
+			if (
+				this.#pendingPaused.size &&
+				(command.type === "sessions.new" ||
+					command.type === "sessions.activate" ||
+					command.type === "sessions.fork" ||
+					command.type === "sessions.organize")
+			)
+				fail("refused", "正在保存暂停消息，请稍后再切换。");
 			return this.#dispatchWorkspace(command);
 		}
 		const runtime = this.#deps.runtime() ?? fail("stale_scope", "当前没有已激活的运行会话");
 		this.#assertRuntimeScope(command.target, runtime.scope());
 		if (
+			command.type === "chat.paused.read" ||
+			command.type === "chat.paused.edit" ||
 			command.type === "chat.paused.draft" ||
 			command.type === "chat.paused.resume" ||
 			command.type === "chat.paused.discard"
@@ -500,10 +522,13 @@ export class GuiController {
 			}
 			case "project.diff":
 				if (!runtime.projectDiff) fail("unsupported", "当前运行不支持查看项目差异");
-				return { diff: await runtime.projectDiff() };
+				return { diff: await runtime.projectDiff(command) };
+			case "project.review.history":
+				if (!runtime.reviewHistory) fail("unsupported", "当前运行不支持查看审查历史");
+				return { reviews: await runtime.reviewHistory() };
 			case "project.review":
 				if (!runtime.reviewProject || !command.confirmed) fail("refused", "请先打开工作区差异并确认审查");
-				return { review: await runtime.reviewProject(command.snapshotId) };
+				return { review: await runtime.reviewProject(command.snapshotId, command) };
 			case "project.review.cancel":
 				if (!runtime.cancelReview) fail("unsupported", "无法取消审查");
 				runtime.cancelReview();
@@ -532,6 +557,16 @@ export class GuiController {
 				if (!runtime.removeQueuedMessage) fail("unsupported", "当前运行不支持撤回排队消息");
 				if (!runtime.removeQueuedMessage(command.queueId)) fail("refused", "这条消息已开始发送或已撤回。");
 				return undefined;
+			case "chat.paused.read": {
+				const images = runtime.readPausedImages?.(command.pauseId);
+				if (!images) fail("refused", "暂停消息已变化，请刷新后核对。");
+				return { images };
+			}
+			case "chat.paused.edit": {
+				if (!runtime.editPausedMessage) fail("unsupported", "当前运行不支持编辑暂停消息");
+				await runtime.editPausedMessage(command.pauseId, command.text, command.images);
+				return { status: "edited" };
+			}
 			case "chat.paused.draft": {
 				if (!runtime.pausedMessages || !runtime.discardPausedMessage) fail("unsupported", "当前运行不支持转为草稿");
 				const item = runtime.pausedMessages().find(entry => entry.id === command.pauseId);
@@ -600,6 +635,20 @@ export class GuiController {
 			case "model.select":
 				await runtime.selectModel(command.model);
 				return undefined;
+			case "terminal.run":
+				if (!runtime.runTerminal || !command.confirmed) fail("refused", "请确认运行命令");
+				return { jobId: await runtime.runTerminal(command.command) };
+			case "terminal.input":
+				if (!runtime.writeTerminal) fail("unsupported", "终端不支持输入");
+				await runtime.writeTerminal(command.jobId, command.line);
+				return { written: true };
+			case "plan.read":
+				if (!runtime.readPlan) fail("unsupported", "当前运行不支持计划审阅");
+				return runtime.readPlan(command.id);
+			case "plan.execute":
+				if (!runtime.executePlan || !command.confirmed) fail("refused", "请先确认计划");
+				await runtime.executePlan(command.id);
+				return { admitted: true };
 			case "mode.setPlan":
 				runtime.setPlan(command.plan);
 				return undefined;

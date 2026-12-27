@@ -448,3 +448,42 @@ for (const [syntax, command] of [
 		}
 	});
 }
+
+test.skipIf(process.platform === "win32")(
+	"user terminal accepts line input only for a live interactive command and honors plan mode",
+	async () => {
+		const home = await mkdtemp(join(tmpdir(), "user-terminal-"));
+		const policy = new Policy(home, { readRoots: [], writeRoots: [], allowNetwork: false });
+		let reviewed = false;
+		policy.setApprovalMode("auto");
+		policy.setReviewer(async () => {
+			reviewed = true;
+			return { decision: "allow", risk: "low", reason: "test" };
+		});
+		policy.setApprover(async () => "once");
+		const jobs = new Supervisor(home, home, policy, { wrap: async command => command, close: async () => {} });
+		try {
+			const plain = await jobs.start("sleep 2");
+			await assert.rejects(jobs.input(plain.id, "bad"));
+			await jobs.stop(plain.id);
+			reviewed = false;
+			const job = await jobs.start("read a; echo received-$a", { interactive: true, timeoutMs: 5000 });
+			assert.equal(reviewed, false);
+			policy.setUserTask("看看测试结果");
+			policy.steerUserTask("只看摘要");
+			await jobs.input(job.id, "hello");
+			assert.match((await jobs.wait(job.id)).log, /received-hello/);
+			await assert.rejects(jobs.input(job.id, "late"));
+			const other = await jobs.start("read b", { interactive: true, timeoutMs: 3000 });
+			policy.mode = "plan";
+			await assert.rejects(jobs.input(other.id, "bad"));
+			policy.mode = "execute";
+			policy.setApprovalMode("manual");
+			await assert.rejects(jobs.input(other.id, "bad"), /重新启动/);
+			await jobs.stop(other.id);
+		} finally {
+			await jobs.close();
+			await rm(home, { force: true, recursive: true });
+		}
+	},
+);

@@ -7,7 +7,11 @@ import { ChangeJournal } from "../src/changes/journal";
 import { describeRestore, resolveRestoreMenuChoice, restoreMenuChoices } from "../src/changes/undo";
 import { Policy } from "../src/policy/policy";
 import type { RunState } from "../src/runtime/state";
-import { restoreFromCommand } from "../src/tui/commands";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { recordPlan, latestPlan } from "../src/runtime/plan-documents";
+import { handleProductCommand, restoreFromCommand } from "../src/tui/commands";
 import { productExtension } from "../src/tui/extension";
 import { fixture, HOST_TEST_TIMEOUT } from "./helpers";
 
@@ -836,11 +840,23 @@ test(
 		try {
 			const run = await f.run({
 				action: "commands",
-				commands: ["/effort low", "/effort impossible", "/plan", "/plan extra"],
+				commands: [
+					"/effort low",
+					"/effort impossible",
+					"/plan on",
+					"/plan on",
+					"/plan status",
+					"/plan off",
+					"/plan status",
+					"/plan extra",
+				],
 			});
 			expect(run.code, run.stderr).toBe(0);
 			expect(run.result.thinking).toBe("low");
-			expect(run.result.notifications.some((text: string) => text.includes("计划模式"))).toBe(true);
+			expect(run.result.notifications.filter((text: string) => text.startsWith("当前模式"))).toEqual([
+				"当前模式为只读计划。",
+				"当前模式为执行。",
+			]);
 			expect(run.result.notifications.filter((text: string) => text.includes("用法"))).toHaveLength(2);
 			expect(f.requests).toHaveLength(0);
 		} finally {
@@ -849,6 +865,56 @@ test(
 	},
 	HOST_TEST_TIMEOUT,
 );
+
+test("a refused plan stays read-only and can be retried until the terminal receives admission", async () => {
+	const manager = SessionManager.inMemory();
+	manager.appendMessage({
+		role: "assistant",
+		stopReason: "stop",
+		content: [{ type: "text", text: "PLAN_TO_RETRY" }],
+		timestamp: Date.now(),
+	} as AssistantMessage);
+	recordPlan(manager);
+	const policy = new Policy(process.cwd(), { readRoots: [], writeRoots: [], allowNetwork: false });
+	policy.mode = "plan";
+	const state = { cwd: process.cwd(), sessionId: manager.getSessionId(), policy } as RunState;
+	const messages: string[] = [];
+	const ctx = {
+		mode: "tui",
+		hasUI: true,
+		isIdle: () => true,
+		hasPendingMessages: () => false,
+		ui: {
+			editor: async () => "",
+			notify: (text: string) => messages.push(text),
+			select: async () => "确认并执行第 1 版",
+			setStatus: () => {},
+		},
+	} as unknown as ExtensionContext;
+	const submissions: string[] = [];
+	const session = {
+		sessionManager: manager,
+		getGoalModeState: () => undefined,
+		prompt: async (text: string, options: { onPromptDispatched(): void }) => {
+			submissions.push(text);
+			if (submissions.length === 1) throw new Error("fixture admission refused");
+			options.onPromptDispatched();
+			return true;
+		},
+	} as unknown as AgentSession;
+	const review = () => handleProductCommand("/plan review", state, ctx, {} as ExtensionAPI, () => session);
+	await review();
+	expect(latestPlan(manager)?.started).toBeFalsy();
+	expect(state.policy.mode).toBe("plan");
+	expect(messages.at(-1)).toContain("已恢复只读");
+	expect(messages.at(-1)).toContain("fixture admission refused");
+	expect(await review()).toEqual({ handled: true });
+	expect(latestPlan(manager)?.started).toBe(true);
+	expect(state.policy.mode).toBe("execute");
+	expect(submissions).toHaveLength(2);
+	expect(submissions[0]).toContain("PLAN_TO_RETRY");
+	expect(submissions[1]).toBe(submissions[0]);
+});
 
 test(
 	"/redo without an interactive confirmation cannot send another request",

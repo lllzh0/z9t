@@ -172,9 +172,10 @@ export class GuiWorkerSupervisor implements GuiWorkerHandle {
 					case "files.preview":
 						data = { preview: await previewWorkspaceFile(cwd, command.path, command.offset) };
 						break;
+					case "files.openRoot":
 					case "files.open":
 						if (this.#swapInFlight) throw new Error("正在切换工作区，请稍候。");
-						await openWorkspaceFile(cwd, command.path);
+						await openWorkspaceFile(cwd, command.type === "files.open" ? command.path : undefined);
 						data = {};
 						break;
 					case "settings.read":
@@ -209,6 +210,10 @@ export class GuiWorkerSupervisor implements GuiWorkerHandle {
 		}
 		if (
 			command.type !== "chat.submit" &&
+			command.type !== "terminal.run" &&
+			command.type !== "plan.execute" &&
+			!command.type.startsWith("chat.paused.") &&
+			command.type !== "chat.queue.pause" &&
 			command.type !== "sessions.activate" &&
 			command.type !== "sessions.new" &&
 			command.type !== "sessions.fork" &&
@@ -256,10 +261,10 @@ export class GuiWorkerSupervisor implements GuiWorkerHandle {
 	async #assertIdleForSwitch(destination: string): Promise<void> {
 		if (this.#sessionOperations) throw new Error(`当前会话仍在运行，请稍后切换${destination}`);
 		const { runtime, pending } = await this.#client.snapshot();
-		// A replacement worker cannot address runtime-local paused ids, so the
-		// switch would silently strand them. Make the user decide first.
-		if (runtime?.pausedMessages?.length)
-			throw new Error(`当前会话还有已暂停的消息；请先继续或丢弃，再切换${destination}`);
+		if (runtime?.pausedCleanupPending) throw new Error(`正在重试清理已发送的暂停消息，请稍后切换${destination}`);
+		// Persisted pauses can be recovered on return. Memory-only items cannot.
+		if (runtime?.pausedMessages?.some(item => item.memoryOnly))
+			throw new Error(`当前会话还有已暂停的消息未保存；请先处理，再切换${destination}`);
 		if (
 			pending.length ||
 			(runtime &&

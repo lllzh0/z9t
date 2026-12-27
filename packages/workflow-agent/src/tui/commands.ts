@@ -1,3 +1,4 @@
+import { executionPrompt, markStarted, planDocuments, readPlan } from "../runtime/plan-documents";
 import { getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { EXPLICIT_MODEL_LOGIN_HINT } from "../config/config";
 import type { ExtensionAPI, ExtensionContext, InputEventResult } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -6,6 +7,7 @@ import { parseSkillInvocation } from "@oh-my-pi/pi-coding-agent/extensibility/sk
 import { replaceTabs, type SlashCommand } from "@oh-my-pi/pi-tui";
 import { prompt } from "@oh-my-pi/pi-utils";
 import type { RunState } from "../runtime/state";
+import { ProductActions } from "../control/actions";
 import { parseProductCommand } from "../control/input";
 import type { Change } from "../changes/journal";
 import { latestFileTurn, describeRestore, fullPathLabel, restoreFileChanges, turnFilePreview } from "../changes/undo";
@@ -13,11 +15,13 @@ import { redact } from "../storage";
 import undoneMessage from "../prompts/files-undone.md" with { type: "text" };
 import { mcpMenu } from "./mcp-menu";
 import { authorizationStatusText, selectPermissions, updateProductStatus } from "./permissions";
+import { connectionMenu } from "./connections";
 import { selectModel } from "./model";
 import { findFromCommand } from "./find";
+import { forkFromCommand } from "./fork";
 import { resumeFromCommand } from "./resume";
 import { collectProductDiff } from "../review/diff";
-import { reviewFromCommand } from "./review";
+import { reviewFromCommand, showReviewHistory } from "./review";
 import { resourcesFromCommand } from "./resources";
 import { resourceDisabled } from "../runtime/resources";
 import { codeMode, setCodeMode } from "../code-mode/control";
@@ -78,15 +82,27 @@ const commands: SlashCommand[] = [
 		argumentHint: "[问题]",
 		allowArgs: true,
 	},
+	{ name: "connections", description: "管理自定义模型服务、探测模型或切回原生登录" },
 	{ name: "model", description: "选择或切换本会话模型", argumentHint: "[key] [思考强度]", allowArgs: true },
 	{ name: "login", description: "登录模型供应商（复用 OMP /login）", argumentHint: "[provider]", allowArgs: true },
 	{ name: "logout", description: "退出已登录的模型供应商", argumentHint: "[provider]", allowArgs: true },
 	{ name: "effort", description: "查看或设置本会话思考强度", argumentHint: "[强度]", allowArgs: true },
 	{ name: "retry", aliases: ["continue"], description: "重新请求模型，继续上一轮失败、中断的回答" },
 	{ name: "redo", description: "确认后按 /retry 重新请求模型，不重做文件修改" },
-	{ name: "undo", description: "撤销最近一轮未恢复的文件工具修改，保留聊天" },
+	{ name: "fork", description: "从已完成的回复创建新对话，共用当前文件；可另选恢复预览" },
+	{
+		name: "undo",
+		description: "恢复最近一轮直接文件修改，保留聊天；--history 选择轮次或文件",
+		argumentHint: "[--history]",
+		allowArgs: true,
+	},
 	{ name: "diff", description: "查看项目差异及未覆盖文件", argumentHint: "[本地基准]", allowArgs: true },
-	{ name: "review", description: "对项目差异进行有请求上限的只读审查", argumentHint: "[本地基准]", allowArgs: true },
+	{
+		name: "review",
+		description: "确认差异后只读审查，或查看历史",
+		argumentHint: "[本地基准|--history]",
+		allowArgs: true,
+	},
 	{ name: "fresh", description: "重建模型连接状态，保留本地聊天" },
 	{ name: "usage", description: "查看本会话本地 token 和费用统计" },
 	{
@@ -139,7 +155,13 @@ const commands: SlashCommand[] = [
 		argumentHint: "[manual|auto|full]",
 		allowArgs: true,
 	},
-	{ name: "plan", aliases: ["agent-plan"], description: "切换产品只读计划与执行模式" },
+	{
+		name: "plan",
+		aliases: ["agent-plan"],
+		description: "切换或查看计划模式",
+		argumentHint: "[on|off|status|review]",
+		allowArgs: true,
+	},
 	{ name: "compact", description: "压缩当前上下文", argumentHint: "[soft] [关注内容]", allowArgs: true },
 	{
 		name: "session",
@@ -150,8 +172,8 @@ const commands: SlashCommand[] = [
 	{ name: "find", description: "查找当前会话的消息", argumentHint: "[关键词]", allowArgs: true },
 	{
 		name: "resume",
-		description: "按标题查找，或用编号恢复旧会话",
-		argumentHint: "[标题|会话ID|#短编号]",
+		description: "按标题、编号或正文查找旧会话",
+		argumentHint: "[--archived] [标题|会话ID|#短编号|--text 关键词]",
 		allowArgs: true,
 	},
 	{ name: "new", description: "保存旧会话并开始空白会话，重置授权" },
@@ -571,6 +593,10 @@ export async function handleProductCommand(
 				if (args) return usage();
 				await showResourceDocument(ctx, "项目规则来源 · 只读", formatProjectRules(projectRulesSnapshot(state)));
 				break;
+			case "connections":
+				ensureIdle();
+				await connectionMenu(state.home, ctx);
+				break;
 			case "model":
 				await selectModel(state, ctx, args);
 				break;
@@ -711,7 +737,10 @@ export async function handleProductCommand(
 				const options = { skipCustomTypes: ["file-undo"] };
 				if (command.name === "redo") {
 					if (!session.retryPlan(options).retryable) {
-						ctx.ui.notify("/redo 不重做文件修改。当前没有可重试的失败或中断回答。", "info");
+						ctx.ui.notify(
+							"/redo 不重做文件修改。当前没有可重试的失败或中断回答。用 /undo --history 查看文件恢复，或 /fork 从旧回复另开对话。",
+							"info",
+						);
 						break;
 					}
 					if (!ctx.hasUI || ctx.mode !== "tui") {
@@ -741,17 +770,43 @@ export async function handleProductCommand(
 				session.freshSession();
 				ctx.ui.notify("模型连接状态已重建，本地聊天保留；不会自动发送请求。", "info");
 				break;
+			case "fork":
+				await forkFromCommand(state, session, ctx, ensureIdle, turn =>
+					restoreFromCommand(state, ctx, api, state.journal.turnChanges(turn), ensureIdle),
+				);
+				break;
 			case "undo":
+				if (args) return usage();
 				await restoreFromCommand(state, ctx, api, latestFileTurn(state), ensureIdle);
 				break;
 			case "diff":
 				ensureIdle();
 				await showProductData(ctx, "项目差异", await collectProductDiff(state, args || undefined, ctx.signal));
 				break;
-			case "review":
+			case "review": {
 				ensureIdle();
-				await showProductData(ctx, "代码审查结果", await reviewFromCommand(state, ctx, args || undefined));
+				if (args === "--history") {
+					await showReviewHistory(state, ctx);
+					break;
+				}
+				const result = await reviewFromCommand(state, ctx, args || undefined);
+				if (result)
+					await showProductData(
+						ctx,
+						"代码审查结果",
+						ctx.mode === "tui"
+							? [
+									result.cancelled ? "已取消" : result.partial ? "部分审查" : "审查完成",
+									`${result.requests} 次请求 · ${result.tokens} tokens · 估算 $${result.cost.toFixed(4)} · /review --history 查看历史`,
+									result.error,
+									result.output,
+								]
+									.filter(Boolean)
+									.join("\n")
+							: result,
+					);
 				break;
+			}
 			case "tools":
 				await toolsFromCommand(state, ctx, args, ensureIdle);
 				break;
@@ -804,7 +859,60 @@ export async function handleProductCommand(
 				await selectPermissions(state, ctx, args, ensureIdle);
 				break;
 			case "plan":
-				toggleProductPlan(state, ctx, session);
+				if (args === "review") {
+					ensureIdle();
+					const manager = session.sessionManager;
+					const sessionId = manager.getSessionId();
+					const isCurrent = () =>
+						getSession() === session &&
+						session.sessionManager === manager &&
+						manager.getSessionId() === sessionId;
+					const versions = planDocuments(manager);
+					if (!versions.length) throw new Error("暂无计划。用 /plan on 开启只读模式，再请模型提出方案。");
+					const choices = versions.map(doc => "第 " + doc.version + " 版" + (doc.started ? " · 已发起" : ""));
+					const choice =
+						versions.length === 1 ? choices[0] : await ctx.ui.select("查看计划版本", [...choices].reverse());
+					const version = choice && versions[choices.indexOf(choice)];
+					if (!version) break;
+					const { document } = readPlan(manager, version.id);
+					await showProductData(ctx, "计划 · " + choice, document.text);
+					if (
+						version !== versions.at(-1) ||
+						version.started ||
+						state.policy.mode !== "plan" ||
+						ctx.mode !== "tui" ||
+						!ctx.hasUI
+					)
+						break;
+					const run = "确认并执行" + choice;
+					const decision = await ctx.ui.select("退出只读计划并向当前模型发送，仍按当前权限审批", [
+						"返回，继续修改",
+						run,
+					]);
+					if (decision !== run) break;
+					ensureIdle();
+					if (!isCurrent() || state.policy.mode !== "plan" || session.hasAdmittedSubmission)
+						throw new Error("会话或计划模式已变化，请重新查看。");
+					const text = executionPrompt(manager, version.id);
+					toggleProductPlan(state, ctx, session);
+					// Returning transformed input would mark the version before the session could reject it.
+					const receipt = await new ProductActions(state, session).submit({ text, source: "user" });
+					if (!receipt.admitted) {
+						if (!isCurrent()) throw new Error("计划未发送，会话已切换。请回到原会话重新查看。");
+						state.policy.mode = "plan";
+						state.policy.clearGrants();
+						updateProductStatus(state, ctx);
+						throw new Error("计划未发送，已恢复只读。请重新审阅后重试。" + (receipt.error ?? ""));
+					}
+					if (isCurrent()) markStarted(manager, version.id);
+					break;
+				}
+				if (args && !["on", "off", "status"].includes(args)) return usage();
+				if (args === "status")
+					ctx.ui.notify(state.policy.mode === "plan" ? "当前模式为只读计划。" : "当前模式为执行。", "info");
+				else if (args && (args === "on") === (state.policy.mode === "plan"))
+					ctx.ui.notify(args === "on" ? "已在只读计划模式。" : "已在执行模式。", "info");
+				else toggleProductPlan(state, ctx, session);
 				break;
 		}
 	} catch (error) {

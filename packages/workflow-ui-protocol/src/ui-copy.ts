@@ -186,11 +186,12 @@ export function formatAuthorizationLayers(authorization: AuthorizationSnapshot):
 	].join("\n");
 }
 
-export type AuthorizationTrigger = "model" | "new" | "resume" | "steer" | "preset" | "approval";
+export type AuthorizationTrigger = "model" | "new" | "fork" | "resume" | "steer" | "preset" | "approval";
 
 const TRIGGER_LABELS: Record<AuthorizationTrigger, string> = {
 	model: "模型已切换。",
 	new: "已开始空白会话。",
+	fork: "已创建对话分支。",
 	resume: "旧会话已恢复。",
 	steer: "运行中引导已提交。",
 	preset: "预设已切换。",

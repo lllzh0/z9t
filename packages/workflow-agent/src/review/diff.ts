@@ -77,10 +77,10 @@ async function worktreeFile(target: string): Promise<{ text: string; mode: strin
  * Native diffNoIndex writes temporary blobs, so untracked files use the existing
  * diff library instead. No Git objects or index entries are written here. */
 export async function collectProductDiff(
-	state: Pick<RunState, "cwd" | "home" | "policy">,
+	state: Pick<RunState, "cwd" | "home" | "policy" | "models">,
 	base?: string,
 	signal?: AbortSignal,
-	limits: { maxFiles?: number; maxBytes?: number } = {},
+	limits: { maxFiles?: number; maxBytes?: number; excludedPaths?: readonly string[] } = {},
 ): Promise<ProductDiffSnapshot> {
 	signal?.throwIfAborted();
 	const revision = state.policy.revision;
@@ -158,6 +158,8 @@ export async function collectProductDiff(
 			{ stage: "untracked", oldEntries: new Map(), paths: untracked.sort() },
 		);
 	}
+	const omitted = new Set(limits.excludedPaths);
+	const manuallyExcluded = new Set<string>();
 	const files: ProductDiffFile[] = [];
 	const patches: string[] = [];
 	const maxFiles = Math.max(1, Math.min(MAX_FILES, limits.maxFiles ?? MAX_FILES));
@@ -171,6 +173,11 @@ export async function collectProductDiff(
 				if (candidate >= 10_000) {
 					excluded.push({ path: "<scan>", stage: comparison.stage, reason: "scan-limit" });
 					break;
+				}
+				if (omitted.has(name)) {
+					if (manuallyExcluded.has(name)) continue;
+					manuallyExcluded.add(name);
+					throw new OmittedFile("user");
 				}
 				if (files.length >= maxFiles) throw new OmittedFile("file-limit");
 				const oldEntry = comparison.oldEntries.get(name);
@@ -260,7 +267,11 @@ export async function collectProductDiff(
 	}
 	const patchText = patches.join("");
 	return Object.freeze({
-		id: digest(patchText),
+		// The same bytes in another stage, with another model or a different
+		// exclusion policy must not inherit the previous confirmation.
+		id: digest(
+			JSON.stringify([state.models?.current().key, base, resolvedBase, [...omitted].sort(), files, excluded]),
+		),
 		capturedAt: new Date().toISOString(),
 		base: resolvedBase,
 		files: Object.freeze(files),

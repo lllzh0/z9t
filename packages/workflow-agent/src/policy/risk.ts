@@ -4,6 +4,8 @@ import type { Request } from "./policy";
 
 /** A floor, never a list of command names that proves a shell safe. */
 export function highRiskReason(request: Request): string | undefined {
+	if (request.kind === "execute" && request.parameters?.interactive === true)
+		return "用户终端命令可继续接收输入，请核对命令后批准。";
 	const diff = request.parameters?.diff;
 	const docPreview =
 		request.kind === "write" &&

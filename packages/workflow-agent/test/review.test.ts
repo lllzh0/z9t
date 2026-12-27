@@ -171,9 +171,11 @@ test(
 			const afterRestart = await f.run({
 				resume: result.result.sessionFile,
 				action: "commands",
-				commands: ["/usage"],
+				commands: ["/review --history", "/usage"],
 			});
 			expect(afterRestart.code, afterRestart.stderr).toBe(0);
+			expect(JSON.stringify(afterRestart.result.displays)).toContain("COMMAND_REVIEW_FINDING");
+			expect(JSON.stringify(afterRestart.result.displays)).not.toContain("COMMAND_REVIEW_BODY");
 			const restoredUsage = afterRestart.result.displays.find(
 				(item: { title: string }) => item.title === "本地用量",
 			);

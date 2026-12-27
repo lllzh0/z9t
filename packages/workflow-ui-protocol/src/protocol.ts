@@ -165,6 +165,7 @@ export interface ResourceSummary {
 }
 
 export interface JobSummary {
+	interactive?: boolean;
 	id: string;
 	command: string;
 	status: "running" | "succeeded" | "failed" | "cancelled" | "timed_out" | "interrupted";
@@ -540,7 +541,9 @@ export interface QueuedMessage {
  */
 export interface PausedMessage {
 	id: string;
-	/** Payloads stay in the worker and are reattached on resume. */
+	/** True until the worker has durably stored this pause for later recovery. */
+	memoryOnly?: boolean;
+	/** Payloads stay out of snapshots and are reattached on resume. */
 	imageCount?: number;
 	text: string;
 	queue: "steer" | "followUp";
@@ -652,7 +655,14 @@ export interface RuntimeUsageSnapshot {
 	costPartial?: boolean;
 }
 
+export interface PlanVersion {
+	id: string;
+	version: number;
+	started?: boolean;
+}
+
 export interface RuntimeSnapshot {
+	latestPlan?: PlanVersion;
 	scope: RuntimeScope;
 	session: SessionKey;
 	status: RuntimeStatus;
@@ -671,6 +681,7 @@ export interface RuntimeSnapshot {
 	queuedMessages?: QueuedMessage[];
 	/** Stopped but undelivered messages; they never run until explicitly resumed. */
 	pausedMessages?: PausedMessage[];
+	pausedCleanupPending?: boolean;
 	/** Current model's auth source/account; refreshed with every model change. */
 	modelAccess?: ModelAccessWire;
 	/** The last stop could not confirm the main turn stopped; cleared by a new run. */
@@ -1098,6 +1109,11 @@ export interface ChangesRestoreWire {
 	boundary: string;
 }
 
+export interface ReviewScopeOptions {
+	base?: string;
+	excludedPaths?: string[];
+}
+
 export type GuiCommand = GuiCommandMeta &
 	(
 		| { type: "sessions.list"; target: WorkspaceScope }
@@ -1150,6 +1166,9 @@ export type GuiCommand = GuiCommandMeta &
 		| { type: "memory.apply"; target: WorkspaceScope; expectedRevision: number; command: ProjectMemoryCommand }
 		| { type: "ui.read"; target: WorkspaceScope }
 		| { type: "ui.save"; target: WorkspaceScope; expectedRevision: number; update: UiStateUpdateWire }
+		| { type: "terminal.run"; target: RuntimeScope; command: string; confirmed: true }
+		| { type: "terminal.input"; target: RuntimeScope; jobId: string; line: string }
+		| { type: "files.openRoot"; target: WorkspaceScope }
 		| { type: "jobs.list"; target: WorkspaceScope }
 		| { type: "jobs.output"; target: WorkspaceScope; jobId: string; cursor?: number }
 		| { type: "jobs.stop"; target: WorkspaceScope; jobId: string }
@@ -1181,10 +1200,25 @@ export type GuiCommand = GuiCommandMeta &
 		| { type: "chat.queue.pause"; target: RuntimeScope; queueId: string }
 		| { type: "chat.queue.remove"; target: RuntimeScope; queueId: string }
 		| { type: "chat.paused.draft"; target: RuntimeScope; pauseId: string; expectedRevision: number }
+		| { type: "chat.paused.read"; target: RuntimeScope; pauseId: string }
+		| {
+				type: "chat.paused.edit";
+				target: RuntimeScope;
+				pauseId: string;
+				text: string;
+				images?: ImageAttachmentWire[];
+		  }
 		| { type: "chat.paused.resume"; target: RuntimeScope; pauseId: string }
 		| { type: "chat.paused.discard"; target: RuntimeScope; pauseId: string }
-		| { type: "project.diff"; target: RuntimeScope }
-		| { type: "project.review"; target: RuntimeScope; confirmed: true; snapshotId: string }
+		| ({ type: "project.diff"; target: RuntimeScope } & ReviewScopeOptions)
+		| ({
+				type: "project.review";
+				target: RuntimeScope;
+				confirmed: true;
+				snapshotId: string;
+				comment?: string;
+		  } & ReviewScopeOptions)
+		| { type: "project.review.history"; target: RuntimeScope }
 		| { type: "project.review.cancel"; target: RuntimeScope }
 		| { type: "chat.stop"; target: RuntimeScope }
 		| {
@@ -1206,6 +1240,8 @@ export type GuiCommand = GuiCommandMeta &
 		| { type: "goal.drop"; target: RuntimeScope }
 		| { type: "interaction.answer"; target: RuntimeScope; requestId: string; answer: GuiInteractionAnswer }
 		| { type: "model.select"; target: RuntimeScope; model: ModelSelection }
+		| { type: "plan.read"; target: RuntimeScope; id: string }
+		| { type: "plan.execute"; target: RuntimeScope; id: string; confirmed: true }
 		| { type: "mode.setPlan"; target: RuntimeScope; plan: boolean }
 		| { type: "mode.setCode"; target: RuntimeScope; mode: CodeMode }
 		| { type: "permissions.set"; target: RuntimeScope; mode: ApprovalMode; confirmed?: boolean }

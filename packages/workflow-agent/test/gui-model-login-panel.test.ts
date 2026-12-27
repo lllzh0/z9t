@@ -125,3 +125,58 @@ test("first login enters the workbench after the final prompt instead of firing 
 		await panel.close();
 	}
 });
+
+test("first login lets the user save a custom endpoint without submitting credentials, probing or starting a login", async () => {
+	const { window, document } = parseHTML("<html><body></body></html>");
+	const operations: Record<string, unknown>[] = [];
+	const state = {
+		mode: "native",
+		items: [],
+		apis: ["openai-completions"],
+		revision: "first",
+		presets: [],
+		sessions: [],
+		unreadable: 0,
+	};
+	runInNewContext(
+		script + "\nnew module.exports.ModelLoginPanel(document.body,{token:'fixture',onReady(){}}).start();",
+		{
+			window,
+			document,
+			module: { exports: {} },
+			AbortSignal,
+			setTimeout() {},
+			clearTimeout() {},
+			fetch: async (url: string, { body }: { body: string }) => {
+				if (url === "/api/model-login") return Response.json({ status: "choose", providers: [] });
+				const op = JSON.parse(body);
+				operations.push(op);
+				if (op.action === "save")
+					return Response.json({
+						...state,
+						items: [{ ...op.value, configured: false, apiKeyEnv: "Z9T_MODEL_EXAMPLE_KEY" }],
+					});
+				return Response.json(state);
+			},
+		},
+	);
+	await Bun.sleep(0);
+	document.querySelector("[data-connection-manager]")!.click();
+	await Bun.sleep(0);
+	document.querySelector("[data-add-connection]")!.click();
+	for (const [name, value] of Object.entries({ key: "lab", id: "first", baseUrl: "https://example.org/v1" }))
+		document.querySelector("#connection-editor input[name=" + name + "]")!.value = value;
+	document.querySelector("#connection-editor")!.dispatchEvent(new window.Event("submit", { cancelable: true }));
+	expect(operations.map(op => op.action)).toEqual(["read"]);
+	document.querySelector("[data-confirm-connection]")!.click();
+	await Bun.sleep(0);
+	expect(operations[1]).toMatchObject({
+		action: "save",
+		confirmed: true,
+		revision: "first",
+		value: { key: "lab", id: "first", baseUrl: "https://example.org/v1" },
+	});
+	expect(operations[1]?.value).not.toHaveProperty("apiKeyEnv");
+	expect(document.body.textContent).toContain("Z9T_MODEL_EXAMPLE_KEY");
+	expect(operations).toHaveLength(2);
+});

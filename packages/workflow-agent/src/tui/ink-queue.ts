@@ -1,3 +1,4 @@
+import { snapshotEditorDraft, applyEditorDraft, type Draft } from "./session-drafts";
 import type { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import type { RestoredQueuedMessage } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { isUserAuthoredQueuedMessage, queueChipText } from "@oh-my-pi/pi-coding-agent/session/queued-messages";
@@ -20,6 +21,7 @@ interface Selection {
 
 /** Withdrawn messages live only in this terminal. Never put them back onto an auto-draining queue. */
 export class InkQueue {
+	readonly #parked = new Map<string, Draft>();
 	readonly #held = new Map<string, HeldMessage[]>();
 	constructor(
 		readonly mode: InteractiveMode,
@@ -64,7 +66,9 @@ export class InkQueue {
 	render(): QueuedMessagesBand | undefined {
 		const { steering, followUp, live, held } = this.#snapshot();
 		const paused = (kind: Kind) => held.filter(entry => entry.kind === kind).map(entry => entry.message.text);
+		const parked = this.#parked.get(this.#sessionKey);
 		const groups = [
+			{ label: "暂存草稿 · 仅本次终端保留", messages: parked ? [parked.text] : [] },
 			{ label: "引导 · 正在接收，停止后可找回未送达内容", messages: steering.slice(0, live) },
 			{ label: "引导 · 下一次可接收时", messages: steering.slice(live) },
 			{ label: "后续 · 当前任务结束后", messages: followUp },
@@ -128,6 +132,11 @@ export class InkQueue {
 				true,
 			);
 		}
+		const occupied = () => !!(mode.editor.getText() || mode.editor.pendingImages.length);
+		const parked = this.#parked.get(key);
+		if (parked) items.push({ value: "retrieve", label: "取回暂存草稿", detail: "放回空白输入框，不发送。" });
+		else if (occupied() && items.length)
+			items.push({ value: "park", label: "暂存当前草稿", detail: "清空输入框以便编辑消息，草稿仅保留在本次终端。" });
 		if (!items.length) {
 			mode.showStatus(
 				session.getQueuedMessages().liveSteered ? "正在接收引导，停止后可找回未送达内容。" : "没有待发消息。",
@@ -135,8 +144,22 @@ export class InkQueue {
 			return;
 		}
 		const choice = await choose("管理待发消息 · 选择一条，暂存和恢复都不会发送", items);
+		if (session !== mode.viewSession || key !== this.#sessionKey) return;
+		if (choice === "park" && occupied() && !this.#parked.has(key)) {
+			this.#parked.set(key, snapshotEditorDraft(mode.editor));
+			mode.editor.clearDraft();
+			mode.updatePendingMessagesDisplay();
+			return;
+		}
+		if (choice === "retrieve" && parked && this.#parked.get(key) === parked) {
+			if (occupied()) return mode.showStatus("输入框已有草稿，请先处理当前内容。");
+			applyEditorDraft(mode.editor, parked);
+			this.#parked.delete(key);
+			mode.updatePendingMessagesDisplay();
+			return;
+		}
 		const selected = actions.get(choice ?? "");
-		if (!selected || session !== mode.viewSession || key !== this.#sessionKey) return;
+		if (!selected) return;
 		const { action, kind, take } = selected;
 		if (action !== "撤回" && (mode.editor.getText() || mode.editor.pendingImages.length)) {
 			mode.showStatus("输入框已有草稿，请先处理草稿。所选消息保持原状态。");

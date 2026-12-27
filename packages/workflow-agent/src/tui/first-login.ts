@@ -7,6 +7,7 @@ import type { ModelProviderGroup } from "@z9t/workflow-ui-protocol";
 import { loginModel, loginErrorMessage } from "../models/login";
 import { ModelLoginBrokerError } from "../models/login-required";
 import { modelProviderGroupLabel, providerCatalog } from "../models/providers";
+import { startupConnections } from "./connections";
 import { InkPicker, type InkChoice } from "./ink-picker";
 
 const OFFLINE_HINT = "离线体验：退出后在终端运行 z9t --demo（本地模拟回答，不调用真实服务）。";
@@ -37,14 +38,24 @@ export function firstLoginChoices(): InkChoice[] {
 	});
 }
 
-export async function firstTerminalLogin(home: string, initialNotice?: string): Promise<boolean> {
+export async function firstTerminalLogin(
+	home: string,
+	initialNotice?: string,
+	focusConnections = false,
+): Promise<boolean> {
 	await ensureTheme();
 	const terminal = new ProcessTerminal();
 	const ui = new TUI(terminal);
 	const catalog = providerCatalog();
 	const choices = firstLoginChoices();
+	choices.push({
+		value: ":custom",
+		label: "管理自定义模型服务",
+		group: "自定义连接",
+		description: "API 地址和模型编号",
+	});
 	let notice = initialNotice;
-	let failedProvider: string | undefined;
+	let failedProvider = focusConnections ? ":custom" : undefined;
 	ui.start();
 	try {
 		while (true) {
@@ -60,6 +71,11 @@ export async function firstTerminalLogin(home: string, initialNotice?: string): 
 			ui.requestRender(true);
 			const provider = await pick.promise;
 			if (!provider) return false;
+			if (provider === ":custom") {
+				await startupConnections(home, ui);
+				notice = "自定义连接需重启后生效。按 Esc 退出，或继续登录。";
+				continue;
+			}
 			const name = catalog.find(choice => choice.id === provider)?.name ?? provider;
 			const dialog = new LoginDialogComponent(ui, provider, () => {}, openPath);
 			ui.clear();

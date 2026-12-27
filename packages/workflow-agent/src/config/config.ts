@@ -45,6 +45,8 @@ export interface Config {
 	 */
 	model?: ModelConfig;
 	models?: ModelConfig[];
+	/** Inactive explicit connections, kept across native-login switches. */
+	savedConnections?: ModelConfig[];
 	resources: {
 		instructions: string[];
 		skills: string[];
@@ -174,6 +176,10 @@ export function validateConfig(input: unknown): Config {
 	}
 	if (raw.model === undefined && models.length)
 		throw new Error("models 只能与 model 一起使用；原生登录模式不需要显式模型连接");
+	if (raw.savedConnections !== undefined) {
+		if (!Array.isArray(raw.savedConnections)) throw new Error("备用连接必须是列表");
+		models.push(...raw.savedConnections.map(model => validateModelConfig(model, "备用连接")));
+	}
 	const keys = models.map(model => model.key ?? `${model.provider}/${model.id}`);
 	if (new Set(keys).size !== keys.length)
 		throw new Error("模型连接 key 重复；相同供应商/型号的不同连接须分别指定 key");

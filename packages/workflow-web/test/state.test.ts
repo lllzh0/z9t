@@ -18,6 +18,7 @@ import {
 	newSessionCommand,
 	noticeHistory,
 	orderedProjectTasks,
+	organizeSessionCommand,
 	projectApplyCommand,
 	projectProgress,
 	resumePausedCommand,
@@ -348,6 +349,11 @@ test("paused message commands only address ids present in the runtime snapshot",
 				{ id: "pause-2", text: "引导 S", queue: "steer", pausedAt: 2 },
 			],
 		},
+	});
+	expect(organizeSessionCommand(paused, session, { kind: "delete", confirmed: true }, context)).toBeUndefined();
+	const other = { ...session, sessionId: "other" };
+	expect(organizeSessionCommand(paused, other, { kind: "delete", confirmed: true }, context)).toMatchObject({
+		session: other,
 	});
 	expect(resumePausedCommand(paused, "pause-1", context)).toMatchObject({
 		type: "chat.paused.resume",

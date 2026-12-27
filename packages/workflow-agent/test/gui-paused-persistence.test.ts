@@ -114,7 +114,7 @@ test(
 			});
 			cleanup.defer(() => restarted.close());
 			const secondScope = await restarted.waitReady();
-			const nextTarget = secondScope.runtime;
+			let nextTarget = secondScope.runtime;
 			expect(nextTarget.sessionId).toBe(sessionId);
 			const afterRestart = (await restarted.snapshot()).runtime!;
 			expect(afterRestart.pausedMessages?.map(item => item.text).sort()).toEqual([followUp, steer].sort());
@@ -123,18 +123,67 @@ test(
 			await Bun.sleep(350);
 			expect(f.requests).toHaveLength(1);
 
-			// A paused queue pins its session: switching away is refused, and a
-			// command addressed to another session cannot resume its id.
-			const blockedNew = await restarted.execute({
+			// Editing keeps the item paused and invalidates pre-edit resume buttons.
+			const oldId = afterRestart.pausedMessages!.find(item => item.text === followUp)!.id;
+			const metadata = { v: GUI_PROTOCOL_VERSION, controllerId: "paused-persist", target: nextTarget } as const;
+			const read = await restarted.execute({
+				...metadata,
+				commandId: Bun.randomUUIDv7(),
+				type: "chat.paused.read",
+				pauseId: oldId,
+			});
+			expect(read.data?.images).toMatchObject([{ data: storedImage!.data }]);
+			const edited = await restarted.execute({
+				...metadata,
+				commandId: Bun.randomUUIDv7(),
+				type: "chat.paused.edit",
+				pauseId: oldId,
+				text: followUp + "_EDIT",
+				images: [{ data: PNG, mimeType: "image/png" }],
+			});
+			expect(edited.ok, edited.message).toBe(true);
+			const stale = await restarted.execute({
+				...metadata,
+				commandId: Bun.randomUUIDv7(),
+				type: "chat.paused.resume",
+				pauseId: oldId,
+			});
+			expect(stale.data?.status).toBe("missing");
+			const switched = await restarted.execute({
 				v: GUI_PROTOCOL_VERSION,
 				commandId: Bun.randomUUIDv7(),
 				controllerId: "paused-persist",
 				type: "sessions.new",
 				target: secondScope.workspace,
 			});
-			expect(blockedNew.ok).toBe(false);
-			expect(blockedNew.message).toContain("已暂停");
-			const foreignTarget = { ...nextTarget, sessionId: "another-session", generation: nextTarget.generation + 1 };
+			expect(switched.ok, switched.message).toBe(true);
+			const foreignRuntime = (await restarted.snapshot()).runtime!;
+			expect(foreignRuntime.pausedMessages ?? []).toEqual([]);
+			const foreignRead = await restarted.execute({
+				...metadata,
+				commandId: Bun.randomUUIDv7(),
+				type: "chat.paused.read",
+				pauseId: oldId,
+				target: foreignRuntime.scope,
+			});
+			expect(foreignRead.ok).toBe(false);
+			expect(foreignRead.data).toBeUndefined();
+			const back = await restarted.execute({
+				...metadata,
+				commandId: Bun.randomUUIDv7(),
+				type: "sessions.activate",
+				target: secondScope.workspace,
+				session: afterRestart.session,
+			});
+			expect(back.ok, back.message).toBe(true);
+			const restored = (await restarted.snapshot()).runtime!;
+			expect(restored.pausedMessages?.map(item => [item.text, item.imageCount])).toEqual([
+				[steer, undefined],
+				[followUp + "_EDIT", 1],
+			]);
+			expect(JSON.stringify(restored)).not.toContain(PNG);
+			nextTarget = restored.scope;
+			const foreignTarget = foreignRuntime.scope;
 			const foreignResume = await restarted.execute({
 				v: GUI_PROTOCOL_VERSION,
 				commandId: Bun.randomUUIDv7(),
@@ -150,7 +199,7 @@ test(
 				restarted
 					.snapshot()
 					.then(snapshot => snapshot.runtime?.pausedMessages?.find(item => item.text === text)!.id);
-			const followUpId = await pause(followUp);
+			const followUpId = await pause(followUp + "_EDIT");
 			const resumed = await restarted.execute({
 				v: GUI_PROTOCOL_VERSION,
 				commandId: Bun.randomUUIDv7(),
@@ -165,7 +214,7 @@ test(
 			const userContent = JSON.stringify(
 				f.requests[1]!.messages.findLast(message => message.role === "user")?.content,
 			);
-			expect(userContent).toContain(followUp);
+			expect(userContent).toContain(followUp + "_EDIT");
 			expect(userContent.match(/data:image\/(?:png|webp|jpeg);base64,/g) ?? []).toHaveLength(1);
 
 			const steerId = await pause(steer);
@@ -247,6 +296,29 @@ test(
 			const second = await reopened.waitReady();
 			expect((await reopened.snapshot()).runtime?.pausedMessages ?? []).toEqual([]);
 			expect(f.requests).toHaveLength(1);
+			expect(
+				(
+					await reopened.execute({
+						v: GUI_PROTOCOL_VERSION,
+						commandId: Bun.randomUUIDv7(),
+						controllerId: "paused-corrupt",
+						type: "sessions.new",
+						target: second.workspace,
+					})
+				).ok,
+			).toBe(true);
+			const deletion = await reopened.execute({
+				v: GUI_PROTOCOL_VERSION,
+				commandId: Bun.randomUUIDv7(),
+				controllerId: "paused-corrupt",
+				type: "sessions.organize",
+				target: second.workspace,
+				session: { presetId: target.presetId, sessionId: target.sessionId },
+				action: { kind: "delete", confirmed: true },
+			});
+			expect(deletion.ok).toBe(false);
+			expect(deletion.message).toContain("暂停记录");
+			expect(await Bun.file(file).text()).toBe("{not valid json");
 			await reopened.close();
 
 			// Valid JSON whose metadata or entry belongs to another session is
@@ -363,6 +435,34 @@ test("a stale paused restore is discarded when the session or generation changes
 	}
 });
 
+test("stop cannot erase unreadable paused data and reactivation after repair can restore it", async () => {
+	await using home = await TempDir.create("@z9t-paused-unreadable-");
+	const scope = capacityScope;
+	const file = pausedMessagesFile(home.path(), scope.sessionId);
+	const notices: { level: string; message: string }[] = [];
+	await savePausedEntries(home.path(), scope, [pausedEntry(scope, "kept", "secret")]);
+	const saved = await Bun.file(file).text();
+	await Bun.write(file, "{broken");
+	const queued: PausedEntry[] = [];
+	const runtime = pausedRuntime(home.path(), () => scope, notices, undefined, queued);
+	await runtime.sessionActivated();
+	await runtime.stop();
+	expect(await Bun.file(file).text()).toBe("{broken");
+	queued.push(pausedEntry(scope, "later", "memory only"));
+	await runtime.stop();
+	const [later] = runtime.pausedMessages();
+	expect(later?.memoryOnly).toBe(true);
+	expect(await runtime.discardPausedMessage(later!.id)).toEqual({ status: "discarded" });
+	expect(runtime.pausedMessagesPending()).toBe(0);
+	expect(await Bun.file(file).text()).toBe("{broken");
+	expect(notices.some(item => item.message.includes("暂停记录"))).toBe(true);
+	await Bun.write(file, saved);
+	await runtime.sessionActivated();
+	expect(runtime.pausedMessages().map(item => item.id)).toEqual(["kept"]);
+	await runtime.discardPausedMessage("kept");
+	expect(await Bun.file(file).exists()).toBe(false);
+});
+
 test("paused resume keeps the durable copy until admission and warns when cleanup fails", async () => {
 	const home = await fs.mkdtemp(path.join(os.tmpdir(), "z9t-paused-write-"));
 	try {
@@ -401,6 +501,15 @@ test("paused resume keeps the durable copy until admission and warns when cleanu
 		expect(await runtime.resumePausedMessage("pause-write")).toEqual({ status: "resumed" });
 		expect(runtime.pausedMessages()).toEqual([]);
 		expect(notices.some(item => item.message.includes("本地暂停记录未能删除"))).toBe(true);
+
+		expect(runtime.pausedMessagesPending()).toBe(1);
+		await fs.rmdir(file);
+		await savePausedEntries(home, scope, [pausedEntry(scope, "pause-write", "KEEP_DURABLE")]);
+		await runtime.sessionActivated();
+		expect(runtime.pausedMessages()).toEqual([]);
+		for (let i = 0; runtime.pausedCleanupPending() && i < 100; i++) await Bun.sleep(30);
+		expect(runtime.pausedMessagesPending()).toBe(0);
+		expect(await Bun.file(file).exists()).toBe(false);
 
 		// Discard persistence failure rolls back the in-memory removal and throws.
 		const discardScope: RuntimeScope = { ...scope, sessionId: "session-discard-write" };

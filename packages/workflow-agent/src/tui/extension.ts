@@ -309,6 +309,16 @@ export function productExtension(
 						});
 					return;
 				case "command":
+					if (
+						decision.command.name === "undo" &&
+						decision.command.args === "--history" &&
+						event.source === "interactive" &&
+						ctx.mode === "tui" &&
+						ctx.hasUI
+					) {
+						await restoreMenuFromCommand(ctx);
+						return { handled: true };
+					}
 					return handleProductCommand(decision.text, state, ctx, api, getSession);
 				case "skill": {
 					let releaseOnce: (() => void) | undefined;
