@@ -28,6 +28,7 @@ import type {
 	WorkspaceFolderWire,
 	WorkspaceUiStateWire,
 } from "@z9t/workflow-ui-protocol";
+import { summarizeProjectTasks, taskNeedsAttention as coreTaskNeedsAttention } from "@z9t/tasks-core";
 import { parseWorkbenchSlash } from "./slash-commands";
 
 /** Mirrors GUI_PROTOCOL_VERSION; the client only builds commands it understands. */
@@ -71,6 +72,8 @@ export interface WorkbenchState {
 	resources: ResourceSummary[];
 	resourceNotice?: string;
 	resourcesEnabled: boolean;
+	/** Local project-task surface; older workers omit it and keep it enabled. */
+	projectTasks: boolean;
 	models: ModelSummaryWire[];
 	modelAccess?: ModelAccessWire;
 	projectRules?: ProjectRulesSnapshot;
@@ -100,6 +103,7 @@ export function initialState(): WorkbenchState {
 		presets: [],
 		resources: [],
 		resourcesEnabled: false,
+		projectTasks: true,
 		models: [],
 		transcript: [],
 		pending: [],
@@ -255,6 +259,7 @@ function fromSnapshot(previous: WorkbenchState, snapshot: GuiSnapshot): Workbenc
 		resources: snapshot.workspace.resources,
 		resourceNotice: snapshot.workspace.resourceNotice,
 		resourcesEnabled: snapshot.workspace.tracesEnabled,
+		projectTasks: snapshot.workspace.projectTasks ?? true,
 		models: snapshot.workspace.models ?? [],
 		modelAccess: snapshot.workspace.modelAccess,
 		projectRules: snapshot.workspace.projectRules,
@@ -262,7 +267,7 @@ function fromSnapshot(previous: WorkbenchState, snapshot: GuiSnapshot): Workbenc
 		runtime,
 		session: runtime?.session,
 		transcript: snapshot.transcript ?? (sessionChanged ? [] : previous.transcript),
-		project: snapshot.project,
+		project: snapshot.workspace.projectTasks === false ? undefined : snapshot.project,
 		ui: snapshot.ui,
 		pending: snapshot.pending,
 	};
@@ -374,6 +379,7 @@ export function applyEvent(state: WorkbenchState, event: GuiEvent): WorkbenchSta
 				pending: state.pending.filter(entry => entry.requestId !== event.payload.requestId),
 			};
 		case "project":
+			if (!state.projectTasks || event.payload.projectId !== state.projectId) return next;
 			if (state.project && event.payload.revision < state.project.revision) return next;
 			return { ...next, project: event.payload, projectError: undefined };
 		case "ui":
@@ -728,28 +734,13 @@ export interface ProjectProgress {
 }
 
 export function taskNeedsAttention(task: ProjectTaskWire): boolean {
-	if (task.stage === "done" || task.cancelled || task.archivedAt !== undefined) return false;
-	return task.stage === "review" || (task.waiting !== undefined && task.waiting.kind !== "dependency");
+	return coreTaskNeedsAttention(task);
 }
 
 /** Archived and cancelled work never inflates the daily progress contract. */
 export function projectProgress(project: ProjectSnapshotWire | undefined): ProjectProgress {
 	if (!project) return { total: 0, done: 0, focused: 0, waiting: 0, waitingKinds: [] };
-	const active = project.tasks.filter(task => !task.cancelled && task.archivedAt === undefined);
-	const waiting = active.filter(taskNeedsAttention);
-	return {
-		total: active.length,
-		done: active.filter(task => task.stage === "done").length,
-		focused: active.filter(task => task.focused && task.stage !== "done").length,
-		waiting: waiting.length,
-		waitingKinds: [
-			...new Set(
-				waiting.flatMap(task =>
-					task.waiting && task.waiting.kind !== "dependency" ? [task.waiting.kind] : [],
-				),
-			),
-		],
-	};
+	return summarizeProjectTasks(project.tasks.map(task => ({ ...task, focus: task.focused })));
 }
 
 /** Focused tasks come first; done/cancelled work is folded after active/review/queued work. */

@@ -8,6 +8,7 @@ import { ProjectStore } from "../project/store";
 import { UiStateStore } from "../project/ui-state";
 import { atomicJson, readJson } from "../storage";
 import { listSessions, workspaceSessionRoot } from "./history";
+import { isProjectTasksEnabled } from "./workbench-settings";
 
 const MAX_RECENT = 12;
 const MAX_DIRECTORIES = 200;
@@ -57,10 +58,13 @@ export async function recentWorkspaces(home: string): Promise<WorkspaceFolderWir
 
 export async function workspaceSessions(home: string, cwd: string): Promise<SessionSummary[]> {
 	const presets = (await listPresets(home)).filter(preset => preset.status !== "invalid");
+	const projectTasks = await isProjectTasksEnabled(home);
 	const [project, ui] = await Promise.all([
-		ProjectStore.open(home, cwd)
-			.then(store => store.read())
-			.catch(() => undefined),
+		projectTasks
+			? ProjectStore.open(home, cwd)
+					.then(store => store.read())
+					.catch(() => undefined)
+			: Promise.resolve(undefined),
 		UiStateStore.open(home, cwd)
 			.then(store => store.read())
 			.catch(() => undefined),

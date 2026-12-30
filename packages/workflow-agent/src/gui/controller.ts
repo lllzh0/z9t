@@ -31,6 +31,7 @@ import type {
 	RuntimeCompactionSnapshot,
 	RuntimeRetrySnapshot,
 	RuntimeScope,
+	TaskStartWire,
 	RuntimeSnapshot,
 	RuntimeStatus,
 	RuntimeUsageSnapshot,
@@ -63,7 +64,7 @@ export interface WorkspacePort {
 	tracesEnabled(): boolean;
 	/** Local simulated model; the browser badges it instead of implying a paid model. */
 	demo?(): boolean;
-	newSession(): Promise<SessionKey>;
+	newSession(review?:{taskId:string;runId:string;expectedRevision:number}): Promise<SessionKey>;
 	forkSession?(session: SessionKey, sourceId?: string): Promise<SessionKey>;
 	activateSession(key: SessionKey): Promise<void>;
 	organizeSession(key: SessionKey, action: SessionOrganizationAction): Promise<void>;
@@ -89,6 +90,7 @@ export interface WorkspacePort {
 	): Promise<ResearchSourceDetailWire>;
 	readAttachment(session: SessionKey, sourceId: string, imageIndex: number): Promise<{ image: AttachmentImageWire }>;
 	project(): Promise<ProjectSnapshotWire>;
+	previewProjectTask?(taskId:string,session:SessionKey):Promise<{text:string;stamp:string;omissions:string[]}>;
 	applyProject(command: ProjectApplyCommandWire, expectedRevision: number): Promise<ProjectSnapshotWire>;
 	memory(): Promise<ProjectMemorySnapshot>;
 	applyMemory(command: ProjectMemoryCommand, expectedRevision: number): Promise<ProjectMemorySnapshot>;
@@ -123,7 +125,11 @@ export interface RuntimePort {
 	thinkingLevels?(): string[];
 	runTerminal?(command: string): Promise<string>;
 	writeTerminal?(jobId: string, line: string): Promise<void>;
+	terminalRevision?(): number;
+	resumeTerminalInput?(jobId: string, revision: number): void;
 	latestPlan?(): RuntimeSnapshot["latestPlan"];
+	planReplyId?(): string | undefined;
+	submitPlan?(id: string): void;
 	readPlan?(id: string): Record<string, unknown>;
 	executePlan?(id: string): Promise<void>;
 	plan(): boolean;
@@ -138,6 +144,7 @@ export interface RuntimePort {
 	retryState?(): RuntimeRetrySnapshot | undefined;
 	/** Error/stopped entries whose recovery actions were dismissed. */
 	dismissedRecovery?(): string[];
+	submitTask?(intent: TaskStartWire, text: string, images?: ImageAttachmentWire[]): Promise<{ admitted: boolean; error?: string; needsVerification?: boolean }>;
 	submit(
 		text: string,
 		steeringRunId?: string,
@@ -279,8 +286,10 @@ export class GuiController {
 							...(runtime.thinkingLevels ? { thinkingLevels: runtime.thinkingLevels() } : {}),
 							plan: runtime.plan(),
 							latestPlan: runtime.latestPlan?.(),
+							planReplyId: runtime.planReplyId?.(),
 							codeMode: runtime.codeMode?.(),
 							permissions: runtime.permissions(),
+							terminalRevision: runtime.terminalRevision?.(),
 							jobs: workspace.jobs(),
 							...(runtime.queuedMessages ? { queuedMessages: runtime.queuedMessages() } : {}),
 							...(() => {
@@ -371,6 +380,20 @@ export class GuiController {
 		const runtime = this.#deps.runtime() ?? fail("stale_scope", "当前没有已激活的运行会话");
 		this.#assertRuntimeScope(command.target, runtime.scope());
 		if (
+			command.type === "terminal.run" ||
+			command.type === "terminal.input" ||
+			command.type === "terminal.resumeInput"
+		) {
+			if (
+				runtime.plan() ||
+				!runtime.terminalRevision ||
+				command.terminalRevision !== runtime.terminalRevision() ||
+				(command.type === "terminal.run" &&
+					(command.cwd !== this.#deps.workspace.cwd() || command.permissions !== runtime.permissions()))
+			)
+				fail("stale_scope", "终端目标或授权状态已变化。请先确认处于执行模式，重新核对目录和权限。");
+		}
+		if (
 			command.type === "chat.paused.read" ||
 			command.type === "chat.paused.edit" ||
 			command.type === "chat.paused.draft" ||
@@ -423,7 +446,7 @@ export class GuiController {
 			case "sessions.search":
 				return { search: await workspace.searchSessions(command.query, command.cursor, command.session) };
 			case "sessions.new":
-				return { session: await workspace.newSession() };
+				return { session: await workspace.newSession(command.reviewTask) };
 			case "sessions.fork":
 				if (!workspace.forkSession) fail("unsupported", "当前运行不支持会话分支");
 				return { session: await workspace.forkSession(command.session, command.sourceId) };
@@ -469,6 +492,10 @@ export class GuiController {
 				await workspace.stopJob(command.jobId);
 				return undefined;
 			case "project.read":
+				if(command.brief){
+					if(!workspace.previewProjectTask)fail("unsupported","此工作台无法读取交接说明。");
+					return {brief:await workspace.previewProjectTask(command.brief.taskId,command.brief.session)};
+				}
 				return { project: await workspace.project() };
 			case "project.apply":
 				return {
@@ -512,6 +539,13 @@ export class GuiController {
 			case "chat.submit": {
 				if (command.images?.length && runtime.supportsImages?.() !== true)
 					fail("unsupported", "当前模型不支持图片输入；图片未发送，仍保留在输入框。可移除图片或切换支持图片的模型。");
+				if (command.taskStart) {
+					if (!runtime.submitTask || command.delivery !== undefined) fail("unsupported", "当前运行端无法接收任务执行请求，请保留草稿。");
+					const receipt = await runtime.submitTask(command.taskStart, command.text, command.images);
+					if (receipt.needsVerification) fail("refused", receipt.error ?? "发送结果待核对，请先查看原会话。");
+					if (!receipt.admitted) fail("refused", receipt.error ?? "任务说明未被接收，请核对原会话。");
+					return { admitted: true };
+				}
 				const receipt = await runtime.submit(
 					command.text,
 					command.delivery === "steer" ? command.steeringRunId : undefined,
@@ -642,6 +676,15 @@ export class GuiController {
 				if (!runtime.writeTerminal) fail("unsupported", "终端不支持输入");
 				await runtime.writeTerminal(command.jobId, command.line);
 				return { written: true };
+			case "terminal.resumeInput":
+				if (!runtime.resumeTerminalInput || command.confirmed !== true)
+					fail("refused", "请先核对原进程，再确认恢复输入。");
+				runtime.resumeTerminalInput(command.jobId, command.terminalRevision);
+				return { resumed: true };
+			case "plan.submit":
+				if (!runtime.submitPlan) fail("unsupported", "当前运行不支持提交计划");
+				runtime.submitPlan(command.id);
+				return { latestPlan: runtime.latestPlan?.() };
 			case "plan.read":
 				if (!runtime.readPlan) fail("unsupported", "当前运行不支持计划审阅");
 				return runtime.readPlan(command.id);

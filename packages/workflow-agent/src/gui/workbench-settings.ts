@@ -10,12 +10,17 @@ function settingsOf(config: Config): WorkbenchSettingsWire {
 		approval: config.permissions.approval ?? "manual",
 		searchLimit: config.search.maxResults,
 		answerUi: config.workbench?.answerUi ?? "auto",
+		projectTasks: config.workbench?.projectTasks ?? true,
 	} as const;
 	return { ...values, revision: digest(JSON.stringify(values)) };
 }
 
 export async function readWorkbenchSettings(home: string): Promise<WorkbenchSettingsWire> {
 	return settingsOf(await loadConfig(home));
+}
+
+export async function isProjectTasksEnabled(home: string): Promise<boolean> {
+	return (await readWorkbenchSettings(home).catch(() => undefined))?.projectTasks ?? true;
 }
 
 export async function saveWorkbenchSettings(
@@ -30,8 +35,11 @@ export async function saveWorkbenchSettings(
 			throw Object.assign(new Error("设置已在其他窗口更新。请重新读取后再保存。"), { code: "conflict" });
 		config.permissions.approval = values.approval;
 		config.search.maxResults = values.searchLimit;
-		// An older browser saving the other two fields must not erase the stored mode.
-		if (values.answerUi !== undefined) config.workbench = { ...(config.workbench ?? {}), answerUi: values.answerUi };
+		const workbench = { ...(config.workbench ?? {}) };
+		// An older browser saving the other fields must not erase stored modes.
+		if (values.answerUi !== undefined) workbench.answerUi = values.answerUi;
+		if (values.projectTasks !== undefined) workbench.projectTasks = values.projectTasks;
+		if (Object.keys(workbench).length) config.workbench = workbench;
 		await saveConfig(home, config);
 		return settingsOf(config);
 	});

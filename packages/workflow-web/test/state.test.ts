@@ -87,6 +87,29 @@ function open(initial: GuiSnapshot = snapshot): WorkbenchState {
 	return applyEvent(initialState(), event({ type: "snapshot", payload: initial, seq: 4 }));
 }
 
+test("disabling tasks discards the old board and ignores in-flight project updates", () => {
+	const project = {
+		v: 1 as const,
+		projectId: snapshot.workspace.projectId,
+		workspace: snapshot.workspace.cwd,
+		revision: 1,
+		tasks: [],
+		updatedAt: 1,
+	};
+	const disabled = open({ ...snapshot, workspace: { ...snapshot.workspace, projectTasks: false }, project });
+	const delayed = applyEvent(
+		disabled,
+		event({ type: "project", target: { kind: "workspace", projectId: project.projectId }, payload: { ...project, revision: 2 } }),
+	);
+	expect(disabled.project).toBeUndefined();
+	expect(delayed.project).toBeUndefined();
+	expect(delayed.cursor).toBe(5);
+	const enabled = open({ ...snapshot, project });
+	const other = { ...project, projectId: "previous-project", revision: 33 };
+	const stale = applyEvent(enabled, event({ type: "project", target: { kind: "workspace", projectId: other.projectId }, payload: other }));
+	expect(stale.project).toEqual(project);
+});
+
 test("workbench commands stay local while a path is still a valid chat prompt", () => {
 	const state = open();
 	expect(submitCommand(state, "/model", context)).toBeUndefined();

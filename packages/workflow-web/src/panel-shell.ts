@@ -1,4 +1,5 @@
 import { escapeHtml as esc } from "./markdown";
+import type { MainView, TaskPageView } from "./navigation";
 
 export interface WorkbenchPanelHeader {
 	title: string;
@@ -36,4 +37,24 @@ export function renderPanelDisclosure(
 	return `<details class="panel-disclosure" data-panel-disclosure id="${esc(id)}" ${open ? "open" : ""}>
 		<summary>${esc(label)}${status ? ` <span class="badge">${esc(status)}</span>` : ""}</summary><div class="panel-disclosure-content">${content}</div>
 	</details>`;
+}
+
+export interface WorkbenchPanelShell {
+	/** Legacy panel id kept for existing selectors and saved views. */
+	panel: string;
+	mainView: MainView;
+	taskPage?: TaskPageView;
+	projectId?: string;
+	taskId?: string;
+	taskFilter?: string;
+	detail?: boolean;
+	triggerId?: string;
+	header: WorkbenchPanelHeader;
+	content: string;
+}
+
+export function renderPanelShell(shell: WorkbenchPanelShell): string {
+	return `<aside class="project-panel" aria-labelledby="panel-title" data-panel-view="${esc(shell.panel)}" data-main-view="${esc(shell.mainView)}"${shell.taskPage ? ` data-task-page="${esc(shell.taskPage)}"` : ""} data-panel-project="${esc(shell.projectId ?? "")}" data-panel-detail="${shell.detail === true}" data-task-id="${esc(shell.taskId ?? "")}" data-task-filter="${esc(shell.taskFilter ?? "")}" data-panel-trigger="${esc(shell.triggerId ?? "")}">
+		${renderPanelHeader(shell.header)}${shell.content}
+	</aside>`;
 }

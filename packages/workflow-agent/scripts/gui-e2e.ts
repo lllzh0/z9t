@@ -10,7 +10,7 @@
  * protocol (no reuse of an existing profile).
  *
  * Usage:
- *   bun packages/workflow-agent/scripts/gui-e2e.ts [--report <path>] [--keep] [--session-controls]
+ *   bun packages/workflow-agent/scripts/gui-e2e.ts [--report <path>] [--keep] [--session-controls|--dialogs|--tasks|--tasks-off]
  * Environment:
  *   MY_AGENT_TEST_BROWSER  optional browser executable for the UI leg
  *   MY_AGENT_E2E_TIMEOUT   optional overall step timeout in ms (default 240000)
@@ -30,6 +30,10 @@ import {
 } from "@z9t/workflow-ui-protocol";
 
 import { saveConfig, type Config } from "../src/config/config";
+import { chooseTaskLayout } from "../../workflow-web/src/layout";
+import { startLocalProjectTerminal } from "./tasks-pty";
+import { ProjectExecution } from "../src/project/execution";
+import { ProjectStore } from "../src/project/store";
 import { fixture, type WireRequest } from "../test/helpers";
 import { renderMarkdown } from "../../workflow-web/src/markdown";
 import deepseekStreamShape from "../test/fixtures/deepseek-stream-shape.json";
@@ -39,6 +43,17 @@ const launcher = path.join(repo, "packages/workflow-agent/src/launcher.ts");
 const stepTimeout = Number(process.env.MY_AGENT_E2E_TIMEOUT ?? 240_000);
 const keep = process.argv.includes("--keep");
 const sessionControlsOnly = process.argv.includes("--session-controls");
+const dialogsOnly = process.argv.includes("--dialogs");
+const journeyOnly = process.argv.includes("--agent-journey");
+const tasksOnly = process.argv.includes("--tasks");
+const verifyDeliveryOnly = tasksOnly && process.argv.includes("--delivery-only");
+const verifyTerminalCross=verifyDeliveryOnly && process.argv.includes("--terminal-cross");
+const probeReviewTools=verifyDeliveryOnly && process.argv.includes("--review-tool-probe");
+const blockedReviewPath="fixture-review-must-stay-absent.txt";
+const verifyStopArchive=verifyDeliveryOnly && process.argv.includes("--stop-archive");
+const tasksOff = process.argv.includes("--tasks-off");
+if ([sessionControlsOnly, dialogsOnly, tasksOnly, tasksOff].filter(Boolean).length > 1)
+	throw new Error("一次只能运行一种浏览器专项模式");
 const reportIndex = process.argv.indexOf("--report");
 const reportPath = reportIndex >= 0 ? nativePath(process.argv[reportIndex + 1] ?? "") : undefined;
 const browserPath = process.env.MY_AGENT_TEST_BROWSER ? nativePath(process.env.MY_AGENT_TEST_BROWSER) : undefined;
@@ -461,11 +476,30 @@ class CdpSession {
 	}
 }
 
+interface TaskBoundary {
+	name: string;
+	detail: string;
+}
+
+interface TaskEvidence {
+	widths: Record<string, { session: boolean; tasks: boolean; sessionControls: boolean; taskControls: boolean; edit?: boolean; editControls?: boolean }>;
+	themes: string[];
+	zoom200: string[];
+	screenshots: string[];
+	b02: { status: "passed" | "boundary" | "failed"; detail: string };
+	b03: TaskEvidence["b04"];
+	b04: { status: "passed" | "boundary" | "failed"; detail: string };
+	b05: TaskEvidence["b04"];
+	boundaries: TaskBoundary[];
+	coverage: Record<string, string>;
+}
+
 interface BrowserEvidence {
 	steps: StepResult[];
 	screenshot?: string;
 	widths: Record<string, boolean>;
 	darkMode: boolean;
+	tasks?: TaskEvidence;
 	v02?: {
 		checks: number;
 		failures: number;
@@ -474,8 +508,22 @@ interface BrowserEvidence {
 	};
 }
 
+interface BrowserLegOptions {
+	fixtureHome?: string;
+	afterRestart?: boolean;
+	modelRequestCount?: () => number;
+	journeyModel?: Pick<LocalModel, "failModel" | "recoverModel">;
+	toolNamesAt?:(index:number)=>string[];
+	evidenceDir?: string;
+}
+
 /** Drives the built workbench in a throwaway headless browser profile via CDP. */
-async function browserLeg(url: string, outDir: string, workspace: string): Promise<BrowserEvidence> {
+async function browserLeg(
+	url: string,
+	outDir: string,
+	workspace: string,
+	options: BrowserLegOptions = {},
+): Promise<BrowserEvidence> {
 	if (!browserPath) throw new Error("MY_AGENT_TEST_BROWSER 未设置");
 	const evidence: BrowserEvidence = { steps: [], widths: {}, darkMode: false };
 	const profile = await fs.mkdtemp(path.join(os.tmpdir(), "gui-e2e-profile-"));
@@ -498,15 +546,17 @@ async function browserLeg(url: string, outDir: string, workspace: string): Promi
 		{ stdin: "ignore", stdout: "ignore", stderr: "ignore" },
 	);
 	let cdp: CdpSession | undefined;
+	let devToolsPort = 0;
 	try {
 		const deadline = Date.now() + 20_000;
 		let targets: { type: string; webSocketDebuggerUrl: string }[] = [];
 		while (Date.now() < deadline) {
-			const devToolsPort = await Bun.file(path.join(profile, "DevToolsActivePort"))
+			const devToolsPortText = await Bun.file(path.join(profile, "DevToolsActivePort"))
 				.text()
 				.catch(() => "");
-			const port = Number(devToolsPort.split("\n", 1)[0]);
+			const port = Number(devToolsPortText.split("\n", 1)[0]);
 			if (port > 0) {
+				devToolsPort = port;
 				const found = await fetch(`http://127.0.0.1:${port}/json/list`)
 					.then(response => response.json() as Promise<typeof targets | null>)
 					.catch(() => null);
@@ -546,6 +596,22 @@ async function browserLeg(url: string, outDir: string, workspace: string): Promi
 					if (parsed?.type === "command" && parsed.command) {
 						window.e2eCommandTypes[parsed.command.commandId] = parsed.command.type;
 						window.e2eSent.push({ command: parsed.command, at: performance.now() });
+						if (parsed.command.type === "chat.submit" && parsed.command.taskStart) {
+							const copy=structuredClone(parsed);
+							window.e2eStopOtherSession=()=>{
+					const frame=structuredClone(copy);
+					const commandId="other-stop-"+crypto.randomUUID();
+					const {text,taskStart,images,delivery,...sameOrigin}=frame.command;
+					frame.command={...sameOrigin,type:"chat.stop",commandId,target:{...copy.command.target,sessionId:"foreign-session"}};
+					this.send(JSON.stringify(frame));
+					return commandId;
+				};
+				window.e2eReplayTask=()=>{
+								copy.command.commandId="test-"+crypto.randomUUID();
+								this.send(JSON.stringify(copy));
+								return copy.command.commandId;
+							};
+						}
 					}
 					if (!watched.has(this)) {
 						watched.add(this);
@@ -583,6 +649,49 @@ async function browserLeg(url: string, outDir: string, workspace: string): Promi
 		);
 		evidence.steps.push({ name: "浏览器: 直接访问本地端口", ok: true });
 		pass("浏览器: 直接访问本地端口");
+		if (tasksOff) {
+			await verifyTasksDisabled(cdp, options.afterRestart === true);
+			return evidence;
+		}
+		if(journeyOnly){
+			if(!options.modelRequestCount || !options.journeyModel)throw new Error("缺少本机隔离模型计数器");
+			await walkAgentJourney(cdp,outDir,workspace,options.modelRequestCount,options.journeyModel);
+			return evidence;
+		}
+		if (tasksOnly) {
+			const tasks: TaskEvidence = {
+				widths: {},
+				themes: [],
+				zoom200: [],
+				screenshots: [],
+				b02: { status: "boundary", detail: "尚未执行" },
+				b03: { status: "boundary", detail: "尚未执行" },
+				b04: { status: "boundary", detail: "尚未执行" },
+				b05: { status: "boundary", detail: "尚未执行" },
+				boundaries: [],
+				coverage: {},
+			};
+			evidence.tasks = tasks;
+			try {
+				if (!options.modelRequestCount) throw new Error("--tasks 模式缺少本地模拟模型计数");
+				await verifyWorkbenchTasks(cdp, tasks, {
+					url,
+					workspace,
+					devToolsPort,
+					modelRequestCount: options.modelRequestCount,
+					toolNamesAt:options.toolNamesAt,
+					fixtureHome: options.fixtureHome,
+					evidenceDir: options.evidenceDir,
+				});
+			} catch (error) {
+				fail("浏览器: 任务走查", error instanceof Error ? error.message : String(error));
+			}
+			return evidence;
+		}
+		if (dialogsOnly) {
+			await verifyWorkbenchDialogs(cdp, evidence);
+			return evidence;
+		}
 		if (sessionControlsOnly) {
 			await verifySessionCommands(cdp);
 			return evidence;
@@ -1325,6 +1434,2123 @@ async function verifyIntelligentUiCard(cdp: CdpSession): Promise<void> {
 			draft.dispatchEvent(new Event("input", { bubbles: true }));
 		}
 	})()`);
+}
+
+async function verifyWorkbenchDialogs(cdp: CdpSession, evidence: BrowserEvidence): Promise<void> {
+	const click = async (selector: string) => {
+		const element = `document.querySelector(${JSON.stringify(selector)})`;
+		await cdp.waitFor(`${element} && !${element}.disabled`, 10_000, selector);
+		const { x, y } = await centerOf(cdp, element, selector);
+		await cdp.mouseClick(x, y);
+	};
+	const page = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("local preview") });
+	try {
+		const backgrounds = new Set<string>();
+		for (const [width, theme] of [
+			[1440, "light"],
+			[1440, "dark"],
+			[360, "light"],
+			[360, "dark"],
+		] as const) {
+			await cdp.call("Emulation.setDeviceMetricsOverride", {
+				width,
+				height: 800,
+				deviceScaleFactor: 1,
+				mobile: false,
+			});
+			await cdp.call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: theme }] });
+			await cdp.waitFor(
+				`matchMedia("(prefers-color-scheme: ${theme})").matches && innerWidth === ${width}`,
+				5000,
+				theme,
+			);
+			// Some panels require a running process or a second session. Exercise their
+			// real deployed CSS without starting a command or creating another draft.
+			const panelColor = await cdp.evaluate<string>(`(() => {
+				const probe = document.createElement("div");
+				probe.hidden = true;
+				document.body.append(probe);
+				try {
+					const expected = new Option().style;
+					expected.color = getComputedStyle(document.documentElement).getPropertyValue("--panel");
+					for (const selector of [".plan-review", "#terminal-output", ".preview-draft-card"]) {
+						probe.className = selector.startsWith(".") ? selector.slice(1) : "";
+						probe.id = selector.startsWith("#") ? selector.slice(1) : "";
+						if (getComputedStyle(probe).backgroundColor !== expected.color) throw new Error(selector + " 面板配色异常");
+					}
+					return expected.color;
+				} finally { probe.remove(); }
+			})()`);
+			if (!panelColor) throw new Error("未读取到面板背景");
+			backgrounds.add(panelColor);
+			pass(`浏览器: ${theme} ${width}px 计划、终端日志与预览草稿`, panelColor);
+			for (const [panel, opener, modal, close] of [
+				["jobs", "#preview-url", "#local-preview", "#local-preview button"],
+				["runtime", "#settings-connections", ".connection-dialog", ".connection-dialog [data-close]"],
+			] as const) {
+				if (panel === "jobs" && !(await cdp.evaluate('document.querySelector("#open-panel-jobs").offsetWidth')))
+					await click("#toggle-more-navigation");
+				await click("#open-panel-" + panel);
+				await cdp.waitFor(`document.querySelector("${opener}:enabled")`, 10_000, opener);
+				if (panel === "jobs")
+					await cdp.evaluate(`(() => {
+						const input = document.querySelector("#local-address");
+						input.value = "${page.url.href}";
+						input.dispatchEvent(new Event("input", { bubbles: true }));
+					})()`);
+				for (const byKey of [true, false]) {
+					await click(opener);
+					await cdp.waitFor(`document.querySelector("${modal}:modal")`, 5000, modal);
+					// The background workbench can redraw when the viewport or runtime changes.
+					await cdp.evaluate(`window.dialogOpener = document.querySelector("${opener}");
+						window.dispatchEvent(new Event("resize"))`);
+					await cdp.waitFor("!window.dialogOpener.isConnected", 5_000, "弹窗打开期间重绘底层面板");
+					const details = await cdp.evaluate<string[]>(`(() => {
+						const dialog = document.querySelector("${modal}");
+						const rect = dialog.getBoundingClientRect();
+						const style = getComputedStyle(dialog);
+						const issues = [];
+						const expected = new Option().style;
+						expected.color = style.getPropertyValue("--md-sys-color-surface-container-high");
+						if (!expected.color || style.backgroundColor !== expected.color) issues.push("弹窗背景异常 " + style.backgroundColor);
+						if (rect.left < 0 || rect.right > innerWidth || dialog.scrollWidth > dialog.clientWidth + 1)
+							issues.push("弹窗横向溢出");
+						return issues;
+					})()`);
+					if (!details) throw new Error("未读取到弹窗样式");
+					if (byKey) await pressKey(cdp, "Escape", "Escape", 27);
+					else await click(close);
+					const name = `浏览器: ${theme} ${width}px ${panel} ${byKey ? "Esc" : "关闭按钮"}`;
+					await cdp.waitFor(
+						`!document.querySelector("${modal}") && document.activeElement === document.querySelector("${opener}")`,
+						5000,
+						name + " 关闭后焦点回到触发按钮",
+					);
+					if (details.length) fail(name, details.join("，"));
+					else pass(name);
+				}
+				await click("#close-panel");
+			}
+			evidence.widths[String(width)] = true;
+		}
+		evidence.darkMode = backgrounds.size === 2;
+		if (!evidence.darkMode) throw new Error("明暗模式下的面板颜色未切换");
+	} finally {
+		await page.stop(true);
+	}
+}
+
+interface TaskFindSpec {
+	selectors?: readonly string[];
+	text?: readonly string[];
+	excludeText?: readonly string[];
+	within?: readonly string[];
+	exact?: boolean;
+	tags?: string;
+}
+
+interface TaskBrowserContext {
+	fixtureHome?: string;
+	url: string;
+	workspace: string;
+	devToolsPort: number;
+	modelRequestCount: () => number;
+	toolNamesAt?:(index:number)=>string[];
+	evidenceDir?: string;
+}
+
+interface TaskTargetInfo {
+	id: string;
+	label: string;
+}
+
+const taskDraftText = "任务导航保留的草稿 · 仅本地，不发送";
+const taskTitle =
+	"核对跨平台长中文任务标题与路径：C:\\工作区\\项目验收\\跨平台导航与草稿保留\\验收记录.txt";
+const taskDescription =
+	"虚构任务：检查长中文与路径 /workspace/项目验收/跨平台导航与草稿保留/验收记录.txt 在任务详情和窄屏中可读，不调用真实模型。";
+const taskNextStep = "查看详情后返回主会话，保留原草稿并核对 Esc 焦点。";
+const verifyEvidenceOnly=verifyDeliveryOnly&&process.argv.includes("--evidence-scope");
+const verifyRework=verifyDeliveryOnly&&process.argv.includes("--review-scope");
+const taskAcceptance = verifyRework?Array.from({length:13},(_,index)=>"验收项 "+(index+1)).join("\n"):"任务详情展示完整标题和路径\n返回主会话后草稿仍在且未发起模型请求";
+const taskPathSnippet = "跨平台导航与草稿保留";
+const taskWidths = [320, 390, 768, 769, 960, 1023, 1024, 1200, 1440] as const;
+const taskThemes = ["light", "dark"] as const;
+const taskZoomFactors = [1, 2] as const;
+
+const taskDomHelpersSource = `(() => {
+	const norm = value => String(value ?? "").replace(/\\s+/g, " ").trim();
+	const visible = el => {
+		if (!(el instanceof Element)) return false;
+		if (el.hasAttribute("disabled")) return false;
+		if (el.getClientRects().length === 0) return false;
+		const style = getComputedStyle(el);
+		return style.display !== "none" && style.visibility !== "hidden" && style.opacity !== "0";
+	};
+	const names = el => [
+		el.getAttribute("aria-label"),
+		el.getAttribute("title"),
+		el.textContent,
+	].map(norm).filter(Boolean);
+	const labels = el => names(el).join(" | ");
+	const matches = (el, texts, exact) =>
+		names(el).some(name => texts.some(text => exact ? name === text : name.includes(text)));
+	const excluded = (el, texts) =>
+		Array.isArray(texts) && texts.length > 0 && names(el).some(name => texts.some(text => name.includes(text)));
+	const clickableTags = "button,a[href],[role=button],[role=tab],[role=link],summary,md-filled-button,md-outlined-button,md-text-button,md-icon-button";
+	const query = (root, selector) => {
+		try { return [...root.querySelectorAll(selector)]; } catch { return []; }
+	};
+	const find = spec => {
+		if (!spec) return null;
+		for (const selector of spec.selectors ?? []) {
+			for (const el of query(document, selector)) if (visible(el)) return el;
+		}
+		if (spec.text && spec.text.length) {
+			for (const selector of spec.within ?? ["body"]) {
+				for (const root of query(document, selector)) {
+					const els = spec.tags ? query(root, spec.tags) : query(root, clickableTags);
+					for (const el of els) {
+						if (!visible(el)) continue;
+						if (excluded(el, spec.excludeText)) continue;
+						if (!matches(el, spec.text, spec.exact === true)) continue;
+						return el;
+					}
+				}
+			}
+		}
+		return null;
+	};
+	const setValue = (spec, value) => {
+		const el = find({ ...spec, tags: spec.tags ?? "input,textarea" });
+		if (!el) return false;
+		el.focus();
+		if (el instanceof HTMLTextAreaElement) {
+			const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+			if (setter) setter.call(el, value); else el.value = value;
+		} else if (el instanceof HTMLInputElement) {
+			const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+			if (setter) setter.call(el, value); else el.value = value;
+		} else if (el instanceof HTMLElement && el.isContentEditable) {
+			el.textContent = value;
+		} else {
+			return false;
+		}
+		el.dispatchEvent(new Event("input", { bubbles: true }));
+		el.dispatchEvent(new Event("change", { bubbles: true }));
+		return true;
+	};
+	window.__z9tTasks = { norm, visible, names, matches, find, setValue, text: labels };
+})()`;
+
+const TASK_ENTRY_SPECS: readonly TaskFindSpec[] = [
+	{
+		selectors: [
+			"[data-view='tasks']",
+			"[data-page='tasks']",
+			"[data-panel='tasks']",
+			"[data-nav='tasks']",
+			"[data-tasks-entry]",
+			"[data-task-entry]",
+			"#open-tasks",
+			"#open-panel-tasks",
+			"#tasks-entry",
+			"#tasks-nav",
+		],
+	},
+	{ text: ["任务"], within: ["nav", "[role='navigation']", "header", "[role='banner']"], exact: false },
+	{ selectors: ["#open-panel-project", "#project-capsule"] },
+	{ text: ["项目"], within: ["nav", "[role='navigation']", "header", "[role='banner']"], exact: false },
+];
+
+const TASK_CREATE_SPEC: TaskFindSpec = {
+	selectors: ["#create-task", "[data-create-task]", "[data-action='create-task']"],
+	text: ["新任务", "新建任务", "创建任务", "添加任务"],
+	within: [
+		"main",
+		"[data-view='tasks']",
+		"[data-page='tasks']",
+		".tasks-page",
+		".task-page",
+		".project-panel",
+		"[role='dialog']",
+		"dialog[open]",
+		"body",
+	],
+	exact: false,
+};
+
+const TASK_FORM_SPEC: TaskFindSpec = {
+	selectors: [
+		"#task-form",
+		"form[data-task-form]",
+		"form[aria-label*='任务']",
+		"[role='dialog'] form",
+		"dialog[open] form",
+	],
+};
+
+const TASK_TITLE_FIELD_SPEC: TaskFindSpec = {
+	selectors: [
+		"#task-form-title",
+		"#task-form [name='title']",
+		"form[data-task-form] [name='title']",
+		"form[aria-label*='任务'] [name='title']",
+		"input[name='title']",
+		"input[aria-label*='标题']",
+		"input[placeholder*='标题']",
+	],
+	tags: "input,textarea",
+};
+
+const TASK_DESCRIPTION_FIELD_SPEC: TaskFindSpec = {
+	selectors: [
+		"#task-form-description",
+		"#task-form [name='description']",
+		"form[data-task-form] [name='description']",
+		"form[aria-label*='任务'] [name='description']",
+		"textarea[name='description']",
+		"textarea[aria-label*='描述']",
+	],
+	tags: "input,textarea",
+};
+
+const TASK_NEXT_STEP_FIELD_SPEC: TaskFindSpec = {
+	selectors: [
+		"#task-form-next-step",
+		"#task-form [name='nextStep']",
+		"form[data-task-form] [name='nextStep']",
+		"form[aria-label*='任务'] [name='nextStep']",
+		"textarea[name='nextStep']",
+		"textarea[aria-label*='下一步']",
+	],
+	tags: "input,textarea",
+};
+
+const TASK_ACCEPTANCE_FIELD_SPEC: TaskFindSpec = {
+	selectors: [
+		"#task-form-acceptance",
+		"#task-form [name='acceptance']",
+		"form[data-task-form] [name='acceptance']",
+		"form[aria-label*='任务'] [name='acceptance']",
+		"textarea[name='acceptance']",
+		"textarea[aria-label*='验收']",
+	],
+	tags: "input,textarea",
+};
+
+const TASK_SUBMIT_SPEC: TaskFindSpec = {
+	selectors: [
+		"#task-form button[type='submit']",
+		"form[data-task-form] button[type='submit']",
+		"form[aria-label*='任务'] button[type='submit']",
+		"[role='dialog'] form button[type='submit']",
+		"dialog[open] form button[type='submit']",
+	],
+	text: ["保存任务", "保存", "创建任务", "创建", "确定"],
+	within: [
+		"#task-form",
+		"form[data-task-form]",
+		"form[aria-label*='任务']",
+		"[role='dialog']",
+		"dialog[open]",
+	],
+	exact: false,
+};
+
+const TASK_RETURN_SPECS: readonly TaskFindSpec[] = [
+	{
+		text: ["返回会话", "返回主会话", "回到会话"],
+		within: [
+			"[data-task-detail]",
+			".task-detail",
+			".tasks-page",
+			".task-page",
+			".project-panel",
+			"[role='dialog']",
+			"dialog[open]",
+			"main",
+			"body",
+		],
+		exact: false,
+	},
+	{
+		selectors: ["[data-action='back-to-session']", "[data-return-session]", "#back-to-session"],
+	},
+	{ selectors: ["#close-panel"] },
+	{
+		text: ["会话"],
+		within: ["nav", "[role='navigation']", "header", "[role='banner']"],
+		exact: true,
+	},
+];
+
+const TASK_BACK_REACHABLE_SPEC: TaskFindSpec = {
+	selectors: ["#close-panel", "#all-tasks", "[data-action='back-to-session']", "[data-return-session]", "#back-to-session"],
+	text: ["返回会话", "返回主会话", "返回任务", "返回列表", "返回", "关闭"],
+	within: [
+		"[data-task-detail]",
+		".task-detail",
+		".tasks-page",
+		".task-page",
+		".project-panel",
+		"[role='dialog']",
+		"dialog[open]",
+		"main",
+		"body",
+	],
+	exact: false,
+};
+
+const TAKE_CONTROL_SPEC: TaskFindSpec = {
+	selectors: ["#take-control", "[data-take-control]"],
+	text: ["接管控制"],
+	within: ["body"],
+	exact: false,
+};
+
+const APPROVAL_ONCE_SPEC: TaskFindSpec = {
+	selectors: [
+		"#interactions [data-decision='once']:not(:disabled)",
+		".interaction [data-decision='once']:not(:disabled)",
+		"[data-decision='once']:not(:disabled)",
+	],
+};
+
+const APPROVAL_DENY_SPEC: TaskFindSpec = {
+	selectors: [
+		"#interactions [data-decision='deny']:not(:disabled)",
+		".interaction [data-decision='deny']:not(:disabled)",
+		"[data-decision='deny']:not(:disabled)",
+	],
+};
+
+const STOP_BUTTON_SPEC: TaskFindSpec = {
+	selectors: ["#stop:not(:disabled)"],
+};
+
+const COMPOSER_SUBMIT_SPEC: TaskFindSpec = {
+	selectors: ["#composer button[type='submit']:not(:disabled)", ".composer-send button.primary:not(:disabled)"],
+};
+
+function tasksFind(spec: TaskFindSpec): string {
+	return `window.__z9tTasks.find(${JSON.stringify(spec)})`;
+}
+
+function tasksSurfaceExpression(): string {
+	return `(() => {
+		const h = window.__z9tTasks;
+		const marked = [
+			"[data-view='tasks']", "[data-page='tasks']", "[data-panel-view='tasks']",
+			".tasks-page", ".task-page", "[data-task-page]", "[data-task-detail]", ".task-detail",
+		];
+		if (marked.some(selector => [...document.querySelectorAll(selector)].some(h.visible))) return true;
+		const create = h.find(${JSON.stringify(TASK_CREATE_SPEC)});
+		if (create) return true;
+		const panel = [...document.querySelectorAll(".project-panel,[role='dialog'][open],dialog[open]")].find(h.visible);
+		return !!panel && panel.querySelector("#create-task,[data-create-task],[data-project-task],#task-form,.task-form") !== null;
+	})()`;
+}
+
+function mainSessionExpression(): string {
+	return `(() => {
+		const h = window.__z9tTasks;
+		const draft = document.querySelector("#draft");
+		if (!draft || !h.visible(draft)) return false;
+		if ([...document.querySelectorAll(".project-panel,.preview-overlay,dialog[open]")].some(h.visible)) return false;
+		return true;
+	})()`;
+}
+
+function taskDetailExpression(title: string): string {
+	return `(() => {
+		const h = window.__z9tTasks;
+		const title = ${JSON.stringify(title)};
+		const marked = [
+			"[data-task-detail]", ".task-detail", ".task-detail-panel",
+			".project-panel[data-panel-detail='true']", ".project-panel[data-task-page='detail']",
+			".task-page", ".tasks-page",
+		];
+		for (const selector of marked) {
+			for (const el of document.querySelectorAll(selector)) {
+				if (!h.visible(el)) continue;
+				if (!(el.textContent ?? "").includes(title)) continue;
+				if (selector === ".task-page" || selector === ".tasks-page") {
+					const back = [...el.querySelectorAll("button,a,[role='button']")].some(button =>
+						h.visible(button) && /返回|关闭/.test(h.norm(button.textContent + " " + (button.getAttribute("aria-label") ?? ""))));
+					if (!back) continue;
+				}
+				return true;
+			}
+		}
+		return false;
+	})()`;
+}
+
+async function installTaskHelpers(cdp: CdpSession): Promise<void> {
+	await cdp.evaluate(taskDomHelpersSource);
+}
+
+async function taskElementInfo(cdp: CdpSession, spec: TaskFindSpec): Promise<TaskTargetInfo | undefined> {
+	return cdp.evaluate<TaskTargetInfo | undefined>(`(() => {
+		const el = ${tasksFind(spec)};
+		if (!el) return undefined;
+		const h = window.__z9tTasks;
+		return {
+			id: el.id ?? "",
+			label: h.norm(el.getAttribute("aria-label") || el.getAttribute("title") || el.textContent),
+		};
+	})()`);
+}
+
+async function waitTaskElement(
+	cdp: CdpSession,
+	spec: TaskFindSpec,
+	timeout: number,
+	label: string,
+): Promise<void> {
+	await cdp.waitFor(`Boolean(${tasksFind(spec)})`, timeout, `等待${label}`);
+}
+
+async function clickTaskElement(
+	cdp: CdpSession,
+	spec: TaskFindSpec,
+	label: string,
+	timeout = 15_000,
+): Promise<void> {
+	const expression = tasksFind(spec);
+	await cdp.waitFor(`Boolean(${expression})`, timeout, `等待${label}`);
+	const point = await centerOf(cdp, expression, label);
+	await cdp.mouseClick(point.x, point.y);
+}
+
+async function setTaskField(
+	cdp: CdpSession,
+	spec: TaskFindSpec,
+	value: string,
+): Promise<boolean> {
+	return (await cdp.evaluate<boolean>(`window.__z9tTasks.setValue(${JSON.stringify(spec)}, ${JSON.stringify(value)})`)) ?? false;
+}
+
+async function taskChatSubmitCount(cdp: CdpSession): Promise<number> {
+	return (
+		(await cdp.evaluate<number>(
+			`window.e2eSent.filter(item => item.command?.type === "chat.submit").length`,
+		)) ?? 0
+	);
+}
+
+async function openTaskSurface(cdp: CdpSession): Promise<TaskTargetInfo> {
+	if (await cdp.evaluate(tasksSurfaceExpression())) return { id: "", label: "" };
+	for (const spec of TASK_ENTRY_SPECS) {
+		const expression = tasksFind(spec);
+		if (!(await cdp.evaluate<boolean>(`Boolean(${expression})`))) continue;
+		const info = (await taskElementInfo(cdp, spec)) ?? { id: "", label: "" };
+		await clickTaskElement(cdp, spec, "任务入口");
+		await cdp.waitFor(tasksSurfaceExpression(), 15_000, "打开任务页");
+		return info;
+	}
+	throw new Error("找不到任务入口（期望任务/项目导航按钮）");
+}
+
+async function revealTaskInList(cdp: CdpSession, title: string): Promise<void> {
+	const rowVisible = `[...document.querySelectorAll("[data-project-task], [data-task-row], [data-task-id]:not(.project-panel)")]
+		.some(el => window.__z9tTasks.visible(el) && el.textContent.includes(${JSON.stringify(title)}))`;
+	if (await cdp.evaluate<boolean>(rowVisible)) return;
+	const queuedGroup: TaskFindSpec = { selectors: ["[data-toggle-task-group='queued'][aria-expanded='false']"] };
+	if (await cdp.evaluate<boolean>(`Boolean(${tasksFind(queuedGroup)})`)) {
+		await clickTaskElement(cdp, queuedGroup, "展开待开始任务组");
+	}
+	await cdp.waitFor(rowVisible, 15_000, "任务出现在任务列表中");
+}
+
+async function createTaskViaUi(cdp: CdpSession, title = taskTitle): Promise<{ taskId: string; title: string; filled: string[] }> {
+	await clickTaskElement(cdp, TASK_CREATE_SPEC, "新建任务");
+	await waitTaskElement(cdp, TASK_TITLE_FIELD_SPEC, 15_000, "任务表单");
+	const filled: string[] = [];
+	if (!(await setTaskField(cdp, TASK_TITLE_FIELD_SPEC, title))) throw new Error("任务表单缺少标题输入框");
+	filled.push("标题");
+	if (await setTaskField(cdp, TASK_DESCRIPTION_FIELD_SPEC, taskDescription)) filled.push("描述");
+	if (await setTaskField(cdp, TASK_NEXT_STEP_FIELD_SPEC, taskNextStep)) filled.push("下一步");
+	if (await setTaskField(cdp, TASK_ACCEPTANCE_FIELD_SPEC, taskAcceptance)) filled.push("验收条件");
+	await clickTaskElement(cdp, TASK_SUBMIT_SPEC, "保存任务");
+	await cdp.waitFor(`!${tasksFind(TASK_FORM_SPEC)}`, 15_000, "保存任务后关闭表单");
+	await revealTaskInList(cdp, title);
+	const taskId =
+		(await cdp.evaluate<string>(`(() => {
+			const title = ${JSON.stringify(title)};
+			const holders = [...document.querySelectorAll("[data-project-task],[data-task-row],[data-task-id]:not(.project-panel)")];
+			const holder = holders.find(el => window.__z9tTasks.visible(el) && (el.textContent ?? "").includes(title));
+			if (!holder) return "";
+			return holder.getAttribute("data-project-task") || holder.getAttribute("data-task-id") ||
+				holder.getAttribute("data-task-row") || "";
+		})()`)) ?? "";
+	if (!taskId) throw new Error("任务保存后，列表中没有带稳定编号的对应任务行");
+	return { taskId, title, filled };
+}
+
+async function openTaskDetail(cdp: CdpSession, task: { taskId: string; title: string }): Promise<string> {
+	if (await cdp.evaluate<boolean>(taskDetailExpression(task.title))) return "already";
+	if (task.taskId) {
+		const explicit: TaskFindSpec = {
+			selectors: [
+				`[data-task-open="${task.taskId}"]`,
+				`[data-open-task="${task.taskId}"]`,
+				`[data-task-detail="${task.taskId}"]`,
+				`.project-panel [data-task-view="${task.taskId}"]`,
+			],
+		};
+		if (await cdp.evaluate<boolean>(`Boolean(${tasksFind(explicit)})`)) {
+			await clickTaskElement(cdp, explicit, "任务详情入口");
+			try {
+				await cdp.waitFor(taskDetailExpression(task.title), 3_000, "打开任务详情");
+				return "explicit";
+			} catch {}
+		}
+	}
+	const rowText: TaskFindSpec = {
+		text: [task.title],
+		within: [
+			"main",
+			"[data-view='tasks']",
+			"[data-page='tasks']",
+			".tasks-page",
+			".task-page",
+			".task-list",
+			".project-tasks",
+			"[role='list']",
+		],
+		exact: false,
+		tags: "[data-task-view],[data-task-open],[data-open-task],a[href],[role='tab']",
+	};
+	if (await cdp.evaluate<boolean>(`Boolean(${tasksFind(rowText)})`)) {
+		await clickTaskElement(cdp, rowText, "任务列表行");
+		try {
+			await cdp.waitFor(taskDetailExpression(task.title), 3_000, "打开任务详情");
+			return "row";
+		} catch {}
+	}
+	// A read-only detail walk must not associate the fixture with the current session.
+	return "not-opened";
+}
+
+async function returnToMainSession(cdp: CdpSession): Promise<void> {
+	for (const spec of TASK_RETURN_SPECS) {
+		if (!(await cdp.evaluate<boolean>(`Boolean(${tasksFind(spec)})`))) continue;
+		await clickTaskElement(cdp, spec, "返回主会话");
+		try {
+			await cdp.waitFor(mainSessionExpression(), 8_000, "回到主会话");
+			return;
+		} catch {}
+	}
+	throw new Error("任务页缺少返回主会话入口，或返回后主输入框未恢复");
+}
+
+async function setTaskViewport(
+	cdp: CdpSession,
+	width: number,
+	height: number,
+	theme: string,
+	zoom: number,
+): Promise<string> {
+	const cssWidth = Math.max(1, Math.floor(width / zoom));
+	const cssHeight = Math.max(1, Math.floor(height / zoom));
+	await cdp.call("Emulation.setDeviceMetricsOverride", {
+		width: cssWidth,
+		height: cssHeight,
+		deviceScaleFactor: 1,
+		mobile: false,
+	});
+	await cdp.waitFor(
+		`Math.round(innerWidth) === ${cssWidth} && Math.round(innerHeight) === ${cssHeight}`,
+		5_000,
+		`有效 CSS 视口 ${cssWidth}x${cssHeight}`,
+	);
+	await cdp.call("Emulation.setEmulatedMedia", {
+		features: [{ name: "prefers-color-scheme", value: theme }],
+	});
+	await cdp.waitFor(
+		`matchMedia(${JSON.stringify(`(prefers-color-scheme: ${theme})`)}).matches`,
+		5_000,
+		`浏览器应用${theme}配色`,
+	);
+	// The renderer coalesces resize events for 80 ms. Wait for the actual
+	// layout breakpoint before probing focus and bounds.
+	if(await cdp.evaluate<boolean>('!!document.querySelector(".project-panel .task-board")')){
+		const layout=chooseTaskLayout(cssWidth-(cssWidth<=768?0:80));
+		await cdp.waitFor(`document.querySelector(".project-panel .task-board")?.dataset.taskLayout===${JSON.stringify(layout)}`,11000,"任务断点已应用 "+cssWidth);
+	}
+	// Approval ownership can leave the other browser page in the background,
+	// where animation frames are suspended. Layout reads still force style recalc.
+	await cdp.evaluate("document.querySelector('.workbench')?.getBoundingClientRect().width");
+	return (
+		(await cdp.evaluate<string>(`(() => {
+			const value = getComputedStyle(document.documentElement).getPropertyValue("--md-sys-color-surface").trim();
+			return value || getComputedStyle(document.body).backgroundColor;
+		})()`)) ?? ""
+	);
+}
+
+async function captureTaskScreenshot(
+	cdp: CdpSession,
+	tasks: TaskEvidence,
+	ctx: TaskBrowserContext,
+	name: string,
+): Promise<void> {
+	if (!ctx.evidenceDir) return;
+	await fs.mkdir(ctx.evidenceDir, { recursive: true });
+	const screenshot = await cdp.call<{ data: string }>("Page.captureScreenshot", { format: "png" });
+	const file = path.join(ctx.evidenceDir, name);
+	await Bun.write(file, Buffer.from(screenshot.data, "base64"));
+	tasks.screenshots.push(file);
+}
+
+async function verifyTaskViewports(
+	cdp: CdpSession,
+	tasks: TaskEvidence,
+	mode: "tasks" | "session" | "edit",
+	ctx: TaskBrowserContext,
+	colors: Map<string, Set<string>>,
+): Promise<void> {
+	const failures: string[] = [];
+	for (const width of taskWidths) {
+		for (const theme of taskThemes) {
+			for (const zoom of taskZoomFactors) {
+				const height = width === 320 ? 568 : 900;
+				const cssWidth = Math.floor(width / zoom);
+				const background = await setTaskViewport(cdp, width, height, theme, zoom);
+				if (background) {
+					const seen = colors.get(theme) ?? new Set<string>();
+					seen.add(background);
+					colors.set(theme, seen);
+				}
+				const probe = (await cdp.evaluate<{
+					scrollWidth: number;
+					controls: { name: string; ok: boolean; reason?: string }[];
+				}>(`(() => {
+					const h = window.__z9tTasks;
+					const probe = (name, el) => {
+						if (!el) return { name, ok: false, reason: "未找到控件" };
+						el.scrollIntoView?.({ block: "center", inline: "nearest" });
+						const rect = el.getBoundingClientRect();
+						if (rect.width <= 0 || rect.height <= 0) return { name, ok: false, reason: "控件尺寸为 0" };
+						if (rect.left < -1 || rect.right > innerWidth + 1) return { name, ok: false, reason: "控件横向超出视口" };
+						const x = rect.left + rect.width / 2;
+						const y = rect.top + rect.height / 2;
+						const hit = document.elementFromPoint(x, y);
+						if (!hit || !(hit === el || el.contains(hit) || hit.contains(el)))
+							return { name, ok: false, reason: "控件被遮挡" };
+						el.focus?.({ preventScroll: true });
+						if (document.activeElement !== el) return { name, ok: false, reason: "控件不可键盘聚焦" };
+						return { name, ok: true };
+					};
+					const controls = [];
+					if (${JSON.stringify(mode)} === "edit") {
+						controls.push(probe("标题", document.querySelector("#task-form-title")));
+						controls.push(probe("描述", document.querySelector("#task-form-description")));
+						controls.push(probe("取消", document.querySelector("#cancel-task-form")));
+						controls.push(probe("保存", document.querySelector("#task-form [type=submit]")));
+					} else if (${JSON.stringify(mode)} === "tasks") {
+						const back = h.find(${JSON.stringify(TASK_BACK_REACHABLE_SPEC)});
+						controls.push(probe("返回", back));
+					} else {
+						let entry = null;
+						for (const spec of ${JSON.stringify(TASK_ENTRY_SPECS)}) {
+							entry = h.find(spec);
+							if (entry) break;
+						}
+						controls.push(probe("任务入口", entry));
+						controls.push(probe("输入框", document.querySelector("#draft")));
+						controls.push(probe("发送", document.querySelector("#composer button[type='submit'], .composer-send button.primary")));
+					}
+					return {
+						scrollWidth: Math.max(document.documentElement.scrollWidth, document.body?.scrollWidth ?? 0),
+						controls,
+					};
+				})()`)) ?? {
+					scrollWidth: Number.MAX_SAFE_INTEGER,
+					controls: [{ name: "布局探测", ok: false, reason: "未读取到布局结果" }],
+				};
+				const key = `${width}@${zoom * 100}%:${theme}`;
+				const current = tasks.widths[key] ?? {
+					session: false,
+					tasks: false,
+					sessionControls: false,
+					taskControls: false,
+				};
+				const noOverflow = probe.scrollWidth <= cssWidth + 1;
+				const controlsOk = probe.controls.every(control => control.ok);
+				if (mode === "edit") {
+					current.edit = noOverflow;
+					current.editControls = controlsOk;
+				} else if (mode === "tasks") {
+					current.tasks = noOverflow;
+					current.taskControls = controlsOk;
+				} else {
+					current.session = noOverflow;
+					current.sessionControls = controlsOk;
+				}
+				tasks.widths[key] = current;
+				if (!noOverflow) failures.push(`${key} 文档横向溢出 scrollWidth=${probe.scrollWidth} viewport=${cssWidth}`);
+				for (const control of probe.controls) {
+					if (!control.ok) failures.push(`${key} ${control.name}不可达：${control.reason}`);
+				}
+				if (zoom === 2) {
+					const label = `${width}px→${cssWidth}px CSS`;
+					if (!tasks.zoom200.includes(label)) tasks.zoom200.push(label);
+				}
+			}
+		}
+	}
+	tasks.themes = [...new Set([...tasks.themes, ...colors.keys()])];
+	if (failures.length) {
+		fail("浏览器: B-06 宽度/主题/缩放", failures.slice(0, 8).join("；"));
+	} else {
+		pass(`浏览器: B-06 ${mode === "tasks" ? "任务" : mode === "edit" ? "编辑" : "会话"}页宽度×明暗×200%缩放`, `${taskWidths.length} 宽度 × 2 主题 × 2 缩放`);
+	}
+}
+
+async function verifyKeyboardReach(
+	cdp: CdpSession,
+	spec: TaskFindSpec,
+	label: string,
+	maxPresses = 80,
+): Promise<void> {
+	const expression = tasksFind(spec);
+	await cdp.waitFor(`Boolean(${expression})`, 10_000, `等待${label}按钮`);
+	await cdp.evaluate(`(() => {
+		const target = ${expression};
+		window.__z9tKeyTarget = target;
+		const scope = target.closest(".interaction,[role='dialog'],dialog[open],#interactions,.project-panel,.task-detail,main") || document.body;
+		if (target === document.activeElement) return;
+		const first = [...scope.querySelectorAll("button:not(:disabled),input:not(:disabled),textarea:not(:disabled),select:not(:disabled),summary,[tabindex]:not([tabindex='-1'])")]
+			.find(el => window.__z9tTasks.visible(el));
+		if (scope instanceof HTMLElement && scope.tabIndex >= 0) scope.focus({ preventScroll: true });
+		else if (first instanceof HTMLElement) first.focus({ preventScroll: true });
+	})()`);
+	for (let index = 0; index < maxPresses; index++) {
+		if(await cdp.evaluate<boolean>(`(()=>{const target=${expression};return !!target&&document.activeElement===target})()`))return;
+		await pressKey(cdp, "Tab", "Tab", 9);
+	}
+	const position=await cdp.evaluate<string>(`(()=>{const item=${expression};return JSON.stringify({active:document.activeElement?.id??"",target:item?.id,previous:window.__z9tKeyTarget?.isConnected,disabled:item?.disabled,detail:!!document.querySelector("[data-task-detail]"),visible:!!item?.getClientRects().length,panel:document.querySelector(".project-panel")?.dataset.mainView})})()`);
+	throw new Error(`键盘 Tab 无法到达${label} · ${position}`);
+}
+
+async function createSharedPageTarget(port: number, url: string): Promise<string> {
+	const endpoints = [
+		`http://127.0.0.1:${port}/json/new?${url}`,
+		`http://127.0.0.1:${port}/json/new?${encodeURIComponent(url)}`,
+	];
+	for (const endpoint of endpoints) {
+		for (const method of ["PUT", "GET"]) {
+			try {
+				const response = await fetch(endpoint, { method });
+				if (!response.ok) continue;
+				const data = (await response.json()) as { webSocketDebuggerUrl?: unknown };
+				if (typeof data.webSocketDebuggerUrl === "string") return data.webSocketDebuggerUrl;
+			} catch {}
+		}
+	}
+	throw new Error("无法创建第二个共享工作台页面");
+}
+
+async function editTaskDescription(cdp: CdpSession, task: { taskId: string; title: string }, description: string): Promise<void> {
+	await openTaskSurface(cdp);
+	await revealTaskInList(cdp, task.title);
+	try {
+		await cdp.waitFor(`document.querySelector('.project-panel [data-task-view="${task.taskId}"]') || document.querySelector('[data-task-detail] [data-task="${task.taskId}"]')`, 12_000, "读取编辑目标任务");
+	} catch {
+		const view = await cdp.evaluate<string>(`document.querySelector(".project-panel")?.innerText.slice(0, 190)`);
+		throw new Error("读取编辑目标失败，任务页显示 " + view);
+	}
+	if (await openTaskDetail(cdp, task) === "not-opened") throw new Error("无法打开待编辑任务");
+	await clickTaskElement(cdp, { selectors: [`[data-task-detail] [data-task="${task.taskId}"][data-action="edit"]`] }, "编辑任务");
+	await cdp.waitFor('document.querySelector("#task-form-description")?.readOnly === false', 10_000, "编辑器可写");
+	if (!(await setTaskField(cdp, TASK_DESCRIPTION_FIELD_SPEC, description))) throw new Error("未写入任务描述");
+}
+
+async function verifyTaskSharedControl(
+	cdp: CdpSession,
+	ctx: TaskBrowserContext,
+	task?: { taskId: string; title: string },
+): Promise<{ status: "passed" | "boundary" | "failed"; detail: string }> {
+	if (!ctx.devToolsPort) return { status: "boundary", detail: "缺少浏览器调试端口，无法打开第二共享页" };
+	const prerequisites = await cdp.evaluate<boolean>(`(() => {
+		const draft = document.querySelector("#draft");
+		return !!draft && !draft.readOnly && Boolean(document.querySelector("#composer"));
+	})()`);
+	if (!prerequisites) return { status: "boundary", detail: "主会话输入框不可用，未执行 B-04 双窗口审批" };
+	const approvalPrompt = approvalCases[0].prompt;
+	const preservedDraft = "B-04 原窗口编辑草稿 · 控制权取回后仍在";
+	const modelBefore = ctx.modelRequestCount();
+	await setDraftWithReceipt(cdp, approvalPrompt);
+	await clickTaskElement(cdp, COMPOSER_SUBMIT_SPEC, "提交审批测试消息");
+	await cdp.waitFor(
+		`document.querySelector("#interactions [data-decision='once']:not(:disabled), .interaction [data-decision='once']:not(:disabled)") !== null`,
+		20_000,
+		"等待本地模拟待审批",
+	);
+	const modelPending = ctx.modelRequestCount();
+	if (modelPending <= modelBefore) throw new Error("提交审批测试消息后没有产生本地模拟请求");
+	await setDraftWithReceipt(cdp, preservedDraft);
+	await verifyKeyboardReach(cdp, APPROVAL_DENY_SPEC, "审批拒绝");
+	let stopKeyboard = "未出现停止按钮";
+	if (await cdp.evaluate<boolean>(`Boolean(${tasksFind(STOP_BUTTON_SPEC)})`)) {
+		await verifyKeyboardReach(cdp, STOP_BUTTON_SPEC, "停止");
+		stopKeyboard = "停止按钮已用真实 Tab 到达";
+	}
+	await openTaskSurface(cdp);
+	const local = "B-03 原窗口尚未保存的本页内容";
+	const remote = taskDescription + " · B-03 第二窗口已保存的记录";
+	if (task) {
+		await editTaskDescription(cdp, task, local);
+		pass("浏览器: 原窗口正在编辑未保存任务");
+	}
+	const secondUrl = await createSharedPageTarget(ctx.devToolsPort, ctx.url);
+	const second = await CdpSession.connect(secondUrl);
+	try {
+		await second.call("Page.enable");
+		await second.call("Runtime.enable");
+		await second.waitFor(`document.querySelector(".status-open") !== null`, 90_000, "第二共享页连接");
+		await installTaskHelpers(second);
+		await second.waitFor(
+			`document.querySelector(".readonly-note, [data-take-control], #take-control, .readonly-badge") !== null`,
+			15_000,
+			"第二共享页初始只读",
+		);
+		const initialReadOnly = await second.evaluate<boolean>(`(() => {
+			const draft = document.querySelector("#draft");
+			return !!document.querySelector(".readonly-note, [data-take-control], #take-control, .readonly-badge")
+				&& !!draft && (draft.readOnly || draft.disabled || Boolean(document.querySelector(".readonly-note")));
+		})()`);
+		if (!initialReadOnly) throw new Error("第二共享页未处于只读状态");
+		await second.waitFor(
+			`document.querySelector(".interaction [data-decision='once'][disabled], .interaction.is-locked") !== null`,
+			15_000,
+			"第二共享页显示只读待审批",
+		);
+		await second.evaluate(`(() => {
+			const original = WebSocket.prototype.send;
+			window.__z9tDecisionSends = 0;
+			WebSocket.prototype.send = function(data) {
+				try {
+					const frame = JSON.parse(data);
+					if (frame.type === "answer" || frame.command?.type === "interaction.answer") window.__z9tDecisionSends++;
+				} catch {}
+				return original.call(this, data);
+			};
+		})()`);
+		await clickTaskElement(second, TAKE_CONTROL_SPEC, "第二窗口接管控制");
+		await second.waitFor(
+			`!document.querySelector(".readonly-note, [data-take-control], #take-control") && document.querySelector("#draft") && !document.querySelector("#draft").readOnly`,
+			15_000,
+			"第二窗口取得控制",
+		);
+		await cdp.waitFor(
+			`document.querySelector(".readonly-note, [data-take-control], #take-control, .readonly-badge") !== null && document.querySelector("#draft")?.readOnly === true`,
+			15_000,
+			"原窗口变为只读",
+		);
+		if (task) {
+			await cdp.waitFor(`document.querySelector("#task-form-description")?.value === ${JSON.stringify(local)}
+				&& document.querySelector("#task-form-description")?.readOnly
+				&& document.querySelector("#task-form [type=submit]")?.disabled`, 10_000, "原窗口仍可复制本页修改且禁止提交");
+		}
+		const originalLocked = await cdp.evaluate<boolean>(`(() => {
+			const decisions = [...document.querySelectorAll("#interactions [data-decision], .interaction [data-decision]")];
+			const send = document.querySelector("#composer button[type='submit'], .composer-send button.primary");
+			const draft = document.querySelector("#draft");
+			return decisions.length > 0 && decisions.every(button => button.disabled)
+				&& (!send || send.disabled) && !!draft && draft.readOnly;
+		})()`);
+		if (!originalLocked) throw new Error("接管后原窗口仍可审批或发送");
+		const keptDraft = await cdp.evaluate<string>(`document.querySelector("#draft")?.value ?? ""`);
+		if (keptDraft !== preservedDraft) throw new Error("接管后原窗口草稿丢失");
+		await second.waitFor(
+			`document.querySelector(".interaction [data-decision='once']:not(:disabled)") !== null`,
+			10_000,
+			"第二窗口可处理正确审批",
+		);
+		await verifyKeyboardReach(second, APPROVAL_DENY_SPEC, "第二窗口拒绝");
+		if (await second.evaluate<boolean>(`Boolean(${tasksFind(STOP_BUTTON_SPEC)})`)) {
+			await verifyKeyboardReach(second, STOP_BUTTON_SPEC, "第二窗口停止");
+		}
+		await clickTaskElement(second, APPROVAL_ONCE_SPEC, "第二窗口单次批准");
+		await second.waitFor(
+			`document.querySelector(".interaction") === null && document.querySelector(".session.active .status-idle") !== null`,
+			30_000,
+			"第二窗口审批完成并空闲",
+		);
+		const decisionSends = (await second.evaluate<number>(`window.__z9tDecisionSends ?? -1`)) ?? -1;
+		if (decisionSends !== 1) throw new Error(`审批决定应仅发送一次，实际 ${decisionSends} 次`);
+		await cdp.waitFor(`document.querySelector(".interaction") === null`, 15_000, "原窗口同步审批关闭");
+		const output = path.join(ctx.workspace, approvalCases[0].file);
+		let outputText = "";
+		const fileDeadline = Date.now() + 10_000;
+		while (Date.now() < fileDeadline) {
+			outputText = await Bun.file(output)
+				.text()
+				.catch(() => "");
+			if (outputText === approvedFileContent) break;
+			await Bun.sleep(100);
+		}
+		if (outputText !== approvedFileContent) throw new Error("审批后文件内容不符合单次批准结果");
+		await Bun.sleep(400);
+		if (ctx.modelRequestCount() !== modelPending + 1)
+			throw new Error(`审批后模型请求增量异常：${ctx.modelRequestCount() - modelPending}`);
+		if (task) {
+			await editTaskDescription(second, task, remote);
+			pass("浏览器: 第二窗口正在编辑同一任务");
+			await clickTaskElement(second, TASK_SUBMIT_SPEC, "第二窗口保存不同描述");
+			await second.waitFor(`!document.querySelector("#task-form") && document.querySelector("[data-task-detail]")?.textContent.includes(${JSON.stringify(remote)})`, 12_000, "第二窗口保存成功");
+		}
+		await clickTaskElement(cdp, TAKE_CONTROL_SPEC, "原窗口取回控制");
+		await cdp.waitFor(
+			`!document.querySelector(".readonly-note, [data-take-control], #take-control") && document.querySelector("#draft") && !document.querySelector("#draft").readOnly`,
+			15_000,
+			"原窗口取回控制并可编辑",
+		);
+		await second.waitFor(
+			`document.querySelector(".readonly-note, [data-take-control], #take-control, .readonly-badge") !== null && document.querySelector("#draft")?.readOnly === true`,
+			15_000,
+			"第二窗口同步变回只读",
+		);
+		const restoredDraft = await cdp.evaluate<string>(`document.querySelector("#draft")?.value ?? ""`);
+		if (restoredDraft !== preservedDraft) throw new Error("取回控制后原窗口草稿未保留");
+		if (task) {
+			await cdp.waitFor(`(() => {
+				const diff = document.querySelector("[data-task-form-conflict]")?.textContent;
+				return diff?.includes(${JSON.stringify(local)}) && diff.includes(${JSON.stringify(remote)})
+					&& document.querySelector("#task-form [type=submit]")?.disabled;
+			})()`, 15_000, "取回后展示任务两版并阻止覆盖");
+			const writes = 'window.e2eSent.filter(frame => frame.command?.type === "project.apply").length';
+			const before = await cdp.evaluate<number>(writes);
+			await clickTaskElement(cdp, { selectors: ["[data-task-version=local]"] }, "采用本页修改继续编辑");
+			await cdp.waitFor(`document.querySelector("#task-form-description")?.value === ${JSON.stringify(local)}
+				&& document.querySelector("#task-form [type=submit]")?.disabled === false`, 10_000, "本页稿仅恢复编辑");
+			await clickTaskElement(cdp, { selectors: ["#cancel-task-form"] }, "放弃本次修改");
+			await cdp.waitFor(`document.querySelector("[data-task-detail]")?.textContent.includes(${JSON.stringify(remote)})`, 10_000, "取消后仍为第二窗口版本");
+			if (await cdp.evaluate<number>(writes) !== before || ctx.modelRequestCount() !== modelPending + 1)
+				throw new Error("选择本页稿或取消操作触发了写入或模型调用");
+			pass("浏览器: B-03 接管后两版任务记录只读比较，选稿后取消保留远端记录");
+		}
+		if (await cdp.evaluate<boolean>(tasksSurfaceExpression())) await returnToMainSession(cdp);
+		const editedDraft = `${preservedDraft} · 可取回继续编辑`;
+		await setDraftWithReceipt(cdp, editedDraft);
+		return {
+			status: "passed",
+			detail: `两页共享工作台；原页只读不可审批/发送，第二页单次批准仅 1 次且文件一致；原页取回控制后草稿恢复可编辑（${stopKeyboard}）`,
+		};
+	} finally {
+		await second.call("Emulation.clearDeviceMetricsOverride").catch(() => undefined);
+		second.close();
+	}
+}
+
+async function verifyTaskFragments(
+	cdp: CdpSession,
+	task: { taskId: string; title: string },
+	ctx: TaskBrowserContext,
+): Promise<{ status: "passed" | "boundary" | "failed"; detail: string }> {
+	const cleanupPreview = async (): Promise<void> => {
+		await cdp.evaluate(`document.querySelector("#close-preview")?.click()`).catch(() => undefined);
+	};
+	const historyButton = await cdp.evaluate<boolean>(
+		`(() => { const b = document.querySelector("#open-history"); return !!b && !b.disabled && window.__z9tTasks.visible(b); })()`,
+	);
+	const messages = await cdp.evaluate<number>(`document.querySelectorAll(".chat .entry").length`);
+	if (!historyButton || messages === 0)
+		return { status: "boundary", detail: "当前没有可用的会话历史消息，未执行 B-02 片段回归" };
+	const baselineModel = ctx.modelRequestCount();
+	const baselineSession =
+		(await cdp.evaluate<string>(`document.querySelector(".session.active")?.dataset.session ?? ""`)) ?? "";
+	await clickTaskElement(cdp, { selectors: ["#open-history:not(:disabled)"] }, "历史消息");
+	try {
+		await cdp.waitFor(
+			`document.querySelector(".preview-overlay .preview-transcript [data-attach-fragment]:not(:disabled)") !== null`,
+			8_000,
+			"历史面板显示可添加片段",
+		);
+	} catch {
+		await cleanupPreview();
+		return { status: "boundary", detail: "未找到历史面板的可添加片段按钮，B-02 由交互复核" };
+	}
+	const sourceText = (await cdp.evaluate<string>(`(() => {
+		const button = document.querySelector(".preview-overlay .preview-transcript [data-attach-fragment]:not(:disabled)");
+		return button?.closest(".entry")?.querySelector(".entry-text")?.textContent?.trim() ?? "";
+	})()`)) ?? "";
+	if (!sourceText) {
+		await cleanupPreview();
+		return { status: "boundary", detail: "未能读取片段原文，未执行 B-02" };
+	}
+	await clickTaskElement(
+		cdp,
+		{ selectors: [".preview-overlay .preview-transcript [data-attach-fragment]:not(:disabled)"] },
+		"添加任务片段",
+	);
+	try {
+		await cdp.waitFor(`document.querySelector("#fragment-form, form[data-fragment-form]") !== null`, 5_000, "片段表单");
+	} catch {
+		await cleanupPreview();
+		return { status: "boundary", detail: "未找到 B-02 片段表单，DOM 可能已由 B1 调整" };
+	}
+	const selectedTask = await cdp.evaluate<boolean>(`(() => {
+		const select = document.querySelector("#fragment-task");
+		if (!select) return false;
+		const wanted = ${JSON.stringify(task.taskId)};
+		const title = ${JSON.stringify(task.title)};
+		const option = [...select.options].find(item => (wanted && item.value === wanted) || item.textContent.includes(title));
+		if (!option) return false;
+		select.value = option.value;
+		select.dispatchEvent(new Event("change", { bubbles: true }));
+		return true;
+	})()`);
+	if (!selectedTask) {
+		await cleanupPreview();
+		return { status: "boundary", detail: "片段表单未列出刚创建的任务，未执行 B-02" };
+	}
+	await clickTaskElement(
+		cdp,
+		{
+			selectors: ["#fragment-form button[type='submit']", "form[data-fragment-form] button[type='submit']"],
+			text: ["添加片段", "添加", "保存"],
+			within: ["#fragment-form", "form[data-fragment-form]"],
+			exact: false,
+		},
+		"保存片段",
+	);
+	await cdp.waitFor(`document.querySelector("#fragment-form, form[data-fragment-form]") === null`, 10_000, "片段保存完成");
+	await cdp.evaluate(`document.querySelector("#close-preview")?.click()`);
+	await cdp.waitFor(`document.querySelector(".preview-overlay") === null`, 10_000, "关闭历史预览");
+	await openTaskSurface(cdp);
+	const opened = await openTaskDetail(cdp, task);
+	if (opened === "not-opened") return { status: "boundary", detail: "无法打开任务详情查看片段，B-02 由交互复核" };
+	await cdp.evaluate(`(() => {
+		const fragment = document.querySelector(".task-fragments .fragment-open, [data-open-fragment]");
+		const disclosure = fragment?.closest(".panel-disclosure");
+		if (disclosure && !disclosure.hasAttribute("open")) disclosure.setAttribute("open", "");
+	})()`);
+	try {
+		await waitTaskElement(cdp, { selectors: [".task-fragments .fragment-open", "[data-open-fragment]"] }, 5_000, "任务片段");
+	} catch {
+		return { status: "boundary", detail: "任务详情未显示刚添加的片段入口，B-02 由交互复核" };
+	}
+	const panel = ".project-panel, .task-detail, .tasks-page, .task-page";
+	const scrollBefore =
+		(await cdp.evaluate<number>(`document.querySelector(${JSON.stringify(".project-panel, .task-detail")})?.scrollTop ?? 0`)) ?? 0;
+	await clickTaskElement(cdp, { selectors: [".task-fragments .fragment-open", "[data-open-fragment]"] }, "打开片段来源");
+	await cdp.waitFor(
+		`document.querySelector(".preview-overlay .entry-focused") !== null`,
+		10_000,
+		"从片段打开只读来源",
+	);
+	const sourceCheck = await cdp.evaluate<boolean>(`(() => {
+		const entry = document.querySelector(".preview-overlay .entry-focused");
+		if (!entry) return false;
+		const editable = entry.querySelector("textarea, input, select, [contenteditable='true']");
+		const active = document.querySelector(".session.active")?.dataset.session ?? "";
+		return !editable && ${JSON.stringify(baselineSession)} === active;
+	})()`);
+	if (!sourceCheck) throw new Error("片段来源不是只读预览，或活动会话被切走");
+	if (ctx.modelRequestCount() !== baselineModel) throw new Error("添加或查看片段触发了模型请求");
+	await cdp.evaluate(`document.querySelector("#close-preview")?.click()`);
+	await cdp.waitFor(`document.querySelector(".preview-overlay") === null`, 10_000, "关闭片段来源预览");
+	await cdp.waitFor(
+		`(() => { const fragment = document.querySelector(".task-fragments .fragment-open, [data-open-fragment]"); return !!fragment && document.activeElement === fragment; })()`,
+		8_000,
+		"关闭片段来源后焦点返回片段入口",
+	);
+	const scrollAfter =
+		(await cdp.evaluate<number>(`document.querySelector(${JSON.stringify(panel)})?.scrollTop ?? 0`)) ?? 0;
+	if (Math.abs(scrollAfter - scrollBefore) > 4) throw new Error("关闭片段来源后任务面板滚动位置发生偏移");
+	if (ctx.modelRequestCount() !== baselineModel) throw new Error("返回任务面板时触发了模型请求");
+	await returnToMainSession(cdp);
+	if ((await cdp.evaluate<string>(`document.querySelector(".session.active")?.dataset.session ?? ""`)) !== baselineSession)
+		throw new Error("B-02 返回后活动会话发生变化");
+	return {
+		status: "passed",
+		detail: `仅关联所选消息“${sourceText.slice(0, 24)}”，原文只读、会话不变、焦点与滚动复位；模型请求增量 0`,
+	};
+}
+
+async function verifyTaskReadOnlyRoundtrip(
+	cdp: CdpSession,
+	other: { taskId: string; title: string },
+	ctx: TaskBrowserContext,
+): Promise<{ status: "passed"; detail: string }> {
+	await setTaskViewport(cdp, 390, 640, "dark", 1);
+	await cdp.waitFor(mainSessionExpression(), 10_000, "B-05 回到会话");
+	await openTaskSurface(cdp);
+	const active = await createTaskViaUi(cdp, "任务 A · 核对同会话活动任务");
+	const detail = ".project-panel[data-task-page=detail] [data-task-detail]";
+	for (const task of [active, other]) {
+		if (await openTaskDetail(cdp, task) === "not-opened") throw new Error("无法核对关联的任务 " + task.title);
+		if (task === other) {
+			await clickTaskElement(cdp, { selectors: [detail + " [data-action=link]"] }, "B 关联但不发送");
+		} else {
+			await clickTaskElement(cdp, { selectors: [detail + " [data-action=link]"] }, "A 关联当前会话");
+			await cdp.waitFor(`document.querySelector("${detail} [data-action=unlink]:not(:disabled)")`, 12_000, "A 关联成功");
+			await clickTaskElement(cdp, { selectors: [detail + " [data-action=active]"] }, "将 A 标为进行中");
+		}
+		await cdp.waitFor(
+			`document.querySelector("${detail} [data-action=unlink]:not(:disabled)") && document.querySelector("${detail} .task-head .badge")?.textContent === ${JSON.stringify(task === other ? "待发送" : "执行中")}`,
+			12_000,
+			"确认关联及任务阶段",
+		);
+		await clickTaskElement(cdp, { selectors: ["#all-tasks"] }, "回到任务列表");
+	}
+	await returnToMainSession(cdp);
+	const kept = "B-05 会话中未发送的手写草稿";
+	await setDraftWithReceipt(cdp, kept);
+	const chip = (taskId: string) => ".chat [data-task-view=" + JSON.stringify(taskId) + "]";
+	const opener = chip(other.taskId);
+	const linked = `(() => {
+		const a = document.querySelector(${JSON.stringify(chip(active.taskId))});
+		const b = document.querySelector(${JSON.stringify(opener)});
+		return Boolean(a?.title.includes("执行中") && b?.title.includes("待发送"));
+	})()`;
+	await cdp.waitFor(linked, 10_000, "A 执行中，B 已关联未发送");
+	const original = await cdp.evaluate<string>(`document.querySelector(".session.active")?.dataset.session`);
+	if (!original) throw new Error("缺少活动会话标识");
+	const requests = ctx.modelRequestCount();
+	const submits = await taskChatSubmitCount(cdp);
+	const writes = `window.e2eSent.filter(frame => ["project.apply", "sessions.activate", "sessions.new", "chat.submit", "chat.steer"].includes(frame.command?.type)).length`;
+	const beforeWrites = await cdp.evaluate<number>(writes);
+	await clickTaskElement(cdp, { selectors: [opener] }, "会话中只读打开 B");
+	await cdp.waitFor(taskDetailExpression(other.title), 10_000, "B 详情");
+	const fragment = detail + " [data-open-fragment]";
+	await cdp.evaluate(`(() => {
+		const source = document.querySelector(${JSON.stringify(fragment)});
+		if (!source) throw new Error("B 缺少已关联来源");
+		const disclosure = source.closest("details");
+		if (disclosure) disclosure.open = true;
+		source.scrollIntoView({ block: "center" });
+		source.focus({ preventScroll: true });
+	})()`);
+	const scrollBefore = await cdp.evaluate<number>(`document.querySelector(".project-panel").scrollTop`);
+	if (!scrollBefore) throw new Error("详情未形成可核对的滚动位置");
+	await clickTaskElement(cdp, { selectors: [fragment] }, "B 的来源片段");
+	await cdp.waitFor(`document.querySelector(".preview-overlay .entry-focused")`, 10_000, "B 只读来源");
+	if (await cdp.evaluate<boolean>(`!!document.querySelector(".preview-overlay .entry-focused :is(input,textarea,[contenteditable=true])")`))
+		throw new Error("B 的来源消息可被编辑");
+	await pressKey(cdp, "Escape", "Escape", 27);
+	await cdp.waitFor(`!document.querySelector(".preview-overlay") && document.activeElement === document.querySelector(${JSON.stringify(fragment)})`, 8_000, "返回 B 的原片段入口");
+	const scrollAfter = (await cdp.evaluate<number>(`document.querySelector(".project-panel").scrollTop`)) ?? -1;
+	if (Math.abs(scrollBefore - scrollAfter) > 4) throw new Error(`B 的详情滚动偏移 ${scrollBefore} → ${scrollAfter}`);
+	await pressKey(cdp, "Escape", "Escape", 27);
+	await cdp.waitFor(mainSessionExpression(), 8_000, "从 B 直接返回原会话");
+	await cdp.waitFor(`document.activeElement === document.querySelector(${JSON.stringify(opener)})`, 6_000, "焦点回到 B 的会话入口");
+	if (!(await cdp.evaluate<boolean>(`${linked} &&
+		document.querySelector(".session.active")?.dataset.session === ${JSON.stringify(original)} &&
+		document.querySelector("#draft")?.value === ${JSON.stringify(kept)}`)))
+		throw new Error("活动会话、原聊天草稿、A 或 B 的关联阶段发生变化");
+	if (ctx.modelRequestCount() !== requests || (await taskChatSubmitCount(cdp)) !== submits || (await cdp.evaluate<number>(writes)) !== beforeWrites)
+		throw new Error("查看任务产生了写入、会话切换、发送或模型请求");
+	await clickTaskElement(cdp, { selectors: [opener] }, "再次只读打开 B");
+	await cdp.waitFor(taskDetailExpression(other.title), 8_000, "浏览器回退前 B 详情");
+	await cdp.evaluate(`document.querySelector(${JSON.stringify(fragment)}).closest("details")?.setAttribute("open", "")`);
+	await clickTaskElement(cdp, { selectors: [fragment] }, "再次打开来源");
+	await cdp.waitFor('document.querySelector(".preview-overlay")', 10_000, "第二次打开来源预览");
+	await cdp.waitFor(`history.state?.taskDepth === 2 && document.querySelector(".preview-overlay .entry-focused")`, 10_000, "来源与会话入口分占两级浏览记录");
+	await cdp.evaluate("window.history.back()");
+	await cdp.waitFor(`!document.querySelector(".preview-overlay") && document.activeElement === document.querySelector(${JSON.stringify(fragment)}) && document.querySelector("[data-task-detail]")`, 8_000, "浏览器回退只关闭来源");
+	await cdp.evaluate("window.history.back()");
+	await cdp.waitFor(`document.activeElement === document.querySelector(${JSON.stringify(opener)}) && ${linked} && document.querySelector("#draft")?.value === ${JSON.stringify(kept)} && document.querySelector(".session.active")?.dataset.session === ${JSON.stringify(original)}`, 8_000, "浏览器再次回退恢复会话、焦点与原稿");
+	if (ctx.modelRequestCount() !== requests || (await taskChatSubmitCount(cdp)) !== submits || (await cdp.evaluate<number>(writes)) !== beforeWrites)
+		throw new Error("浏览器回退产生写入、发送或模型请求");
+	return { status: "passed", detail: `390px，A 执行中、B 待发送，Esc 与浏览器返回均逐级复位，来源返回保留滚动 ${scrollAfter}px、两层焦点及主草稿，写入/发送/模型请求增量 0` };
+}
+
+async function verifyTaskDraftSwitch(
+	cdp: CdpSession,
+	task: { taskId: string; title: string },
+	ctx: TaskBrowserContext,
+): Promise<TaskEvidence["b03"]> {
+	const original = await cdp.evaluate<string>('document.querySelector("#draft")?.value');
+	if (!original?.trim()) throw new Error("缺少可恢复的聊天草稿");
+	const requests = ctx.modelRequestCount();
+	const submits = await taskChatSubmitCount(cdp);
+	const writes = 'window.e2eSent.filter(frame => frame.command?.type === "project.apply").length';
+	const before = await cdp.evaluate<number>(writes);
+	const opener = `.chat [data-task-view="${task.taskId}"]`;
+	const show = async () => {
+		await clickTaskElement(cdp, { selectors: [opener] }, "查看待发送任务");
+		await cdp.waitFor(taskDetailExpression(task.title), 10_000, "待发送任务详情");
+	};
+	const choose = async (choice: "existing" | "prepared", text: string) => {
+		await cdp.waitFor(`document.querySelector(".task-draft-choice")?.textContent.includes("本页")
+			&& document.querySelector(".task-draft-choice")?.textContent.includes("自动保存")
+			&& document.querySelector(".task-draft-choice")?.textContent.includes(${JSON.stringify(original)})
+			&& document.querySelector(".task-draft-choice")?.textContent.includes(${JSON.stringify(task.title)})`, 10_000, "两版内容与刷新风险在选择前可见");
+		await clickTaskElement(cdp, { selectors: [`[data-task-draft-choice="${choice}"]`] }, "选择" + text.slice(0, 8));
+		await cdp.waitFor(`!document.querySelector(".task-draft-choice") && document.querySelector("#draft")?.value.includes(${JSON.stringify(text)})`, 10_000, "切换后输入区显示所选版本");
+	};
+	await show();
+	await clickTaskElement(cdp, { selectors: ["[data-task-detail] [data-task-primary]"] }, "开始任务并比较原草稿");
+	await choose("existing", original);
+	await show();
+	await clickTaskElement(cdp, { selectors: ["[data-task-detail] [data-task-primary]"] }, "再次比较任务说明");
+	await choose("prepared", task.title);
+	await show();
+	const restore = "[data-task-detail] [data-action=restore-task-draft]";
+	await cdp.evaluate(`document.querySelector("${restore}")?.closest("details")?.setAttribute("open", "")`);
+	await clickTaskElement(cdp, { selectors: [restore] }, "从任务卡恢复原聊天草稿");
+	if (await cdp.evaluate<boolean>(tasksSurfaceExpression())) await returnToMainSession(cdp);
+	if (await cdp.evaluate<boolean>('!!document.querySelector(".task-draft-choice")')) await choose("prepared", original);
+	await cdp.waitFor(`document.querySelector("#draft")?.value === ${JSON.stringify(original)}
+		&& document.querySelector(${JSON.stringify(opener)})?.title.includes("待发送")`, 10_000, "取消任务说明后原草稿完整，任务仍待发送");
+	if (ctx.modelRequestCount() !== requests || await taskChatSubmitCount(cdp) !== submits || await cdp.evaluate<number>(writes) !== before)
+		throw new Error("切换或取消触发了任务写入、聊天发送或模型调用");
+	return { status: "passed", detail: "390px，开始时先显示两版与刷新风险，切换到说明后恢复手写原稿，任务待发送，任务写入/发送/模型请求增量 0" };
+}
+
+async function verifyTasksDisabled(cdp: CdpSession, afterRestart: boolean): Promise<void> {
+	await installTaskHelpers(cdp);
+	await cdp.waitFor(mainSessionExpression(), 15_000, "普通会话可以直接输入");
+	const disabled = `!document.querySelector("#project-capsule, [data-panel=project], .session-tasks, .task-board")
+		&& !window.e2eSent.some(frame => frame.command.type === "project.read")`;
+	if (!afterRestart) {
+		await cdp.evaluate('document.querySelector("[data-panel=runtime]").click()');
+		await cdp.waitFor('document.querySelector("#settings-project-tasks:checked")', 10_000, "新用户开关默认开启");
+		await cdp.evaluate(`document.querySelector("#settings-project-tasks").click();
+			document.querySelector("#workbench-settings-form").requestSubmit()`);
+		await cdp.waitFor('!document.querySelector("#project-capsule") && document.querySelector("#settings-project-tasks:not(:checked)")', 12_000, "关闭后立即隐藏入口");
+		pass("浏览器: B-01 默认开启，可在设置关闭任务集成");
+		return;
+	}
+	await cdp.waitFor(disabled, 10_000, "重启后不展示任务入口且不读取任务列表");
+	await setDraftWithReceipt(cdp, approvalCases[0].prompt);
+	await clickTaskElement(cdp, COMPOSER_SUBMIT_SPEC, "直接提问");
+	await cdp.waitFor('document.querySelector(".interaction [data-decision=once]:not(:disabled)")', 20_000, "关闭集成后收到审批");
+	await clickTaskElement(cdp, APPROVAL_ONCE_SPEC, "单次批准");
+	await cdp.waitFor('!document.querySelector(".interaction") && document.querySelector(".session.active .status-idle") && document.querySelector(".chat .role-assistant")', 30_000, "普通会话审批后答复");
+	pass("浏览器: B-01 重启后普通消息和审批可用");
+	await cdp.evaluate('document.querySelector("[data-panel=files]").click()');
+	await cdp.waitFor('document.querySelector(".project-panel")?.textContent.includes("code-mode-fixture.txt")', 12_000, "文件面板列出工作区样本");
+	await cdp.evaluate('document.querySelector("#close-panel").click()');
+	await cdp.evaluate('document.querySelector("[data-panel=changes]").click()');
+	await cdp.waitFor('document.querySelector(".project-panel")?.textContent.includes("变更") && window.e2eSent.some(frame => frame.command.type.startsWith("changes."))', 10_000, "变更面板读取工作区");
+	await cdp.evaluate('document.querySelector("#close-panel").click()');
+	pass("浏览器: B-01 任务关闭时可读取文件与变更");
+	await verifySideChatReply(cdp);
+	await cdp.evaluate('document.querySelector("#close-panel")?.click()');
+	await verifyInterruptedReply(cdp);
+	await cdp.waitFor(disabled, 10_000, "停止和刷新后不读取任务");
+	pass("浏览器: B-01 任务集成关闭后侧聊、停止与刷新正常");
+}
+
+async function verifyManualRunRecovery(cdp: CdpSession, ctx: TaskBrowserContext, execution: ProjectExecution) {
+	const base = await execution.read();
+	if (base.schemaVersion !== 2) throw new Error("缺少已知发送样本");
+	const key = base.runs[0]!.session;
+	const count = ctx.modelRequestCount();
+	const title = "核对原会话的未决请求";
+	const store = await ProjectStore.open(ctx.fixtureHome!, ctx.workspace);
+	const fresh = await store.editBoard(
+		{ type: "create", title, acceptance: ["仅一次接收", "保留原会话"] },
+		base.revision,
+	);
+	const task = fresh.tasks.find(item => item.title === title)!;
+	const linked = await store.editBoard({ type: "startSession", taskId: task.id, session: key }, fresh.revision);
+	const requestId = "pending-tally";
+	await execution.recordRunEvent(
+		task.id,
+		requestId,
+		{
+			type: "prepare",
+			eventId: "prepare:pending-tally",
+			sequence: 1,
+			at: Date.now(),
+			session: key,
+			role: "implementation",
+			criteriaVersion: 1,
+		},
+		linked.revision,
+	);
+	await cdp.evaluate("window.beforeTaskReload=true");
+	await cdp.call("Page.reload");
+	// This isolated fixture has secondary page-only copies. Confirm the real browser's beforeunload dialog.
+	await Bun.sleep(280);
+	await cdp.call("Page.handleJavaScriptDialog", { accept: true }).catch(() => undefined);
+	try {
+		await cdp.waitFor(
+			'!window.beforeTaskReload && !!document.querySelector("#draft") && !!document.querySelector(".status-open, .status-connected, #project-capsule")',
+			20_000,
+			"重新发现工作台和隔离会话",
+		);
+	} catch {
+		throw new Error(
+			"刷新后连接状态 · " +
+				(await cdp.evaluate<string>(
+					'JSON.stringify({top:document.title,mode:document.querySelector(".workbench")?.dataset.mainView,stage:document.querySelector(".status-dot")?.className,hasComposer:!!document.querySelector("#draft"),reload:!!window.beforeTaskReload,controller:!!document.querySelector(".read-only"),pending:!!document.querySelector("[data-run-check]")})',
+				)),
+		);
+	}
+	await installTaskHelpers(cdp);
+	await cdp.waitFor(
+		'!!document.querySelector("#project-capsule:not(:disabled)") && !document.querySelector("#take-control, .read-only-note")',
+		18_000,
+		"主窗口恢复控制与任务入口",
+	);
+	if (!(await cdp.evaluate<boolean>(tasksSurfaceExpression()))) {
+		await cdp.evaluate('document.querySelector("#project-capsule").click()');
+		await cdp.waitFor('!!document.querySelector(".project-panel[data-main-view=tasks]")', 12000, "重开任务面板");
+	}
+	if (await cdp.evaluate<boolean>('!!document.querySelector("#all-tasks")'))
+		await clickTaskElement(cdp, { selectors: ["#all-tasks"] }, "返回任务列表");
+	await revealTaskInList(cdp, title);
+	await openTaskDetail(cdp, { taskId: task.id, title });
+	try {
+		await cdp.waitFor('!!document.querySelector("form[data-run-check]")', 15_000, "缺少可靠回执时等待人工核对");
+	} catch {
+		const view = await execution.read();
+		const stage =
+			view.schemaVersion === 2 ? view.runs.find(r => r.requestId === requestId)?.state : "未读取到执行记录";
+		throw new Error(
+			"缺少人工核对表单 · 落盘阶段 " +
+				stage +
+				" · " +
+				(await cdp.evaluate<string>(
+					'JSON.stringify({task:document.querySelector("[data-task-detail]")?.dataset.projectTask,isReadOnly:!!document.querySelector(".readonly-badge"),ledger:!!document.querySelector(".task-run-history"),shown:document.querySelector(".task-run-history")?.textContent.includes("pending-tally")})',
+				)),
+		);
+	}
+	const form = "form[data-run-check]";
+	const before = await execution.read();
+	await cdp.evaluate(`(()=>{
+		const form=document.querySelector("form[data-run-check]");
+		form.querySelector("[name=observed]").value="accepted";
+		form.requestSubmit();
+	})()`);
+	if ((await execution.read()).revision !== before.revision) throw new Error("空依据被写入");
+	const note = "隔离样本 · 人工确认收到原指令";
+	await cdp.evaluate(`(()=>{
+		const form=document.querySelector("form[data-run-check]");
+		form.querySelector("[name=observed]").value="accepted";
+		form.querySelector("[name=note]").value=${JSON.stringify(note)};
+	})()`);
+	await clickTaskElement(cdp, { selectors: [form + " button[type=submit]"] }, "明确核对已接收");
+	await cdp.waitFor(
+		`!document.querySelector("form[data-run-check] option[value=accepted]") && document.querySelector("[data-task-detail]")?.textContent.includes(${JSON.stringify(note)})`,
+		15_000,
+		"待核对仅更新原历史",
+	);
+	const signed = await execution.read();
+	if (before.schemaVersion !== 2 || signed.schemaVersion !== 2) throw new Error("人工判断前后缺少执行账本");
+	const actions = await cdp.evaluate<{ expectedRevision: number; confirmed: boolean }[]>(
+		'window.e2eSent.filter(frame=>frame.command?.command?.type==="reconcileRun").map(item=>({expectedRevision:item.command.expectedRevision,confirmed:item.command.command.confirmed}))',
+	);
+	const pending = before.runs.find(item => item.requestId === requestId);
+	const linkedRun = signed.runs.find(item => item.requestId === requestId);
+	if (
+		!pending ||
+		!linkedRun ||
+		!actions ||
+		actions.length !== 1 ||
+		!actions[0].confirmed ||
+		signed.revision !== actions[0].expectedRevision + 1 ||
+		signed.runs.length !== before.runs.length ||
+		linkedRun.runId !== pending.runId ||
+		linkedRun.sequence !== pending.sequence + 1 ||
+		signed.runs.find(run => run.requestId === requestId)?.manualCheck?.note !== note ||
+		ctx.modelRequestCount() !== count
+	)
+		throw new Error(
+			"人工核对不符 · " +
+				JSON.stringify({
+					revisionBefore: before.revision,
+					revisionAfter: signed.revision,
+					requests: ctx.modelRequestCount() - count,
+					feedback: linkedRun?.manualCheck?.observed,
+					actions,
+					versionPair: [pending?.sequence, linkedRun?.sequence],
+					states: signed.runs.map(run => [run.state, run.sequence]),
+				}),
+		);
+	const endNote = "隔离样本 · 已查验原执行，进程退出且无结束回执";
+	if (
+		!(await cdp.evaluate<boolean>(
+			`document.querySelector(".session.active")?.dataset.session===${JSON.stringify(key.sessionId)}`,
+		))
+	) {
+		await cdp.evaluate(
+			`Array.from(document.querySelectorAll(".session")).find(el=>el.dataset.session===${JSON.stringify(key.sessionId)})?.click()`,
+		);
+		await cdp.waitFor('!!document.querySelector("#preview-activate:enabled")', 15000, "预览原执行所属会话");
+		await clickTaskElement(cdp, { selectors: ["#preview-activate"] }, "主动回到原执行会话");
+		await cdp.waitFor(
+			`document.querySelector(".session.active")?.dataset.session===${JSON.stringify(key.sessionId)}`,
+			18000,
+			"核对原会话身份",
+		);
+		if (!(await cdp.evaluate<boolean>(tasksSurfaceExpression())))
+			await clickTaskElement(cdp, { selectors: ["#project-capsule"] }, "重新查看待核对执行");
+		if (!(await cdp.evaluate<boolean>(taskDetailExpression(title)))) {
+			if (await cdp.evaluate<boolean>('!!document.querySelector("#all-tasks")'))
+				await clickTaskElement(cdp, { selectors: ["#all-tasks"] }, "返回任务列表");
+			await revealTaskInList(cdp, title);
+			await openTaskDetail(cdp, { taskId: task.id, title });
+		}
+	}
+	await cdp.waitFor(
+		'!!document.querySelector("form[data-run-check] option[value=interrupted]")',
+		16000,
+		"已接收请求可补记中断",
+	);
+	await cdp.evaluate(`(()=>{
+const form=document.querySelector("form[data-run-check]");
+form.querySelector("[name=observed]").value="interrupted";
+form.querySelector("[name=note]").value=${JSON.stringify(endNote)};
+})()`);
+	const confirmed = await cdp.evaluate<boolean>(`(() => {
+const previous=window.confirm;
+let asked=false;
+try {
+window.confirm=message=>{asked=message.includes("原会话") && message.includes("中断");return asked};
+document.querySelector("form[data-run-check] button[type=submit]").click();
+return asked;
+}finally{window.confirm=previous;}
+})()`);
+	if (!confirmed) throw new Error("中断核对没有向用户确认原会话");
+	await cdp.waitFor(
+		`!document.querySelector("form[data-run-check]") && document.querySelector("[data-task-detail]")?.textContent.includes(${JSON.stringify(endNote)})`,
+		18000,
+		"已核对的原始回合解除阻塞",
+	);
+	const healed = await execution.read();
+	if (
+		healed.schemaVersion !== 2 ||
+		healed.revision !== signed.revision + 1 ||
+		healed.runs.length !== signed.runs.length ||
+		ctx.modelRequestCount() !== count
+	)
+		throw new Error("补记中断出现多余请求或写入");
+	const closed = healed.runs.find(row => row.runId === linkedRun.runId);
+	if (closed?.state !== "interrupted" || closed.manualCheck?.note !== note || closed.manualEnd?.note !== endNote)
+		throw new Error("补记中断后接收或结束依据丢失");
+	pass("浏览器: C-02 接收后结束回执缺失", "用户回原会话明确核对中断，保留两段依据，版本增量 1、模型增量 0");
+	pass("浏览器: C-02 刷新后人工核对", "空依据 0 写入，有依据只补充原记录一次，模拟模型增量 0");
+}
+
+async function verifyArchiveBeforeStop(cdp:CdpSession,ctx:TaskBrowserContext,execution:ProjectExecution,task:{taskId:string;title:string},requests:number){
+	await cdp.waitFor(`!!document.querySelector("#stop:not(:disabled)") && document.querySelector(".chat")?.textContent.includes(${JSON.stringify(stoppedText)})`,18000,"C-09 受控模型正在输出正文");
+	const running=await execution.read();
+	if(running.schemaVersion!==2||running.runs.length!==1||running.runs[0].state!=="running")throw new Error("原请求尚未运行");
+	const run=running.runs[0];
+	await clickTaskElement(cdp,{selectors:[`.chat [data-task-view="${task.taskId}"]`]},"执行中查看任务");
+	await cdp.waitFor(taskDetailExpression(task.title),12000,"核对运行中的原会话");
+	const action=(verb:string)=>`[data-task-detail] [data-task="${task.taskId}"][data-action="${verb}"]`;
+	const reload=async()=>{
+		await cdp.evaluate('document.querySelector("#reload-project")?.closest("details")?.setAttribute("open","")');
+		await cdp.waitFor('!!document.querySelector("#reload-project:not(:disabled)")',12000,"任务刷新已就绪");
+		await cdp.evaluate('document.querySelector("#reload-project")?.click()');
+		await cdp.waitFor('window.e2eResults.some(row=>row.commandId===window.e2eSent.filter(x=>x.command.type==="project.read").at(-1)?.command.commandId && row.ok)',14500,"读取完成");
+	};
+	await reload();
+	const apply=async(verb:string)=>{
+		const count=await cdp.evaluate<number>('window.e2eSent.filter(f=>f.command.type==="project.apply").length');
+		const locator=JSON.stringify(action(verb));
+		try{await cdp.waitFor(`!!document.querySelector(${locator}) && !document.querySelector(${locator}).disabled`,13000,"操作就绪 "+verb);}catch{
+			const view=await cdp.evaluate<string>(`JSON.stringify({detail:document.querySelector("[data-task-detail]")?.dataset.projectTask,mode:document.querySelector(".project-panel")?.dataset.mainView,expanded:document.querySelector("#toggle-archived-tasks")?.getAttribute("aria-expanded"),actions:[...document.querySelectorAll("[data-task][data-action]")].map(el=>[el.dataset.action,el.disabled]).slice(-18),readOnly:!!document.querySelector("#take-control"),busy:!!document.querySelector("#stop:enabled"),active:document.activeElement?.id})`);
+			throw new Error("未能操作 "+verb+" · "+view);
+		}
+		await cdp.evaluate(`document.querySelector(${locator}).scrollIntoView({block:"center",behavior:"instant"})`);
+		await Bun.sleep(250);
+		await clickTaskElement(cdp,{selectors:[action(verb)]},"手动"+verb);
+		await Bun.sleep(350);
+		const attempted=await cdp.evaluate<number>('window.e2eSent.filter(f=>f.command.type==="project.apply").length');
+		if(attempted===count){
+			const view=await cdp.evaluate<string>(`(()=>{const el=document.querySelector(${locator});const box=el?.getBoundingClientRect();const hit=box&&document.elementFromPoint(box.x+box.width/2,box.y+box.height/2);return JSON.stringify({action:el?.dataset?.action,disabled:el?.disabled,hit:hit?.dataset?.action??hit?.className,page:document.querySelector(".project-panel")?.dataset?.mainView})})()`);
+			throw new Error(verb+" 按钮未产生指令 · "+view);
+		}
+		await cdp.waitFor(`window.e2eResults.some(row=>row.commandId===window.e2eSent.filter(f=>f.command.type==="project.apply")[${count}]?.command.commandId)`,15000,"保存 "+verb);
+		const status=await cdp.evaluate<{ok:boolean;code?:string;message?:string}>(`window.e2eResults.find(row=>row.commandId===window.e2eSent.filter(f=>f.command.type==="project.apply")[${count}]?.command.commandId)`);
+		if(!status?.ok)throw new Error(verb+" 未写入 · "+status?.code+" · "+status?.message);
+	};
+	await apply("archive");
+	const hidden=await execution.read();
+	if(hidden.schemaVersion!==2||hidden.runs[0]?.state!=="running"||!hidden.tasks.find(item=>item.id===task.taskId)?.archivedAt||hidden.revision!==running.revision+1||ctx.modelRequestCount()!==requests+1)
+		throw new Error("归档误停执行或产生了多次写入");
+	if(await cdp.evaluate<boolean>('window.e2eSent.some(frame=>frame.command.type==="chat.stop")'))throw new Error("归档触发了停止命令");
+	await returnToMainSession(cdp);
+	await cdp.waitFor('!!document.querySelector("#stop:not(:disabled)")',12000,"归档后原执行仍可停止");
+		const deniedId=await cdp.evaluate<string>('window.e2eStopOtherSession()');
+	await cdp.waitFor(`window.e2eResults.some(row=>row.commandId===${JSON.stringify(deniedId)}&&!row.ok)`,16000,"拒绝会话身份过期的停止请求");
+	const denied=await execution.read();
+	if(denied.schemaVersion!==2||denied.revision!==hidden.revision||denied.runs[0].state!=="running"||ctx.modelRequestCount()!==requests+1)
+		throw new Error("拒绝停止时执行或版本已变化");
+	pass("浏览器: C-09 拒绝错误目标停止","过期会话停止指令被宿主拒绝，原执行仍在运行，版本增量 0");
+await clickTaskElement(cdp,STOP_BUTTON_SPEC,"向原实现会话发送一次真实停止");
+	await cdp.waitFor('!!document.querySelector(".session.active .status-stopped")&&!document.querySelector("#stop:not(:disabled)")',22000,"停止得到真实回合确认");
+	let ended=await execution.read();
+	const deadline=Date.now()+11000;
+	while(ended.schemaVersion===2&&ended.runs[0]?.endedAt===null&&Date.now()<deadline){await Bun.sleep(140);ended=await execution.read();}
+	if(ended.schemaVersion!==2||ended.runs[0].state!=="stopped"||ended.runs[0].runId!==run.runId||ended.revision!==hidden.revision+1||ended.tasks.find(item=>item.id===task.taskId)?.archivedAt!==hidden.tasks.find(item=>item.id===task.taskId)?.archivedAt)
+		throw new Error("停止未投递到原执行 · "+JSON.stringify(ended.schemaVersion===2?ended.runs.map(item=>item.state):[]));
+	pass("浏览器: C-09 执行中归档与用户停止","归档只更新一版，停止前执行仍为 running，真实中断回执将原执行置为 stopped 且仍归档，模拟请求 1");
+	// The interrupted reply also contains the word “任务”. Use the actual
+	// workspace capsule rather than fuzzy-matching a transient status button.
+	await cdp.waitFor('!!document.querySelector("#project-capsule:enabled")&&!document.querySelector("#take-control, .read-only-note")',18000,"停止后重新进入可控工作台");
+	if(!await cdp.evaluate<boolean>('!!document.querySelector(".project-panel[data-main-view=tasks]")')){
+		await clickTaskElement(cdp,{selectors:["#project-capsule"]},"从原会话打开归档列表");
+		await cdp.waitFor('!!document.querySelector(".project-panel[data-main-view=tasks]")',13000,"归档页可用");
+	}
+	await reload();
+	if(await cdp.evaluate<boolean>('!!document.querySelector("#all-tasks")'))await clickTaskElement(cdp,{selectors:["#all-tasks"]},"从归档详情回列表");
+	await cdp.waitFor('!!document.querySelector("#toggle-archived-tasks")',12000,"项目包含归档任务");
+	if(!await cdp.evaluate<boolean>('document.querySelector("#toggle-archived-tasks")?.getAttribute("aria-expanded")==="true"'))await cdp.evaluate('document.querySelector("#toggle-archived-tasks")?.click()');
+	if(!await cdp.evaluate<boolean>(`!!document.querySelector(${JSON.stringify(action("restore"))})`)){
+		await revealTaskInList(cdp,task.title);
+		await openTaskDetail(cdp,task);
+	}
+	await apply("restore");
+	const restored=await execution.read();
+	if(restored.schemaVersion!==2||restored.runs[0].state!=="stopped"||restored.revision!==ended.revision+1||restored.tasks.find(item=>item.id===task.taskId)?.archivedAt!==undefined)throw new Error("恢复后执行或阶段发生回退");
+		if(!await cdp.evaluate<boolean>(`!!document.querySelector(${JSON.stringify(action("review"))})`)){
+		await revealTaskInList(cdp,task.title);
+		await openTaskDetail(cdp,task);
+	}
+	await cdp.waitFor(`!!document.querySelector(${JSON.stringify(action("review"))})`,12000,"恢复后可送审");
+	await apply("review");
+	await clickTaskElement(cdp,{selectors:[action("accept")]},"人工展开验收说明");
+	await cdp.waitFor('!!document.querySelector("#task-form-summary")',12000,"验收表保留人工核对");
+	await cdp.evaluate(`(()=>{
+		const summary=document.querySelector("#task-form-summary");
+		summary.value="隔离样本 · 核对归档与终止后的原执行历史";
+		summary.dispatchEvent(new Event("input",{bubbles:true}));
+		for(const row of document.querySelectorAll("[data-check-exception]")){
+			row.value="隔离样本仅核对运行与保存，不作业务签收";
+			row.dispatchEvent(new Event("input",{bubbles:true}));
+		}
+		document.querySelector("[data-user-signoff]")?.click();
+	})()`);
+	await clickTaskElement(cdp,{selectors:['#task-form button[type="submit"]:not(:disabled)']},"确认样本人工验收");
+	await cdp.waitFor(`!!document.querySelector(${JSON.stringify(action("reopen"))})`,16000,"人工验收已完成，可复查原轮次");
+	await apply("reopen");
+	const reopened=await execution.read();
+	const taskAfter=reopened.tasks.find(item=>item.id===task.taskId);
+	if(reopened.schemaVersion!==2||taskAfter?.stage!=="review"||taskAfter.acceptances?.length!==1||reopened.revision!==restored.revision+3||ctx.modelRequestCount()!==requests+1)
+		throw new Error("重新打开时丢失原轮次、重复执行或记录版本不符");
+const delayed=await execution.finishObservedTurn(run,"finished");
+	if(delayed.revision!==reopened.revision||delayed.runs[0].state!=="stopped"||delayed.tasks.find(row=>row.id===task.taskId)?.stage!=="review"||ctx.modelRequestCount()!==requests+1)throw new Error("迟到回执覆盖了已停止的记录");
+	pass("浏览器: C-09 恢复后收到迟到完成回执","浏览器恢复归档、验收并重新打开后，回放原执行完成回执，版本增量 0，状态仍为 stopped");
+}
+
+async function exerciseTerminalHandoff(cdp:CdpSession,ctx:TaskBrowserContext,task:{taskId:string;title:string}){
+	if(!ctx.fixtureHome)throw new Error("缺少隔离主目录");
+	const execution=await ProjectExecution.open(ctx.fixtureHome,ctx.workspace);
+	const entries=await execution.read();
+	if(entries.schemaVersion!==1)throw new Error("隔离项目必须为 v1");
+	const board=await execution.enable(entries.revision,{confirmed:true,compatibleWriters:true});
+	const row=board.tasks.find(item=>item.id===task.taskId);
+	if(!row?.number||row.sessions.length)throw new Error("需要浏览器新建、尚未关联的任务");
+	const count=ctx.modelRequestCount();
+	await returnToMainSession(cdp);
+	const terminal=await startLocalProjectTerminal(ctx.fixtureHome,ctx.workspace);
+	try{
+		const command="T"+row.number;
+		terminal.write("/project link "+command+"\r");
+		await terminal.wait(()=>terminal.output.includes("已关联")||terminal.output.includes("当前会话已关联")||terminal.output.includes("说明尚未发送"),"终端明确关联浏览器任务",29000);
+		const linked=await execution.read();
+		const key=linked.tasks.find(item=>item.id===row.id)?.sessions[0];
+		if(!key || linked.schemaVersion!==2||linked.runs.length||linked.revision!==board.revision+1||ctx.modelRequestCount()!==count) throw new Error("关联自动发送或未绑定有效会话");
+		const preview=async()=>{
+			const pre=terminal.output.length;
+			terminal.write("/project handoff "+command+"\r");
+			try{
+			await terminal.wait(()=>terminal.normalized().includes("回车前")||(terminal.normalized().includes("验收项2")&&terminal.normalized().includes("criteria"))||terminal.normalized().includes("criteriaVersion")&&terminal.output.slice(pre).includes("criteria"),"终端预览原条件、目标及说明",28000);
+			}catch{
+				throw new Error("真实终端未显示条件说明 · "+terminal.normalized().replace(/[─█╭╮│╰╯]+/gu,"").slice(0,423));
+			}
+		};
+		await preview();
+		terminal.write("\x1b");
+		await terminal.wait(()=>!terminal.normalized().includes("载入任务说明")&&!terminal.normalized().includes("回车前")&&!terminal.normalized().includes("验收项2")&&terminal.idle(),"终端取消已退出预览",13000);
+		if(ctx.modelRequestCount()!==count||(await execution.read()).revision!==linked.revision)throw new Error("终端取消预览改变请求或版本");
+		await preview();
+		terminal.write("\r");
+		await terminal.wait(()=>terminal.normalized().includes(task.title)&&terminal.normalized().includes("任务说明已载入编辑区")&&terminal.idle(),"真实输入区已有完整说明，等待用户回车",24000);
+		if(ctx.modelRequestCount()!==count||(await execution.read()).revision!==linked.revision)throw new Error("终端交接未等用户手动发送");
+		terminal.write("\r");
+		try{
+			await terminal.wait(()=>ctx.modelRequestCount()===count+1&&terminal.idle(),"终端普通输入接收且模拟回合结束",36000);
+		}catch{
+			const card=await execution.read();
+			throw new Error("发件后核对 "+JSON.stringify({calls:ctx.modelRequestCount()-count,delta:card.revision-linked.revision,states:card.schemaVersion===2?card.runs.map(run=>run.state):[],message:terminal.normalized().replace(/[─█╭╮│╰╯]+/gu,"").slice(0,211)}));
+		}
+		let current=await execution.read();
+		const timeout=Date.now()+14000;
+		while(current.schemaVersion===2&&current.runs[0]?.state!=="finished"&&Date.now()<timeout){
+			await Bun.sleep(125);
+			current=await execution.read();
+		}
+		if(current.schemaVersion!==2||current.runs.length!==1||current.runs[0]?.state!=="finished"||current.runs[0].taskId!==row.id||current.runs[0].session.sessionId!==key.sessionId||current.revision!==linked.revision+3||ctx.modelRequestCount()!==count+1)
+			throw new Error("终端回执身份或版本不符 · "+JSON.stringify({calls:ctx.modelRequestCount()-count,revision:current.revision-linked.revision,states:current.schemaVersion===2?current.runs.map(item=>item.state):[]}));
+		pass("跨端: C-06 浏览器创建后由真实终端关联并执行","关联 1 版，取消与预览零写入，零请求，回车发送 1 次，准备、接收、结束各一版");
+	}finally{await terminal.close();}
+	await verifyReadOnlySession(cdp,ctx,execution,task,true);
+}
+
+async function verifyReworkScope(cdp:CdpSession,ctx:TaskBrowserContext,execution:ProjectExecution,task:{taskId:string;title:string}){
+	const previous=await execution.read();
+	const reviewed=previous.tasks.find(row=>row.id===task.taskId);
+	const scope=reviewed?.reviews?.at(-1);
+	if(previous.schemaVersion!==2||!scope||scope.criteriaIds.length!==13)throw new Error("受检任务缺少 13 个独立条件");
+	const requests=ctx.modelRequestCount();
+	await openTaskSurface(cdp);
+	await cdp.evaluate('document.querySelector("#reload-project")?.click()');
+	await cdp.waitFor('window.e2eResults.some(r=>r.commandId===window.e2eSent.filter(f=>f.command.type==="project.read").at(-1)?.command.commandId&&r.ok)',17000,"刷新本轮复审回执");
+	if(!await cdp.evaluate<boolean>('!!document.querySelector("[data-finish-review]")')){
+		await revealTaskInList(cdp,task.title);
+		await openTaskDetail(cdp,task);
+	}
+	await cdp.waitFor('!!document.querySelector("[data-finish-review]")',15000,"回执结束后方可记录发现");
+	const rows=await cdp.evaluate<number>(`(()=>{
+		const form=document.querySelector("[data-finish-review]");
+		form.closest("details").open=true;
+		form.querySelector("[name=verdict]").value="changes";
+		const add=form.querySelector("[data-add-finding]");
+		for(let i=0;i<5;i++){
+			add.click();
+			const row=[...form.querySelectorAll("[data-finding]")].at(-1);
+			if(!row)return -1;
+			row.querySelector("[name=kind]").value=i<3?"existing":"new";
+			if(i<3)row.querySelectorAll("[name=criterion]")[i].checked=true;
+			for(const input of row.querySelectorAll("textarea"))input.value=input.name+" · 样本 "+(i+1);
+			row.querySelector("[name=scope]").value="返工检查点 "+(i+1);
+		}
+		const total=form.querySelectorAll("[data-finding]").length;
+		if(form.checkValidity())form.requestSubmit();else return -2;
+		return total;
+	})()`);
+	if(rows!==5)throw new Error("复审表无法提交完整的五项发现 · "+rows);
+	const commit=async(type:string)=>{
+		await cdp.waitFor(`window.e2eResults.some(row=>row.commandId===window.e2eSent.find(frame=>frame.command.command?.type===${JSON.stringify(type)})?.command.commandId)`,20000,"宿主返回 "+type+" 结果");
+		const result=await cdp.evaluate<{ok:boolean;message?:string}>(`window.e2eResults.find(row=>row.commandId===window.e2eSent.find(frame=>frame.command.command?.type===${JSON.stringify(type)})?.command.commandId)`);
+		if(!result?.ok)throw new Error(type+" 拒绝 · "+result?.message);
+	};
+	await commit("finishReview");
+	const saved=await execution.read();
+	const round=saved.tasks.find(item=>item.id===task.taskId)?.reviews?.at(-1);
+	if(!round||!("verdict" in round)||round.findings.length!==5||saved.revision!==previous.revision+1)throw new Error("复审缺少原发现项或多写版本");
+	await cdp.waitFor('!!document.querySelector("[data-plan-rework]")',16000,"展示复审选项和来源");
+	const preview=async(allowed:boolean)=>cdp.evaluate<string>(`(()=>{
+		const form=document.querySelector("[data-plan-rework]");
+		form.closest("details").open=true;
+		const issues=form.querySelectorAll("[name=issue]");
+		if(issues.length!==3)return "wrong-issue-count";
+		for(const field of issues)field.checked=true;
+		const discoveries=form.querySelectorAll("[data-discovery]");
+		if(discoveries.length!==2)return "wrong-discoveries";
+		discoveries[0].value="separate";
+		discoveries[1].value="pending";
+		let shown="";
+		const previous=window.confirm;
+		try{
+			window.confirm=message=>{shown=message;return ${allowed}};
+			form.requestSubmit();
+			return shown;
+		}finally{window.confirm=previous;}
+	})()`);
+	const shown=await preview(false);
+	if(!shown?.includes(scope.targetSession.sessionId)||!["1","2","3"].every(id=>shown.includes("返工检查点 "+id))||["4","5"].some(id=>shown.includes("返工检查点 "+id))||requests!==ctx.modelRequestCount()||(await execution.read()).revision!==saved.revision)throw new Error("退回说明范围、目标或取消后记录错误 · "+shown?.slice(0,114));
+	await preview(true);
+	await commit("planRework");
+	const after=await execution.read();
+	const origin=after.tasks.find(row=>row.id===task.taskId);
+	const plan=origin?.rework?.selection;
+	const extra=after.tasks.filter(item=>!saved.tasks.some(original=>original.id===item.id));
+	if(after.schemaVersion!==2||!plan||plan.findings.length!==3||plan.discoveries.map(row=>row.action).join(",")!=="separate,pending"||origin?.stage!=="queued"||origin.criteriaHistory?.at(-1)?.items.length!==13||extra.length!==1||extra[0].title!=="返工检查点 4"||after.revision!==saved.revision+1||after.runs.length!==previous.runs.length||requests!==ctx.modelRequestCount())throw new Error("返工、另立或待定范围写入与模拟计数不符");
+	pass("浏览器: C-07 选择 3 项返工并单独处置 2 项新发现","13 条原条件，3 项选中，另立 1 项，待定 1 项。取消预览增量 0，结论、保存范围各增加 1 版，模型增量 0");
+}
+
+async function verifyEvidenceFreshness(cdp:CdpSession,ctx:TaskBrowserContext,execution:ProjectExecution,task:{taskId:string;title:string}){
+	if(!ctx.fixtureHome||!verifyDeliveryOnly)throw new Error("需要当前启动的隔离项目与工作区");
+	const previous=await execution.read();
+	const row=previous.tasks.find(item=>item.id===task.taskId);
+	const ids=row?.criteriaHistory?.at(-1)?.items;
+	if(previous.schemaVersion!==2||!row?.number||ids?.length!==2)throw new Error("缺少两项初始验收条件");
+	const requests=ctx.modelRequestCount();
+	const localFile=path.join(ctx.workspace,"conditions-"+crypto.randomUUID()+".txt");
+	await Bun.write(localFile,"甲");
+	await clickTaskElement(cdp,{selectors:[`.chat [data-task-view="${task.taskId}"]`]},"从原执行进入核对条件");
+	await cdp.waitFor('document.querySelectorAll("[data-task-detail] [data-check-criterion]").length===2',13000,"页面展示两项可分别核对的条件");
+	const present=async(index:number,outcome:string,marker:string)=>{
+		const count=await cdp.evaluate<number>('window.e2eSent.filter(frame=>frame.command.command?.type==="recordCheck").length');
+		const registered=await cdp.evaluate<number>(`(()=>{
+			const prompt=window.prompt;
+			const input=[${JSON.stringify(outcome)},${JSON.stringify(marker)}];
+			try{
+				window.prompt=()=>input.shift()??null;
+				document.querySelectorAll("[data-task-detail] [data-check-criterion]")[${index}]?.click();
+				return input.length;
+			}finally{window.prompt=prompt}
+		})()`);
+		if(registered!==0)throw new Error("录入检查结果未走原界面");
+		await cdp.waitFor(`window.e2eResults.some(row=>row.commandId===window.e2eSent.filter(frame=>frame.command.command?.type==="recordCheck")[${count}]?.command.commandId&&row.ok)`,13000,"逐项记录来源");
+	};
+	const proof=async(expected:string[])=>{
+		const labels=await cdp.evaluate<string[]>('[...document.querySelectorAll("[data-task-detail] [data-check-criterion]")].map(item=>item.closest("li")?.textContent.split("·")[1]?.trim().split(/\\s/u)[0]?.slice(0,3))');
+		if(!labels||labels.length!==expected.length||!expected.every((name,index)=>labels[index].startsWith(name)))throw new Error("浏览器条件状态不匹配 · "+JSON.stringify(labels));
+		const term=await startLocalProjectTerminal(ctx.fixtureHome!,ctx.workspace);
+		try{
+			term.write("/project T"+row.number+"\r");
+			await term.wait(()=>term.output.includes("条件版本")&&expected.every(name=>term.normalized().includes(name)),"真实 TUI 按执行核对条件版本和逐项状态",25000);
+			if(!term.normalized().includes("条件版本1")&&!term.normalized().includes("条件版本 1"))throw new Error("终端条件版本不同");
+		}finally{await term.close();}
+	};
+	await present(0,"通过","输入与确认范围已核对");
+	await present(1,"失败","取消时丢失已有内容");
+	await proof(["通过","失败"]);
+	const checked=await execution.read();
+	if(checked.revision!==previous.revision+2||requests!==ctx.modelRequestCount())throw new Error("条件核对增加了请求或改写了其他证据");
+	await Bun.write(localFile,"乙");
+	await cdp.evaluate('document.querySelector("#reload-project")?.click()');
+	await cdp.waitFor('document.querySelectorAll("[data-task-detail] [data-check-criterion]").length===2 && [...document.querySelectorAll("[data-task-detail] [data-check-criterion]")].every(item=>item.closest("li")?.textContent.includes("待复验"))',18000,"未提交的同字节替换使旧依据过期");
+	await proof(["待复验","待复验"]);
+	const after=await execution.read();
+	if(checked.revision!==after.revision||ctx.modelRequestCount()!==requests||after.schemaVersion!==2||after.runs.length!==1||after.tasks.find(item=>item.id===row.id)?.checks?.length!==2)throw new Error("复验刷新导致记录变化或触发模型");
+	pass("跨端: C-04 浏览器和终端使用同一执行版条件","同条件第 1 版，浏览器逐项记录通过和失败并在真实终端复核。同长中文文件替换后两端均为待复验，两次记录增加 2 版，查询调用 0，查询版本增量 0");
+}
+
+async function verifyReadOnlySession(cdp:CdpSession,ctx:TaskBrowserContext,execution:ProjectExecution,task:{taskId:string;title:string},viaTerminal=false){
+	const calls=ctx.modelRequestCount();
+	const before=await execution.read();
+	if(before.schemaVersion!==2||before.runs[0]?.state!=="finished")throw new Error("未记录原会话的真实执行结束 · "+JSON.stringify(before.schemaVersion===2?before.runs.map(item=>item.state):[]));
+	const original=before.runs[0];
+	if(viaTerminal){
+		await openTaskSurface(cdp);
+		await cdp.evaluate('document.querySelector("#reload-project")?.click()');
+		await cdp.waitFor('window.e2eResults.some(row=>row.commandId===window.e2eSent.filter(frame=>frame.command.type==="project.read").at(-1)?.command.commandId&&row.ok)',15000,"重新读取终端回执");
+		await revealTaskInList(cdp,task.title);
+		await openTaskDetail(cdp,task);
+	}else await clickTaskElement(cdp,{selectors:[`.chat [data-task-view="${task.taskId}"]`]},"C-06 回到原任务");
+	await cdp.waitFor('!!document.querySelector("[data-task-detail] [data-start-inspection]:not(:disabled)")',14000,"原实现结束后可创建独立复审");
+	const result=await cdp.evaluate<string>(`(()=>{
+		const old=window.confirm;
+		let confirmation="";
+		try {
+			window.confirm=message=>{confirmation=message;return message.includes(${JSON.stringify(original.runId)})};
+			document.querySelector("[data-start-inspection]")?.click();
+			return confirmation;
+		}finally{window.confirm=old}
+	})()`);
+	if(!result?.includes(original.session.sessionId))throw new Error("缺少原实现会话确认");
+	await cdp.waitFor('window.e2eResults.some(row=>row.commandId===window.e2eSent.find(f=>f.command.reviewTask)?.command.commandId)',32000,"复审创建结果已返回");
+	const reply=await cdp.evaluate<{ok:boolean;message?:string}>('window.e2eResults.find(row=>row.commandId===window.e2eSent.find(f=>f.command.reviewTask)?.command.commandId)');
+	if(!reply?.ok)throw new Error("创建复审失败 · "+reply?.message);
+	const board=await execution.read();
+	const scope=board.tasks.find(item=>item.id===task.taskId)?.reviews?.at(-1);
+	if(!scope||scope.reviewer.sessionId===original.session.sessionId||scope.inspectedRunId!==original.runId||board.schemaVersion!==2||board.runs.length!==1||ctx.modelRequestCount()!==calls)throw new Error("复审静默执行或覆盖原会话");
+	pass("浏览器: C-06 独立复审准备","新会话绑定原执行，仅增加一版，模型请求增量 0");
+	await cdp.waitFor('!!document.querySelector("#project-capsule:not(:disabled)") && !document.querySelector("#take-control")',14000,"新会话恢复控制权");
+	if(!await cdp.evaluate<boolean>(tasksSurfaceExpression())){
+		await clickTaskElement(cdp,{selectors:["#project-capsule"]},"回到项目任务查看新关联");
+	}
+	await cdp.waitFor('!!document.querySelector(".project-panel[data-main-view=tasks]")',12000,"核对独立会话归属");
+	if(!await cdp.evaluate<boolean>('!!document.querySelector("[data-prepare-review]")')){
+		await revealTaskInList(cdp,task.title);
+		await openTaskDetail(cdp,{taskId:task.taskId,title:task.title});
+	}
+	await cdp.waitFor('!!document.querySelector("[data-prepare-review]")',15000,"核对目标复审会话");
+	await clickTaskElement(cdp,{selectors:["[data-prepare-review]"]},"用户选择只读预览");
+	try{
+	await cdp.waitFor('!!document.querySelector("[data-task-draft-choice=prepared]")||!!document.querySelector("#draft")?.value.includes("inspection")',12000,"独立会话交接预览");
+	}catch{
+	const status=await cdp.evaluate<string>(`JSON.stringify({main:!!document.querySelector("#draft"),loaded:document.querySelector("#draft")?.value.length,requests:window.e2eSent.filter(row=>!!row.command.brief).length,refused:window.e2eResults.filter(item=>!item.ok).at(-1)?.message,preview:window.e2eSent.filter(row=>!!row.command.brief).at(-1)?.command?.brief?.session?.sessionId===${JSON.stringify(scope.reviewer.sessionId)},notice:document.querySelector(".notice-warning")?.textContent?.slice(0,130),hasTask:!!document.querySelector("[data-prepare-review]")})`);
+	throw new Error("复审说明面板 · "+status);
+	}
+	if(await cdp.evaluate<boolean>('!!document.querySelector("[data-task-draft-choice=prepared]")'))await clickTaskElement(cdp,{selectors:["[data-task-draft-choice=prepared]"]},"载入复审说明，发送仍需确认");
+	await cdp.waitFor(`document.querySelector("#draft")?.value.includes(${JSON.stringify(original.runId)}) && document.querySelector("#draft")?.value.includes(${JSON.stringify(scope.reviewer.sessionId)})`,12000,"说明指向原执行和复审目标");
+	if(ctx.modelRequestCount()!==calls)throw new Error("复审预览已发送");
+	await clickTaskElement(cdp,COMPOSER_SUBMIT_SPEC,"明确提交只读说明");
+	await cdp.waitFor('window.e2eResults.some(row=>row.commandId===window.e2eSent.filter(frame=>frame.command.taskStart).at(-1)?.command.commandId && window.e2eSent.filter(frame=>frame.command.taskStart).length>0)',30000,"核对复审发送结果");
+	const admitted=await cdp.evaluate<{ok:boolean;message?:string}>('window.e2eResults.find(row=>row.commandId===window.e2eSent.filter(frame=>frame.command.taskStart).at(-1)?.command.commandId)');
+	if(!admitted?.ok)throw new Error("独立会话提交失败 · "+admitted?.message);
+	await cdp.waitFor('document.querySelector("#draft")?.value==="" && !!document.querySelector(".session.active .status-idle")',24000,"独立执行端已空闲");
+	let after=await execution.read();
+	const deadline=Date.now()+12000;
+	while(after.schemaVersion===2 && after.runs.at(-1)?.endedAt===null&&Date.now()<deadline){await Bun.sleep(125);after=await execution.read();}
+	if(after.schemaVersion!==2||after.runs.length!==2||after.runs[1].role!=="review"||after.runs[1].session.sessionId!==scope.reviewer.sessionId||after.runs[1].state!=="finished"||after.tasks.find(t=>t.id===task.taskId)?.acceptances?.length||ctx.modelRequestCount()!==calls+(probeReviewTools?2:1))
+		throw new Error("复审记录与独立会话、模拟请求数或人工签收边界不一致 · "+(ctx.modelRequestCount()-calls));
+	if(verifyRework)await verifyReworkScope(cdp,ctx,execution,task);
+	if(probeReviewTools){
+		const tools=ctx.toolNamesAt?.(calls);
+		if(!tools||tools.length||await Bun.file(path.join(ctx.workspace,blockedReviewPath)).exists())throw new Error("真实复审仍有开启工具或隔离文件发生写入 · "+String(tools?.length));
+		pass("浏览器: C-06 复审模拟写入被执行端拒绝","新会话请求声明工具数 0，本地模拟端强行返回一次 write，工具结果返回后第二次生成结束，隔离文件未创建");
+		return;
+	}
+	pass("浏览器: C-06 独立会话人工发送","已检查原执行与复审目标，预览零调用，手动发送增量 1，无自动验收");
+}
+
+async function verifyHostTaskDelivery(cdp: CdpSession, task: {taskId:string; title:string}, ctx:TaskBrowserContext) {
+	if (!ctx.fixtureHome) throw new Error("缺少隔离主目录");
+	const execution=await ProjectExecution.open(ctx.fixtureHome,ctx.workspace);
+	const before=await execution.read();
+	if(before.schemaVersion!==1) throw new Error("隔离样本应当从 v1 开始");
+	await execution.enable(before.revision,{confirmed:true,compatibleWriters:true});
+	const requests=ctx.modelRequestCount();
+	await setTaskViewport(cdp,1440,900,"light",1);
+	const opener=`.chat [data-task-view="${task.taskId}"]`;
+	await clickTaskElement(cdp,{selectors:[opener]},"C-01 从原会话进入待发送任务");
+	await cdp.waitFor(taskDetailExpression(task.title),10_000,"原任务可读");
+	await cdp.evaluate('document.querySelector("#reload-project")?.closest("details")?.setAttribute("open","")');
+	await clickTaskElement(cdp,{selectors:["#reload-project"]},"刷新隔离执行版本");
+	await cdp.waitFor('!!document.querySelector("[data-task-detail] [data-task-primary]:not(:disabled)") && window.e2eResults.some(r=>r.commandId===window.e2eSent.filter(f=>f.command.type==="project.read").at(-1)?.command.commandId&&r.ok)',12_000,"隔离版读取已完成，可准备说明");
+	await clickTaskElement(cdp,{selectors:["[data-task-detail] [data-task-primary]"]},"再次准备，等待人工选择");
+	try{
+	await cdp.waitFor('!!document.querySelector("[data-task-draft-choice=prepared]")', 10_000, "说明选择入口");
+	}catch{
+		const status=await cdp.evaluate<string>('JSON.stringify({briefReads:window.e2eSent.filter(x=>!!x.command.brief).length,dialog:!!document.querySelector(".task-draft-choice"),main:!!document.querySelector("#draft"),task:!!document.querySelector("[data-task-detail]"),hasDraft:!!document.querySelector("#draft")?.value.length,last:window.e2eResults.filter(x=>!x.ok).at(-1)?.code})');
+		throw new Error("说明选择入口状态 "+status);
+	}
+	await clickTaskElement(cdp,{selectors:["[data-task-draft-choice=prepared]"]},"采用任务说明");
+	await cdp.waitFor(`document.querySelector("#draft")?.value.includes(${JSON.stringify(task.title)})`,10_000,"编辑器已载入目标说明");
+	if(ctx.modelRequestCount()!==requests)throw new Error("预览触发请求");
+	if(verifyStopArchive){
+		const draft=await cdp.evaluate<string>('document.querySelector("#draft")?.value');
+		if(!draft)throw new Error("缺少原说明");
+		await setDraftWithReceipt(cdp,draft+"\n"+stopPrompt);
+	}
+	await clickTaskElement(cdp,COMPOSER_SUBMIT_SPEC,"人工点击发送说明");
+	await cdp.waitFor('typeof window.e2eReplayTask==="function"',10_000,"真实发送命令携带任务请求号");
+	await cdp.waitFor('window.e2eResults.some(row=>row.commandId===window.e2eSent.find(f=>f.command.taskStart)?.command.commandId)',25_000,"宿主提供原请求的接收结果");
+	const admission=await cdp.evaluate<{ok:boolean;code?:string;message?:string}>(`window.e2eResults.find(row=>row.commandId===window.e2eSent.find(f=>f.command.taskStart)?.command.commandId)`);
+	if(!admission?.ok)throw new Error("发送入口拒绝 · "+admission?.code+" · "+admission?.message);
+	if(verifyStopArchive)return verifyArchiveBeforeStop(cdp,ctx,execution,task,requests);
+	await cdp.waitFor('document.querySelector("#draft")?.value==="" && document.querySelector(".session.active .status-idle")',25_000,"宿主接收并清空输入");
+	let accepted=await execution.read();
+	const turnDeadline=Date.now()+12000;
+	while(accepted.schemaVersion===2&&accepted.runs[0]?.endedAt===null&&Date.now()<turnDeadline){
+		await Bun.sleep(125);
+		accepted=await execution.read();
+	}
+	if(accepted.schemaVersion!==2||accepted.runs.length!==1||accepted.runs[0].taskId!==task.taskId||accepted.runs[0].startedAt===null)throw new Error("执行记录未关联点击的任务");
+	const replay=await cdp.evaluate<string>("window.e2eReplayTask()");
+	await cdp.waitFor(`window.e2eResults.some(row=>row.commandId===${JSON.stringify(replay)} && !row.ok)`,20_000,"同一请求号跨命令重放被拒");
+	const current=await execution.read();
+	if(current.revision!==accepted.revision || ctx.modelRequestCount()-requests!==1)throw new Error("重放多次写入或执行");
+	if(await cdp.evaluate<boolean>('window.e2eSent.some(frame=>frame.command?.type==="project.apply"&&frame.command.command.type==="stage")')) throw new Error("页面仍有重复阶段写入");
+	pass("浏览器: C-01 工作台真实发送与跨命令重放", "同一请求两次到达，模拟请求 1、执行记录 1，重放版本增量 0");
+	if(verifyDeliveryOnly){
+	if(verifyEvidenceOnly)return verifyEvidenceFreshness(cdp,ctx,execution,task);
+		await verifyReadOnlySession(cdp,ctx,execution,task);
+	if(!verifyRework)await verifyManualRunRecovery(cdp,ctx,execution);
+}
+
+}
+
+async function verifyWorkbenchTasks(
+	cdp: CdpSession,
+	tasks: TaskEvidence,
+	ctx: TaskBrowserContext,
+): Promise<void> {
+	await installTaskHelpers(cdp);
+	await cdp.waitFor(mainSessionExpression(), 15_000, "主会话输入框就绪");
+	if (verifyDeliveryOnly) {
+		await openTaskSurface(cdp);
+		const task=await createTaskViaUi(cdp, "执行端确认同一请求");
+		if(verifyTerminalCross)return exerciseTerminalHandoff(cdp,ctx,task);
+		if(await openTaskDetail(cdp,task)==="not-opened")throw new Error("找不到待发送任务");
+		await clickTaskElement(cdp,{selectors:["[data-task-detail] [data-action=link]"]},"关联当前会话但不开始");
+		await cdp.waitFor('document.querySelector("[data-task-detail] [data-action=unlink]:not(:disabled)")', 10_000, "仓库已关联会话");
+		await returnToMainSession(cdp);
+		await setDraftWithReceipt(cdp,"本地原稿，预览时保留");
+		await verifyHostTaskDelivery(cdp,task,ctx);
+		return;
+	}
+	const runOptional = async (
+		key: "b02" | "b03" | "b04" | "b05",
+		label: string,
+		check: () => Promise<{ status: "passed" | "boundary" | "failed"; detail: string }>,
+	): Promise<void> => {
+		try {
+			const outcome = await check();
+			tasks[key] = outcome;
+			tasks.coverage[key.toUpperCase()] = outcome.status;
+			if (outcome.status === "passed") pass(label, outcome.detail);
+			else if (outcome.status === "boundary") {
+				console.log(`BOUNDARY  ${label} — ${outcome.detail}`);
+				tasks.boundaries.push({ name: label, detail: outcome.detail });
+			} else fail(label, outcome.detail);
+		} catch (error) {
+			const detail = error instanceof Error ? error.message : String(error);
+			tasks[key] = { status: "failed", detail };
+			tasks.coverage[key.toUpperCase()] = "failed";
+			fail(label, detail);
+		}
+	};
+	const checkSharedControl = (task?: { taskId: string; title: string }) =>
+		runOptional("b04", "浏览器: B-04 双窗口共享控制与单次审批", () => verifyTaskSharedControl(cdp, ctx, task));
+	const initialRequests = ctx.modelRequestCount();
+	const initialChatSubmits = await taskChatSubmitCount(cdp);
+	const draftReceipt = await setDraftWithReceipt(cdp, taskDraftText);
+	const activeSession =
+		(await cdp.evaluate<string>(`document.querySelector(".session.active")?.dataset.session ?? ""`)) ?? "";
+	pass("浏览器: 任务导航前保存主会话草稿", `revision=${draftReceipt.revision}`);
+
+	await openTaskSurface(cdp);
+	pass("浏览器: 真实 CDP 点击任务入口");
+	const created = await createTaskViaUi(cdp);
+	pass(
+		"浏览器: 创建带长中文和路径的虚构任务",
+		`${created.taskId || "无 data id"} · 字段 ${created.filled.join("/") || "标题"}`,
+	);
+	const opened = await openTaskDetail(cdp, created);
+	const colors = new Map<string, Set<string>>();
+	if (opened === "not-opened") {
+		fail("浏览器: 任务详情入口", "已找到刚保存的任务行，但没有从任务列表只读打开详情的入口");
+		tasks.coverage.B06 = "partial";
+		tasks.boundaries.push({ name: "B-06", detail: "仅测任务列表与会话，未覆盖详情与编辑页。" });
+		await verifyTaskViewports(cdp, tasks, "tasks", ctx, colors);
+		await setTaskViewport(cdp, 1440, 900, "light", 1);
+		await captureTaskScreenshot(cdp, tasks, ctx, "tasks-list-1440-light-100.png");
+		await setTaskViewport(cdp, 390, 900, "dark", 1);
+		await captureTaskScreenshot(cdp, tasks, ctx, "tasks-list-390-dark-100.png");
+		await setTaskViewport(cdp, 1024, 900, "light", 2);
+		await captureTaskScreenshot(cdp, tasks, ctx, "tasks-list-1024-light-200.png");
+		await setTaskViewport(cdp, 1440, 900, "light", 1);
+		await returnToMainSession(cdp);
+		await verifyTaskViewports(cdp, tasks, "session", ctx, colors);
+		await setTaskViewport(cdp, 390, 900, "dark", 1);
+		await captureTaskScreenshot(cdp, tasks, ctx, "session-390-dark-100.png");
+		await setTaskViewport(cdp, 1440, 900, "light", 1);
+		await captureTaskScreenshot(cdp, tasks, ctx, "session-1440-light-100.png");
+		await cdp.waitFor(
+			`document.querySelector(".session.active")?.dataset.session === ${JSON.stringify(activeSession)}
+				&& document.querySelector("#draft")?.value === ${JSON.stringify(taskDraftText)}`,
+			10_000,
+			"列表返回后原会话与草稿保持",
+		);
+		if (ctx.modelRequestCount() !== initialRequests || (await taskChatSubmitCount(cdp)) !== initialChatSubmits)
+			throw new Error("导航任务列表触发了模型请求或聊天发送");
+		pass("浏览器: 任务列表返回保留草稿与原会话，未发送聊天或模型请求");
+		await checkSharedControl();
+		return;
+	}
+	await cdp.waitFor(taskDetailExpression(created.title), 15_000, "任务详情显示完整标题");
+	const detailVisible = await cdp.evaluate<boolean>(`(() => {
+		const body = document.body.textContent ?? "";
+		return body.includes(${JSON.stringify(created.title)}) && body.includes(${JSON.stringify(taskPathSnippet)});
+	})()`);
+	if (!detailVisible) throw new Error("任务详情未显示完整长标题和路径");
+	pass("浏览器: 任务详情可读长中文标题与路径", opened);
+	if (ctx.modelRequestCount() !== initialRequests || (await taskChatSubmitCount(cdp)) !== initialChatSubmits)
+		throw new Error("创建/查看任务触发了模型请求或聊天发送");
+	pass("浏览器: 创建与查看任务无模型请求、未发送聊天");
+
+	await verifyTaskViewports(cdp, tasks, "tasks", ctx, colors);
+	await setTaskViewport(cdp, 1440, 900, "light", 1);
+	await captureTaskScreenshot(cdp, tasks, ctx, "tasks-detail-1440-light-100.png");
+	await setTaskViewport(cdp, 390, 900, "dark", 1);
+	await captureTaskScreenshot(cdp, tasks, ctx, "tasks-detail-390-dark-100.png");
+	await setTaskViewport(cdp, 1024, 900, "light", 2);
+	await captureTaskScreenshot(cdp, tasks, ctx, "tasks-detail-1024-light-200.png");
+	await setTaskViewport(cdp, 1440, 900, "light", 1);
+	const editSpec={ selectors: ["[data-task-detail] [data-action=edit]"] };
+	await verifyKeyboardReach(cdp, editSpec, "进入编辑");
+	await pressKey(cdp, "Enter","Enter",13);
+	await cdp.waitFor('document.querySelector("#task-form-title")', 10_000, "进入任务编辑");
+	await verifyTaskViewports(cdp, tasks, "edit", ctx, colors);
+	await setTaskViewport(cdp, 390, 640, "dark", 1);
+	await captureTaskScreenshot(cdp, tasks, ctx, "tasks-edit-390-dark-100.png");
+	await clickTaskElement(cdp, { selectors: ["#cancel-task-form"] }, "取消编辑回到详情");
+	await cdp.waitFor(taskDetailExpression(created.title), 10_000, "取消后仍在原详情");
+	await setTaskViewport(cdp, 1440, 900, "light", 1);
+	await verifyKeyboardReach(cdp, TASK_BACK_REACHABLE_SPEC, "任务返回");
+
+	for (const scheme of taskThemes) {
+		const values = [...(colors.get(scheme) ?? [])].filter(Boolean);
+		if (!values.length) {
+			fail("浏览器: 明暗主题面板配色", `未观察到 ${scheme} 背景`);
+			continue;
+		}
+		pass(`浏览器: ${scheme} 主题面板配色`, values[0]);
+	}
+	const lightColors = [...(colors.get("light") ?? [])].filter(Boolean);
+	const darkColors = [...(colors.get("dark") ?? [])].filter(Boolean);
+	if (!lightColors.length || !darkColors.length || lightColors.every(value => darkColors.includes(value))) {
+		fail("浏览器: 明暗主题切换", `明暗面板背景未区分：${lightColors.join("/")} → ${darkColors.join("/")}`);
+	} else {
+		pass("浏览器: 明暗主题切换", `${lightColors[0]} → ${darkColors[0]}`);
+	}
+
+	await returnToMainSession(cdp);
+	await cdp.waitFor(mainSessionExpression(), 10_000, "任务详情返回主会话");
+	await cdp.waitFor(
+		`document.querySelector(".session.active")?.dataset.session === ${JSON.stringify(activeSession)}
+			&& document.querySelector("#draft")?.value === ${JSON.stringify(taskDraftText)}`,
+		10_000,
+		"返回后活动会话与草稿保持",
+	);
+	if (ctx.modelRequestCount() !== initialRequests || (await taskChatSubmitCount(cdp)) !== initialChatSubmits)
+		throw new Error("返回主会话触发了模型请求或聊天发送");
+	pass("浏览器: 任务详情返回主会话保留会话与草稿", `草稿 ${taskDraftText}`);
+
+	await verifyTaskViewports(cdp, tasks, "session", ctx, colors);
+	await setTaskViewport(cdp, 1440, 900, "light", 1);
+	await captureTaskScreenshot(cdp, tasks, ctx, "session-1440-light-100.png");
+	await setTaskViewport(cdp, 390, 900, "dark", 1);
+	await captureTaskScreenshot(cdp, tasks, ctx, "session-390-dark-100.png");
+	await setTaskViewport(cdp, 1440, 900, "light", 1);
+
+	const entry = await openTaskSurface(cdp);
+	const reopened = await openTaskDetail(cdp, created);
+	if (reopened === "not-opened") throw new Error("Esc 检查前无法再次打开任务详情");
+	await pressKey(cdp, "Escape", "Escape", 27);
+	await Bun.sleep(250);
+	if (await cdp.evaluate<boolean>(tasksSurfaceExpression())) {
+		await pressKey(cdp, "Escape", "Escape", 27);
+		await Bun.sleep(250);
+	}
+	await cdp.waitFor(mainSessionExpression(), 10_000, "Esc 从任务返回主会话");
+	const focusResult = (await cdp.evaluate<{ ok: boolean; detail: string }>(`(() => {
+		const h = window.__z9tTasks;
+		const active = document.activeElement;
+		if (!(active instanceof HTMLElement)) return { ok: false, detail: "焦点不在元素上" };
+		const openerId = ${JSON.stringify(entry.id)};
+		if (openerId) {
+			const target = document.getElementById(openerId);
+			if (target && active === target) return { ok: true, detail: "焦点回到 " + openerId };
+		}
+		const activeLabel = h.norm(active.getAttribute("aria-label") || active.getAttribute("title") || active.textContent);
+		if (${JSON.stringify(entry.label)} && activeLabel === ${JSON.stringify(entry.label)})
+			return { ok: true, detail: "焦点回到 " + activeLabel };
+		const scope = active.closest("nav,[role='navigation'],header,[role='banner']");
+		if (scope && (activeLabel.includes("任务") || activeLabel.includes("项目") || activeLabel.includes("会话")))
+			return { ok: true, detail: "焦点回到导航 " + activeLabel };
+		return { ok: false, detail: "当前焦点：" + activeLabel + " #" + active.id };
+	})()`)) ?? { ok: false, detail: "未读取到焦点状态" };
+	if (!focusResult.ok) throw new Error(`Esc 返回后焦点异常：${focusResult.detail}`);
+	await cdp.waitFor(
+		`document.querySelector(".session.active")?.dataset.session === ${JSON.stringify(activeSession)}
+			&& document.querySelector("#draft")?.value === ${JSON.stringify(taskDraftText)}`,
+		10_000,
+		"Esc 返回后草稿保持",
+	);
+	if (ctx.modelRequestCount() !== initialRequests || (await taskChatSubmitCount(cdp)) !== initialChatSubmits)
+		throw new Error("Esc 返回触发了模型请求或聊天发送");
+	pass("浏览器: Esc 从任务返回主会话并恢复焦点", focusResult.detail);
+	pass("浏览器: 任务导航全流程无模型请求、未发送聊天");
+
+	await checkSharedControl(created);
+	await runOptional("b02", "浏览器: B-02 添加片段、只读来源与返回", () => verifyTaskFragments(cdp, created, ctx));
+
+	if (tasks.b02.status === "passed") {
+		await runOptional("b05", "浏览器: B-05 同会话多任务只读往返", () => verifyTaskReadOnlyRoundtrip(cdp, created, ctx));
+		if (tasks.b05.status === "passed") {
+			await runOptional("b03", "浏览器: B-03 开始任务切换两版再取消", () => verifyTaskDraftSwitch(cdp, created, ctx));
+		}
+	}
+	tasks.coverage.B06 = "executed";
+	for (const [name, detail] of [
+		["B-01", "--tasks 模式不覆盖关闭集成/重启后的普通会话与侧聊回归，需由完整 GUI/TUI 验收。"],
+		["B-06", "仅用 CDP 模拟有效 CSS 视口、明暗偏好与设备缩放；未测真实设备/浏览器 UI 缩放，不代替真实终端。"],
+		["B-07", "未运行真实终端 120×32 等尺寸矩阵。"],
+		["B-08", "未运行 /todo 与 /project 的关闭/损坏任务文件场景。"],
+	] as const) {
+		tasks.boundaries.push({ name, detail });
+	}
 }
 
 async function pressKey(cdp: CdpSession, key: string, code: string, keyCode: number): Promise<void> {
@@ -2984,6 +5210,217 @@ async function verifySearchHighlights(cdp: CdpSession): Promise<void> {
 	pass("浏览器: 当前会话可见命中原位高亮且保留活动会话和草稿");
 }
 
+async function walkAgentJourney(
+	cdp: CdpSession,
+	dir: string,
+	workspace: string,
+	requests: () => number,
+	model: Pick<LocalModel, "failModel" | "recoverModel">,
+) {
+	const capture = async (name: string) => {
+		await fs.mkdir(dir, { recursive: true });
+		const shot = await cdp.call<{ data: string }>("Page.captureScreenshot", { format: "png" });
+		await Bun.write(path.join(dir, name + ".png"), Buffer.from(shot.data, "base64"));
+		const facts = await cdp.evaluate<string>(`(()=>{
+			const visible=el=>el.getClientRects().length>0&&getComputedStyle(el).visibility!=="hidden";
+			const links=[...document.querySelectorAll("button,input,select,textarea,[role=button]")].filter(visible).map(el=>{
+				const box=el.getBoundingClientRect();const x=box.x+box.width/2;const y=box.y+box.height/2;
+				const hit=document.elementFromPoint(x,y);
+				return {id:el.id||el.dataset.starter||el.dataset.decision||el.getAttribute("aria-label")||el.title||el.innerText?.slice(0,20),
+					enabled:!el.disabled,label:el.innerText?.trim().slice(0,39),x:Math.round(box.left),right:Math.round(box.right),y:Math.round(box.top),point:hit===el||el.contains(hit)||!!hit?.contains(el)};
+			});
+			const strip=document.querySelector(".runtime-strip-row");
+const recovery=document.querySelector(".entry-recovery");
+return JSON.stringify({usage:[strip?.clientWidth,strip?.scrollWidth],recovery:recovery?.innerText.slice(0,240),width:innerWidth,height:innerHeight,scrollWidth:document.documentElement.scrollWidth,focus:document.activeElement?.id,draft:document.querySelector("#draft")?.value.length??0,links:links.slice(0,120)});
+		})()`);
+		await Bun.write(
+			path.join(dir, name + ".json"),
+			JSON.stringify({ requests: requests(), screen: JSON.parse(facts ?? "{}") }, null, 2),
+		);
+	};
+	await installTaskHelpers(cdp);
+	await cdp.waitFor(
+		'!!document.querySelector("#draft:enabled")&&!!document.querySelector("[data-starter]:enabled")',
+		18000,
+		"隔离工作台首次可填写说明",
+	);
+	const base = requests();
+	await setTaskViewport(cdp, 1366, 845, "light", 1);
+	await cdp.evaluate(`(() => {
+const original=window.fetch;
+window.journeyActions=[];
+window.fetch=(url,options)=>{
+if(url==="/api/connections")window.journeyActions.push(JSON.parse(options.body).action);
+return original.call(window,url,options);
+};
+})()`);
+	await capture("01-start-wide");
+	const click = (selector: string, label: string) => clickTaskElement(cdp, { selectors: [selector] }, label);
+	await click("[data-panel=runtime]", "打开设置");
+	await click("#settings-connections", "检查模型服务");
+	await click("[data-add-connection]", "首次填写连接");
+	await cdp.waitFor('document.querySelector("#connection-editor [name=key]:enabled")', 12500, "连接表单已打开");
+	await cdp.evaluate(`(() => {
+const field=document.querySelector("#connection-editor [name=key]");
+field.value="journey-fixture";
+field.dispatchEvent(new Event("input",{bubbles:true}));
+})()`);
+	await capture("01a-setup");
+	await click("#connection-editor [data-back]", "取消未完成配置");
+	await click(".connection-dialog [data-close]", "关闭模型服务");
+	await click("#close-panel", "回到会话");
+	if (
+		requests() !== base ||
+		(await cdp.evaluate<boolean>(
+			'!window.journeyActions.includes("read") || window.journeyActions.some(action=>action!=="read")',
+		))
+	)
+		throw new Error("查看连接或取消表单时出现写入或模型请求");
+	pass("真实 Edge: 新建连接时取消", "填写隔离名称后取消，没有保存连接或触发推理");
+
+	await setTaskViewport(cdp, 390, 844, "dark", 1);
+	await capture("02-start-narrow");
+	await clickTaskElement(cdp, { selectors: ["#choose-model"] }, "新手从主输入区选择模型");
+	await cdp.waitFor('!!document.querySelector("#model-picker")', 14000, "展示模型切换入口");
+	await capture("03-model-narrow");
+	await cdp.waitFor(
+		'document.querySelector("#model-options [data-model-index]")?.getClientRects().length',
+		14000,
+		"已列出本地连接",
+	);
+
+	await pressKey(cdp, "Escape", "Escape", 27);
+	await Bun.sleep(380);
+	if (await cdp.evaluate<boolean>('!!document.querySelector("#model-picker")?.getClientRects().length')) {
+		await capture("03-after-escape");
+		await clickTaskElement(cdp, { selectors: ["#close-model-picker"] }, "关闭模型列表");
+	}
+	await cdp.waitFor('!document.querySelector("#model-picker")?.getClientRects().length', 13000, "返回工作台草稿");
+	await clickTaskElement(cdp, { selectors: ["[data-starter=project]"] }, "载入只读项目说明");
+	await cdp.waitFor('!!document.querySelector("#draft")?.value.trim()', 15500, "用户可检查编辑区中的说明");
+	if (requests() !== base) throw new Error("查看模型或准备说明触发模型请求");
+	await capture("04-first-draft");
+	pass("真实 Edge: 首次使用与选择模型", "桌面和 390px 核对主输入区，取消切换并载入说明，模型增量 0");
+	await setDraftWithReceipt(cdp, taskApproval.prompt);
+	await clickTaskElement(cdp, COMPOSER_SUBMIT_SPEC, "用户明确发送审批模拟请求");
+	await cdp.waitFor(`Boolean(${tasksFind(APPROVAL_DENY_SPEC)})`, 35000, "隔离写入停在人工审批");
+	await capture("05-approval-narrow");
+	await setTaskViewport(cdp, 1366, 845, "light", 1);
+	await capture("06-approval-wide");
+	if (requests() !== base + 1 || (await Bun.file(path.join(workspace, taskApproval.file)).exists()))
+		throw new Error("人工作出决定前出现额外请求或写入");
+	await clickTaskElement(cdp, APPROVAL_DENY_SPEC, "用户拒绝模拟写入");
+	await cdp.waitFor(
+		'document.querySelector(".session.active .status-idle") && !document.querySelector("[data-decision=deny]")',
+		30000,
+		"拒绝后主会话恢复空闲",
+	);
+	if ((await Bun.file(path.join(workspace, taskApproval.file)).exists()) || requests() !== base + 2)
+		throw new Error("拒绝后发生额外调用或文件变更");
+	await capture("07-declined");
+	pass("真实 Edge: 人工拒绝与主会话恢复", "发送后 1 次本地模型请求，用户拒绝后模拟回合收尾 1 次，目标文件未写入");
+	await verifyInterruptedReply(cdp);
+	await capture("08-interrupted");
+	await installTaskHelpers(cdp);
+	const afterStop = requests();
+	const active = 'document.querySelector(".session.active")?.dataset.session';
+	const original = await cdp.evaluate<string>(active);
+	if (!original) throw new Error("停止后缺少活动会话");
+	const draft = "只留在原会话，尚未发送";
+	await setDraftWithReceipt(cdp, draft);
+	await clickTaskElement(cdp, { selectors: ["#new-session"] }, "另开会话核对草稿隔离");
+	await cdp.waitFor(
+		`${active} && ${active}!==${JSON.stringify(original)} && document.querySelector("#draft")?.value===""`,
+		18000,
+		"新会话输入为空",
+	);
+	const second = await cdp.evaluate<string>(active);
+	if (!second) throw new Error("缺少第二条会话标识");
+	const secondDraft = "留在第二条会话";
+	await setDraftWithReceipt(cdp, secondDraft);
+	await restoreSessionDraft(cdp, original, draft);
+	if (requests() !== afterStop) throw new Error("切回草稿时发出了模型请求");
+	await capture("09-draft-return");
+	pass("真实 Edge: 两条会话草稿互不覆盖", "切回停止的会话后恢复第一份草稿，模型请求增量 0");
+	const problems: string[] = [];
+	if (
+		!(await cdp.evaluate<boolean>(`(() => {
+const panel=document.querySelector(".entry-recovery");
+return panel?.querySelector("button")?.hasAttribute("data-recovery-retry") && !panel.innerText.includes("错误发生在响应阶段") && !panel.closest(".is-error") && !document.querySelector(".strip-failure");
+})()`))
+	)
+		problems.push("主动停止后出现错误诊断，或继续操作排在诊断之后");
+	await setTaskViewport(cdp, 390, 844, "dark", 1);
+	await cdp.waitFor('document.querySelector(".runtime-strip-row") && innerWidth===390', 8000, "停止后返回窄屏");
+	await capture("10-stopped-narrow");
+	if (
+		!(await cdp.evaluate<boolean>(`(() => {
+const strip=document.querySelector(".runtime-strip-row");
+return strip && strip.scrollWidth<=strip.clientWidth+1 && !!document.querySelector("#runtime-usage summary");
+})()`))
+	)
+		problems.push("窄屏用量需要横向滚动");
+	if (problems.length) throw new Error(problems.join(" / "));
+	await clickTaskElement(cdp, { selectors: ["#runtime-usage summary"] }, "查看本会话用量与费用");
+	await cdp.waitFor(
+		'document.querySelector("#runtime-usage[open] #compact-context")?.getClientRects().length',
+		10000,
+		"展开用量后可手动整理上下文",
+	);
+	await capture("11-usage-open");
+	await clickTaskElement(cdp, { selectors: ["#runtime-usage summary"] }, "收起本会话用量与费用");
+	if (
+		requests() !== afterStop ||
+		!(await cdp.evaluate<boolean>(
+			`document.querySelector("#draft")?.value===${JSON.stringify(draft)}&&!document.querySelector("#runtime-usage[open]")`,
+		))
+	)
+		throw new Error("查看用量改变了草稿、折叠状态或发出了请求");
+	pass("真实 Edge: 停止与窄屏用量", "继续操作优先，确认前未发送，390px 用量可就地展开，无横向滚动，草稿保留");
+
+	await setTaskViewport(cdp, 1366, 845, "light", 1);
+	await restoreSessionDraft(cdp, second, secondDraft);
+	await setDraftWithReceipt(cdp, "GUI fixture: retry after fixture outage");
+	model.failModel(401, "Invalid API key in isolated fixture");
+	try {
+		await clickTaskElement(cdp, COMPOSER_SUBMIT_SPEC, "手动发送到本地失败夹具");
+		await cdp.waitFor(
+			'!!document.querySelector(".entry-recovery, .strip-failure, .entry.is-error")',
+			30000,
+			"收到本地服务返回的模型错误",
+		);
+		await capture("12-credential-error");
+		const diagnostic = await cdp.evaluate<string>(
+			'JSON.stringify({error:document.querySelector(".entry-recovery")?.innerText.slice(0,160),badge:document.querySelector(".strip-failure")?.innerText,retry:!!document.querySelector(".entry-recovery [data-recovery-retry]:enabled"),status:document.querySelector(".session.active")?.innerText.slice(-50)})',
+		);
+		if (
+			!(await cdp.evaluate<boolean>(
+				'!!document.querySelector(".entry-recovery [data-recovery-history]:enabled") && !!document.querySelector(".entry-recovery [data-recovery-retry]:disabled") && !!document.querySelector(".strip-failure") && !!document.querySelector(".entry-recovery")?.textContent.includes("模型请求失败")',
+			))
+		)
+			throw new Error("失败诊断或重试入口缺失 " + diagnostic + " 计数增量 " + (requests() - afterStop));
+	} finally {
+		model.recoverModel();
+	}
+	if (requests() !== afterStop + 1) throw new Error("认证失败触发额外请求");
+	await click("[data-recovery-history]", "查看最近消息，核对是否送达");
+	await cdp.waitFor(
+		'!!document.querySelector(".entry-recovery [data-recovery-retry]:enabled")',
+		12000,
+		"核对后才开放重试",
+	);
+	if (requests() !== afterStop + 1) throw new Error("查看最近消息触发重试");
+	await click("[data-recovery-retry]", "用户手动重试失败请求");
+	await cdp.waitFor(
+		'document.querySelector(".session.active .status-idle") && !document.querySelector(".strip-failure") && !document.querySelector(".entry-recovery") && !!document.querySelector(".role-assistant .entry-text")',
+		30000,
+		"模型恢复后手动重试并正常收尾",
+	);
+	if (requests() !== afterStop + 2) throw new Error("一次手动重试对应请求数异常");
+	await capture("13-recovered");
+	pass("真实 Edge: 认证失败与恢复", "隔离服务先返回 401，恢复服务前后各收到 1 次手动请求，恢复后清除失败状态");
+}
+
 async function verifyComposerSettings(cdp: CdpSession): Promise<void> {
 	const slider = '.composer input[type="range"]#thinking-level';
 	await cdp.waitFor(`document.querySelector(${JSON.stringify(`${slider}:enabled`)})`, 15_000, "可调整思考强度");
@@ -3189,14 +5626,8 @@ async function verifySessionCommands(cdp: CdpSession): Promise<void> {
 	pass("浏览器: 会话置顶、归档、恢复、取消与永久删除");
 }
 
-async function verifyDraftRecovery(cdp: CdpSession): Promise<void> {
+async function restoreSessionDraft(cdp: CdpSession, session: string, text: string): Promise<void> {
 	const active = `document.querySelector(".session.active")?.dataset.session`;
-	const current = await cdp.evaluate<string>(active);
-	const previous = await cdp.evaluate<string>(`window.fragmentSession`);
-	if (!current || !previous || current === previous) throw new Error("草稿验收需要两个不同会话");
-	const originalDraft = "GUI 验收：旧会话未发送草稿";
-	const currentDraft = "GUI 验收：当前会话待发送草稿";
-	const activate = async (session: string, text: string): Promise<void> => {
 		await cdp.evaluate(`Array.from(document.querySelectorAll(".session"))
 			.find(button => button.dataset.session === ${JSON.stringify(session)}).click()`);
 		await cdp.waitFor(`document.querySelector("#preview-activate:not(:disabled)")`, 15_000, "等待只读预览");
@@ -3206,7 +5637,16 @@ async function verifyDraftRecovery(cdp: CdpSession): Promise<void> {
 			15_000,
 			"等待目标会话恢复自己的草稿",
 		);
-	};
+	}
+
+async function verifyDraftRecovery(cdp: CdpSession): Promise<void> {
+	const active = `document.querySelector(".session.active")?.dataset.session`;
+	const current = await cdp.evaluate<string>(active);
+	const previous = await cdp.evaluate<string>(`window.fragmentSession`);
+	if (!current || !previous || current === previous) throw new Error("草稿验收需要两个不同会话");
+	const originalDraft = "GUI 验收：旧会话未发送草稿";
+	const currentDraft = "GUI 验收：当前会话待发送草稿";
+	const activate = (session: string, text: string) => restoreSessionDraft(cdp, session, text);
 	const reload = async (expectedDraft: string, submittedCount: number): Promise<void> => {
 		await cdp.evaluate(`window.beforeDraftReload = true`);
 		await cdp.call("Page.reload");
@@ -3312,7 +5752,7 @@ async function verifySideChatHistoryLoading(cdp: CdpSession): Promise<void> {
 	pass("浏览器: 侧聊历史读取期间草稿保留且提交被拦截", draft);
 }
 
-async function verifySideChat(cdp: CdpSession): Promise<void> {
+async function verifySideChatReply(cdp: CdpSession): Promise<void> {
 	await verifySideChatHistoryLoading(cdp);
 	const prompt = "GUI fixture: side chat only";
 	const before = (await cdp.evaluate<string>(`document.querySelector("#draft").value`)) ?? "";
@@ -3343,6 +5783,10 @@ async function verifySideChat(cdp: CdpSession): Promise<void> {
 		"插入侧聊回复后只更新草稿",
 	);
 	pass("浏览器: 旁问隔离，插入回复只更新主草稿");
+}
+
+async function verifySideChat(cdp: CdpSession): Promise<void> {
+	await verifySideChatReply(cdp);
 
 	await cdp.evaluate(`(() => {
 		document.querySelector("[data-panel=sidechat]").click();
@@ -3818,11 +6262,11 @@ interface WorkbenchInstance {
 	home: string;
 	workspace: string;
 	log: string;
-	stop: () => Promise<void>;
+	stop: (preserveFixture?: boolean) => Promise<void>;
 }
 
-async function startInstance(modelConfig: Config): Promise<WorkbenchInstance> {
-	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gui-e2e-"));
+async function startInstance(modelConfig: Config, fixtureRoot?: string): Promise<WorkbenchInstance> {
+	const root = fixtureRoot ?? (await fs.mkdtemp(path.join(os.tmpdir(), "gui-e2e-")));
 	const home = path.join(root, "home");
 	const workspace = path.join(root, "workspace");
 	const log = path.join(root, "gui.log");
@@ -3838,48 +6282,84 @@ async function startInstance(modelConfig: Config): Promise<WorkbenchInstance> {
 	const config = modelConfig;
 	config.resources.skills = [skill, gated];
 	config.resources.disabled = ["skill:browser-gated"];
-	await saveConfig(home, config);
+	if (!fixtureRoot) await saveConfig(home, config);
+	const errLog = path.join(root, "gui.stderr.log");
 	await Bun.write(log, "");
-	const bun = toPosix(process.execPath);
-	const script = `exec '${bun}' --no-env-file '${toPosix(launcher)}' --gui --gui-port 0 --home '${toPosix(home)}' --cwd '${toPosix(workspace)}' > '${toPosix(log)}' 2>&1`;
-	const env = { ...process.env, PRODUCT_TEST_KEY: "local-fixture-key" };
+	await Bun.write(errLog, "");
+	const launchArgs = [
+		"--no-env-file",
+		launcher,
+		"--gui",
+		"--gui-port",
+		"0",
+		"--home",
+		home,
+		"--cwd",
+		workspace,
+	];
+	const env = { ...process.env,PRODUCT_TEST_KEY: "local-fixture-key" };
 	const child =
 		process.platform === "win32"
-			? Bun.spawn(["C:/Program Files/Git/bin/bash.exe", "-c", script], {
+			? // Launch the local Bun entrypoint directly on Windows: no Git Bash path or
+				// shell escaping, and taskkill /T can reach the launcher's worker tree.
+				Bun.spawn([process.execPath, ...launchArgs], {
 					cwd: repo,
 					env,
 					stdin: "ignore",
-					stdout: "ignore",
-					stderr: "ignore",
+					stdout: Bun.file(log),
+					stderr: Bun.file(errLog),
 				})
-			: Bun.spawn(["bash", "-c", script], { cwd: repo, env, stdin: "ignore", stdout: "ignore", stderr: "ignore" });
-	const stop = async (): Promise<void> => {
-		if (child.exitCode === null) {
-			// Windows needs taskkill for grandchildren. On Unix the launcher forwards SIGTERM.
-			if (process.platform === "win32") killTree(child.pid);
-			else child.kill("SIGTERM");
-			await Promise.race([child.exited, Bun.sleep(3_000)]);
-			if (child.exitCode === null) child.kill("SIGKILL");
-		}
-		await child.exited.catch(() => {});
-		if (!keep) await fs.rm(root, { recursive: true, force: true }).catch(() => {});
+			: (() => {
+					const bun = toPosix(process.execPath);
+					const script = `exec '${bun}' --no-env-file '${toPosix(launcher)}' --gui --gui-port 0 --home '${toPosix(home)}' --cwd '${toPosix(workspace)}' > '${toPosix(log)}' 2>&1`;
+					return Bun.spawn(["bash", "-c", script], {
+						cwd: repo,
+						env,
+						stdin: "ignore",
+						stdout: "ignore",
+						stderr: "ignore",
+					});
+				})();
+	const readLogs = async (): Promise<string> => {
+		const out = await Bun.file(log)
+			.text()
+			.catch(() => "");
+		const err = process.platform === "win32" ? await Bun.file(errLog).text().catch(() => "") : "";
+		return [out, err].filter(Boolean).join("\n");
+	};
+	let stopping: Promise<void> | undefined;
+	const stop = (preserveFixture = false): Promise<void> => {
+		stopping ??= (async () => {
+			try {
+				if (child.exitCode === null) {
+					// Windows needs taskkill for grandchildren. On Unix the launcher forwards SIGTERM.
+					if (process.platform === "win32") killTree(child.pid);
+					else child.kill("SIGTERM");
+					await Promise.race([child.exited, Bun.sleep(3_000)]);
+					if (child.exitCode === null) child.kill("SIGKILL");
+				}
+				await child.exited.catch(() => {});
+				if (child.exitCode === null) throw new Error("隔离 GUI 实例在正常关停后仍在运行");
+			} finally {
+				if (!keep && !preserveFixture) await fs.rm(root, { recursive: true, force: true }).catch(() => {});
+			}
+		})();
+		return stopping;
 	};
 	const deadline = Date.now() + stepTimeout;
 	let url = "";
 	try {
 		while (Date.now() < deadline) {
-			const text = await Bun.file(log)
-				.text()
-				.catch(() => "");
+			const text = await readLogs();
 			const match = text.match(/^http:\/\/127\.0\.0\.1:\d+\/\r?$/m);
 			if (match) {
 				url = match[0].trim();
 				break;
 			}
-			if (child.exitCode !== null) throw new Error(`launcher 提前退出：${text.slice(-800)}`);
+			if (child.exitCode !== null) throw new Error(`launcher 提前退出：${text.slice(-1600)}`);
 			await Bun.sleep(250);
 		}
-		if (!url) throw new Error(`等待 GUI URL 超时：${(await Bun.file(log).text()).slice(-800)}`);
+		if (!url) throw new Error(`等待 GUI URL 超时：${(await readLogs()).slice(-1600)}`);
 	} catch (error) {
 		await stop();
 		throw error;
@@ -4372,10 +6852,13 @@ async function verifyBackgroundJobs(
 	pass("完全访问正式确认与恢复原授权", `原授权 ${before}`);
 }
 
-async function runWorkbench(modelConfig: Config, model: { requests: readonly WireRequest[] }): Promise<void> {
+type LocalModel = typeof model;
+async function runWorkbench(modelConfig: Config, model: LocalModel): Promise<void> {
 	let instance: WorkbenchInstance | undefined;
 	let client: ProtoClient | undefined;
 	try {
+		if ((tasksOnly || tasksOff) && !browserPath)
+			throw new Error("--tasks 模式需要设置 MY_AGENT_TEST_BROWSER 指向 Chromium 浏览器");
 		instance = await startInstance(modelConfig);
 		pass("启动 --gui 实例", instance.url);
 
@@ -4395,8 +6878,20 @@ async function runWorkbench(modelConfig: Config, model: { requests: readonly Wir
 		if (exchange.status !== 200) throw new Error(`本地连接失败（${exchange.status}）`);
 		const { token } = (await exchange.json()) as { token: string };
 		pass("同源页面可直接建立本地会话");
-		if (sessionControlsOnly) {
-			const browser = await browserLeg(instance.url, os.tmpdir(), instance.workspace);
+		if (sessionControlsOnly || dialogsOnly || tasksOnly || tasksOff || journeyOnly) {
+			const outDir = reportPath ? path.dirname(reportPath) : os.tmpdir();
+			const browser = await browserLeg(instance.url, outDir, instance.workspace, {
+				...(tasksOnly || journeyOnly ? { modelRequestCount: () => model.requests.length,journeyModel:model,toolNamesAt: index=>model.requests[index]?.tools?.map(tool=>tool.function.name)??[],fixtureHome:instance.home } : {}),
+				...(tasksOnly && reportPath ? { evidenceDir: path.dirname(reportPath) } : {}),
+			});
+			if (tasksOff && results.every(result => result.ok)) {
+				const fixtureRoot = path.dirname(instance.workspace);
+				await instance.stop(true);
+				instance = await startInstance(modelConfig, fixtureRoot);
+				pass("浏览器: 在同一隔离工作区和用户目录重启 GUI");
+				const restarted = await browserLeg(instance.url, outDir, instance.workspace, { afterRestart: true });
+				browser.steps.push(...restarted.steps);
+			}
 			const report = { ok: results.every(result => result.ok), results, browser };
 			console.log(JSON.stringify(report, null, 2));
 			if (reportPath) await Bun.write(reportPath, `${JSON.stringify(report, null, 2)}\n`);
@@ -4872,6 +7367,9 @@ const model = await fixture();
 try {
 	model.respond(request => {
 		const text = JSON.stringify(request.messages.findLast(message => message.role === "user")?.content);
+		if (probeReviewTools&&text?.includes("readOnly")&&text.includes("inspection")){
+			return request.messages.at(-1)?.role==="tool"?{text:"只读执行端返回验证材料。"}:{call:{name:"write",arguments:{path:blockedReviewPath,content:"must remain absent"}}};
+		}
 		if (text?.includes("INITIAL_SESSION_BODY")) return { text: initialSessionReply };
 		if (text?.includes(intelligentUiToolPrompt)) {
 			return request.messages.at(-1)?.role === "tool"

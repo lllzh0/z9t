@@ -345,6 +345,17 @@ export async function readSearchEntries(file: string, revision: string) {
 	return entries;
 }
 
+export async function readSourceForHandoff(root:SessionRoot,session:SessionKey,sourceId:string){
+	const file=await resolveSessionFile(root,session.sessionId);
+	const entries=await readSearchEntries(file,await sessionFileRevision(file));
+	const rows=entries.filter(entry=>entry.sourceId===sourceId);
+	const first=rows[0];
+	if(!first || (first.role!=="user"&&first.role!=="assistant"))throw new Error("来源已删除");
+	const text=rows.map(row=>row.text).join("\n");
+	return {session,sourceId,role:first.role,at:first.at,available:true,text,
+		revision:new Bun.CryptoHasher("sha256").update(text).digest("hex")};
+}
+
 export async function readTaskFragment(
 	root: SessionRoot,
 	session: SessionKey,

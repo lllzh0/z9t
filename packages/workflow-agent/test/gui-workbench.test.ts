@@ -310,16 +310,16 @@ function replaceDraft(gui: Workbench, text: string): void {
 test("project panel keeps only its own title, primary action and more actions", async () => {
 	const gui = await workbench(new Map(), snapshot, { narrow: true, trackFocus: true });
 	gui.control(true);
-	gui.select("#open-panel-project").click();
+	gui.select("#project-capsule").click();
 	const panel = gui.select(".project-panel");
 	expect(panel.getAttribute("aria-modal")).toBe("true");
-	expect(gui.select("#panel-title").textContent).toBe("项目");
+	expect(gui.select("#panel-title").textContent).toBe("任务");
 	expect(panel.querySelector("[data-panel]")).toBeNull();
 	expect(panel.querySelector("header #create-task")).toBeTruthy();
 	expect(panel.querySelector(".panel-overflow #reload-project")).toBeTruthy();
 	expect(panel.textContent).not.toContain("已完成 0/0");
 	gui.select("#close-panel").click();
-	expect(gui.focused.at(-1)).toBe("open-panel-project");
+	expect(gui.focused.at(-1)).toBe("project-capsule");
 });
 
 test("the memory panel changes the project mode and reviews pending entries by id", async () => {
@@ -527,6 +527,11 @@ test("sent prompt editing keeps the unsent draft and resends only explicitly cho
 	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("主草稿");
 	expect(gui.commands.some(command => command.type === "chat.submit")).toBe(false);
 	await open();
+	gui.control(false);
+	expect(gui.select("#edited-request").hasAttribute("readonly")).toBe(true);
+	gui.control(true);
+	expect(gui.select<HTMLTextAreaElement>("#edited-request").value).toBe("只修改设置");
+	expect(gui.commands.some(command => command.type === "chat.submit")).toBe(false);
 	gui.select("[data-editor-send]").click();
 	const submission = gui.commands.at(-1)!;
 	expect(submission).toMatchObject({ type: "chat.submit", text: "只修改设置", images: [{ data: "AQID" }] });
@@ -534,6 +539,24 @@ test("sent prompt editing keeps the unsent draft and resends only explicitly cho
 	await Bun.sleep(0);
 	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("主草稿");
 	expect(gui.document.querySelector("#edited-request")).toBeNull();
+});
+
+test("a changed sent prompt after a lease transfer permits only local recovery", async () => {
+	const request = { role: "user" as const, at: 1, id: "r", sourceId: "msg", text: "旧请求" };
+	const initial = { ...imageSnapshot, pending: [], transcript: [request] };
+	const gui = await workbench(new Map(), initial);
+	gui.control(true);
+	gui.select('[data-entry-action="edit"]').click();
+	const text = gui.select<HTMLTextAreaElement>("#edited-request");
+	text.value = "本页修改";
+	gui.dispatch(text, "input");
+	gui.control(false);
+	gui.emit("snapshot", { ...initial, cursor: 2, transcript: [{ ...request, text: "其他窗口替换" }] });
+	gui.control(true);
+	expect(gui.select<HTMLTextAreaElement>("#edited-request").value).toBe("本页修改");
+	expect(gui.select("#edited-request").hasAttribute("readonly")).toBe(true);
+	expect(gui.document.querySelector("[data-editor-send]")).toBeNull();
+	expect(gui.commands.some(command => command.type === "chat.submit")).toBe(false);
 });
 
 test("sent prompt edits follow a fork only after the correct session appears, without automatically sending", async () => {
@@ -564,6 +587,7 @@ test("sent prompt edits follow a fork only after the correct session appears, wi
 		session: destination,
 	});
 	expect(gui.select<HTMLTextAreaElement>("#edited-request").value).toBe("再跑一次");
+	expect(gui.select<HTMLButtonElement>("[data-editor-send]").disabled).toBe(false);
 	expect(gui.commands.some(command => command.type === "chat.submit")).toBe(false);
 });
 
@@ -638,19 +662,107 @@ test("quoted file selection is explicit and changed files cannot silently submit
 	expect(saved).toContain("ok");
 	expect(saved).not.toContain("before");
 	gui.dispatch(gui.select("#composer"), "submit");
+	const equalMetadata = gui.commands.at(-1)!;
+	gui.reply({
+		commandId: equalMetadata.commandId,
+		ok: true,
+		data: { preview: { ...preview, content: "before NO after" } },
+	});
+	await Bun.sleep(0);
+	expect(gui.commands.some(command => command.type === "chat.submit")).toBe(false);
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe(saved);
+	expect(gui.select(".composer-references").textContent).toContain("NO");
+	gui.select("[data-update-reference]").click();
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toContain("NO");
+	expect(gui.commands.some(command => command.type === "chat.submit")).toBe(false);
+	gui.dispatch(gui.select("#composer"), "submit");
 	const check = gui.commands.at(-1)!;
 	expect(check).toMatchObject({ type: "files.preview", path: "notes.ts" });
 	gui.reply({ commandId: check.commandId, ok: true, data: { preview: { ...preview, modifiedAt: 11 } } });
 	await Bun.sleep(0);
 	expect(gui.commands.some(c => c.type === "chat.submit")).toBe(false);
-	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe(saved);
+	const updatedDraft = gui.select<HTMLTextAreaElement>("#draft").value;
+	expect(updatedDraft).toContain("NO");
 	expect(gui.select(".notices").textContent).toContain("notes.ts");
 	const refreshed = await workbench(storage, { ...imageSnapshot, pending: [] });
 	refreshed.control(true);
-	expect(refreshed.select<HTMLTextAreaElement>("#draft").value).toBe(saved);
+	expect(refreshed.select<HTMLTextAreaElement>("#draft").value).toBe(updatedDraft);
 	expect(refreshed.document.querySelectorAll("[data-remove-reference]")).toHaveLength(1);
 	refreshed.dispatch(refreshed.select("#composer"), "submit");
 	expect(refreshed.commands.at(-1)).toMatchObject({ type: "files.preview", path: "notes.ts" });
+	refreshed.reply({ commandId: refreshed.commands.at(-1)!.commandId, ok: true, data: { preview } });
+	await Bun.sleep(0);
+	refreshed.select("[data-keep-reference]").click();
+	expect(refreshed.commands.some(command => command.type === "chat.submit")).toBe(false);
+	refreshed.dispatch(refreshed.select("#composer"), "submit");
+	const sent = refreshed.commands.at(-1)!;
+	expect(sent.type).toBe("chat.submit");
+	if (sent.type !== "chat.submit") throw new Error("没有发送核对后的草稿");
+	expect(sent.text).toContain("历史摘录");
+	expect(sent.text).toContain("NO");
+	expect(sent.text).toContain("帮我核对");
+});
+
+test("an excerpt in a later UTF-8 preview page is checked before sending", async () => {
+	const gui = await workbench(new Map(), { ...imageSnapshot, pending: [] });
+	gui.control(true);
+	replaceDraft(gui, "继续核对");
+	gui.select("#insert-file").click();
+	const listing = gui.commands.findLast(c => c.type === "files.list")!;
+	gui.reply({
+		commandId: listing.commandId,
+		ok: true,
+		data: { listing: { path: "", entries: [{ path: "n.ts", name: "n.ts", kind: "file" }], truncated: false } },
+	});
+	await Bun.sleep(0);
+	const first = {
+		path: "n.ts",
+		size: 13,
+		modifiedAt: 10,
+		content: "甲\r\n",
+		offset: 0,
+		endOffset: 5,
+		nextOffset: 5,
+		truncated: true,
+	};
+	const last = { ...first, content: "乙ok尾", offset: 5, endOffset: 13, nextOffset: undefined, truncated: false };
+	const reply = async (preview: typeof first | typeof last) => {
+		gui.reply({ commandId: gui.commands.at(-1)!.commandId, ok: true, data: { preview } });
+		await Bun.sleep(0);
+	};
+	gui.select('[data-files-preview="n.ts"]').click();
+	await reply(first);
+	gui.select("[data-preview-more]").click();
+	await reply(last);
+	const code = gui.select(".files-preview code");
+	Object.defineProperty(gui.window, "getSelection", {
+		value: () => ({
+			anchorNode: code,
+			focusNode: code,
+			toString: () => "乙ok",
+			isCollapsed: false,
+			rangeCount: 1,
+			getRangeAt: () => ({
+				startContainer: code.firstChild,
+				startOffset: 2,
+				cloneRange: () => ({ selectNodeContents() {}, setEnd() {}, toString: () => "甲\n" }),
+			}),
+		}),
+		configurable: true,
+	});
+	gui.select("[data-quote-file]").click();
+	const draft = gui.select<HTMLTextAreaElement>("#draft").value;
+	expect(draft).toContain("乙ok");
+	gui.dispatch(gui.select("#composer"), "submit");
+	await reply(first);
+	expect(gui.commands.at(-1)).toMatchObject({ type: "files.preview", path: "n.ts", offset: 5 });
+	await reply({ ...last, content: "乙NO尾" });
+	expect(gui.commands.some(c => c.type === "chat.submit")).toBe(false);
+	expect(gui.select(".composer-references").textContent).toContain("乙NO");
+	gui.dispatch(gui.select("#composer"), "submit");
+	await reply(first);
+	await reply(last);
+	expect(gui.commands.at(-1)).toMatchObject({ type: "chat.submit", text: draft });
 });
 
 test("Insert File opens one picker for workspace references and local images", async () => {
@@ -811,7 +923,7 @@ test("no open surface reports no dock layout", async () => {
 	const gui = await workbench();
 	gui.control(true);
 	expect(gui.select<HTMLElement>(".workbench").dataset.panelLayout).toBe("none");
-	gui.select("[data-panel=project]").click();
+	gui.select("#project-capsule").click();
 	expect(gui.select<HTMLElement>(".workbench").dataset.panelLayout).toBe("drawer");
 	gui.select("#close-panel").click();
 	expect(gui.select<HTMLElement>(".workbench").dataset.panelLayout).toBe("none");
@@ -842,7 +954,7 @@ test("a drawer backdrop closes ordinary panels, keeps the draft and never answer
 	const draft = gui.select<HTMLTextAreaElement>("#draft");
 	draft.value = "未发送草稿";
 	gui.dispatch(draft, "input");
-	gui.select<HTMLButtonElement>("#open-panel-project").click();
+	gui.select<HTMLButtonElement>("#project-capsule").click();
 	expect(gui.document.querySelector(".project-panel")).toBeTruthy();
 	expect(gui.select<HTMLElement & { inert: boolean }>(".chat").inert).toBe(true);
 	gui.dispatch(gui.select(".drawer-backdrop"), "click");
@@ -924,6 +1036,12 @@ test("editing a paused image replaces only the selected attachment and never ove
 	const text = gui.select<HTMLTextAreaElement>("#paused-text");
 	text.value = "已换图";
 	gui.dispatch(text, "input");
+	gui.control(false);
+	expect(gui.select("#paused-text").hasAttribute("readonly")).toBe(true);
+	expect(gui.select<HTMLButtonElement>("[data-paused-save]").disabled).toBe(true);
+	gui.control(true);
+	expect(gui.select<HTMLTextAreaElement>("#paused-text").value).toBe("已换图");
+	expect(gui.commands.some(command => command.type === "chat.paused.edit")).toBe(false);
 	gui.select("[data-paused-save]").click();
 	expect(gui.commands.findLast(command => command.type === "chat.paused.edit")).toMatchObject({
 		target: scope,
@@ -935,6 +1053,61 @@ test("editing a paused image replaces only the selected attachment and never ove
 	expect(gui.commands.some(command => command.type === "chat.paused.resume" || command.type === "chat.submit")).toBe(
 		false,
 	);
+});
+
+test("a replaced pause leaves a copyable local edit after takeover and cannot overwrite the newer item", async () => {
+	const initial = { ...pausedSnapshot, pending: [], runtime: { ...pausedSnapshot.runtime!, jobs: [] } };
+	const gui = await workbench(new Map(), initial);
+	gui.control(true);
+	gui.select("[data-edit-paused]").click();
+	const text = gui.select<HTMLTextAreaElement>("#paused-text");
+	text.value = "仅本页修改";
+	gui.dispatch(text, "input");
+	gui.control(false);
+	gui.emit("snapshot", {
+		...initial,
+		cursor: 2,
+		runtime: {
+			...initial.runtime,
+			pausedMessages: [{ ...pausedMessages[0]!, id: "new-pause", text: "另一窗口的修改" }],
+		},
+	});
+	gui.control(true);
+	expect(gui.select("#paused-text").hasAttribute("readonly")).toBe(true);
+	expect(gui.select(".paused-content").textContent).toContain("另一窗口的修改");
+	expect(gui.document.querySelector("[data-paused-save]")).toBeNull();
+	gui.select("[data-editor-copy]").click();
+	expect(gui.clipboard).toContain("仅本页修改");
+	gui.select("[data-editor-cancel]").click();
+	expect(gui.document.querySelector("#paused-text")).toBeNull();
+	expect(gui.commands.some(command => command.type.startsWith("chat.paused."))).toBe(false);
+});
+
+test("a tab keeps its edit private when another controller changes sessions and returns", async () => {
+	const initial = { ...pausedSnapshot, pending: [], runtime: { ...pausedSnapshot.runtime!, jobs: [] } };
+	const gui = await workbench(new Map(), initial);
+	gui.control(true);
+	gui.select("[data-edit-paused]").click();
+	const text = gui.select<HTMLTextAreaElement>("#paused-text");
+	text.value = "切换前的文字";
+	gui.dispatch(text, "input");
+	gui.control(false);
+	const other = { ...session, sessionId: "elsewhere" };
+	gui.emit("snapshot", {
+		...initial,
+		cursor: 2,
+		runtime: { ...initial.runtime, session: other, scope: { ...scope, ...other, generation: 2 } },
+	});
+	expect(gui.document.querySelector("#paused-text")).toBeNull();
+	gui.emit("snapshot", {
+		...initial,
+		cursor: 3,
+		runtime: { ...initial.runtime, scope: { ...scope, generation: 3 } },
+	});
+	gui.control(true);
+	expect(gui.select<HTMLTextAreaElement>("#paused-text").value).toBe("切换前的文字");
+	expect(gui.select<HTMLButtonElement>("[data-paused-save]").disabled).toBe(false);
+	expect(gui.commands.some(c => c.type === "chat.paused.edit")).toBe(false);
 });
 
 test("editing a persisted pause never strands the original and switching is allowed after cancel", async () => {
@@ -3695,6 +3868,22 @@ test("queued guidance and follow-ups expose separate counts and pause by id", as
 	expect(gui.commands.at(-1)).toMatchObject({ type: "chat.queue.pause", queueId: "b", target: scope });
 });
 
+test("submitting the latest reply for review preserves the draft and sends no execution request", async () => {
+	const gui = await workbench(new Map(), {
+		...imageSnapshot,
+		pending: [],
+		runtime: { ...imageSnapshot.runtime!, plan: true, planReplyId: "reply-a" },
+	});
+	gui.control(true);
+	const draft = gui.select<HTMLTextAreaElement>("#draft");
+	draft.value = "保留我的修订意见";
+	gui.dispatch(draft, "input");
+	gui.select("#submit-plan").click();
+	expect(gui.commands.at(-1)).toMatchObject({ type: "plan.submit", id: "reply-a", target: scope });
+	expect(gui.commands.some(c => c.type === "chat.submit" || c.type === "plan.execute")).toBe(false);
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("保留我的修订意见");
+});
+
 test("plan review preserves a draft and may execute only the displayed version after confirmation", async () => {
 	const latestPlan = { id: "approved-id", version: 2 };
 	const gui = await workbench(new Map(), {
@@ -4615,14 +4804,11 @@ test("the task brief choice gates sending and both versions remain swappable", a
 	expect(submit).toMatchObject({ type: "chat.submit", text: expect.stringContaining("任务：T1") });
 	gui.reply({ ok: true, commandId: submit.commandId });
 	await Bun.sleep(0);
-	const stage = gui.commands.findLast(command => command.type === "project.apply")!;
-	expect(stage).toMatchObject({
-		type: "project.apply",
-		command: { type: "stage", taskId: task.id, stage: "active" },
-	});
+	expect(submit).toMatchObject({taskStart:{taskId:task.id,requestId:submit.commandId}});
+	expect(gui.commands.some(command=>command.type==="project.apply" && command.command.type==="stage")).toBe(false);
 	gui.reply({
-		ok: true,
-		commandId: stage.commandId,
+		ok:true,
+		commandId:gui.commands.findLast(command=>command.type==="project.read")!.commandId,
 		data: { project: { ...project, revision: 2, tasks: [{ ...task, stage: "active" }] } },
 	});
 	await Bun.sleep(0);
@@ -5292,7 +5478,8 @@ test("a conflicting draft with the same heading cannot impersonate the local tas
 		const submit = gui.commands.findLast(command => command.type === "chat.submit")!;
 		gui.reply({ ok: true, commandId: submit.commandId });
 		await Bun.sleep(0);
-		expect(gui.commands.some(c => c.type === "project.apply" && c.command.type === "stage")).toBe(choice === "local");
+		expect(!!submit.taskStart).toBe(choice === "local");
+		expect(gui.commands.some(c => c.type === "project.apply" && c.command.type === "stage")).toBe(false);
 	}
 });
 
@@ -5455,7 +5642,7 @@ test("sending or clearing a task brief stops later messages from overwriting its
 	expect(submit.text).toContain("原任务说明补充");
 	gui.reply({ ok: true, commandId: submit.commandId });
 	await Bun.sleep(0);
-	const stage = gui.commands.findLast(command => command.type === "project.apply");
+	const stage = gui.commands.findLast(command => command.type === "project.read");
 	if (stage)
 		gui.reply({
 			ok: true,
@@ -5829,7 +6016,7 @@ test("a refused first message leaves a linked task in 待发送", async () => {
 	expect(submit).toBeDefined();
 });
 
-test("a failed start-stage write keeps the task in 待发送 with a visible notice", async () => {
+test("a refused host task start keeps the task in 待发送 with a visible notice", async () => {
 	const task = { ...projectTask, stage: "queued" as const, waiting: undefined, sessions: [session] };
 	const { gui, project } = await openLinkedTaskForTest(task);
 	// Explicitly open the pending task so its brief is bound to the submission.
@@ -5839,10 +6026,8 @@ test("a failed start-stage write keeps the task in 待发送 with a visible noti
 	gui.dispatch(gui.select("#composer"), "submit");
 	await Bun.sleep(0);
 	const submit = gui.commands.findLast(command => command.type === "chat.submit")!;
-	gui.reply({ ok: true, commandId: submit.commandId });
-	await Bun.sleep(0);
-	const stage = gui.commands.findLast(command => command.type === "project.apply")!;
-	gui.reply({ ok: false, commandId: stage.commandId, code: "conflict" });
+	 expect(submit).toMatchObject({ taskStart: { taskId: task.id, requestId: submit.commandId } });
+	gui.reply({ok:false,commandId:submit.commandId,code:"conflict",message:"任务仍为待发送"});
 	await Bun.sleep(0);
 	const reload = gui.commands.findLast(command => command.type === "project.read")!;
 	gui.reply({ ok: true, commandId: reload.commandId, data: { project: { ...project, revision: 2 } } });
@@ -5850,7 +6035,7 @@ test("a failed start-stage write keeps the task in 待发送 with a visible noti
 	openProjectPanel(gui);
 	expect(gui.select('[data-project-task="task-1"] .badge').textContent).toBe("待发送");
 	expect(gui.select(".notices").textContent).toContain("任务仍为待发送");
-	expect(gui.commands.filter(c => c.type === "project.apply" && c.command.type === "stage")).toHaveLength(1);
+	expect(gui.commands.filter(c => c.type === "project.apply" && c.command.type === "stage")).toHaveLength(0);
 });
 
 test("the first accepted message moves a linked task from 待发送 to 执行中", async () => {
@@ -5882,14 +6067,9 @@ test("the first accepted message moves a linked task from 待发送 to 执行中
 	expect(submit.text).toContain("任务：T1 · 联调验收");
 	gui.reply({ ok: true, commandId: submit.commandId });
 	await Bun.sleep(0);
-	const stage = gui.commands.findLast(c => c.type === "project.apply")!;
-	expect(stage).toMatchObject({
-		type: "project.apply",
-		command: { type: "stage", taskId: task.id, stage: "active" },
-	});
-	gui.reply({
-		ok: true,
-		commandId: stage.commandId,
+	expect(submit).toMatchObject({taskStart:{taskId:task.id,requestId:submit.commandId}});
+	expect(gui.commands.some(c=>c.type==="project.apply"&&c.command.type==="stage")).toBe(false);
+	gui.reply({ok:true,commandId:gui.commands.findLast(c=>c.type==="project.read")!.commandId,
 		data: { project: { ...project, revision: 2, tasks: [{ ...task, stage: "active" }] } },
 	});
 	await Bun.sleep(0);
@@ -5919,7 +6099,7 @@ test("cancelling and archiving a task keeps it out of progress and restorable", 
 		},
 	});
 	await Bun.sleep(0);
-	expect(gui.select("#project-capsule").textContent).toContain("已完成 0/0");
+	expect(gui.select("#project-capsule").getAttribute("title")).toContain("已完成 0/0");
 	expect(gui.select(".session-tasks button").getAttribute("title")).toBe("已取消：重复创建");
 	gui.document.querySelector<HTMLButtonElement>("#task-group-cancelled")?.click();
 	expect(gui.select('[data-project-task="task-1"]').textContent).toContain("已取消：重复创建");
@@ -8173,6 +8353,28 @@ const gitReviewSample = {
 	cancelled: false,
 };
 
+test("review confirmation shows the restricted read scope before the user sends a protected diff", async () => {
+	const gui = await workbench(new Map(), { ...imageSnapshot, pending: [] });
+	gui.control(true);
+	const draft = gui.select<HTMLTextAreaElement>("#draft");
+	draft.value = "/review";
+	gui.dispatch(draft, "input");
+	gui.keydown(draft, { key: "Enter" });
+	const preview = gui.commands.findLast(command => command.type === "project.diff")!;
+	gui.reply({
+		commandId: preview.commandId,
+		ok: true,
+		data: {
+			diff: { ...gitPreviewSample, allowContextReads: false, excluded: [{ path: "local.ts", reason: "sensitive" }] },
+		},
+	});
+	await Bun.sleep(0);
+	const panel = gui.select("#git-diff");
+	expect(panel.textContent).toContain("疑似敏感");
+	expect(panel.textContent).toContain("不会额外读取项目文件");
+	expect(gui.commands.some(command => command.type === "project.review")).toBe(false);
+});
+
 test("Git base and file filters are re-previewed before confirming the exact snapshot with a comment", async () => {
 	const gui = await workbench(new Map(), { ...imageSnapshot, pending: [] });
 	gui.control(true);
@@ -8225,8 +8427,26 @@ test("Git base and file filters are re-previewed before confirming the exact sna
 	base.value = "other";
 	gui.dispatch(base, "input");
 	gui.select("#refresh-git-diff").click();
+	expect(gui.commands.filter(c => c.type === "project.diff")).toHaveLength(2);
+	gui.select("#git-scope-cancel").click();
+	expect(gui.select<HTMLInputElement>("#git-base").value).toBe("main");
+	const again = gui.select<HTMLInputElement>("#git-base");
+	again.value = "other";
+	gui.dispatch(again, "input");
+	gui.select("#refresh-git-diff").click();
+	gui.select("#git-scope-keep").click();
+	const kept = gui.commands.findLast(c => c.type === "project.diff")!;
+	expect(kept).toMatchObject({ base: "other", excludedPaths: ["one.ts"] });
+	gui.reply({ commandId: kept.commandId, ok: false, message: "没有该基准" });
+	await Bun.sleep(0);
+	const workspace = gui.select<HTMLInputElement>("#git-base");
+	workspace.value = "";
+	gui.dispatch(workspace, "input");
+	gui.select("#refresh-git-diff").click();
+	gui.select("#git-scope-reset").click();
 	const refresh = gui.commands.findLast(c => c.type === "project.diff")!;
-	expect(refresh).toMatchObject({ base: "other" });
+	expect(refresh).not.toHaveProperty("base");
+	expect(refresh).not.toHaveProperty("excludedPaths");
 	gui.reply({ commandId: refresh.commandId, ok: false, message: "没有该基准" });
 	await Bun.sleep(0);
 	expect(gui.select("#git-diff").textContent).toContain("没有该基准");
@@ -8784,10 +9004,8 @@ test("ordinary chat leaves linked tasks queued and an explicit task start activa
 	const stageWrites = gui.commands.filter(
 		command => command.type === "project.apply" && command.command.type === "stage",
 	);
-	expect(stageWrites).toHaveLength(1);
-	expect(stageWrites[0]).toMatchObject({
-		command: { type: "stage", taskId: "task-a", stage: "active" },
-	});
+	expect(stageWrites).toHaveLength(0);
+	expect(start).toMatchObject({taskStart:{taskId:"task-a",requestId:start.commandId}});
 	const updated = {
 		...project,
 		revision: 2,
@@ -8795,7 +9013,7 @@ test("ordinary chat leaves linked tasks queued and an explicit task start activa
 	};
 	gui.reply({
 		ok: true,
-		commandId: stageWrites[0]!.commandId,
+		commandId:gui.commands.findLast(c=>c.type==="project.read")!.commandId,
 		data: { project: updated },
 	});
 	await Bun.sleep(0);
@@ -8804,7 +9022,7 @@ test("ordinary chat leaves linked tasks queued and an explicit task start activa
 	await Bun.sleep(0);
 	expect(
 		gui.commands.filter(command => command.type === "project.apply" && command.command.type === "stage"),
-	).toHaveLength(1);
+	).toHaveLength(0);
 	openProjectPanel(gui);
 	expect(gui.select('[data-project-task="task-a"] .badge').textContent).toBe("执行中");
 	expect(gui.select('[data-project-task="task-b"] .badge').textContent).toBe("待发送");
@@ -9084,8 +9302,8 @@ test("task start binds titles with markdown and special characters without marku
 	const stages = gui.commands.filter(
 		command => command.type === "project.apply" && command.command.type === "stage",
 	);
-	expect(stages).toHaveLength(1);
-	expect(stages[0]).toMatchObject({ command: { type: "stage", taskId: "task-special", stage: "active" } });
+	expect(stages).toHaveLength(0);
+	expect(submit).toMatchObject({taskStart:{taskId:"task-special",requestId:submit.commandId}});
 });
 
 test("duplicate task titles bind the numbered brief to the clicked task only", async () => {
@@ -9116,8 +9334,8 @@ test("duplicate task titles bind the numbered brief to the clicked task only", a
 	const stages = gui.commands.filter(
 		command => command.type === "project.apply" && command.command.type === "stage",
 	);
-	expect(stages).toHaveLength(1);
-	expect(stages[0]).toMatchObject({ command: { type: "stage", taskId: "task-b", stage: "active" } });
+	expect(stages).toHaveLength(0);
+	expect(submit).toMatchObject({taskStart:{taskId:"task-b",requestId:submit.commandId}});
 });
 
 test("a steering message in a running session never activates a queued task", async () => {
@@ -9411,11 +9629,112 @@ test("parked preview keeps both versions if another client changed the target dr
 	expect(gui.commands.some(command => command.type === "ui.save")).toBe(false);
 });
 
+test("terminal review expires across panel switches, mode changes, directory changes and control handoffs", async () => {
+	const runtime = { ...imageSnapshot.runtime!, permissions: "manual" as const, terminalRevision: 2, jobs: [job] };
+	const gui = await workbench(new Map(), { ...imageSnapshot, pending: [], runtime, project: projectFixture });
+	gui.control(true);
+	gui.select("#open-job-logs").click();
+	const field = gui.select<HTMLTextAreaElement>("#terminal-command");
+	field.value = "echo confirm-once";
+	gui.dispatch(field, "input");
+	const run = () => gui.select("#terminal-run").click();
+	const starts = () => gui.commands.filter(c => c.type === "terminal.run");
+	run();
+	gui.select("#close-panel").click();
+	gui.select("#open-job-logs").click();
+	run();
+	expect(starts()).toHaveLength(0);
+	gui.select("#project-capsule").click();
+	expect(gui.document.querySelector("#terminal-run")).toBeNull();
+	gui.select("#open-job-logs").click();
+	run();
+	expect(starts()).toHaveLength(0);
+	gui.emit("runtime", { ...runtime, permissions: "full", terminalRevision: 3 });
+	run();
+	expect(starts()).toHaveLength(0);
+	gui.emit("runtime", { ...runtime, terminalRevision: 4 });
+	run();
+	expect(starts()).toHaveLength(0);
+	gui.emit("runtime", { ...runtime, plan: true, terminalRevision: 5 });
+	expect(gui.select<HTMLButtonElement>("#terminal-run").disabled).toBe(true);
+	gui.emit("runtime", { ...runtime, terminalRevision: 6 });
+	run();
+	expect(starts()).toHaveLength(0);
+	gui.control(false);
+	gui.control(true);
+	run();
+	expect(starts()).toHaveLength(0);
+	gui.emit("snapshot", {
+		...imageSnapshot,
+		pending: [],
+		cursor: 8,
+		workspace: { ...imageSnapshot.workspace, cwd: "/other" },
+		runtime: { ...runtime, terminalRevision: 6 },
+	});
+	run();
+	expect(starts()).toHaveLength(0);
+	expect(gui.select(".user-terminal").textContent).toContain("/other");
+	run();
+	expect(starts()).toHaveLength(1);
+	expect(starts()[0]).toMatchObject({
+		command: "echo confirm-once",
+		permissions: "manual",
+		cwd: "/other",
+		terminalRevision: 6,
+		target: scope,
+	});
+});
+
+test("terminal input pauses in plan mode and explicit reconfirmation never transmits the unsent line", async () => {
+	const interactive = { ...job, interactive: true, inputState: "ready" as const };
+	const runtime = { ...imageSnapshot.runtime!, terminalRevision: 5, jobs: [interactive] };
+	const gui = await workbench(new Map(), { ...imageSnapshot, pending: [], runtime });
+	gui.control(true);
+	gui.select("#open-job-logs").click();
+	gui.select("[data-job-output]").click();
+	gui.reply({ commandId: gui.commands.at(-1)!.commandId, ok: true, data: { text: "prompt", cursor: 6 } });
+	await Bun.sleep(0);
+	const line = gui.select<HTMLInputElement>("#terminal-input");
+	line.value = "未发送";
+	gui.dispatch(line, "input");
+	expect(gui.select("#terminal-permission-warning").textContent).toContain("停止向旧进程输入");
+	gui.emit("runtime", { ...runtime, plan: true, terminalRevision: 6 });
+	expect(gui.select<HTMLInputElement>("#terminal-input").disabled).toBe(true);
+	expect(gui.select<HTMLButtonElement>("#terminal-send").disabled).toBe(true);
+	expect(gui.select<HTMLButtonElement>("[data-job-stop]").disabled).toBe(false);
+	gui.keydown(line, { key: "Enter" });
+	gui.emit("runtime", { ...runtime, terminalRevision: 7, jobs: [{ ...interactive, inputState: "confirm" }] });
+	expect(gui.select<HTMLButtonElement>("#terminal-send").disabled).toBe(true);
+	gui.select("#terminal-resume-input").click();
+	const resume = gui.commands.at(-1)!;
+	expect(resume).toMatchObject({
+		type: "terminal.resumeInput",
+		target: scope,
+		jobId: job.id,
+		terminalRevision: 7,
+		confirmed: true,
+	});
+	expect(resume).not.toHaveProperty("line");
+	gui.reply({ commandId: resume.commandId, ok: true });
+	await Bun.sleep(0);
+	gui.emit("runtime", { ...runtime, terminalRevision: 7 });
+	expect(gui.select<HTMLInputElement>("#terminal-input").value).toBe("未发送");
+	expect(gui.select<HTMLButtonElement>("#terminal-send").disabled).toBe(false);
+	gui.emit("runtime", { ...runtime, terminalRevision: 8, jobs: [{ ...interactive, inputState: "revoked" }] });
+	expect(gui.select<HTMLButtonElement>("#terminal-send").disabled).toBe(true);
+	expect(gui.document.querySelector("#terminal-resume-input")).toBeNull();
+	expect(gui.commands.some(c => c.type === "terminal.run" || c.type === "terminal.input")).toBe(false);
+});
+
 test("terminal log refreshes output without dropping a typed line or unexpectedly starting commands", async () => {
 	const gui = await workbench(new Map(), {
 		...imageSnapshot,
 		pending: [],
-		runtime: { ...imageSnapshot.runtime!, jobs: [{ ...job, interactive: true }] },
+		runtime: {
+			...imageSnapshot.runtime!,
+			terminalRevision: 1,
+			jobs: [{ ...job, interactive: true, inputState: "ready" }],
+		},
 	});
 	gui.control(true);
 	gui.select("#open-job-logs").click();
@@ -9433,6 +9752,240 @@ test("terminal log refreshes output without dropping a typed line or unexpectedl
 	expect(gui.select("#terminal-output").textContent).toBe("prompt>");
 	expect(gui.select<HTMLInputElement>("#terminal-input").value).toBe("hello");
 	gui.select("#terminal-send").click();
-	expect(gui.commands.at(-1)).toMatchObject({ type: "terminal.input", jobId: job.id, line: "hello", target: scope });
+	expect(gui.commands.at(-1)).toMatchObject({
+		type: "terminal.input",
+		jobId: job.id,
+		line: "hello",
+		terminalRevision: 1,
+		target: scope,
+	});
 	expect(gui.commands.some(c => c.type === "terminal.run")).toBe(false);
+});
+
+test("task edit draft remains copyable through takeover and cannot overwrite a changed server title", async () => {
+	const gui = await workbench(new Map(), { ...snapshot, pending: [], project: projectFixture });
+	gui.control(true);
+	const initial = gui.commands.findLast(item => item.type === "project.read");
+	if (initial) gui.reply({ commandId: initial.commandId, ok: true, data: { project: projectFixture } });
+	gui.select("#project-capsule").click();
+	gui.select('.project-panel [data-task-view="task-1"]').click();
+	gui.select('[data-action="edit"]').click();
+	const title = gui.select<HTMLInputElement>("#task-form-title");
+	title.value = "本页修订";
+	gui.dispatch(title, "input");
+	gui.control(false);
+	expect(gui.select<HTMLInputElement>("#task-form-title").hasAttribute("readonly")).toBe(true);
+	expect(gui.select<HTMLInputElement>("#task-form-title").value).toBe("本页修订");
+	gui.control(true);
+	gui.dispatch(gui.select("#task-form"), "submit");
+	expect(gui.commands.some(item => item.type === "project.apply")).toBe(false);
+	const read = gui.commands.findLast(item => item.type === "project.read")!;
+	expect(read.commandId).not.toBe(initial?.commandId);
+	const latest = { ...projectFixture, revision: 9, tasks: [{ ...projectTask, revision: 4, title: "远端修订" }] };
+	gui.reply({ commandId: read.commandId, ok: true, data: { project: latest } });
+	await Bun.sleep(0);
+	const comparison = gui.select("[data-task-form-conflict]");
+	expect(comparison.textContent).toContain("远端修订");
+	expect(comparison.textContent).toContain("本页修订");
+	gui.dispatch(gui.select("#task-form"), "submit");
+	expect(gui.commands.some(item => item.type === "project.apply")).toBe(false);
+	gui.select("[data-task-version=local]").click();
+	expect(gui.select<HTMLInputElement>("#task-form-title").value).toBe("本页修订");
+	expect(gui.commands.some(item => item.type === "project.apply")).toBe(false);
+	gui.dispatch(gui.select("#task-form"), "submit");
+	expect(gui.commands.filter(item => item.type === "project.apply")).toHaveLength(1);
+	expect(gui.commands.at(-1)).toMatchObject({
+		type: "project.apply",
+		expectedRevision: 9,
+		command: { type: "update", taskId: "task-1", title: "本页修订" },
+	});
+});
+
+test("task board opens the chosen task read-only without linking or dispatching and returns to its row", async () => {
+	const gui = await workbench(new Map(), { ...snapshot, pending: [], project: projectFixture }, { trackFocus: true });
+	gui.control(false);
+	gui.select("#project-capsule").click();
+	const row = gui.select<HTMLButtonElement>('.project-panel [data-task-view="task-2"]');
+	const before = gui.commands.length;
+	row.click();
+	const detail = gui.select(".project-panel[data-task-page=detail] [data-task-detail]");
+	expect(detail.textContent).toContain("等外部服务");
+	expect(detail.textContent).toContain("服务维护");
+	expect(gui.document.querySelector("[data-task-detail] [data-action=link]")).toBeNull();
+	gui.select("#all-tasks").click();
+	expect(gui.select(".project-panel").getAttribute("data-task-page")).toBe("list");
+	expect(gui.focused.at(-1)).toBe(row.id);
+	expect(gui.commands.slice(before).filter(command => command.type !== "ui.save")).toEqual([]);
+});
+
+test("a saved project panel view opens the tasks detail and invalid links fall back to the list", async () => {
+	const saved = {
+		v: 1 as const,
+		revision: 1,
+		view: { panel: "project" as const, taskId: "task-1" },
+		drafts: [],
+		updatedAt: 1,
+	};
+	const gui = await workbench(new Map(), {
+		...snapshot,
+		cursor: 2,
+		pending: [],
+		project: projectFixture,
+		ui: saved,
+	});
+	const panel = gui.select<HTMLElement>(".project-panel");
+	expect(panel.dataset.mainView).toBe("tasks");
+	expect(panel.dataset.taskPage).toBe("detail");
+	expect(panel.dataset.panelView).toBe("project");
+	expect(panel.textContent).toContain("联调验收");
+	expect(gui.select<HTMLElement>(".workbench").dataset.mainView).toBe("tasks");
+
+	const invalid = await workbench(new Map(), {
+		...snapshot,
+		cursor: 2,
+		pending: [],
+		project: projectFixture,
+		ui: { ...saved, view: { panel: "project" as const, taskId: "missing" } },
+	});
+	const fallback = invalid.select<HTMLElement>(".project-panel");
+	expect(fallback.dataset.mainView).toBe("tasks");
+	expect(fallback.dataset.taskPage).toBe("list");
+	expect(fallback.querySelector("[data-task-route-notice]")?.textContent).toContain("missing");
+	expect(fallback.textContent).toContain("当前项目任务列表");
+	expect(fallback.textContent).toContain("联调验收");
+});
+
+test("re-enabling tasks starts a new read and discards the reply from before the switch", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	const first = gui.commands.findLast(command => command.type === "project.read")!;
+	for (const [cursor, projectTasks] of [[2, false], [3, true]] as const) {
+		gui.emit("snapshot", { ...snapshot, cursor, workspace: { ...snapshot.workspace, projectTasks } });
+	}
+	const current = gui.commands.findLast(command => command.type === "project.read")!;
+	expect(current.commandId).not.toBe(first.commandId);
+	gui.reply({ commandId: current.commandId, ok: true, data: { project: projectFixture } });
+	gui.reply({ commandId: first.commandId, ok: true, data: { project: { ...projectFixture, revision: 9, tasks: [] } } });
+	gui.select("#project-capsule").click();
+	expect(gui.select(".project-panel").textContent).toContain(projectTask.title);
+});
+
+test("turning the project-task switch off hides entries and stops daily reads while keeping drafts and approvals", async () => {
+	const gui = await workbench();
+	gui.control(true);
+	gui.emit("snapshot", {
+		...snapshot,
+		cursor: 2,
+		project: projectFixture,
+		workspace: { ...snapshot.workspace, projectTasks: true },
+	});
+	const draft = gui.select<HTMLTextAreaElement>("#draft");
+	draft.value = "保留的草稿";
+	gui.dispatch(draft, "input");
+	expect(gui.document.querySelector("#project-capsule")).toBeTruthy();
+	expect(gui.document.querySelector("[data-panel=project]")).toBeNull();
+
+	gui.select("[data-panel=runtime]").click();
+	const read = gui.commands.findLast(command => command.type === "settings.read")!;
+	const settings = { approval: "manual", searchLimit: 5, answerUi: "auto", projectTasks: true, revision: "1" };
+	gui.reply({ commandId: read.commandId, ok: true, data: { settings } });
+	await Bun.sleep(0);
+	const toggle = gui.select<HTMLInputElement & { checked: boolean }>("#settings-project-tasks");
+	expect(toggle.hasAttribute("checked")).toBe(true);
+	toggle.checked = false;
+	gui.dispatch(toggle, "change");
+	gui.dispatch(gui.select("#workbench-settings-form"), "submit");
+	const save = gui.commands.findLast(command => command.type === "settings.save")!;
+	expect(save).toMatchObject({ values: { projectTasks: false } });
+	const readsBefore = gui.commands.filter(command => command.type === "project.read").length;
+	gui.reply({
+		commandId: save.commandId,
+		ok: true,
+		data: { settings: { ...settings, projectTasks: false, revision: "2" } },
+	});
+	await Bun.sleep(0);
+	expect(gui.document.querySelector("#open-panel-project")).toBeNull();
+	expect(gui.document.querySelector("#project-capsule")).toBeNull();
+	expect(gui.document.querySelectorAll("[data-panel=project]")).toHaveLength(0);
+
+	gui.emit("snapshot", {
+		...snapshot,
+		cursor: 3,
+		ui: undefined,
+		workspace: { ...snapshot.workspace, projectTasks: false },
+		runtime: { ...snapshot.runtime!, jobs: [] },
+	});
+	await Bun.sleep(0);
+	expect(gui.commands.filter(command => command.type === "project.read").length).toBe(readsBefore);
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("保留的草稿");
+	expect(gui.document.querySelector(".interaction")).toBeTruthy();
+	expect(gui.document.querySelectorAll("[data-panel=project]")).toHaveLength(0);
+
+	const toggleAgain = gui.select<HTMLInputElement & { checked: boolean }>("#settings-project-tasks");
+	expect(toggleAgain.hasAttribute("checked")).toBe(false);
+	toggleAgain.checked = true;
+	gui.dispatch(toggleAgain, "change");
+	gui.dispatch(gui.select("#workbench-settings-form"), "submit");
+	const saveAgain = gui.commands.findLast(command => command.type === "settings.save")!;
+	expect(saveAgain).toMatchObject({ values: { projectTasks: true } });
+	gui.reply({
+		commandId: saveAgain.commandId,
+		ok: true,
+		data: { settings: { ...settings, projectTasks: true, revision: "3" } },
+	});
+	await Bun.sleep(0);
+	const reread = gui.commands.findLast(command => command.type === "project.read")!;
+	expect(reread).toBeTruthy();
+	gui.reply({ commandId: reread.commandId, ok: true, data: { project: projectFixture } });
+	expect(gui.document.querySelector("#project-capsule")).toBeTruthy();
+	expect(gui.document.querySelector("[data-panel=project]")).toBeNull();
+	expect(gui.select<HTMLTextAreaElement>("#draft").value).toBe("保留的草稿");
+});
+
+test("a task source preview returns to the same task with its scroll position and opener focus", async () => {
+	const task = {
+		...projectTask,
+		fragments: [{ session: linkedSession, sourceId: "src-1", role: "assistant" as const, snippet: "来源摘要", at: 1 }],
+	};
+	const project = { ...projectFixture, tasks: [task] };
+	const gui = await workbench(
+		new Map(),
+		{
+			...snapshot,
+			cursor: 2,
+			pending: [],
+			project,
+			ui: {
+				v: 1,
+				revision: 1,
+				view: { panel: "project" as const, taskId: "task-1" },
+				drafts: [],
+				updatedAt: 1,
+			},
+		},
+		{ trackFocus: true },
+	);
+	gui.control(true);
+	const panel = gui.select<HTMLElement & { scrollTop: number }>(".project-panel");
+	panel.scrollTop = 240;
+	const fragmentButton = gui.select<HTMLButtonElement>("[data-open-fragment]");
+	const fragmentId = fragmentButton.id;
+	fragmentButton.click();
+	const read = gui.commands.findLast(command => command.type === "sessions.read")!;
+	gui.reply({
+		commandId: read.commandId,
+		ok: true,
+		data: { page: { session: linkedSession, entries: [] } },
+	});
+	await Bun.sleep(0);
+	expect(gui.document.querySelector(".preview-overlay")).toBeTruthy();
+	gui.select("#close-preview").click();
+	const restored = gui.select<HTMLElement & { scrollTop: number }>(".project-panel");
+	expect(restored.dataset.taskId).toBe("task-1");
+	expect(restored.dataset.taskPage).toBe("detail");
+	expect(restored.scrollTop).toBe(240);
+	expect(gui.focused.at(-1)).toBe(fragmentId);
+
+	gui.select("#all-tasks").click();
+	expect(gui.select<HTMLElement>(".project-panel").dataset.taskPage).toBe("list");
 });

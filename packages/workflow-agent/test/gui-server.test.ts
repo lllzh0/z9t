@@ -32,6 +32,25 @@ const snapshot: GuiSnapshot = {
 	pending: [],
 };
 
+class HostGate {
+	readonly #entered = Promise.withResolvers<void>();
+	readonly #released = Promise.withResolvers<void>();
+
+	readonly entered = this.#entered.promise;
+
+	enter(): void {
+		this.#entered.resolve();
+	}
+
+	async wait(): Promise<void> {
+		await this.#released.promise;
+	}
+
+	release(): void {
+		this.#released.resolve();
+	}
+}
+
 class FakeWorker implements GuiWorkerHandle {
 	readonly #listeners = new Set<(event: GuiEvent) => void>();
 	commands: GuiCommand[] = [];
@@ -45,17 +64,23 @@ class FakeWorker implements GuiWorkerHandle {
 	snapshotHook?: () => void;
 	refreshCalls: (string | undefined)[] = [];
 	logoutCalls: string[] = [];
-	logoutDelayMs = 0;
-	refreshDelayMs = 0;
+	logoutGate?: HostGate;
+	refreshGate?: HostGate;
 
 	async refreshModels(provider?: string): Promise<void> {
 		this.refreshCalls.push(provider);
-		if (this.refreshDelayMs) await Bun.sleep(this.refreshDelayMs);
+		if (this.refreshGate) {
+			this.refreshGate.enter();
+			await this.refreshGate.wait();
+		}
 	}
 
 	async logoutProvider(provider: string): Promise<ModelLogoutResultWire> {
 		this.logoutCalls.push(provider);
-		if (this.logoutDelayMs) await Bun.sleep(this.logoutDelayMs);
+		if (this.logoutGate) {
+			this.logoutGate.enter();
+			await this.logoutGate.wait();
+		}
 		return { provider, removed: 1, currentAvailable: false };
 	}
 
@@ -621,7 +646,7 @@ test("read-only windows may issue workspace reads but no mutation; takeover rest
 			expect(worker.commands).toHaveLength(1);
 
 			second.socket.send(JSON.stringify({ type: "takeControl" }));
-			expect((await second.next(frame => frame.type === "hello" && frame.control === true)).control).toBe(true);
+			const controller = await second.next(frame => frame.type === "hello" && frame.control === true);
 			expect((await first.next(frame => frame.type === "hello")).control).toBe(false);
 
 			// Losing the lease does not revoke workspace reads, but it revokes
@@ -634,6 +659,37 @@ test("read-only windows may issue workspace reads but no mutation; takeover rest
 			second.socket.send(JSON.stringify({ type: "command", command: { ...mutation, commandId: "mutation-3" } }));
 			expect((await second.next(frame => frame.type === "result")).result).toMatchObject({ ok: true });
 			expect(worker.commands.map(command => command.type)).toEqual(["sessions.list", "sessions.list", "sessions.new"]);
+
+			const terminal = {
+				v: 1,
+				type: "terminal.run",
+				commandId: "stale-review",
+				controllerId: "controller-mutation",
+				target: {
+					kind: "runtime",
+					projectId: "project-1",
+					presetId: "default",
+					sessionId: "session-1",
+					generation: 1,
+				},
+				command: "echo test",
+				permissions: "manual",
+				terminalRevision: 1,
+				cwd: "/fixture",
+				confirmed: true,
+			} as const;
+			second.socket.send(JSON.stringify({ type: "command", command: terminal, controlToken: "previous-lease" }));
+			expect(await second.next(frame => frame.type === "error" || frame.type === "result")).toMatchObject({
+				type: "error",
+				code: "stale_control",
+				commandId: terminal.commandId,
+			});
+			expect(worker.commands.some(item => item.type === "terminal.run")).toBe(false);
+			second.socket.send(
+				JSON.stringify({ type: "command", command: terminal, controlToken: controller.controlToken }),
+			);
+			expect((await second.next(frame => frame.type === "result")).result).toMatchObject({ ok: true });
+			expect(worker.commands.at(-1)).toEqual(terminal);
 
 			second.socket.send(JSON.stringify({ type: "command", command: { ...read, type: "unknown" } }));
 			expect(await second.next(frame => frame.type === "error")).toMatchObject({
@@ -1185,18 +1241,26 @@ test("a running workbench adds a provider, logs out with confirmation and keeps 
 
 		// Log out the current provider after confirmation, and serialize a
 		// concurrent login until the destructive operation settles.
-		worker.logoutDelayMs = 30;
-		const logoutPending = request(token, { action: "logout", provider: "fixture-b" }, controlToken).then(
-			response => response.json(),
-		);
-		await Bun.sleep(5);
-		expect(
-			(await request(token, { action: "start", provider: "fixture-b", manage: true }, controlToken)).status,
-		).toBe(409);
-		const logout = (await logoutPending) as { message: string };
-		worker.logoutDelayMs = 0;
-		expect(logout.message).toContain("已退出");
+		const logoutGate = new HostGate();
+		worker.logoutGate = logoutGate;
+		try {
+			const logoutPending = request(token, { action: "logout", provider: "fixture-b" }, controlToken).then(
+				response => response.json(),
+			);
+			await logoutGate.entered;
+			expect(
+				(await request(token, { action: "start", provider: "fixture-b", manage: true }, controlToken)).status,
+			).toBe(409);
+			expect(signIns).toBe(2);
+			logoutGate.release();
+			const logout = (await logoutPending) as { message: string };
+			expect(logout.message).toContain("已退出");
+		} finally {
+			logoutGate.release();
+			worker.logoutGate = undefined;
+		}
 		expect(worker.logoutCalls).toEqual(["fixture-b"]);
+		expect(signIns).toBe(2);
 		// Account changes never issue draft, preset or session mutations.
 		expect(worker.commands).toEqual([]);
 
@@ -1357,13 +1421,23 @@ test("a reconnect and the explicit refresh action pick up external CLI credentia
 		expect(reloads).toBe(beforeRefresh + 1);
 
 		// A refresh in flight blocks logout until it settles.
-		worker.refreshDelayMs = 40;
-		const pendingRefresh = request(token, { action: "refresh" }, controlToken).then(response => response.status);
-		await Bun.sleep(5);
-		expect((await request(token, { action: "logout", provider: "fixture-b" }, controlToken)).status).toBe(409);
-		expect(await pendingRefresh).toBe(200);
-		worker.refreshDelayMs = 0;
+		const refreshGate = new HostGate();
+		worker.refreshGate = refreshGate;
+		try {
+			const pendingRefresh = request(token, { action: "refresh" }, controlToken).then(
+				response => response.status,
+			);
+			await refreshGate.entered;
+			expect((await request(token, { action: "logout", provider: "fixture-b" }, controlToken)).status).toBe(409);
+			expect(worker.logoutCalls).toEqual([]);
+			refreshGate.release();
+			expect(await pendingRefresh).toBe(200);
+		} finally {
+			refreshGate.release();
+			worker.refreshGate = undefined;
+		}
 		expect(worker.refreshCalls).toEqual([undefined, undefined]);
+		expect(worker.logoutCalls).toEqual([]);
 	} finally {
 		client?.close();
 		await server.stop();

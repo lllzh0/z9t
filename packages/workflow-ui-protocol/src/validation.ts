@@ -12,7 +12,6 @@ import {
 	MAX_INTERACTION_OPTIONS,
 	MAX_INTERACTION_TITLE_CHARS,
 	MAX_SESSION_TITLE_CHARS,
-	MAX_TASK_NEXT_STEP_CHARS,
 	MAX_IMAGE_ATTACHMENTS,
 	MAX_IMAGE_ATTACHMENT_BYTES,
 	MAX_IMAGE_ATTACHMENT_TOTAL_BYTES,
@@ -29,6 +28,7 @@ import {
 	type UiStateUpdateWire,
 } from "./protocol";
 
+import { MAX_TASK_NEXT_STEP_CHARS } from "@z9t/tasks-core";
 import { MAX_PROJECT_MEMORY_CHARS, PROJECT_MEMORY_MODES } from "./project-memory";
 import { UI_MODES } from "./intelligent-ui/contract";
 import { MAX_PERSONAL_MEMORY_CHARS, PERSONAL_MEMORY_KINDS } from "./personal-memory";
@@ -482,7 +482,6 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 		case "sessions.list":
 		case "resources.read":
 		case "traces.list":
-		case "project.read":
 		case "settings.read":
 		case "memory.read":
 		case "ui.read":
@@ -490,19 +489,64 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 		case "jobs.list":
 		case "sessions.new":
 			requireTarget(input, "workspace");
+			if(type==="sessions.new"&&input.reviewTask!==undefined){
+				const review=input.reviewTask;
+				if(!isObject(review))fail("bad_field","reviewTask","请明确指定任务和执行");
+				requireString(review,"taskId","reviewTask",MAX_ID_CHARS);
+				requireString(review,"runId","reviewTask",MAX_ID_CHARS);
+				requireNonNegativeInteger(review,"expectedRevision","reviewTask");
+			}
 			break;
 		case "terminal.run": {
 			requireTarget(input, "runtime");
-			requireOnlyKeys(input, ["v", "type", "commandId", "controllerId", "target", "command", "confirmed"], "");
+			requireOnlyKeys(
+				input,
+				[
+					"v",
+					"type",
+					"commandId",
+					"controllerId",
+					"target",
+					"command",
+					"confirmed",
+					"cwd",
+					"permissions",
+					"terminalRevision",
+				],
+				"",
+			);
+			requireString(input, "cwd", "", MAX_WORKSPACE_PATH_CHARS);
+			requireEnum(input, "permissions", "", ["manual", "auto", "full"] satisfies ApprovalMode[]);
+			requireNonNegativeInteger(input, "terminalRevision", "");
 			const text = requireText(input, "command", "", 16000);
 			if (CHAT_UNSAFE_CHARS.test(text) || /\r/.test(text)) fail("bad_field", "command", "命令含不可显示的字符");
 			if (input.confirmed !== true) fail("bad_field", "confirmed", "请核对命令后再执行");
 			break;
 		}
+		case "terminal.resumeInput":
 		case "terminal.input": {
 			requireTarget(input, "runtime");
-			requireOnlyKeys(input, ["v", "type", "commandId", "controllerId", "target", "jobId", "line"], "");
+			const resume = input.type === "terminal.resumeInput";
+			requireOnlyKeys(
+				input,
+				[
+					"v",
+					"type",
+					"commandId",
+					"controllerId",
+					"target",
+					"jobId",
+					"terminalRevision",
+					resume ? "confirmed" : "line",
+				],
+				"",
+			);
+			requireNonNegativeInteger(input, "terminalRevision", "");
 			requireString(input, "jobId", "", MAX_ID_CHARS);
+			if (resume) {
+				if (input.confirmed !== true) fail("bad_field", "confirmed", "请确认恢复原进程输入");
+				break;
+			}
 			const line = requireBoundedText(input, "line", "", 4096);
 			if (CHAT_UNSAFE_CHARS.test(line) || /[\r\n]/.test(line)) fail("bad_field", "line", "每次只能输入一行");
 			break;
@@ -641,18 +685,37 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 			requireString(input, "revision", "", MAX_ID_CHARS);
 			const values = input.values;
 			if (!isObject(values)) fail("bad_field", "values", "缺少设置值");
-			requireOnlyKeys(values, ["approval", "searchLimit", "answerUi"], "values");
+			requireOnlyKeys(values, ["approval", "searchLimit", "answerUi", "projectTasks"], "values");
 			requireEnum(values, "approval", "values", ["manual", "auto"]);
 			const limit = values.searchLimit;
 			if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 10)
 				fail("bad_field", "values.searchLimit", "搜索结果数须为 1 到 10 的整数");
 			if (values.answerUi !== undefined) requireEnum(values, "answerUi", "values", UI_MODES);
+			if (values.projectTasks !== undefined && typeof values.projectTasks !== "boolean")
+				fail("bad_field", "values.projectTasks", "projectTasks 必须是布尔值");
+			break;
+		}
+		case "project.read": {
+			requireTarget(input,"workspace");
+			if(input.brief!==undefined){
+				if(!isObject(input.brief)||!isObject(input.brief.session))fail("bad_field","brief","任务说明需要明确的目标会话");
+				requireString(input.brief,"taskId","brief",MAX_ID_CHARS);
+				requireString(input.brief.session,"presetId","brief.session",MAX_ID_CHARS);
+				requireString(input.brief.session,"sessionId","brief.session",MAX_ID_CHARS);
+			}
 			break;
 		}
 		case "project.apply":
 			requireTarget(input, "workspace");
 			requireNonNegativeInteger(input, "expectedRevision", "");
-			parseProjectApplyCommand(input.command);
+			if (isObject(input.command) && input.command.type === "reconcileRun") {
+				const check = input.command;
+				requireString(check, "taskId", "command", MAX_ID_CHARS);
+				requireString(check, "requestId", "command", MAX_ID_CHARS);
+				requireEnum(check, "observed", "command", ["accepted", "rejected","interrupted"]);
+				requireString(check, "note", "command", 1000);
+				if (check.confirmed !== true) fail("bad_field","command.confirmed","请核对会话并明确确认结果");
+			} else parseProjectApplyCommand(input.command);
 			break;
 		case "memory.apply":
 			requireTarget(input, "workspace");
@@ -767,6 +830,14 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 			break;
 		case "chat.submit": {
 			requireTarget(input, "runtime");
+			if (input.taskStart !== undefined) {
+				const intent = input.taskStart;
+				if (!isObject(intent) || input.delivery !== undefined)
+					fail("bad_field", "taskStart", "只有直接发送允许绑定执行请求");
+				for (const key of ["projectId", "taskId", "requestId"]) requireString(intent, key, "taskStart", MAX_ID_CHARS);
+				requireNonNegativeInteger(intent, "expectedRevision", "taskStart");
+				if(intent.briefStamp!==undefined)requireString(intent,"briefStamp","taskStart",128);
+			}
 			const imageCount = parseImageAttachments(input, "");
 			requireChatText(input, "text", "", MAX_MESSAGE_CHARS, imageCount > 0);
 			if (input.delivery !== undefined) {
@@ -888,6 +959,7 @@ export function parseGuiCommand(input: unknown): GuiCommand {
 			requireTarget(input, "runtime");
 			requireModel(input, "");
 			break;
+		case "plan.submit":
 		case "plan.read":
 		case "plan.execute": {
 			requireTarget(input, "runtime");
@@ -1077,7 +1149,52 @@ export function parseProjectApplyCommand(input: unknown): ProjectApplyCommandWir
 			requireString(fragment, "sourceId", "command.fragment", MAX_ID_CHARS);
 			return { ...input } as ProjectApplyCommandWire;
 		}
+		case "finishReview":
+		case "planRework":{
+			requireString(input,"taskId","command",MAX_ID_CHARS);
+			requireString(input,"reviewId","command",MAX_ID_CHARS);
+			if(type==="finishReview") {
+				requireEnum(input,"verdict","command",["pass","changes","unknown"]);
+				if(!Array.isArray(input.findings)||input.findings.length>120)fail("bad_field","command.findings","发现项格式错误");
+				for(const row of input.findings){
+					if(!isObject(row))fail("bad_field","command.findings","请逐项填写发现");
+					for(const key of ["id","scope","reproduction","expected","actual","evidence","suggestion"])requireString(row,key,"finding",MAX_TEXT_CHARS);
+					requireStringList(row.criterionIds,"finding.criterionIds");
+					requireEnum(row,"kind","finding",["existing","new","unknown"]);
+				}
+			}else{
+				const selection=input.selection;
+				if(!isObject(selection)||!Array.isArray(selection.discoveries)||selection.discoveries.length>120)fail("bad_field","command.selection","返工范围无效");
+				requireStringList(selection.findings,"selection.findings");
+				for(const row of selection.discoveries){
+					if(!isObject(row))fail("bad_field","selection.discoveries","请核对新增项");
+					requireString(row,"findingId","selection",MAX_ID_CHARS);
+					requireEnum(row,"action","selection",["include","separate","pending"]);
+				}
+			}
+			return input as ProjectApplyCommandWire;
+		}
+		case "recordCheck":
+			requireString(input,"taskId","command",MAX_ID_CHARS);
+			requireString(input,"runId","command",MAX_ID_CHARS);
+			requireNonNegativeInteger(input,"criteriaVersion","command");
+			requireStringList(input.criterionIds,"command.criterionIds");
+			requireEnum(input,"verdict","command",["pass","fail"]);
+			requireString(input,"summary","command",MAX_TEXT_CHARS);
+			return input as ProjectApplyCommandWire;
 		case "accept":
+			if(input.signOff!==undefined) {
+				const proof=input.signOff;
+				if(!isObject(proof)||proof.confirmed!==true||!Array.isArray(proof.exceptions)||proof.exceptions.length>200)
+					fail("bad_field","command.signOff","签收范围需要用户确认");
+				requireString(proof,"runId","signOff",MAX_ID_CHARS);
+				requireNonNegativeInteger(proof,"criteriaVersion","signOff");
+				for(const row of proof.exceptions){
+					if(!isObject(row))fail("bad_field","command.signOff.exceptions","例外记录格式无效");
+					requireString(row,"criterionId","signOff",MAX_ID_CHARS);
+					requireString(row,"reason","signOff",1000);
+				}
+			}
 			requireString(input, "taskId", "command", MAX_ID_CHARS);
 			if (!isObject(input.evidence)) fail("bad_field", "command.evidence", "验收依据必须是对象");
 			if (input.evidence.kind !== "user") fail("bad_field", "command.evidence.kind", "只有用户验收可以完成任务");

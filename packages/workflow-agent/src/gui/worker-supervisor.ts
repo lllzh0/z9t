@@ -211,6 +211,9 @@ export class GuiWorkerSupervisor implements GuiWorkerHandle {
 		if (
 			command.type !== "chat.submit" &&
 			command.type !== "terminal.run" &&
+			command.type !== "terminal.resumeInput" &&
+			command.type !== "terminal.input" &&
+			command.type !== "plan.submit" &&
 			command.type !== "plan.execute" &&
 			!command.type.startsWith("chat.paused.") &&
 			command.type !== "chat.queue.pause" &&

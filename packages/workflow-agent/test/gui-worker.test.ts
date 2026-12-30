@@ -86,6 +86,71 @@ test(
 );
 
 test(
+	"review removes credential markers from comments and read results even when the patch is harmless",
+	async () => {
+		const f = await fixture();
+		const restoreKey = await setFixtureKey();
+		try {
+			await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+			expect(await Bun.spawn(["git", "init", "-b", "main"], { cwd: f.cwd, stdout: "ignore" }).exited).toBe(0);
+			await Bun.write(path.join(f.cwd, "local.ts"), "PUBLIC_CONTEXT\nsk-FAKE_SECONDARY_TOKEN\n");
+			expect(await Bun.spawn(["git", "add", "."], { cwd: f.cwd, stdout: "ignore" }).exited).toBe(0);
+			expect(
+				await Bun.spawn(
+					[
+						"git",
+						"-c",
+						"user.name=Test",
+						"-c",
+						"user.email=local@example.test",
+						"-c",
+						"commit.gpgsign=false",
+						"commit",
+						"-m",
+						"base",
+					],
+					{ cwd: f.cwd, stdout: "ignore" },
+				).exited,
+			).toBe(0);
+			await Bun.write(path.join(f.cwd, "changed.ts"), "REVIEW_PUBLIC_PATCH\n");
+			f.respond(body =>
+				body.messages.some(message => message.role === "tool")
+					? { text: "DONE" }
+					: { call: { name: "read", arguments: { path: "local.ts" } } },
+			);
+			const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+			try {
+				const { runtime: target } = await client.waitReady();
+				const meta = { v: GUI_PROTOCOL_VERSION, controllerId: "sensitive-review", target } as const;
+				const preview = await client.execute({ ...meta, type: "project.diff", commandId: Bun.randomUUIDv7() });
+				const diff = preview.data?.diff as { id: string; patch: string };
+				expect(diff.patch).toContain("REVIEW_PUBLIC_PATCH");
+				const result = await client.execute({
+					...meta,
+					type: "project.review",
+					snapshotId: diff.id,
+					confirmed: true,
+					commandId: Bun.randomUUIDv7(),
+					comment: "CHECK_FOCUS sk-FAKE_COMMENT_MARKER",
+				});
+				expect(result.ok, result.message).toBe(true);
+				const messages = JSON.stringify(f.requests.map(body => body.messages));
+				expect(messages).toContain("CHECK_FOCUS");
+				expect(messages).toContain("PUBLIC_CONTEXT");
+				expect(messages).not.toContain("FAKE_SECONDARY_TOKEN");
+				expect(messages).not.toContain("FAKE_COMMENT_MARKER");
+			} finally {
+				await client.close();
+			}
+		} finally {
+			restoreKey();
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
 	"committed branch changes can be reviewed by path and history reopens without another request",
 	async () => {
 		const f = await fixture();
@@ -1900,6 +1965,58 @@ test(
 	HOST_TEST_TIMEOUT * 3,
 );
 
+async function holdWindowsFileHandle(target: string): Promise<() => Promise<void>> {
+	const escaped = target.replaceAll("'", "''");
+	const script = [
+		`$stream = [System.IO.File]::Open('${escaped}', [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)`,
+		"[Console]::Out.WriteLine('OPENED')",
+		"[Console]::Out.Flush()",
+		"[void][Console]::In.ReadLine()",
+		"$stream.Dispose()",
+	].join("; ");
+	const child = Bun.spawn(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], {
+		stdin: "pipe",
+		stdout: "pipe",
+		stderr: "pipe",
+		windowsHide: true,
+	});
+	const reader = child.stdout.getReader();
+	const decoder = new TextDecoder();
+	let output = "";
+	const deadline = Date.now() + 15_000;
+	try {
+		while (!output.includes("OPENED")) {
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) throw new Error("等待 Windows 文件句柄就绪超时");
+			const chunk = await Promise.race([reader.read(), Bun.sleep(remaining).then(() => null)]);
+			if (!chunk) throw new Error("等待 Windows 文件句柄就绪超时");
+			if (chunk.done) {
+				const failure = await new Response(child.stderr).text();
+				throw new Error(`Windows 文件句柄进程提前退出：${failure.trim()}`);
+			}
+			output += decoder.decode(chunk.value, { stream: true });
+		}
+	} catch (error) {
+		child.kill();
+		await child.exited.catch(() => undefined);
+		throw error;
+	}
+	reader.releaseLock();
+	let released = false;
+	return async () => {
+		if (released) return;
+		released = true;
+		child.stdin.write("release\n");
+		const ending = child.stdin.end();
+		if (typeof ending !== "number") await ending.catch(() => undefined);
+		const stopped = await Promise.race([child.exited.then(() => true), Bun.sleep(5_000).then(() => false)]);
+		if (!stopped) {
+			child.kill();
+			await child.exited.catch(() => undefined);
+		}
+	};
+}
+
 test(
 	"a failed artifact removal still purges drafts, side chats and state and reports the residue",
 	async () => {
@@ -1910,6 +2027,7 @@ test(
 		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
 		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
 		let artifacts: string | undefined;
+		let releaseArtifactsHandle: (() => Promise<void>) | undefined;
 		try {
 			const scope = await client.waitReady();
 			const projectId = scope.workspace.projectId;
@@ -1956,8 +2074,13 @@ test(
 			const staleBackup = path.join(sourceSessionDir, `${sourceFile}.123456.bak`);
 			await Bun.write(staleBackup, "STALE_SESSION_BACKUP");
 			await fs.mkdir(artifacts, { recursive: true });
-			await Bun.write(path.join(artifacts, "image.bin"), "ATTACHMENT_SECRET");
-			await fs.chmod(artifacts, 0o500);
+			const artifactImage = path.join(artifacts, "image.bin");
+			await Bun.write(artifactImage, "ATTACHMENT_SECRET");
+			if (process.platform === "win32") {
+				releaseArtifactsHandle = await holdWindowsFileHandle(artifactImage);
+			} else {
+				await fs.chmod(artifacts, 0o500);
+			}
 
 			const deleted = await command({
 				type: "sessions.organize",
@@ -1969,7 +2092,7 @@ test(
 			expect(deleted.ok).toBe(false);
 			expect(deleted.message).toContain("会话删除未完成");
 			expect(deleted.message).toContain(artifacts);
-			expect(await Bun.file(path.join(artifacts, "image.bin")).exists()).toBe(true);
+			expect(await Bun.file(artifactImage).exists()).toBe(true);
 
 			const ui = await command({ type: "ui.read" });
 			const drafts = (ui.data as { ui: { drafts: { key: SessionKey }[] } }).ui.drafts;
@@ -1980,8 +2103,9 @@ test(
 			// worker cleanup must still remove the stale backup copy.
 			expect(await Bun.file(staleBackup).exists()).toBe(false);
 		} finally {
+			await releaseArtifactsHandle?.();
 			if (artifacts) {
-				await fs.chmod(artifacts, 0o700).catch(() => {});
+				if (process.platform !== "win32") await fs.chmod(artifacts, 0o700).catch(() => {});
 				await fs.rm(artifacts, { recursive: true, force: true }).catch(() => {});
 			}
 			await client.close();
@@ -2003,6 +2127,7 @@ test(
 		await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
 		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
 		let sessionDir: string | undefined;
+		let releaseSessionHandle: (() => Promise<void>) | undefined;
 		try {
 			const scope = await client.waitReady();
 			const projectId = scope.workspace.projectId;
@@ -2044,7 +2169,11 @@ test(
 			const sourcePath = path.join(sessionDir, sourceFile);
 			const staleBackup = path.join(sessionDir, `${sourceFile}.123456.bak`);
 			await Bun.write(staleBackup, "STALE_BACKUP");
-			await fs.chmod(sessionDir, 0o500);
+			if (process.platform === "win32") {
+				releaseSessionHandle = await holdWindowsFileHandle(sourcePath);
+			} else {
+				await fs.chmod(sessionDir, 0o500);
+			}
 
 			const deleted = await command({
 				type: "sessions.organize",
@@ -2060,7 +2189,8 @@ test(
 			expect(await Bun.file(sidechatFile).text()).toContain("SIDECHAT_UNLINK_FAIL");
 			expect(await Bun.file(stateMarker).exists()).toBe(true);
 		} finally {
-			if (sessionDir) await fs.chmod(sessionDir, 0o700).catch(() => {});
+			await releaseSessionHandle?.();
+			if (sessionDir && process.platform !== "win32") await fs.chmod(sessionDir, 0o700).catch(() => {});
 			await client.close();
 			if (keyBefore === undefined) delete process.env.PRODUCT_TEST_KEY;
 			else process.env.PRODUCT_TEST_KEY = keyBefore;
@@ -3450,36 +3580,75 @@ test(
 		try {
 			await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
 			await Bun.write(path.join(f.cwd, "plan-private.txt"), "PRIVATE_PLAN_ATTACHMENT");
-			f.respond(() => ({ text: "步骤-" + f.requests.length + (f.requests.length === 2 ? " @plan-private.txt" : "") }));
-			const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT });
+			const replies = [
+				"步骤一：检查项目，然后修复界面",
+				"需要同时修复两端吗？",
+				"我拒绝执行。",
+				"这是范围说明。",
+				"步骤二：仅修改前端 @plan-private.txt",
+				"修订范围还要包括后端吗？",
+			];
+			f.respond(() => ({ text: replies[f.requests.length - 1] ?? "执行完成" }));
+			const spawn = (resumeSessionId?: string) =>
+				GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, readyTimeoutMs: HOST_TEST_TIMEOUT, resumeSessionId });
+			let client = spawn();
 			try {
-				const { runtime: target } = await client.waitReady();
+				let { runtime: target } = await client.waitReady();
 				const meta = () =>
 					({ v: GUI_PROTOCOL_VERSION, controllerId: "plan", target, commandId: Bun.randomUUIDv7() }) as const;
 				expect((await client.execute({ ...meta(), type: "mode.setPlan", plan: true })).ok).toBe(true);
-				const propose = async (text: string, n: number) => {
+				const reply = async (text: string, expected: string) => {
 					expect((await client.execute({ ...meta(), type: "chat.submit", text })).ok).toBe(true);
 					for (let i = 0; i < 150; i++) {
-						const runtime = (await client.snapshot()).runtime;
-						if (runtime?.latestPlan?.version === n && runtime.status === "idle") return runtime.latestPlan.id;
+						const snapshot = await client.snapshot();
+						if (
+							snapshot.runtime?.status === "idle" &&
+							snapshot.transcript?.some(entry => entry.text === expected)
+						)
+							return snapshot.runtime;
 						await Bun.sleep(20);
 					}
-					throw new Error("计划未出现在会话快照");
+					throw new Error("尚未收到回复 " + expected);
 				};
-				const first = await propose("先检查方案", 1);
-				const next = await propose("缩小范围", 2);
-				const read = await client.execute({ ...meta(), type: "plan.read", id: first });
-				expect(read.data?.document).toMatchObject({ version: 1, text: "步骤-1" });
+				const submit = (id: string) => client.execute({ ...meta(), type: "plan.submit", id });
+				const a = await reply("先检查方案", replies[0]!);
+				expect(a.latestPlan).toBeUndefined();
+				expect((await submit(a.planReplyId!)).ok).toBe(true);
+				expect((await submit(a.planReplyId!)).ok).toBe(false);
+				const first = (await client.snapshot()).runtime!.latestPlan!;
+				expect(first.version).toBe(1);
+				let staleId = "";
+				for (const text of replies.slice(1, 4)) {
+					const result = await reply("继续讨论", text);
+					expect(result.latestPlan).toEqual(first);
+					staleId = result.planReplyId!;
+				}
+				const b = await reply("缩小范围", replies[4]!);
+				expect(b.latestPlan).toEqual(first);
+				expect((await submit(staleId)).ok).toBe(false);
+				expect((await submit(b.planReplyId!)).ok).toBe(true);
+				const next = (await client.snapshot()).runtime!.latestPlan!;
+				expect(next.version).toBe(2);
+				const followUp = await reply("再核对一下范围", replies[5]!);
+				expect(followUp.latestPlan).toEqual(next);
+				await client.close();
+				client = spawn(target.sessionId);
+				target = (await client.waitReady()).runtime;
+				expect((await client.snapshot()).runtime?.latestPlan).toEqual(next);
+				expect((await client.execute({ ...meta(), type: "mode.setPlan", plan: true })).ok).toBe(true);
+				const read = await client.execute({ ...meta(), type: "plan.read", id: first.id });
+				expect(read.data?.document).toMatchObject({ version: 1, text: replies[0] });
 				const execute = (id: string) => client.execute({ ...meta(), type: "plan.execute", id, confirmed: true });
-				expect((await execute(first)).ok).toBe(false);
+				expect((await execute(first.id)).ok).toBe(false);
 				expect((await client.snapshot()).runtime?.plan).toBe(true);
-				expect(f.requests).toHaveLength(2);
-				const result = await execute(next);
+				expect(f.requests).toHaveLength(replies.length);
+				const result = await execute(next.id);
 				expect(result.ok, result.message).toBe(true);
-				expect((await execute(next)).ok).toBe(false);
-				for (let i = 0; i < 150 && f.requests.length < 3; i++) await Bun.sleep(20);
-				expect(JSON.stringify(f.requests[2]?.messages)).not.toContain("PRIVATE_PLAN_ATTACHMENT");
-				expect(JSON.stringify(f.requests[2]?.messages.at(-1))).toContain("步骤-2");
+				expect((await execute(next.id)).ok).toBe(false);
+				for (let i = 0; i < 150 && f.requests.length === replies.length; i++) await Bun.sleep(20);
+				expect(f.requests).toHaveLength(replies.length + 1);
+				expect(JSON.stringify(f.requests.at(-1)?.messages)).not.toContain("PRIVATE_PLAN_ATTACHMENT");
+				expect(JSON.stringify(f.requests.at(-1)?.messages.at(-1))).toContain("步骤二：仅修改前端");
 				expect((await client.snapshot()).runtime).toMatchObject({ plan: false, permissions: "manual" });
 			} finally {
 				await client.close();
@@ -3492,8 +3661,8 @@ test(
 	HOST_TEST_TIMEOUT,
 );
 
-test.skipIf(process.platform === "win32")(
-	"user terminal worker scopes input, returns actual output and blocks new commands in plan mode",
+test(
+	"user terminal worker rejects stale reviews and resumes the original process only after explicit consent",
 	async () => {
 		const f = await fixture();
 		const client = GuiWorkerClient.spawn({ home: f.home, cwd: f.cwd, demo: true, readyTimeoutMs: HOST_TEST_TIMEOUT });
@@ -3508,20 +3677,63 @@ test.skipIf(process.platform === "win32")(
 				}) as const;
 			const full = await client.execute({ ...meta(), type: "permissions.set", mode: "full", confirmed: true });
 			expect(full.ok, full.message).toBe(true);
-			const run = () =>
-				client.execute({ ...meta(), type: "terminal.run", command: "read a; echo terminal-$a", confirmed: true });
-			const result = await run();
+			const snapshot = async () => (await client.snapshot()).runtime!;
+			const review = {
+				terminalRevision: (await snapshot()).terminalRevision!,
+				permissions: "full",
+				cwd: (await client.snapshot()).workspace.cwd,
+			} as const;
+			const run = (
+				fields: Pick<Extract<GuiCommand, { type: "terminal.run" }>, "terminalRevision" | "cwd" | "permissions">,
+			) =>
+				client.execute({
+					...meta(),
+					type: "terminal.run",
+					...fields,
+					confirmed: true,
+					command:
+						process.platform === "win32"
+							? "Write-Output 'started'; $v = [Console]::ReadLine(); Write-Output ('terminal-' + $v)"
+							: "echo started; read -r value; echo terminal-$value",
+				});
+			const setPlan = async (plan: boolean) => {
+				const reply = await client.execute({ ...meta(), type: "mode.setPlan", plan });
+				expect(reply.ok, reply.message).toBe(true);
+				return await snapshot();
+			};
+			expect((await run({ ...review, cwd: review.cwd + "-old" })).ok).toBe(false);
+			expect((await run({ ...review, permissions: "manual" })).ok).toBe(false);
+			expect((await snapshot()).jobs).toHaveLength(0);
+			const result = await run(review);
 			expect(result.ok, result.message).toBe(true);
 			const jobId = result.data?.jobId as string;
 			const stale = await client.execute({
 				...meta(),
 				target: { ...target, generation: target.generation + 1 },
 				type: "terminal.input",
+				terminalRevision: review.terminalRevision,
 				jobId,
 				line: "wrong",
 			});
 			expect(stale.ok).toBe(false);
-			const sent = await client.execute({ ...meta(), type: "terminal.input", jobId, line: "ok" });
+			const input = (terminalRevision: number, line: string) =>
+				client.execute({ ...meta(), type: "terminal.input", jobId, line, terminalRevision });
+			const resume = (terminalRevision: number) =>
+				client.execute({ ...meta(), type: "terminal.resumeInput", jobId, terminalRevision, confirmed: true });
+			const paused = await setPlan(true);
+			expect(paused.jobs[0]).toMatchObject({ id: jobId, inputState: "paused" });
+			expect((await resume(paused.terminalRevision!)).ok).toBe(false);
+			expect((await input(paused.terminalRevision!, "blocked")).ok).toBe(false);
+			expect((await run({ ...review, terminalRevision: paused.terminalRevision! })).ok).toBe(false);
+			const active = await setPlan(false);
+			expect(active.jobs[0]).toMatchObject({ id: jobId, inputState: "confirm" });
+			expect((await input(active.terminalRevision!, "premature")).ok).toBe(false);
+			expect((await resume(review.terminalRevision)).ok).toBe(false);
+			const restored = await resume(active.terminalRevision!);
+			expect(restored.ok, restored.message).toBe(true);
+			expect((await snapshot()).jobs[0]).toMatchObject({ id: jobId, inputState: "ready" });
+			expect((await input(review.terminalRevision, "late")).ok).toBe(false);
+			const sent = await input(active.terminalRevision!, "ok");
 			expect(sent.ok, sent.message).toBe(true);
 			for (let i = 0; i < 100; i++) {
 				if (
@@ -3538,9 +3750,14 @@ test.skipIf(process.platform === "win32")(
 				type: "jobs.output",
 				jobId,
 			});
-			expect(log.data?.text).toContain("terminal-ok");
-			expect((await client.execute({ ...meta(), type: "mode.setPlan", plan: true })).ok).toBe(true);
-			expect((await run()).ok).toBe(false);
+			const output = log.data?.text;
+			expect(typeof output === "string" && output.trim().split(/\r?\n/)).toEqual(["started", "terminal-ok"]);
+			for (const mode of ["manual", "full"] as const) {
+				const change = await client.execute({ ...meta(), type: "permissions.set", mode, confirmed: true });
+				expect(change.ok, change.message).toBe(true);
+				expect((await run({ ...review, terminalRevision: active.terminalRevision! })).ok).toBe(false);
+			}
+			expect((await snapshot()).jobs).toHaveLength(1);
 			expect(f.requests).toHaveLength(0);
 		} finally {
 			await client.close();

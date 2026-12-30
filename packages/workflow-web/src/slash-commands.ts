@@ -9,7 +9,7 @@ export const WORKBENCH_COMMANDS = [
 	{ name: "find", argument: "[搜索词]", description: "查找当前会话的消息" },
 	{ name: "model", argument: "[模型或连接 key]", description: "选择模型" },
 	{ name: "effort", argument: "[档位]", description: "设置思考强度" },
-	{ name: "plan", argument: "[on|off|status|review]", description: "切换计划模式或审阅计划" },
+	{ name: "plan", argument: "[on|off|status|submit|review]", description: "切换计划模式、提交最新回复或审阅计划" },
 	{ name: "code-mode", argument: "[off|on|auto]", description: "设置 Code Mode" },
 	{ name: "permissions", argument: "[manual|auto|full]", description: "设置授权方式" },
 	{ name: "stop", description: "停止当前回复" },

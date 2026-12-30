@@ -6,10 +6,24 @@
  * bundle. Runtime state stays in opaque ids; payloads never carry credentials.
  */
 
+import type {
+	ProjectAcceptance,
+	ProjectCancellation,
+	ProjectCancellationHistoryEntry,
+	ProjectEvidence,
+	ProjectFragmentRef,
+	ProjectFragmentWire,
+	ProjectStage,
+	ProjectWaiting,
+	SessionKey,
+} from "@z9t/tasks-core";
 import type { ProjectMemoryCommand } from "./project-memory";
 import type { PersonalMemoryKind } from "./personal-memory";
 import type { ChatSoul } from "./chat-soul";
 import type { UiMode } from "./intelligent-ui/contract";
+
+export type { ProjectFragmentRef, ProjectFragmentWire, ProjectStage, SessionKey } from "@z9t/tasks-core";
+export { LEGACY_ACCEPTANCE_NOTE, MAX_TASK_FRAGMENTS, MAX_TASK_FRAGMENT_SNIPPET, MAX_TASK_NEXT_STEP_CHARS } from "@z9t/tasks-core";
 
 export const GUI_PROTOCOL_VERSION = 1;
 /** Maximum text accepted by `chat.submit`; recovery prompts share this bound. */
@@ -22,7 +36,6 @@ export type ApprovalMode = "manual" | "auto" | "full";
 export type InteractionKind = "approval" | "tool-access" | "resource-access" | "question";
 export type NoticeLevel = "info" | "warning" | "error";
 export type RuntimeStatus = "idle" | "running" | "stopping";
-export type ProjectStage = "queued" | "active" | "review" | "done";
 
 export interface WorkspaceScope {
 	kind: "workspace";
@@ -39,11 +52,6 @@ export interface RuntimeScope {
 }
 
 export type GuiTarget = WorkspaceScope | RuntimeScope;
-
-export interface SessionKey {
-	presetId: string;
-	sessionId: string;
-}
 
 export interface ModelSelection {
 	provider: string;
@@ -120,6 +128,8 @@ export interface WorkbenchSettingsValues {
 	searchLimit: number;
 	/** Answer presentation preference; omitted by older clients so saving preserves the stored value. */
 	answerUi?: UiMode;
+	/** Show the local project-task surface; omitted by older clients so saving preserves the stored value. */
+	projectTasks?: boolean;
 }
 
 export interface WorkbenchSettingsWire extends WorkbenchSettingsValues {
@@ -166,6 +176,8 @@ export interface ResourceSummary {
 
 export interface JobSummary {
 	interactive?: boolean;
+	/** Whether the live process will accept a line under the current policy. */
+	inputState?: "ready" | "paused" | "confirm" | "revoked" | "closed";
 	id: string;
 	command: string;
 	status: "running" | "succeeded" | "failed" | "cancelled" | "timed_out" | "interrupted";
@@ -513,6 +525,8 @@ export interface WorkspaceSnapshot {
 	resourceNotice?: string;
 	/** The worker runs the local simulated model (`--demo`); no paid/real request. */
 	demo?: boolean;
+	/** Whether the local project-task surface is enabled; absent means enabled for older workers. */
+	projectTasks?: boolean;
 }
 
 export interface QueuedMessage {
@@ -663,6 +677,7 @@ export interface PlanVersion {
 
 export interface RuntimeSnapshot {
 	latestPlan?: PlanVersion;
+	planReplyId?: string;
 	scope: RuntimeScope;
 	session: SessionKey;
 	status: RuntimeStatus;
@@ -675,6 +690,8 @@ export interface RuntimeSnapshot {
 	plan: boolean;
 	codeMode?: CodeMode;
 	permissions: ApprovalMode;
+	/** Absent on older workers, which cannot accept a versioned terminal review. */
+	terminalRevision?: number;
 	/** Display-only state; it never changes policy by itself. */
 	authorization?: AuthorizationSnapshot;
 	jobs: JobSummary[];
@@ -708,60 +725,57 @@ export interface ProjectTaskSnapshot {
 	revision: number;
 }
 
-export interface ProjectEvidenceWire {
-	kind: "agent" | "check" | "user";
-	summary: string;
-	at: number;
-}
+export type ProjectEvidenceWire = ProjectEvidence;
 
-export interface ProjectWaitingWire {
-	kind: "user" | "approval" | "answer" | "dependency";
-	reason: string;
-}
-
-export const LEGACY_ACCEPTANCE_NOTE = "旧版记录，原始条件未核实";
+export type ProjectWaitingWire = ProjectWaiting;
 
 /** One sign-off: the criteria snapshot that was accepted and the evidence given. */
-export interface ProjectAcceptanceWire {
-	version: number;
-	at: number;
-	criteria: string[];
-	evidence: string;
-	/** Backfilled from an older task that had no versioned sign-off. */
-	legacy?: boolean;
-	/** Legacy record with no known timestamp; `at` is only a storage fallback. */
-	atUnknown?: boolean;
-}
+export type ProjectAcceptanceWire = ProjectAcceptance;
 
 /** A cancellation is a work conclusion; the task stays readable and reversible. */
-export interface ProjectCancellationWire {
-	reason: string;
-	at: number;
-}
+export type ProjectCancellationWire = ProjectCancellation;
 
 /** A past cancellation kept after reopening, independent of the current state. */
-export interface ProjectCancellationHistoryWire {
-	reason: string;
-	at: number;
-	reopenedAt?: number;
+export type ProjectCancellationHistoryWire = ProjectCancellationHistoryEntry;
+
+export interface CriteriaVersionWire {version:number;at:number;items:{id:string;text:string}[]}
+export interface TaskCheckWire {
+	id:string;
+	criterionIds:string[];
+	criteriaVersion:number;
+	runId:string;
+	summary:string;
+	verdict:"pass"|"fail";
+	at:number;
+	source:{kind:"test"|"screenshot"|"report"|"user";id:string;revision:string;available:boolean};
+	revisionRef:TaskVersionWire;
 }
-
-export interface ProjectFragmentRef {
-	session: SessionKey;
-	sourceId: string;
+export type TaskVersionWire={kind:"commit";commit:string}|{kind:"working";base:string|null;digest:string}|{kind:"unknown"};
+export interface ReviewFindingWire {
+	id:string;
+	kind:"existing"|"new"|"unknown";
+	criterionIds:string[];
+	scope:string;
+	reproduction:string;
+	expected:string;
+	actual:string;
+	evidence:string;
+	suggestion:string;
 }
-
-export interface ProjectFragmentWire extends ProjectFragmentRef {
-	role: "user" | "assistant";
-	snippet: string;
-	at: number;
+export interface ReworkSelectionWire {findings:string[];discoveries:{findingId:string;action:"include"|"separate"|"pending"}[]}
+export interface TaskReviewWire {
+	reviewId:string;taskId:string;inspectedRunId:string;criteriaVersion:number;
+	targetSession:SessionKey;reviewer:SessionKey;criteriaIds:string[];checked:TaskVersionWire;
+	modelId:string;sameModel:boolean|null;
+	findings?:ReviewFindingWire[];
+	verdict?:"pass"|"changes"|"unknown";
+	completedAt?:number;
 }
-
-export const MAX_TASK_FRAGMENTS = 100;
-export const MAX_TASK_FRAGMENT_SNIPPET = 240;
-export const MAX_TASK_NEXT_STEP_CHARS = 240;
-
 export interface ProjectTaskWire extends ProjectTaskSnapshot {
+	reviews?:TaskReviewWire[];
+	rework?:{reviewId:string;selection:ReworkSelectionWire};
+	criteriaHistory?:CriteriaVersionWire[];
+	checks?:TaskCheckWire[];
 	number?: number;
 	description?: string;
 	nextStep?: string;
@@ -780,7 +794,34 @@ export interface ProjectTaskWire extends ProjectTaskSnapshot {
 	updatedAt: number;
 }
 
+export interface TaskStartWire {
+	briefStamp?:string;
+	projectId: string;
+	taskId: string;
+	requestId: string;
+	expectedRevision: number;
+}
+
+export interface TaskRunWire {
+	role?:"implementation"|"review"|"rework";
+	modelId?:string;
+	criteriaVersion?:number|null;
+	runId: string;
+	requestId: string;
+	taskId: string;
+	session: { presetId: string; sessionId: string };
+	state: "preparing" | "running" | "approval" | "answer" | "finished" | "failed" | "stopped" | "interrupted" | "unverified";
+	sequence: number;
+	preparedAt: number;
+	startedAt: number | null;
+	endedAt: number | null;
+	manualEnd?:{note:string;at:number};
+	manualCheck?: { observed: "accepted" | "rejected"; note: string; at: number };
+}
+
 export interface ProjectSnapshotWire {
+	runs?: TaskRunWire[];
+	checkedRevision?:TaskVersionWire;
 	v: 1;
 	projectId: string;
 	workspace: string;
@@ -790,6 +831,9 @@ export interface ProjectSnapshotWire {
 }
 
 export type ProjectApplyCommandWire =
+	| {type:"finishReview";taskId:string;reviewId:string;findings:ReviewFindingWire[];verdict:"pass"|"changes"|"unknown"}
+	| {type:"planRework";taskId:string;reviewId:string;selection:ReworkSelectionWire}
+	| {type:"reconcileRun";taskId:string;requestId:string;observed:"accepted"|"rejected"|"interrupted";note:string;confirmed:true}
 	| { type: "create"; title: string; description?: string; nextStep?: string; acceptance?: string[] }
 	| { type: "update"; taskId: string; title?: string; description?: string; nextStep?: string; acceptance?: string[] }
 	| { type: "stage"; taskId: string; stage: Exclude<ProjectStage, "done"> }
@@ -800,7 +844,8 @@ export type ProjectApplyCommandWire =
 	| { type: "unlinkSession"; taskId: string; session: SessionKey }
 	| { type: "attachFragment"; taskId: string; fragment: ProjectFragmentRef }
 	| { type: "detachFragment"; taskId: string; fragment: ProjectFragmentRef }
-	| { type: "accept"; taskId: string; evidence: { kind: "user"; summary: string } }
+	| { type: "recordCheck";taskId:string;runId:string;criteriaVersion:number;criterionIds:string[];verdict:"pass"|"fail";summary:string }
+	| { type: "accept"; taskId: string; evidence: { kind: "user"; summary: string };signOff?:{runId:string;criteriaVersion:number;confirmed:true;exceptions:{criterionId:string;reason:string}[]} }
 	| { type: "cancel"; taskId: string; reason: string }
 	| { type: "archive"; taskId: string }
 	| { type: "restore"; taskId: string }
@@ -1135,7 +1180,7 @@ export type GuiCommand = GuiCommandMeta &
 				offset?: number;
 		  }
 		| { type: "sessions.search"; target: WorkspaceScope; query: string; cursor?: string; session?: SessionKey }
-		| { type: "sessions.new"; target: WorkspaceScope }
+		| { type: "sessions.new"; target: WorkspaceScope; reviewTask?:{taskId:string;runId:string;expectedRevision:number} }
 		| { type: "sessions.fork"; target: WorkspaceScope; session: SessionKey; sourceId?: string }
 		| { type: "sessions.activate"; target: WorkspaceScope; session: SessionKey }
 		| { type: "sessions.organize"; target: WorkspaceScope; session: SessionKey; action: SessionOrganizationAction }
@@ -1160,14 +1205,23 @@ export type GuiCommand = GuiCommandMeta &
 		| { type: "traces.list"; target: WorkspaceScope }
 		| { type: "traces.read"; target: WorkspaceScope; traceId: string }
 		| { type: "traces.compare"; target: WorkspaceScope; left: string; right: string }
-		| { type: "project.read"; target: WorkspaceScope }
+		| { type: "project.read"; target: WorkspaceScope; brief?:{taskId:string;session:SessionKey} }
 		| { type: "project.apply"; target: WorkspaceScope; expectedRevision: number; command: ProjectApplyCommandWire }
 		| { type: "memory.read"; target: WorkspaceScope }
 		| { type: "memory.apply"; target: WorkspaceScope; expectedRevision: number; command: ProjectMemoryCommand }
 		| { type: "ui.read"; target: WorkspaceScope }
 		| { type: "ui.save"; target: WorkspaceScope; expectedRevision: number; update: UiStateUpdateWire }
-		| { type: "terminal.run"; target: RuntimeScope; command: string; confirmed: true }
-		| { type: "terminal.input"; target: RuntimeScope; jobId: string; line: string }
+		| {
+				type: "terminal.run";
+				target: RuntimeScope;
+				command: string;
+				cwd: string;
+				permissions: ApprovalMode;
+				terminalRevision: number;
+				confirmed: true;
+		  }
+		| { type: "terminal.input"; target: RuntimeScope; jobId: string; line: string; terminalRevision: number }
+		| { type: "terminal.resumeInput"; target: RuntimeScope; jobId: string; terminalRevision: number; confirmed: true }
 		| { type: "files.openRoot"; target: WorkspaceScope }
 		| { type: "jobs.list"; target: WorkspaceScope }
 		| { type: "jobs.output"; target: WorkspaceScope; jobId: string; cursor?: number }
@@ -1193,7 +1247,7 @@ export type GuiCommand = GuiCommandMeta &
 				/** The browser shows the delete/overwrite/recreate preview before setting this. */
 				confirmed: true;
 		  }
-		| ({ type: "chat.submit"; target: RuntimeScope; text: string; images?: ImageAttachmentWire[] } & (
+		| ({ type: "chat.submit"; target: RuntimeScope; text: string; images?: ImageAttachmentWire[]; taskStart?: TaskStartWire } & (
 				| { delivery?: undefined }
 				| { delivery: "steer"; steeringRunId: string }
 		  ))
@@ -1240,6 +1294,7 @@ export type GuiCommand = GuiCommandMeta &
 		| { type: "goal.drop"; target: RuntimeScope }
 		| { type: "interaction.answer"; target: RuntimeScope; requestId: string; answer: GuiInteractionAnswer }
 		| { type: "model.select"; target: RuntimeScope; model: ModelSelection }
+		| { type: "plan.submit"; target: RuntimeScope; id: string }
 		| { type: "plan.read"; target: RuntimeScope; id: string }
 		| { type: "plan.execute"; target: RuntimeScope; id: string; confirmed: true }
 		| { type: "mode.setPlan"; target: RuntimeScope; plan: boolean }

@@ -28,6 +28,20 @@ export function choosePanelLayout(input: PanelLayoutInput): PanelLayout {
 	return remaining >= MIN_CHAT_WIDTH ? "dock" : "drawer";
 }
 
+export type TaskLayout = "three" | "two" | "steps" | "single";
+
+/**
+ * Task columns follow the measured content area, not viewport breakpoints or
+ * the session panel arithmetic. Narrow widths fall back to step navigation so
+ * detail and edit actions keep the full content width.
+ */
+export function chooseTaskLayout(availableWidth: number): TaskLayout {
+	if (availableWidth >= 1200) return "three";
+	if (availableWidth >= 960) return "two";
+	if (availableWidth >= 769) return "steps";
+	return "single";
+}
+
 export interface BackdropState {
 	activePanel: boolean;
 	previewSession: boolean;

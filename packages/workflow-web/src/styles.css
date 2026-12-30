@@ -3,6 +3,7 @@
 @import "./turn-changes.css";
 @import "./changes.css";
 @import "./workbench-panels.css";
+@import "./task-board.css";
 @import "./intelligent-ui/cards.css";
 
 * {
@@ -814,6 +815,25 @@ button.primary:hover:not(:disabled) {
 	flex-direction: column;
 	gap: 0.35rem;
 }
+.entry.is-stopped {
+	border-color: var(--border);
+}
+.is-stopped .entry-recovery {
+	margin-top: 0.25rem;
+	padding: 0;
+	background: transparent;
+	border: 0;
+}
+.recovery-more summary,
+#runtime-usage summary {
+	cursor: pointer;
+	color: var(--md-sys-color-primary);
+	min-height: 40px;
+	align-content: center;
+}
+.is-stopped .recovery-actions button {
+	min-height: 40px;
+}
 .recovery-summary {
 	margin: 0;
 }
@@ -1545,8 +1565,10 @@ button.primary:hover:not(:disabled) {
 	background: var(--md-sys-color-surface-container-high);
 	color: var(--text);
 }
-#model-picker::backdrop {
-	background: rgb(0 0 0 / 40%);
+#model-picker::backdrop,
+.model-login-dialog::backdrop,
+#local-preview::backdrop {
+	background: color-mix(in srgb, var(--md-sys-color-scrim) 40%, transparent);
 }
 #model-picker header,
 #model-options li > div {
@@ -2334,10 +2356,38 @@ button.primary:hover:not(:disabled) {
 
 @media (max-width: 48rem), (max-height: 48rem) {
 	.runtime-strip-row {
-		flex-wrap: nowrap;
-		overflow-x: auto;
+		gap: 0.25rem 0.5rem;
+	}
+	.runtime-strip-row:has(#runtime-usage) .strip-model {
+		min-width: 0;
+		flex: 1;
+		overflow: hidden;
 		white-space: nowrap;
-		scrollbar-width: thin;
+		text-overflow: ellipsis;
+	}
+	#runtime-usage {
+		max-width: 100%;
+	}
+	#runtime-usage[open] {
+		flex-basis: 100%;
+	}
+	.runtime-strip-row:has(#runtime-usage[open]) .strip-model {
+		display: none;
+	}
+	.usage-details {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.5rem 1rem;
+		align-items: center;
+		max-height: 24dvh;
+		overflow-y: auto;
+		overflow-wrap: anywhere;
+		padding: 0.75rem;
+		border-radius: var(--md-sys-shape-corner-medium);
+		background: var(--md-sys-color-surface-container);
+	}
+	.usage-details #compact-context {
+		min-height: 40px;
 	}
 	.chat:has(#stop) .composer-model-controls {
 		display: none;
@@ -2616,6 +2666,10 @@ button.primary:hover:not(:disabled) {
 	width: min(64rem, 94vw);
 	max-height: 90vh;
 	overflow-y: auto;
+	background: var(--md-sys-color-surface-container-high);
+	color: var(--text);
+	border: 1px solid var(--border);
+	border-radius: var(--md-sys-shape-corner-extra-large);
 }
 .connection-dialog {
 	width: min(38rem, 94vw);
@@ -2648,11 +2702,11 @@ button.primary:hover:not(:disabled) {
 .plan-review {
 	grid-column: 1 / -1;
 	border: 1px solid var(--border);
-	border-radius: 16px;
+	border-radius: var(--md-sys-shape-corner-large);
 	padding: 12px;
 	overflow: auto;
 	max-height: min(42dvh, 420px);
-	background: var(--surface);
+	background: var(--panel);
 }
 .plan-review header,
 .plan-review footer {
@@ -2694,19 +2748,16 @@ button.primary:hover:not(:disabled) {
 	max-height: 36dvh;
 	overflow: auto;
 	padding: 10px;
-	background: var(--surface);
-	border-radius: 12px;
+	background: var(--panel);
+	border-radius: var(--md-sys-shape-corner-medium);
 }
 #local-preview {
-	background: var(--surface);
+	background: var(--md-sys-color-surface-container-high);
 	color: var(--text);
-	border-radius: 20px;
+	border-radius: var(--md-sys-shape-corner-extra-large);
 	border: 0;
 	width: min(92vw, 1200px);
 	overflow-wrap: anywhere;
-}
-#local-preview::backdrop {
-	background: rgb(0 0 0 / 0.5);
 }
 #local-preview header {
 	display: flex;
@@ -2717,14 +2768,14 @@ button.primary:hover:not(:disabled) {
 	width: 100%;
 	height: 65dvh;
 	border: 0;
-	background: white;
+	background: var(--panel);
 }
 
 .preview-draft-card {
 	display: grid;
 	gap: 0.4rem;
 	padding: 0.65rem;
-	background: var(--surface);
+	background: var(--panel);
 	border: 1px solid var(--border);
 	border-radius: var(--md-sys-shape-corner-medium);
 	overflow: auto;

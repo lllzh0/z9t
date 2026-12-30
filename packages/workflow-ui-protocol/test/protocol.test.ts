@@ -66,6 +66,12 @@ test("accepts workspace and runtime commands after validation", () => {
 		command({ type: "sessions.read", target: workspace, session: { presetId: "default", sessionId: "s1" } }),
 	);
 	expect(read.type).toBe("sessions.read");
+	const taskStart = { projectId: "project", taskId: "task", requestId: "stable", expectedRevision: 4 };
+	const taskSubmit = { type: "chat.submit" as const, target: runtime, text: "说明", taskStart };
+	expect(parseGuiCommand(command(taskSubmit))).toMatchObject({ taskStart });
+	for (const invalid of [{ ...taskStart, taskId: "" }, { ...taskStart, requestId: " " }, { ...taskStart, expectedRevision: -1 }])
+		expectProtocolError(() => parseGuiCommand(command({ ...taskSubmit, taskStart: invalid })));
+	expectProtocolError(() => parseGuiCommand(command({ ...taskSubmit, delivery: "steer", steeringRunId: "running" } as never)));
 	const submit = parseGuiCommand(command({ type: "chat.submit", target: runtime, text: "你好" }));
 	expect(submit.type).toBe("chat.submit");
 	expect(submit.target.kind).toBe("runtime");
@@ -1178,11 +1184,26 @@ test("approval timeouts keep sub-second precision and use whole units only when 
 });
 
 test("user terminal rejects stale target classes, missing consent and multiline keystrokes", () => {
-	const run = command({ target: runtime, type: "terminal.run", command: "bun test", confirmed: true });
+	const review = { cwd: "/project", permissions: "manual", terminalRevision: 2 } as const;
+	const run = command({ target: runtime, type: "terminal.run", command: "bun test", confirmed: true, ...review });
+	expectProtocolError(() => parseGuiCommand({ ...run, terminalRevision: undefined }));
+	expectProtocolError(() => parseGuiCommand({ ...run, cwd: "" }));
+	expectProtocolError(() => parseGuiCommand({ ...run, permissions: "invalid" }));
 	expect(parseGuiCommand(run)).toMatchObject({ type: "terminal.run", target: runtime });
 	expectProtocolError(() => parseGuiCommand({ ...run, confirmed: false }));
 	expectProtocolError(() => parseGuiCommand({ ...run, target: workspace }));
-	const send = command({ target: runtime, type: "terminal.input", jobId: "j", line: "" });
+	const send = command({ target: runtime, type: "terminal.input", jobId: "j", line: "", terminalRevision: 2 });
+	expectProtocolError(() => parseGuiCommand({ ...send, terminalRevision: -1 }));
+	const resume = command({
+		target: runtime,
+		type: "terminal.resumeInput",
+		jobId: "j",
+		terminalRevision: 2,
+		confirmed: true,
+	});
+	expect(parseGuiCommand(resume)).toMatchObject({ type: "terminal.resumeInput", jobId: "j" });
+	expectProtocolError(() => parseGuiCommand({ ...resume, confirmed: false }));
+	expectProtocolError(() => parseGuiCommand({ ...resume, line: "injected" }));
 	expect(parseGuiCommand(send)).toMatchObject({ line: "" });
 	expectProtocolError(() => parseGuiCommand({ ...send, line: "a\nb" }));
 	expectProtocolError(() => parseGuiCommand({ ...send, jobId: "" }));

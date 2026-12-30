@@ -54,7 +54,7 @@ export interface GuiServer {
 }
 
 type ClientMessage =
-	| { type: "command"; command: unknown }
+	| { type: "command"; command: unknown; controlToken?: string }
 	| { type: "resume"; cursor: unknown; epoch?: unknown }
 	| { type: "answer"; requestId: unknown; answer: unknown; scope?: unknown }
 	| { type: "takeControl" };
@@ -593,6 +593,17 @@ export async function startGuiServer(options: GuiServerOptions): Promise<GuiServ
 						}
 						if (!socket.data.control && !isReadOnlyCommand(command)) {
 							wsError(socket, "read_only", "另一窗口持有控制权；请先接管控制", commandId);
+							return;
+						}
+						// A previous controller's review must expire even when the
+						// same window regains control. Keep lease tokens out of IPC.
+						if (
+							(command.type === "terminal.run" ||
+								command.type === "terminal.input" ||
+								command.type === "terminal.resumeInput") &&
+							(!controlToken || message.controlToken !== controlToken)
+						) {
+							wsError(socket, "stale_control", "终端控制权已变化，请重新核对。", commandId);
 							return;
 						}
 						// The type is part of the key so a read-only window that

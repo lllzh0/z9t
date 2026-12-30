@@ -5,8 +5,10 @@ import * as path from "node:path";
 import { defaultConfig, loadConfig, saveConfig } from "../src/config/config";
 import { browseWorkspaces, rememberWorkspace, workspaceSessions } from "../src/gui/workspaces";
 import { readWorkbenchSettings, saveWorkbenchSettings } from "../src/gui/workbench-settings";
+import { ProjectStore } from "../src/project/store";
 import { loadResources, matchesResumeResources } from "../src/runtime/resources";
 import { sessionStateDirectory } from "../src/runtime/session-state";
+import { digest } from "../src/storage";
 import { builtinPreset, compilePreset } from "../src/presets/presets";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
@@ -94,6 +96,63 @@ test("answerUi defaults to auto, rounds back through save and survives older cli
 	}
 });
 
+test("projectTasks defaults on, round-trips through versioned save and survives older clients", async () => {
+	const home = await fs.mkdtemp(path.join(os.tmpdir(), "gui-settings-project-tasks-"));
+	try {
+		const original = defaultConfig();
+		await saveConfig(home, original);
+		const initial = await readWorkbenchSettings(home);
+		expect(initial.projectTasks).toBe(true);
+		const saved = await saveWorkbenchSettings(home, initial.revision, {
+			approval: initial.approval,
+			searchLimit: initial.searchLimit,
+			projectTasks: false,
+		});
+		expect(saved.projectTasks).toBe(false);
+		expect((await loadConfig(home)).workbench?.projectTasks).toBe(false);
+		expect(saved.revision).not.toBe(initial.revision);
+		await expect(
+			saveWorkbenchSettings(home, initial.revision, {
+				approval: "manual",
+				searchLimit: 1,
+				projectTasks: true,
+			}),
+		).rejects.toMatchObject({ code: "conflict" });
+		const older = await saveWorkbenchSettings(home, saved.revision, { approval: "auto", searchLimit: 7 });
+		expect(older.projectTasks).toBe(false);
+		expect((await loadConfig(home)).workbench?.projectTasks).toBe(false);
+		const broken = { ...original, workbench: { projectTasks: "no" } };
+		await expect(saveConfig(home, broken)).rejects.toThrow(/projectTasks/);
+		const legacy = { ...original } as Record<string, unknown>;
+		delete legacy.workbench;
+		await Bun.write(path.join(home, "config.json"), JSON.stringify(legacy));
+		expect((await readWorkbenchSettings(home)).projectTasks).toBe(true);
+	} finally {
+		await fs.rm(home, { recursive: true, force: true });
+	}
+});
+
+test("workspace session lists skip project.json while project tasks are disabled", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gui-workspace-list-disabled-"));
+	try {
+		const home = path.join(root, "home");
+		const cwd = await fs.realpath(root);
+		const config = defaultConfig();
+		config.workbench = { answerUi: "auto", projectTasks: false };
+		await saveConfig(home, config);
+		const project = await ProjectStore.open(home, cwd);
+		await fs.mkdir(project.dir, { recursive: true });
+		const projectFile = path.join(project.dir, "project.json");
+		const corrupt = "{broken-project-json";
+		await Bun.write(projectFile, corrupt);
+		expect(await workspaceSessions(home, cwd)).toEqual([]);
+		expect(await fs.readdir(project.dir)).toEqual(["project.json"]);
+		expect(await Bun.file(projectFile).text()).toBe(corrupt);
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});
+
 test("named presets preserve the workbench answer display setting", async () => {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gui-settings-preset-"));
 	try {
@@ -128,6 +187,28 @@ test("startup settings keep older transcripts compatible without accepting unrel
 		);
 	} finally {
 		await fs.rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("resume accepts pre-upgrade spare records but still refuses a changed active endpoint or resource", async () => {
+	const f = await fs.mkdtemp(path.join(os.tmpdir(), "resume-inactive-"));
+	try {
+		const config = defaultConfig();
+		config.model = { provider: "openai", id: "gpt-4o-mini", apiKeyEnv: "LOCAL_FAKE_KEY" };
+		config.savedConnections = [{ ...config.model, key: "spare", apiKeyEnv: "MISSING_SPARE_KEY" }];
+		const saved = await loadResources(config, f, false);
+		const legacy = digest(JSON.stringify({ config, light: false, entries: saved.entries }));
+		expect(matchesResumeResources(legacy, config, false, saved)).toBe(true);
+		config.savedConnections[0]!.id = "other-spare";
+		const compatible = await loadResources(config, f, false);
+		expect(matchesResumeResources(saved.signature, config, false, compatible)).toBe(true);
+		config.model.baseUrl = "https://example.org/v1";
+		expect(matchesResumeResources(saved.signature, config, false, await loadResources(config, f, false))).toBe(false);
+		delete config.model.baseUrl;
+		config.resources.disabled = ["tool:read"];
+		expect(matchesResumeResources(saved.signature, config, false, await loadResources(config, f, false))).toBe(false);
+	} finally {
+		await fs.rm(f, { recursive: true, force: true });
 	}
 });
 

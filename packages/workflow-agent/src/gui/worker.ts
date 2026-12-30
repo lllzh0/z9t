@@ -1,4 +1,4 @@
-import { latestPlan, readPlan, executionPrompt, markStarted } from "../runtime/plan-documents";
+import { latestPlan, readPlan, executionPrompt, markStarted, planReplyId, submitPlan } from "../runtime/plan-documents";
 /**
  * GUI worker: the process that owns the product Host and the SDK.
  *
@@ -61,6 +61,7 @@ import type {
 	RetryPlanWire,
 	ReviewScopeOptions,
 	RuntimeScope,
+	TaskStartWire,
 	RuntimeSnapshot,
 	RuntimeUsageSnapshot,
 	CodeMode,
@@ -78,9 +79,17 @@ import type {
 	UiStateUpdateWire,
 	WorkspaceUiStateWire,
 } from "@z9t/workflow-ui-protocol";
-import { ProjectStore } from "../project/store";
+import { ProjectStore, type TaskBoard } from "../project/store";
+import { dispatchTask, type TaskAdmission } from "../project/dispatch";
+import { observeTaskTurn } from "../project/turn-observer";
+import { ProjectExecution } from "../project/execution";
+import { startIsolatedReview, isReviewSession } from "../project/review-lease";
+import { prepareProjectBrief } from "../project/brief";
+import { workspaceVersion } from "../project/version";
 import { UiStateStore } from "../project/ui-state";
-import type { ProjectCommand, ProjectSnapshot, UiStateUpdate, WorkspaceUiState } from "../project/types";
+import { resolveProjectLocation } from "../project/location";
+import { ProjectStorageError } from "../project/types";
+import type { ProjectCommand, UiStateUpdate, WorkspaceUiState } from "../project/types";
 import { SideChatService, type SideChatSession } from "./sidechat";
 import {
 	CHAT_WORK_MESSAGE_TYPE,
@@ -113,7 +122,7 @@ import {
 } from "./approval-summary";
 import type { Request } from "../policy/policy";
 import { openHost, type Host } from "../runtime/host";
-import { readWorkbenchSettings } from "./workbench-settings";
+import { isProjectTasksEnabled, readWorkbenchSettings, saveWorkbenchSettings } from "./workbench-settings";
 import { sessionStateDirectory } from "../runtime/session-state";
 import type { ModelBinding } from "../models/controller";
 import { redact, readJson } from "../storage";
@@ -227,7 +236,7 @@ export function settingsFromEnvironment(): WorkerSettings {
 }
 
 function projectWire(
-	snapshot: ProjectSnapshot,
+	snapshot: TaskBoard,
 	titles: ReadonlyMap<string, ReadonlyMap<string, string>>,
 ): ProjectSnapshotWire {
 	return {
@@ -236,6 +245,7 @@ function projectWire(
 		workspace: snapshot.workspace,
 		revision: snapshot.revision,
 		updatedAt: snapshot.updatedAt,
+		...(snapshot.schemaVersion === 2 ? { runs: snapshot.runs.map(({runId,taskId,requestId,session,state,sequence,preparedAt,startedAt,endedAt,manualCheck,manualEnd,role,criteriaVersion,modelId})=>({runId,taskId,requestId,session,state,sequence,preparedAt,startedAt,endedAt,manualCheck,manualEnd,role,criteriaVersion,modelId})) } : {}),
 		tasks: snapshot.tasks.map(task => ({
 			id: task.id,
 			number: task.number,
@@ -245,6 +255,9 @@ function projectWire(
 			stage: task.stage,
 			focused: task.focus,
 			acceptance: task.acceptance,
+			...(snapshot.schemaVersion===2?{criteriaHistory:task.criteriaHistory,checks:task.checks,reviews:task.reviews?.map(review=>({
+				...review,checked:review.checked.kind==="working"?{kind:"working" as const,base:review.checked.base,digest:review.checked.digest}:review.checked,
+			})),rework:task.rework}:{}),
 			evidence: task.evidence.map(item => ({ kind: item.kind, summary: item.summary, at: item.at })),
 			sessions: task.sessions.map(({ presetId, sessionId }) => ({
 				presetId,
@@ -261,7 +274,8 @@ function projectWire(
 			...(task.waiting ? { waiting: { kind: task.waiting.kind, reason: task.waiting.reason } } : {}),
 			...(task.acceptances?.length
 				? {
-						acceptances: task.acceptances.map(({ version, at, criteria, evidence, legacy, atUnknown }) => ({
+						acceptances: task.acceptances.map(({ version, at, criteria, evidence, legacy, atUnknown,review }) => ({
+							...(review?{review}:{}),
 							version,
 							at,
 							criteria,
@@ -549,17 +563,38 @@ export class WorkerRuntime implements RuntimePort {
 		return this.#host.state.jobs.input(jobId, line);
 	}
 
+	terminalRevision(): number {
+		return this.#host.state.policy.terminalRevision;
+	}
+
+	resumeTerminalInput(jobId: string, revision: number): void {
+		this.#host.state.jobs.resumeInput(jobId, revision);
+	}
+
 	latestPlan() {
 		return latestPlan(this.#host.session.sessionManager);
+	}
+
+	planReplyId() {
+		return this.plan() ? planReplyId(this.#host.session.sessionManager) : undefined;
+	}
+
+	submitPlan(id: string): void {
+		this.#assertPlanReady();
+		submitPlan(this.#host.session.sessionManager, id, this.plan());
 	}
 
 	readPlan(id: string) {
 		return readPlan(this.#host.session.sessionManager, id);
 	}
 
-	async executePlan(id: string): Promise<void> {
+	#assertPlanReady(): void {
 		if (!this.plan() || this.status() !== "idle" || this.#inputPreparation || this.#stopTask || this.reviewRunning())
 			throw new Error("请先进入计划模式并等待当前工作完成。");
+	}
+
+	async executePlan(id: string): Promise<void> {
+		this.#assertPlanReady();
 		const manager = this.#host.session.sessionManager;
 		const origin = this.scope();
 		const text = executionPrompt(manager, id);
@@ -787,6 +822,28 @@ export class WorkerRuntime implements RuntimePort {
 				this.#changed();
 			});
 		return { started: true };
+	}
+
+	async submitTask(intent: TaskStartWire, text: string, images?: ImageAttachmentWire[]): Promise<TaskAdmission> {
+		const origin=this.scope();
+		const state=this.#host.state;
+		if (!(await isProjectTasksEnabled(state.home)) || !sameRuntimeScope(origin,this.scope()) || this.#host.session.isStreaming)
+			return {admitted:false,error:"请保持原会话空闲，并开启任务集成。"};
+		const selected=await (await ProjectStore.open(state.home,state.cwd)).readBoard();
+		if(selected.schemaVersion===2 && selected.runs.some(run=>run.requestId===intent.requestId))
+			return {admitted:false,error:"该请求已登记，请核对原会话。"};
+		if(selected.schemaVersion===2) {
+		const view=await prepareProjectBrief(state,intent.projectId,intent.taskId,{presetId:origin.presetId,sessionId:origin.sessionId});
+		if(!intent.briefStamp) return {admitted:false,error:"尚未预览，先核对交接说明与目标会话。"};
+		if(intent.briefStamp!==view.stamp || !sameRuntimeScope(origin,this.scope()))return {admitted:false,error:"条件、片段、会话或目标已变化，请重新预览。"};
+		}
+		return dispatchTask({
+			home:state.home,workspace:state.cwd,intent,text,modelId:this.model()?.key??(state.models?.mode==="demo"?"demo":undefined),readOnly:isReviewSession(this.#host.session),session:{presetId:origin.presetId,sessionId:origin.sessionId},
+		},async () => {
+			if (!sameRuntimeScope(origin,this.scope()) || this.#host.session.isStreaming)
+				return {admitted:false,error:"会话已切换或正在工作，已保留草稿。"};
+			return observeTaskTurn(this.#host.session,()=>this.submit(text,undefined,images));
+		});
 	}
 
 	async submit(
@@ -1586,7 +1643,6 @@ export class WorkerRuntime implements RuntimePort {
 		const goal = this.#host.session.getGoalModeState();
 		if (goal?.enabled) throw new Error("目标仍启用；先暂停或完成目标再切换计划模式");
 		this.#host.state.policy.mode = plan ? "plan" : "execute";
-		this.#host.state.policy.clearGrants();
 		this.#changed();
 	}
 
@@ -1793,13 +1849,18 @@ class WorkerWorkspace implements WorkspacePort {
 		return this.#host.state.cwd;
 	}
 
+	async projectTasksEnabled(): Promise<boolean> {
+		return isProjectTasksEnabled(this.#host.state.home);
+	}
+
 	async sessions(): Promise<SessionSummary[]> {
 		const presetId = this.#presetId();
 		const root = this.#root(presetId);
 		const active = this.#host.state.sessionId;
+		const projectTasks = await this.projectTasksEnabled();
 		const { project, ui } = await this.#stores();
 		const [projectState, uiState, sideChats] = await Promise.all([
-			project.read().catch(() => undefined),
+			projectTasks ? this.#openTaskBoard(project).catch(() => undefined) : Promise.resolve(undefined),
 			ui.read().catch(() => undefined),
 			this.#sidechat().list(),
 		]);
@@ -1836,7 +1897,18 @@ class WorkerWorkspace implements WorkspacePort {
 		return this.#host.state.models?.mode === "demo";
 	}
 
-	async newSession(): Promise<SessionKey> {
+	async newSession(review?: {taskId:string;runId:string;expectedRevision:number}): Promise<SessionKey> {
+		if(review){
+			if(!await this.projectTasksEnabled())throw new Error("项目任务已关闭");
+			const state=this.#host.state;
+			const result=await startIsolatedReview(state,review,async()=>{
+				const key=await this.newSession();
+				return {key,session:this.#host.session};
+			});
+			const project=await this.#projectWithSessionTitles(result.board);
+			this.#channel.event(this.workspaceScope(),"project",project);
+			return result.key;
+		}
 		this.#assertNoPausedMessages();
 		const sessions = this.#host.state.sessions;
 		if (!sessions) throw new Error("当前运行没有会话控制器");
@@ -1961,16 +2033,7 @@ class WorkerWorkspace implements WorkspacePort {
 		const matches = (session: SessionKey | undefined) =>
 			session?.presetId === key.presetId && session.sessionId === key.sessionId;
 		const { project } = await this.#stores();
-		await project.withLockedSnapshot(async snapshot => {
-			if (
-				snapshot.tasks.some(
-					task =>
-						task.sessions.some(matches) ||
-						task.fragments?.some(fragment => matches(fragment.session)) ||
-						task.evidence.some(evidence => matches(evidence.session)),
-				)
-			)
-				throw new Error("会话仍关联项目任务或验收证据。可以先归档，或移除关联后删除。");
+		await project.withSessionDeletionGuard(key, async () => {
 			if (matches(this.scope())) {
 				this.#host.state.sessions?.assertIdle();
 				await this.newSession();
@@ -2254,11 +2317,31 @@ class WorkerWorkspace implements WorkspacePort {
 		return this.#storesReady;
 	}
 
-	async project(): Promise<ProjectSnapshotWire> {
-		return this.#projectWithSessionTitles(await (await this.#stores()).project.read());
+	async previewProjectTask(taskId:string,session:SessionKey){
+		if(!await this.projectTasksEnabled())throw new ProjectStorageError("invalid","任务集成已关闭");
+		const source=this.workspaceScope();
+		const result=await prepareProjectBrief(this.#host.state,source.projectId,taskId,session);
+		if(this.workspaceScope().projectId!==source.projectId)throw new ProjectStorageError("invalid","工作区已切换");
+		return result;
 	}
 
-	async #projectWithSessionTitles(project: ProjectSnapshot): Promise<ProjectSnapshotWire> {
+	async #openTaskBoard(project:ProjectStore):Promise<TaskBoard>{
+		const board=await project.readBoard();
+		if(board.schemaVersion===2 && board.runs.some(run=>run.endedAt===null)) {
+			const execution=await ProjectExecution.open(this.#host.state.home,this.#host.state.cwd);
+			await execution.recoverSavedReceipts();
+			return project.readBoard();
+		}
+		return board;
+	}
+
+	async project(): Promise<ProjectSnapshotWire> {
+		if (!(await this.projectTasksEnabled()))
+			throw new ProjectStorageError("invalid", "项目任务已关闭；请在设置中开启“显示项目任务”后再读取。");
+		return this.#projectWithSessionTitles(await this.#openTaskBoard((await this.#stores()).project));
+	}
+
+	async #projectWithSessionTitles(project: TaskBoard): Promise<ProjectSnapshotWire> {
 		const links = project.tasks.flatMap(task => task.sessions);
 		const presetIds = new Set(links.map(link => link.presetId));
 		const titles = await Promise.all(
@@ -2272,10 +2355,56 @@ class WorkerWorkspace implements WorkspacePort {
 				return [id, new Map(sessions.map(item => [item.key.sessionId, item.title]))] as const;
 			}),
 		);
-		return projectWire(project, new Map(titles));
+		const snapshot=projectWire(project,new Map(titles));
+		if(project.schemaVersion===2 && project.tasks.some(task=>task.checks?.length)){
+			const ref=await workspaceVersion(this.#host.state.cwd,this.#host.state);
+			snapshot.checkedRevision=ref.kind==="working"?{kind:"working",base:ref.base,digest:ref.digest}:ref;
+		}
+		return snapshot;
 	}
 
 	async applyProject(command: ProjectApplyCommandWire, expectedRevision: number): Promise<ProjectSnapshotWire> {
+		if (!(await this.projectTasksEnabled()))
+			throw new ProjectStorageError("invalid", "项目任务已关闭；无法修改任务，请在设置中重新开启。");
+		if(command.type==="finishReview"||command.type==="planRework"){
+			const {project}=await this.#stores();
+			const state=this.#host.state;
+			const version=await workspaceVersion(state.cwd,state);
+			if(this.workspaceScope().projectId!==project.projectId)throw new ProjectStorageError("invalid","工作区已切换");
+			const board=command.type==="finishReview"?
+				await project.finishReview(command.taskId,command.reviewId,command.findings,command.verdict,expectedRevision,version):
+				await project.planRework(command.taskId,command.reviewId,command.selection,expectedRevision,version);
+			const snapshot=await this.#projectWithSessionTitles(board);
+			this.#channel.event(this.workspaceScope(),"project",snapshot);
+			return snapshot;
+		}
+		if(command.type==="recordCheck"){
+			const {project}=await this.#stores();
+			const state=this.#host.state;
+			const version=await workspaceVersion(state.cwd,state);
+			if(this.workspaceScope().projectId!==project.projectId)throw new ProjectStorageError("invalid","工作区已切换");
+			const board=await project.saveCheck(command,expectedRevision,version);
+			const snapshot=await this.#projectWithSessionTitles(board);
+			this.#channel.event(this.workspaceScope(),"project",snapshot);
+			return snapshot;
+		}
+		if (command.type === "reconcileRun") {
+			const origin=this.workspaceScope();
+			const {home,cwd}=this.#host.state;
+			if(!command.confirmed)throw new ProjectStorageError("invalid","需确认已经查看原会话");
+			const execution=await ProjectExecution.open(home,cwd);
+			if (this.workspaceScope().projectId!==origin.projectId)throw new ProjectStorageError("invalid","项目已变化");
+			if(command.observed==="interrupted"){
+				const current=await execution.read();
+				const active=current.schemaVersion===2&&current.runs.find(row=>row.requestId===command.requestId&&row.taskId===command.taskId);
+				if(!active||active.session.sessionId!==this.#host.state.sessionId||active.session.presetId!==this.#presetId()||this.#host.session.isStreaming||this.#host.session.hasAdmittedSubmission)
+					throw new ProjectStorageError("conflict","请先切回执行时的原会话，确认本轮已结束且会话空闲。");
+			}
+			const board=await execution.verifyByUser(command.taskId,command.requestId,command.observed,command.note,expectedRevision);
+			const project=await this.#projectWithSessionTitles(board);
+			if(this.workspaceScope().projectId===origin.projectId)this.#channel.event(origin,"project",project);
+			return project;
+		}
 		const prepare = async (): Promise<ProjectCommand> => {
 			if (command.type === "attachFragment") {
 				const { session, sourceId } = command.fragment;
@@ -2289,8 +2418,10 @@ class WorkerWorkspace implements WorkspacePort {
 				);
 			return command;
 		};
+		const {project}=await this.#stores();
+		const version=command.type==="accept"&&command.signOff?await workspaceVersion(this.#host.state.cwd,this.#host.state):undefined;
 		const snapshot = await this.#projectWithSessionTitles(
-			await (await this.#stores()).project.apply(prepare, expectedRevision),
+			await project.editBoard(prepare, expectedRevision,version),
 		);
 		this.#channel.event(this.workspaceScope(), "project", snapshot);
 		return snapshot;
@@ -2518,8 +2649,8 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 	approvalContext = host.state;
 
 	const actions = new ProductActions(host.state, host.session);
-	const projectStore = await ProjectStore.open(host.state.home, host.state.cwd);
-	const projectId = projectStore.projectId;
+	const location = await resolveProjectLocation(host.state.home, host.state.cwd);
+	const projectId = location.projectId;
 	workspaceProjectId = projectId;
 	const traceService = new TraceService(
 		host.state.traces ?? {
@@ -2580,7 +2711,7 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 	const sidechat = new SideChatService({
 		session: host.session as unknown as SideChatSession,
 		scope: () => workspace.scope(),
-		dir: projectStore.dir,
+		dir: location.dir,
 		persona: async ({ scope, text, history, signal, soul, allowDispatch }) => {
 			const binding = chatModel();
 			const { assistant, replyText, task } = await runChatPersona(binding, {
@@ -2667,8 +2798,10 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 			thinkingLevels: runtime.thinkingLevels(),
 			plan: runtime.plan(),
 			latestPlan: runtime.latestPlan(),
+			planReplyId: runtime.planReplyId(),
 			codeMode: runtime.codeMode(),
 			permissions: runtime.permissions(),
+			terminalRevision: runtime.terminalRevision(),
 			authorization: authorizationSnapshot(host.state, host.session),
 			jobs: workspace.jobs(),
 			queuedMessages: runtime.queuedMessages(),
@@ -2979,10 +3112,41 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 	const handle = async (message: WorkerMessage): Promise<void> => {
 		switch (message.type) {
 			case "command": {
-				const result: CommandResult = await controller.execute(message.command);
+				let result: CommandResult;
+				if (message.command.type === "settings.read" || message.command.type === "settings.save") {
+					const command = message.command;
+					if (command.target.projectId !== workspaceProjectId) {
+						result = {
+							commandId: command.commandId,
+							ok: false,
+							code: "stale_scope",
+							message: "工作区已变化，请重试。",
+						};
+					} else {
+						try {
+							const workbenchSettings =
+								command.type === "settings.read"
+									? await readWorkbenchSettings(settings.home)
+									: await saveWorkbenchSettings(settings.home, command.revision, command.values);
+							result = { commandId: command.commandId, ok: true, data: { settings: workbenchSettings } };
+						} catch (error) {
+							const code = (error as { code?: unknown } | null)?.code;
+							result = {
+								commandId: command.commandId,
+								ok: false,
+								code: typeof code === "string" ? code : "invalid",
+								message: error instanceof Error ? error.message : String(error),
+							};
+						}
+					}
+				} else {
+					result = await controller.execute(message.command);
+				}
 				channel.send({ type: "result", id: message.id, result });
 				if (
+					(message.command.type === "settings.save" && result.ok) ||
 					(message.command.type === "permissions.set" && result.ok) ||
+					message.command.type === "plan.submit" ||
 					message.command.type === "plan.execute" ||
 					message.command.type === "mode.setPlan" ||
 					message.command.type === "model.select" ||
@@ -3001,15 +3165,21 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 					message.command.type === "sessions.activate" ||
 					message.command.type === "sessions.list" ||
 					message.command.type === "sessions.organize" ||
+					(message.command.type === "settings.save" && result.ok) ||
 					(result.ok && (message.command.type === "project.apply" || message.command.type === "sidechat.submit"))
 				)
 					await emitSessions();
+				if (message.command.type === "chat.submit" && message.command.taskStart && await workspace.projectTasksEnabled()) {
+					const updated=await workspace.project().catch(()=>undefined);
+					if(updated && updated.projectId === message.command.taskStart.projectId)channel.event(workspace.workspaceScope(),"project",updated);
+				}
 				break;
 			}
 			case "snapshot": {
+				const projectTasks = await workspace.projectTasksEnabled();
 				const [snapshot, project, ui, availablePresets] = await Promise.all([
 					controller.snapshot(),
-					workspace.project().catch(() => undefined),
+					projectTasks ? workspace.project().catch(() => undefined) : Promise.resolve(undefined),
 					workspace.ui().catch(() => undefined),
 					workspace.presetsAvailable().catch(() => []),
 				]);
@@ -3027,6 +3197,7 @@ export async function startGuiWorker(settings: WorkerSettings = settingsFromEnvi
 						...snapshot,
 						workspace: {
 							...snapshot.workspace,
+							projectTasks,
 							...(workspace.deletedSessions.length ? { deletedSessions: [...workspace.deletedSessions] } : {}),
 							presets,
 							projectRules: projectRulesSnapshot(host.state),

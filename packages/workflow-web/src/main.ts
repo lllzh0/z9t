@@ -1,4 +1,10 @@
-import { renderTerminal, previewLocalPage, type TerminalState } from "./user-terminal";
+import {
+	previewLocalPage,
+	renderTerminal,
+	terminalInputState,
+	type TerminalReview,
+	type TerminalState,
+} from "./user-terminal";
 import { renderPlanReview, type PlanReview } from "./plan-review";
 import {
 	MAX_CHAT_MESSAGE_CHARS,
@@ -11,13 +17,11 @@ import {
 	formatApprovalTimeout,
 	fullAccessConfirmation,
 	isChatSoul,
-	LEGACY_ACCEPTANCE_NOTE,
 	latestRecoveryEntry,
 	MAX_APPROVAL_REASON_CHARS,
 	MAX_PERSONAL_MEMORY_CHARS,
 	MAX_PROJECT_MEMORY_CHARS,
 	MAX_SESSION_TITLE_CHARS,
-	MAX_TASK_NEXT_STEP_CHARS,
 	PERSONAL_MEMORY_KINDS,
 	PROJECT_MEMORY_MODES,
 	PRESET_SWITCH_LIFETIME,
@@ -121,7 +125,6 @@ import {
 	setPlanCommand,
 	stopCommand,
 	submitCommand,
-	taskNeedsAttention,
 	uiReadCommand,
 	uiSaveCommand,
 	visibleNotices,
@@ -140,11 +143,19 @@ import {
 	recoveryRetryNotice,
 } from "./failure-recovery";
 import {
+	restoreSavedNavigation,
 	searchEnterAction,
 	searchHitIndex,
 	sessionBadge,
 	skillOptions,
+	taskActionBlockReason,
+	taskBackRoute,
+	taskDetailRoute,
+	taskListRoute,
 	tasksForSession,
+	type TaskBackFocus,
+	type TaskPageView,
+	type WorkbenchRoute,
 } from "./navigation";
 import {
 	acceptDraftUiRevision,
@@ -206,11 +217,35 @@ import {
 } from "./composer-attachment-drafts";
 import { parseWorkbenchSlash, slashSuggestions, WORKBENCH_COMMANDS, type WorkbenchCommand } from "./slash-commands";
 import { HistoryImageStore } from "./image-cache";
-import { projectNextStep, renderSessionStart, sessionStarters, sideChatExplanation } from "./onboarding";
-import { backdropTarget, choosePanelLayout, type PanelLayout } from "./layout";
-import { renderPanelDisclosure, renderPanelHeader, type WorkbenchPanelHeader } from "./panel-shell";
+import { renderSessionStart, sessionStarters, sideChatExplanation } from "./onboarding";
+import { backdropTarget, choosePanelLayout, chooseTaskLayout, type PanelLayout } from "./layout";
+import { renderPanelDisclosure, renderPanelHeader, renderPanelShell, type WorkbenchPanelHeader } from "./panel-shell";
+import {
+	renderTaskPanel,
+	renderTaskPanelHeading,
+	taskChipId,
+	taskEditTriggerId,
+	implementationSession,
+	taskLabel,
+	taskSessionTitle,
+	taskStartScopeKey,
+	taskStatusLabel,
+	taskStatusTooltip,
+	waitingLabels,
+	type TaskDraftAvailability,
+	type TaskForm,
+	type TaskViewInput,
+} from "./task-view";
 import { renderTranscript } from "./transcript-tools";
-import { taskDraftChoiceLabels, type TaskDraftVersion } from "./task-draft";
+import {
+	TaskDraftBook,
+	sameTaskDraftScope,
+	taskDraftChoiceLabels,
+	taskDraftSubmitAccess,
+	type TaskDraftRecord,
+	type TaskDraftScopeKey,
+	type TaskDraftVersion,
+} from "./task-draft";
 import {
 	clearIntelligentUiAnswerCache,
 	forgetIntelligentUiAnswer,
@@ -246,23 +281,15 @@ type PanelId =
 	| "sources";
 
 interface TaskReadingPosition {
-	filter: string | undefined;
+	projectId?: string;
+	taskId?: string;
+	page: TaskPageView;
+	filter?: string;
+	sourceSession?: SessionKey;
+	sourceId?: string;
 	scrollTop: number;
-	buttonId: string;
+	triggerId: string;
 }
-
-type TaskForm =
-	| {
-			type: "create" | "update";
-			taskId?: string;
-			title: string;
-			description: string;
-			nextStep: string;
-			acceptance: string;
-	  }
-	| { type: "accept"; taskId: string; summary: string }
-	| { type: "cancel"; taskId: string; reason: string }
-	| { type: "waiting"; taskId: string; kind: NonNullable<ProjectTaskWire["waiting"]>["kind"]; reason: string };
 
 type SideChatItem =
 	| { role: "user" | "assistant"; text: string; historyOnly?: boolean }
@@ -575,6 +602,7 @@ let previewOpener: string | undefined;
 /** Ordinary panels dock beside the chat only while the chat keeps a usable width. */
 let panelLayout: PanelLayout = "none";
 let noticeHistoryOpen = false;
+let usageExpanded = false;
 let sideChannelId = "main";
 let sideNewChannelOpen = false;
 let sideNewChannelDraft = "";
@@ -667,7 +695,12 @@ let taskStartPending = false;
 const unlinkedTaskSessions = new Map<string, SessionKey>();
 const unclearTaskStarts = new Set<string>();
 let selectedTask: string | undefined;
+let taskDetailTrigger: string | undefined;
+let taskRouteNotice: string | undefined;
+let taskFilter = "all";
+let restoredViewKey: string | undefined;
 const projectScroll = new Map<string, number>();
+const taskPaneScroll = new Map<string, number>();
 const expandedTaskGroups = new Set<string>();
 let showArchivedTasks = false;
 /** Prepared task drafts wait for their session to become active; text is never sent. */
@@ -688,10 +721,12 @@ interface TaskStartIntent {
 	key: DraftKeyWire;
 	/** The task-brief heading that must still be in the submitted text. */
 	briefMarker: string;
+	briefStamp?:string;
 }
+const taskPreviews=new Map<string,{stamp:string;text:string;key:DraftKeyWire}>();
 let taskStartIntent: TaskStartIntent | undefined;
 /** Stage writes already in flight so duplicate receipts cannot activate twice. */
-const taskStageWrites = new Set<string>();
+
 /** Which copy is currently in the editor for this task/session. */
 let taskDraftVisible:
 	| { projectId: string; taskId: string; key: DraftKeyWire; version: TaskDraftVersion }
@@ -721,6 +756,7 @@ let taskDraftChoice:
 	  }
 	| undefined;
 const taskForms = new ProjectScopedForm<TaskForm>();
+let taskEdits = new TaskDraftBook();
 let projectSaving = false;
 let projectFeedback: { text: string; error?: boolean } | undefined;
 let memory: ProjectMemorySnapshot | undefined;
@@ -918,6 +954,7 @@ async function connect(): Promise<void> {
 		if (socket !== current) return;
 		finishReplay();
 		clearPermissionNotice();
+		if (taskEdits.currentKey) taskEdits.takeover(taskEdits.currentKey);
 		control = undefined;
 		traceConsent = false;
 		delete appRoot.dataset.readonly;
@@ -964,6 +1001,7 @@ function receive(raw: unknown): void {
 		const eventType = event.type;
 		const previousState = state;
 		const next = applyEvent(state, event);
+		if (terminalView.confirm && !matchesTerminalReview(terminalView.confirm, next)) terminalView.confirm = undefined;
 		const changed = next !== state;
 		const projectChanged = next.projectId !== state.projectId;
 		const becameIdle = state.runtime?.status !== "idle" && next.runtime?.status === "idle";
@@ -979,12 +1017,17 @@ function receive(raw: unknown): void {
 			next.runtime?.scope.sessionId !== state.runtime?.scope.sessionId ||
 			next.runtime?.scope.presetId !== state.runtime?.scope.presetId
 		) {
-			pausedEditor =
+			const previousKey = currentComposerAttachmentKey();
+			const nextKey = composerDraftKey(next.projectId, next.session);
+			const fork =
 				pendingForkEditor &&
 				pendingForkEditor.projectId === next.projectId &&
-				sameSession(pendingForkEditor.destination, next.session)
-					? pendingForkEditor.editor
-					: undefined;
+				sameSession(pendingForkEditor.destination, next.session);
+			if (pausedEditor && previousKey && (!pausedEditor.busy || pausedEditor.busy === "attaching")) {
+				localMessageEdits.set(previousKey, pausedEditor);
+			}
+			pausedEditor = fork ? pendingForkEditor?.editor : nextKey ? localMessageEdits.get(nextKey) : undefined;
+			if (nextKey) localMessageEdits.delete(nextKey);
 			pendingForkEditor = undefined;
 			planReview = undefined;
 			terminalView = {};
@@ -1050,6 +1093,18 @@ function receive(raw: unknown): void {
 				activePanel = undefined;
 				sidebarOpen = false;
 				selectedTask = undefined;
+				taskDetailTrigger = undefined;
+				taskRouteNotice = undefined;
+				taskFilter = "all";
+				taskReadingPosition = undefined;
+				expandedTaskGroups.clear();
+				projectScroll.clear();
+	taskPaneScroll.clear();
+				showArchivedTasks = false;
+				restoredViewKey = undefined;
+				panelOpener = undefined;
+				panelDetailOpener = undefined;
+				previewOpener = undefined;
 				sessionMenu = undefined;
 				sessionForm = undefined;
 				projectReader = undefined;
@@ -1073,6 +1128,7 @@ function receive(raw: unknown): void {
 			panelDetailOpener = undefined;
 			pendingTaskDrafts.clear();
 			taskDraftCopies.clear();
+		taskPreviews.clear();
 			taskDraftChoice = undefined;
 			taskDraftVisible = undefined;
 			taskStartIntent = undefined;
@@ -1100,6 +1156,10 @@ function receive(raw: unknown): void {
 			}
 		}
 		state = next;
+		if (next.projectTasks !== previousState.projectTasks)
+			applyProjectTasksChange(previousState.projectTasks, next.projectTasks);
+		if ((event.type === "snapshot" || event.type === "ui" || event.type === "project") && canRead())
+			restoreSavedWorkspaceView();
 		if (changed && event.type === "session.deleted") {
 			if (!forgetLocalSessionCopies(event.target.projectId, event.payload.session))
 				pushNotice("warning", "会话已删除，但本标签页无法清理浏览器草稿。");
@@ -1114,7 +1174,7 @@ function receive(raw: unknown): void {
 			if (
 				next.projectId !== taskStartIntent.projectId ||
 				!bound ||
-				bound.stage !== "queued" ||
+				!canPrepareForSession(bound,taskStartIntent.key) ||
 				bound.cancelled ||
 				bound.archivedAt !== undefined
 			)
@@ -1147,6 +1207,7 @@ function receive(raw: unknown): void {
 			taskForms.switchProject(next.projectId);
 		}
 		if (!changed) return;
+		if (eventType === "project" || eventType === "snapshot") refreshTaskForm();
 		if (recovered && draftDirty && canSend()) resumeOwnDraftSafely();
 		if (event.type === "interaction.settled") {
 			answerDrafts.delete(event.payload.requestId);
@@ -1186,7 +1247,8 @@ function receive(raw: unknown): void {
 		}
 		if (!recovered && (event.type === "transcript.delta" || event.type === "transcript.append")) {
 			if (!transcriptChanged) return;
-			if (renderLiveEntries(event.payload.entries)) return;
+			const sourceChanged = pausedEditor?.kind === "sent" && !pausedEditor.sourceMatches();
+			if (!sourceChanged && renderLiveEntries(event.payload.entries)) return;
 		}
 		render();
 		return;
@@ -1201,9 +1263,12 @@ function receive(raw: unknown): void {
 		}
 		const gainedControl = frame.control !== false;
 		const wasController = heldControl;
+		const record = visibleFormDraft();
+		if (record && !gainedControl) taskEdits.takeover(record.key);
 		control = gainedControl;
 		heldControl = gainedControl;
 		controlToken = gainedControl && typeof frame.controlToken === "string" ? frame.controlToken : "";
+		terminalView.confirm = undefined;
 		// A fresh hello reopens the answer buttons. A frame already in flight is
 		// still rejected by the server when this window no longer controls.
 		submittingAnswers.clear();
@@ -1237,6 +1302,11 @@ function receive(raw: unknown): void {
 			}
 		} else {
 			delete appRoot.dataset.readonly;
+			if (record && taskEdits.regainControl(record.key)) {
+				// Ignore replies started by a previous controller, even after a rapid round trip.
+				projectReader = undefined;
+				if (!workspaceRefreshNeeded) reloadProject();
+			}
 			if (workspaceRefreshNeeded) hydrateSnapshot();
 			if (activePanel === "memory" && state.projectId) refreshMemoryPanel();
 			if (activePanel === "runtime" && !settings) void readOrSaveSettings();
@@ -1261,6 +1331,7 @@ function receive(raw: unknown): void {
 	}
 	if (frame.type === "error") {
 		if (frame.code === "read_only") {
+			if (taskEdits.currentKey) taskEdits.takeover(taskEdits.currentKey);
 			control = false;
 			previewCommand = undefined;
 			permissionConfirm = undefined;
@@ -1355,7 +1426,9 @@ function send(command: unknown): boolean {
 		return false;
 	}
 	try {
-		socket.send(JSON.stringify({ type: "command", command }));
+		const commandType = (command as { type?: unknown } | undefined)?.type;
+		const isTerminal = typeof commandType === "string" && commandType.startsWith("terminal.");
+		socket.send(JSON.stringify({ type: "command", command, ...(isTerminal ? { controlToken } : {}) }));
 		if (
 			typeof command === "object" &&
 			command !== null &&
@@ -1449,10 +1522,15 @@ function handleResult(result: CommandResult): void {
 	if (result.commandId.startsWith("attachment-") || result.commandId.startsWith("research-")) return;
 	if (projectReader && result.commandId === projectReader) {
 		projectReader = undefined;
+		if (!state.projectTasks) {
+			render();
+			return;
+		}
 		if (result.ok) {
 			const project = (result.data as { project?: WorkbenchState["project"] } | undefined)?.project;
 			if (project && project.revision >= (state.project?.revision ?? 0))
 				state = { ...state, project, projectError: undefined };
+			refreshTaskForm();
 		} else {
 			state = {
 				...state,
@@ -1469,6 +1547,7 @@ function handleResult(result: CommandResult): void {
 			const ui = (result.data as { ui?: WorkbenchState["ui"] } | undefined)?.ui;
 			if (ui && ui.revision >= (state.ui?.revision ?? 0)) {
 				state = { ...state, ui };
+				restoreSavedWorkspaceView();
 				if (draftDirty) noteServerDraftChange();
 				else syncDraftFromServer();
 			}
@@ -1593,7 +1672,7 @@ function handleResult(result: CommandResult): void {
 	if (submitPending && result.commandId === submitPending.commandId) {
 		const { text, key, projectId, imageIds, taskId, edited } = submitPending;
 		submitPending = undefined;
-		if (result.ok && taskId) void markTaskStarted(projectId, taskId);
+		if (taskId && (result.ok || result.code === "unconfirmed" || result.code === "conflict" || result.code === "refused")) reloadProject();
 		if (key && result.code === "unconfirmed")
 			unconfirmedSubmits.set(draftStorageKey(key, projectId), result.commandId);
 		if (edited) {
@@ -1652,7 +1731,7 @@ function hydrateSnapshot(): void {
 }
 
 function hydrateWorkspace(): void {
-	if (!state.project) reloadProject();
+	if (state.projectTasks && !state.project) reloadProject();
 	const uiCommand = state.ui ? undefined : uiReadCommand(state, context());
 	if (uiCommand) {
 		uiReader = uiCommand.commandId;
@@ -1661,7 +1740,7 @@ function hydrateWorkspace(): void {
 }
 
 function reloadProject(): void {
-	if (projectReader) return;
+	if (!state.projectTasks || projectReader) return;
 	const command = projectReadCommand(state, context());
 	if (!command) return;
 	projectReader = command.commandId;
@@ -1674,10 +1753,12 @@ function reloadProject(): void {
 function refreshWorkspace(): void {
 	state = { ...state, project: undefined, ui: undefined };
 	taskStartIntent = undefined;
-	const projectCommand = projectReadCommand(state, context());
-	if (projectCommand) {
-		projectReader = projectCommand.commandId;
-		send(projectCommand);
+	if (state.projectTasks) {
+		const projectCommand = projectReadCommand(state, context());
+		if (projectCommand) {
+			projectReader = projectCommand.commandId;
+			send(projectCommand);
+		}
 	}
 	const uiCommand = uiReadCommand(state, context());
 	if (uiCommand) {
@@ -1996,10 +2077,17 @@ function taskDraftMarker(task: Pick<ProjectTaskWire, "number" | "id" | "title">)
  * Registers one explicit task start. Only the exact bound task can later be
  * moved to active, and only if the brief heading is still in the message.
  */
+function canPrepareForSession(task:ProjectTaskWire,key:SessionKey):boolean{
+	if(task.cancelled||task.archivedAt!==undefined||task.waiting||task.stage==="done")return false;
+	const review=task.reviews?.find(item=>sameSession(item.reviewer,key));
+	if(review)return !review.verdict;
+	return task.stage==="queued";
+}
+
 function recordTaskStartIntent(task: ProjectTaskWire, key: DraftKeyWire): void {
 	if (!state.projectId) return;
 	const current = state.project?.tasks.find(item => item.id === task.id) ?? task;
-	if (current.stage !== "queued" || current.cancelled || current.archivedAt !== undefined) {
+	if (!canPrepareForSession(current,key)) {
 		if (taskStartIntent?.projectId === state.projectId && sameDraftKey(taskStartIntent.key, key))
 			taskStartIntent = undefined;
 		return;
@@ -2009,6 +2097,7 @@ function recordTaskStartIntent(task: ProjectTaskWire, key: DraftKeyWire): void {
 		taskId: current.id,
 		key,
 		briefMarker: taskDraftMarker(current),
+		briefStamp: taskPreviews.get(taskStartScopeKey(state.projectId,current.id))?.stamp,
 	};
 }
 
@@ -2033,7 +2122,7 @@ function boundTaskStart(): TaskStartIntent | undefined {
 	)
 		return undefined;
 	const task = state.project?.tasks.find(item => item.id === intent.taskId);
-	if (!task || task.stage !== "queued" || task.cancelled || task.archivedAt !== undefined) return undefined;
+	if (!task || !canPrepareForSession(task,intent.key)) return undefined;
 	return task.sessions.some(link => sameSession(link, intent.key)) ? intent : undefined;
 }
 
@@ -2087,9 +2176,27 @@ function taskDraftText(task: ProjectTaskWire): string {
 function prepareTaskDraft(
 	task: ProjectTaskWire,
 	session: SessionKey,
-	options: { allowSwitching?: boolean } = {},
+	options: { allowSwitching?: boolean; prepared?:string } = {},
 ): void {
 	if (!state.projectId) return;
+	if(state.project?.runs && options.prepared===undefined) {
+		const origin=state.projectId;
+		const command=projectReadCommand(state,context());
+		if(!command||command.type!=="project.read")return;
+		command.brief={taskId:task.id,session};
+		void awaitCommand(command).then(result=>{
+			if(state.projectId!==origin||!sameSession(state.session,session)||!result?.ok){
+				pushNotice("warning",result?.message??"无法核对原来源，请回到目标会话后再次准备。");
+				return;
+			}
+			const brief=result.data?.brief as {text:string;stamp:string;omissions:string[]}|undefined;
+			if(!brief?.text || !brief.stamp)return;
+			if(brief.omissions.length)pushNotice("warning","交接已省略："+brief.omissions.join(" · "));
+			taskPreviews.set(taskStartScopeKey(origin,task.id),{...brief,key:mainDraftKey(session)});
+			prepareTaskDraft(task,session,{...options,prepared:brief.text});
+		});
+		return;
+	}
 	const access = mainDraftEdit({ allowSwitching: options.allowSwitching });
 	if (!access.allowed) {
 		// A blocked task-card open must not leave a bindable start intent behind.
@@ -2111,7 +2218,7 @@ function prepareTaskDraft(
 		!!draftKey && draftProjectId === state.projectId && sameDraftKey(draftKey, key);
 	if (textareaHere) rememberTaskDraftEdit(draft);
 	const previous = taskDraftCopies.get(task.id)?.get("brief");
-	const text = previous && sameDraftKey(previous.key, key) && previous.text.trim() ? previous.text : taskDraftText(task);
+	const text = previous && sameDraftKey(previous.key, key) && previous.text.trim() ? previous.text : options.prepared??taskDraftText(task);
 	const offer = storeTaskDraftCopy({ projectId: state.projectId, taskId: task.id, key, text, version: "brief" });
 	// If the session is still loading, compare only when its own textarea is ready.
 	pendingTaskDrafts.set(taskDraftKeyId(key), offer);
@@ -2899,6 +3006,11 @@ function submit(delivery?: "steer", filesChecked = false): void {
 	// Any send consumes the prepared start intent; only a normal (non-steer)
 	// message may bind the task id to the submission.
 	const taskId = delivery === undefined ? taskStartForDraft(boundTaskStart()) : undefined;
+	if (taskId && command.type === "chat.submit" && state.project) {
+		command.taskStart = {
+			projectId: state.project.projectId, taskId, requestId: command.commandId, expectedRevision: state.project.revision,...(taskStartIntent?.briefStamp?{briefStamp:taskStartIntent.briefStamp}:{}),
+		};
+	}
 	clearTaskStartIntent();
 	if (send(command)) {
 		submitPending = {
@@ -3030,29 +3142,65 @@ function insertReference(reference: DraftReference): void {
 	moveDraftCursor(inserted.caret);
 }
 
+// HTML parsing normalizes Windows line endings before a DOM selection is made.
+function filePreviewText(content: string): string {
+	return content.replace(/\r\n?/gu, "\n");
+}
+
 function quoteFile(): void {
 	const preview = filesView.preview;
-	const excerpt = selectionIn(appRoot.querySelector(".files-preview code"));
+	const displayed = preview?.content && filePreviewText(preview.content);
+	const code = appRoot.querySelector(".files-preview code");
+	const excerpt = selectionIn(code);
 	if (
 		!preview ||
 		preview.modifiedAt === undefined ||
 		preview.stale ||
 		!excerpt ||
-		!preview.content?.includes(excerpt)
+		!displayed?.includes(excerpt)
 	) {
 		pushNotice("warning", "请在当前文件预览中选择要引用的文字。如果文件已变化，请先刷新。");
 		return;
 	}
+	// A DOM range distinguishes identical occurrences and backwards selections.
+	const selection = window.getSelection?.();
+	let start = displayed.indexOf(excerpt);
+	if (code && selection?.rangeCount) {
+		const prefix = selection.getRangeAt(0).cloneRange();
+		prefix.selectNodeContents(code);
+		const range = selection.getRangeAt(0);
+		prefix.setEnd(range.startContainer, range.startOffset);
+		start = prefix.toString().length;
+	}
+	if (!displayed.startsWith(excerpt, start)) {
+		pushNotice("warning", "请重新选择文件预览中的原文。");
+		return;
+	}
 	insertReference({
 		...quoteReference(preview.path, excerpt),
-		file: { path: preview.path, modifiedAt: preview.modifiedAt, size: preview.size },
+		file: {
+			path: preview.path,
+			modifiedAt: preview.modifiedAt,
+			size: preview.size,
+			offset: preview.offset ?? 0,
+			start,
+			excerpt,
+		},
 	});
 }
 
-function removeReference(index: number): void {
+function changeReference(index: number, action: "remove" | "keep" | "update"): void {
 	const key = currentComposerAttachmentKey();
-	if (!key || !mainDraftEdit().allowed || composing || submitPending) return;
-	draft = references.remove(key, draft, index);
+	if (!key || !mainDraftEdit().allowed || composing || submitPending || checkingReferences) return;
+	const next =
+		action === "remove"
+			? references.remove(key, draft, index)
+			: references.resolve(key, draft, index, action === "keep");
+	if (next === draft) {
+		pushNotice("warning", "引用已变化或替换后超出草稿长度上限，请重新核对。");
+		return;
+	}
+	draft = next;
 	draftDirty = true;
 	skillCursor = draft.length;
 	scheduleDraftSave();
@@ -3064,8 +3212,11 @@ async function checkQuotedFiles(files: NonNullable<DraftReference["file"]>[], de
 	if (checkingReferences) return;
 	const { projectId, session, epoch, runtime } = state;
 	const original = draft;
+	const originalControl = controlToken;
 	const attachmentIds = composerAttachments.map(item => item.id);
 	const current = () =>
+		canSend() &&
+		originalControl === controlToken &&
 		projectId === state.projectId &&
 		epoch === state.epoch &&
 		sameSession(session, state.session) &&
@@ -3079,25 +3230,58 @@ async function checkQuotedFiles(files: NonNullable<DraftReference["file"]>[], de
 	render();
 	try {
 		for (const file of files) {
-			const result = await awaitCommand(
-				manualCommand(
-					{ type: "files.preview", path: file.path, target: { kind: "workspace", projectId } },
-					"files-",
-				),
-			);
-			if (!current()) {
-				pushNotice("warning", "草稿或当前任务已变化，请重新核对后发送。");
-				return;
+			const { start, excerpt } = file;
+			let offset = file.offset ?? 0;
+			let content = "";
+			let trailingCR = false;
+			let fresh: WorkspaceFilePreviewView | undefined;
+			// Previews can span several UTF-8 pages. Page offsets count bytes,
+			// while the selection and the decoded text use UTF-16 code units.
+			while (start !== undefined && excerpt && content.length < start + excerpt.length) {
+				const result = await awaitCommand(
+					manualCommand(
+						{
+							type: "files.preview",
+							path: file.path,
+							target: { kind: "workspace", projectId },
+							...(offset ? { offset } : {}),
+						},
+						"files-",
+					),
+				);
+				if (!current()) {
+					pushNotice("warning", "草稿或当前任务已变化，请重新核对后发送。");
+					return;
+				}
+				const page = result?.data?.preview as WorkspaceFilePreviewView | undefined;
+				if (
+					!result?.ok ||
+					!page?.content ||
+					page.path !== file.path ||
+					(page.offset ?? 0) !== offset ||
+					(fresh && (page.modifiedAt !== fresh.modifiedAt || page.size !== fresh.size))
+				) {
+					fresh = undefined;
+					break;
+				}
+				fresh = page;
+				const part = trailingCR && page.content.startsWith("\n") ? page.content.slice(1) : page.content;
+				content += filePreviewText(part);
+				trailingCR = page.content.endsWith("\r");
+				if (!page.nextOffset || page.nextOffset <= offset) break;
+				offset = page.nextOffset;
 			}
-			const fresh = result?.data?.preview as WorkspaceFilePreviewView | undefined;
-			if (
-				!result?.ok ||
-				!fresh ||
-				fresh.path !== file.path ||
-				fresh.modifiedAt !== file.modifiedAt ||
-				fresh.size !== file.size
-			) {
-				pushNotice("warning", file.path + " 已变化或无法读取。草稿仍保留，请移除旧摘录并重新选择。");
+			const latest = start !== undefined && excerpt ? content.slice(start, start + excerpt.length) : undefined;
+			if (!fresh || fresh.modifiedAt !== file.modifiedAt || fresh.size !== file.size || latest !== excerpt) {
+				const replacement =
+					fresh && fresh.modifiedAt !== undefined && latest?.trim()
+						? {
+								...quoteReference(file.path, latest),
+								file: { ...file, modifiedAt: fresh.modifiedAt, size: fresh.size, excerpt: latest },
+							}
+						: undefined;
+				references.flagChange(file, replacement);
+				pushNotice("warning", file.path + " 已变化或无法核对。请比较摘录后再发送。");
 				return;
 			}
 		}
@@ -3405,6 +3589,8 @@ async function runGoalAction(action: "pause" | "resume" | "drop"): Promise<void>
 }
 
 let pausedEditor: PausedEditor | undefined;
+// Never write edit buffers or their images to shared drafts or browser storage.
+const localMessageEdits = new Map<string, PausedEditor>();
 
 function latestForkSource(): string | undefined {
 	return state.transcript.findLast(entry => entry.forkable && !entry.streaming && entry.sourceId)?.sourceId;
@@ -3428,7 +3614,17 @@ async function editSentRequest(entry: TranscriptEntry): Promise<void> {
 	)
 		return;
 	const images = entry.images ?? [];
-	const editor = new PausedEditor({ id: entry.id, text: entry.text, imageCount: images.length }, "sent");
+	const editor = new PausedEditor({ id: entry.id, text: entry.text, imageCount: images.length }, "sent", () => {
+		// Only an explicit fork can move this edit to another session. It is
+		// then an independent new request, not an edit of the fork's last row.
+		if (!sameSession(session, state.session)) return true;
+		const latest = latestRequest();
+		return (
+			latest?.id === entry.id &&
+			sameEntryText(entry, latest) &&
+			JSON.stringify(latest.images ?? []) === JSON.stringify(images)
+		);
+	});
 	pausedEditor = editor;
 	if (entry.truncated) editor.busy = "loading";
 	render();
@@ -3465,7 +3661,7 @@ async function editSentRequest(entry: TranscriptEntry): Promise<void> {
 				throw new Error(result?.message ?? "图片读取失败，未载入不完整的请求。");
 			original.push({ mimeType: originalImage.mimeType, data: originalImage.dataUrl.slice(prefix.length) });
 		}
-		if (!sameEntryText(entry, latestRequest())) throw new Error("最近请求已变化，请重新选择。");
+		if (!editor.sourceMatches()) throw new Error("最近请求已变化，请重新选择。");
 		editor.load(original, images.length);
 		render();
 		appRoot.querySelector<HTMLTextAreaElement>("#edited-request")?.focus();
@@ -3478,7 +3674,16 @@ async function editSentRequest(entry: TranscriptEntry): Promise<void> {
 }
 
 function sendEditedRequest(editor: PausedEditor): void {
-	if (editor !== pausedEditor || editor.kind !== "sent" || editor.busy || composing || submitPending || !canSend())
+	if (
+		editor !== pausedEditor ||
+		editor.kind !== "sent" ||
+		editor.conflict ||
+		!editor.sourceMatches() ||
+		editor.busy ||
+		composing ||
+		submitPending ||
+		!canSend()
+	)
 		return;
 	const images = editor.images.map(imageAttachmentWire);
 	const command = submitCommand(state, editor.text, context(), undefined, images.length ? images : undefined);
@@ -3521,6 +3726,9 @@ async function forkEditedRequest(editor: PausedEditor): Promise<void> {
 		!projectId ||
 		editor !== pausedEditor ||
 		editor.kind !== "sent" ||
+		editor.conflict ||
+		!editor.sourceMatches() ||
+		!canSend() ||
 		composing ||
 		editor.busy
 	)
@@ -3541,7 +3749,20 @@ async function openPausedEditor(id: string): Promise<void> {
 	const target = state.runtime?.scope;
 	const item = state.runtime?.pausedMessages?.find(entry => entry.id === id);
 	if (!target || !item || !canSend() || switchingSession || pausedEditor || draftPausedInFlight.has(id)) return;
-	const editor = new PausedEditor(item);
+	// Saving even an image-only edit replaces the pause ID in the worker.
+	const editor = new PausedEditor(
+		item,
+		"paused",
+		() =>
+			state.runtime?.pausedMessages?.some(
+				current =>
+					current.id === item.id &&
+					current.pausedAt === item.pausedAt &&
+					current.text === item.text &&
+					current.imageCount === item.imageCount &&
+					current.queue === item.queue,
+			) ?? false,
+	);
 	pausedEditor = editor;
 	render();
 	if (item.imageCount) {
@@ -3561,7 +3782,16 @@ async function openPausedEditor(id: string): Promise<void> {
 
 async function savePausedEditor(editor: PausedEditor): Promise<void> {
 	const target = state.runtime?.scope;
-	if (editor !== pausedEditor || editor.busy || !canSend() || !target || composing) return;
+	if (
+		editor !== pausedEditor ||
+		editor.conflict ||
+		!editor.sourceMatches() ||
+		editor.busy ||
+		!canSend() ||
+		!target ||
+		composing
+	)
+		return;
 	if (!editor.text.trim() && !editor.images.length) {
 		editor.error = "请输入消息或添加图片。";
 		render();
@@ -3591,11 +3821,15 @@ function bindPausedEditor(): void {
 		button.addEventListener("click", () => void openPausedEditor(button.dataset.editPaused!));
 	const editor = pausedEditor;
 	if (!editor) return;
+	appRoot.querySelector("[data-editor-copy]")?.addEventListener("click", async () => {
+		if (!(await copyText(editor.text))) pushNotice("warning", "复制失败，请选中文字手动复制。");
+	});
 	const field = appRoot.querySelector<HTMLTextAreaElement>(
 		editor.kind === "sent" ? "#edited-request" : "#paused-text",
 	);
 	if (!field) return;
 	field.addEventListener("input", () => {
+		if (editor !== pausedEditor || !canSend() || editor.conflict || editor.busy) return;
 		editor.text = field.value;
 	});
 	field.addEventListener("compositionstart", () => {
@@ -3603,7 +3837,7 @@ function bindPausedEditor(): void {
 	});
 	field.addEventListener("compositionend", () => {
 		composing = false;
-		editor.text = field.value;
+		if (editor === pausedEditor && canSend() && !editor.conflict && !editor.busy) editor.text = field.value;
 		if (renderPending) {
 			renderPending = false;
 			render();
@@ -3611,7 +3845,7 @@ function bindPausedEditor(): void {
 	});
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-paused-remove]"))
 		button.addEventListener("click", () => {
-			if (pausedEditor !== editor || editor.busy) return;
+			if (pausedEditor !== editor || editor.busy || !canSend() || editor.conflict) return;
 			editor.images.splice(Number(button.dataset.pausedRemove), 1);
 			render();
 		});
@@ -3621,7 +3855,7 @@ function bindPausedEditor(): void {
 		button.addEventListener("click", () => picker.click());
 		picker.addEventListener("change", () => {
 			const file = picker.files?.[0];
-			if (pausedEditor !== editor || !file || editor.busy) return;
+			if (pausedEditor !== editor || !file || editor.busy || !canSend() || editor.conflict) return;
 			const pending = editor.attach(file, index);
 			render();
 			void pending.then(() => {
@@ -4144,7 +4378,219 @@ function jumpToReplyActivity(): void {
 	target.scrollIntoView?.({ block: "nearest" });
 }
 
+function taskDraftAvailability(): ReadonlyMap<string, TaskDraftAvailability> {
+	const result = new Map<string, TaskDraftAvailability>();
+	for (const [taskId, copies] of taskDraftCopies) {
+		const extraVersions = [...copies.keys()].filter((version): version is number => typeof version === "number");
+		result.set(taskId, {
+			brief: !!copies.get("brief")?.text.trim(),
+			personal: !!copies.get("personal")?.text.trim(),
+			extraVersions,
+		});
+	}
+	return result;
+}
+
+function currentTaskForm(): TaskForm | undefined {
+	const form = taskForms.current;
+	if (!form || taskForms.projectId !== state.projectId) return;
+	if (taskEdits.currentKey && !sameTaskDraftScope(taskEdits.currentKey, formDraftKey(form))) return;
+	return form;
+}
+
+function currentTaskPage(): TaskPageView {
+	if (currentTaskForm()) return "edit";
+	return selectedTask ? "detail" : "list";
+}
+
+function taskViewInput(): TaskViewInput {
+	const width = window.innerWidth || document.documentElement.clientWidth || 0;
+	return {
+		layout: chooseTaskLayout(width - (narrowLayout?.matches ? 0 : 80)),
+		projectId: state.projectId,
+		project: state.project,
+		selectedTaskId: selectedTask,
+		filter: taskFilter,
+		liveTargets:state.pending.filter(item=>item.scope.projectId===state.projectId&&!item.sideChannelId).map(item=>({
+			session:{presetId:item.scope.presetId,sessionId:item.scope.sessionId},requestId:item.requestId,kind:item.kind==="question"?"answer" as const:"approval" as const,live:true,
+		})),
+		showArchived: showArchivedTasks,
+		expandedGroups: expandedTaskGroups,
+		sessions: state.sessions,
+		presets: state.presets,
+		viewedSession: previewSession ?? state.session,
+		currentSession: state.session,
+		canRead: canRead(),
+		canSend: canSend(),
+		control: control === true,
+		switchingSession,
+		running: isRunning(state),
+		presetBlocked: presetSwitchBlocked(),
+		taskStartPending,
+		projectSaving,
+		projectReaderActive: !!projectReader,
+		projectError: state.projectError,
+		projectFeedback,
+		fragmentFeedback,
+		fragmentSelection,
+		fragmentBusy,
+		draftConflict: !!draftConflict,
+		draftSwitchDisabled: projectWriteDisabled() !== "" || !!draftConflict || !!draftConflictRead,
+		taskDrafts: taskDraftAvailability(),
+		unlinkedTaskSessions: new Set(unlinkedTaskSessions.keys()),
+		unclearTaskStarts,
+		form: currentTaskForm(),
+		formProjectId: taskForms.projectId,
+		editor: visibleFormDraft(),
+		routeNotice: taskRouteNotice,
+		panelDisclosures,
+	};
+}
+
+function currentWorkbenchRoute(): WorkbenchRoute {
+	return {
+		main: activePanel === "project" ? "tasks" : "conversation",
+		projectId: state.projectId,
+		panel: activePanel && activePanel !== "project" ? activePanel : undefined,
+		task: {
+			page: currentTaskPage(),
+			taskId: selectedTask,
+			filter: taskFilter,
+			scrollTop: appRoot.querySelector(".project-panel")?.scrollTop ?? 0,
+			triggerId: taskDetailTrigger,
+		},
+	};
+}
+
+function taskBackSelector(): string {
+	if (previewSession) return "#close-preview";
+	if (searchOpen) return "#close-search";
+	if (activePanel !== "project") return "";
+	if (currentTaskPage() === "edit") return "#all-tasks";
+	return taskOpenedFromList() ? "#all-tasks" : "#close-panel";
+}
+
+function taskOpenedFromList(): boolean {
+	return !!selectedTask && !panelOpener?.startsWith("task-view-");
+}
+
+// The history entry contains only the number of task layers in this document.
+// Return through the same controls as Escape so previews retain their opener.
+let taskHistoryDepth = 0;
+let taskHistoryReturning = false;
+function taskHistoryActive(): boolean {
+	return activePanel === "project" || !!(previewSession && taskReadingPosition);
+}
+
+function syncTaskHistory(): void {
+	if (!window.history?.pushState || taskHistoryReturning) return;
+	const depth = taskHistoryActive()
+		? 1 + Number(taskOpenedFromList()) + Number(currentTaskPage() === "edit") + Number(!!previewSession)
+		: 0;
+	if (depth < taskHistoryDepth) {
+		taskHistoryReturning = true;
+		window.history.go(depth - taskHistoryDepth);
+		return;
+	}
+	while (taskHistoryDepth < depth) {
+		window.history.pushState({ taskOwner: controllerId, taskDepth: ++taskHistoryDepth }, "");
+	}
+}
+
+window.addEventListener("popstate", event => {
+	const previous = taskHistoryDepth;
+	taskHistoryDepth = event.state?.taskOwner === controllerId ? event.state.taskDepth : 0;
+	const userBack = !taskHistoryReturning && taskHistoryDepth < previous;
+	taskHistoryReturning = false;
+	if (userBack && taskHistoryActive()) {
+		taskHistoryReturning = true;
+		for (let i = previous; i > taskHistoryDepth && taskHistoryActive(); i--) {
+			const target = appRoot.querySelector<HTMLElement>(taskBackSelector());
+			if (!target) break;
+			target.click();
+		}
+		taskHistoryReturning = false;
+	}
+	syncTaskHistory();
+});
+
+function focusAfterTaskBack(focus: TaskBackFocus): void {
+	let element: HTMLElement | null = null;
+	if (focus.kind === "task-edit") element = document.getElementById(taskEditTriggerId(focus.taskId));
+	else if (focus.kind !== "panel-title" && focus.triggerId) element = document.getElementById(focus.triggerId);
+	const container = element?.closest<HTMLElement & { inert?: boolean }>(
+		".chat, .sidebar, .preview-overlay, .project-panel, .topbar, .workbench-navigation",
+	);
+	const usable = element && element.isConnected && container?.inert !== true;
+	(usable ? element : appRoot.querySelector<HTMLElement>("#panel-title"))?.focus({ preventScroll: true });
+}
+
+function closeProjectTasksView(): void {
+	// A read started before disabling tasks must not block or populate the next view.
+	projectReader = undefined;
+	if (previewSession && taskReadingPosition) closePreview();
+	if (activePanel === "project") activePanel = undefined;
+	selectedTask = undefined;
+	taskDetailTrigger = undefined;
+	taskRouteNotice = undefined;
+	taskFilter = "all";
+	showArchivedTasks = false;
+	expandedTaskGroups.clear();
+	projectScroll.clear();
+	taskPaneScroll.clear();
+	if (!taskFormDirty()) closeTaskEditor();
+	state = { ...state, project: undefined, projectError: undefined };
+}
+
+function applyProjectTasksChange(previous: boolean, next: boolean): void {
+	if (previous === next) return;
+	if (!next) closeProjectTasksView();
+	else {
+		taskRouteNotice = undefined;
+		if (canRead() && !state.project) reloadProject();
+	}
+}
+
+function restoreSavedWorkspaceView(): void {
+	const ui = state.ui;
+	if (!ui) return;
+	const view = ui.view;
+	if (!view.panel && view.taskId === undefined) return;
+	const key = `${state.projectId ?? ""}\u0000${ui.revision}\u0000${JSON.stringify(view)}`;
+	if (restoredViewKey === key) return;
+	restoredViewKey = key;
+	if (activePanel || previewSession || sidebarOpen || searchOpen) return;
+	const restored = restoreSavedNavigation(view, {
+		projectId: state.projectId,
+		projectTasks: state.projectTasks,
+		tasks: state.project?.tasks,
+	});
+	if (restored.route.main !== "tasks") return;
+	activePanel = "project";
+	selectedTask = restored.route.task.taskId;
+	taskDetailTrigger = undefined;
+	taskFilter = restored.route.task.filter ?? "all";
+	taskRouteNotice = restored.notice;
+	if (restored.route.task.scrollTop > 0)
+		projectScroll.set(selectedTask ?? "", restored.route.task.scrollTop);
+}
+
+function normalizeTaskRoute(): void {
+	if (!state.projectTasks && activePanel === "project") {
+		closeProjectTasksView();
+		return;
+	}
+	if (activePanel !== "project" || !state.project || !selectedTask) return;
+	if (state.project.tasks.some(task => task.id === selectedTask && (task.archivedAt === undefined || showArchivedTasks))) return;
+	taskRouteNotice = `任务 ${selectedTask} 已不存在或已归档，已回到当前项目任务列表。`;
+	selectedTask = undefined;
+	taskDetailTrigger = undefined;
+	if (!taskFormDirty()) closeTaskEditor();
+}
+
 function render(): void {
+	// Direct navigation (e.g. the project capsule) can replace the terminal without closePanel().
+	if (activePanel !== "jobs") terminalView.confirm = undefined;
 	if (firstLoginVisible) return;
 	const urgency = intelligentUiUrgency();
 	if (isIntelligentUiInteracting() && urgency === intelligentUiDeferredUrgency) {
@@ -4160,12 +4606,9 @@ function render(): void {
 	// Losing the lease (takeover, disconnect, expired credential) while the
 	// full-access confirmation is open must remove the doomed confirm action.
 	if (permissionConfirm && !canSend()) permissionConfirm = undefined;
-	if (
-		pausedEditor &&
-		(!control ||
-			(pausedEditor.kind === "paused" && !state.runtime?.pausedMessages?.some(item => item.id === pausedEditor?.id)))
-	)
-		pausedEditor = undefined;
+	// An edit belongs to this tab. A missing or replaced source is a conflict,
+	// not permission to discard it or overwrite the other controller's work.
+	if (pausedEditor && !pausedEditor.conflict && !pausedEditor.sourceMatches()) pausedEditor.conflict = true;
 	// Drop deny-with-reason drafts once their request is settled so a re-used
 	// request id cannot resurrect a stale explanation.
 	if (denyReasonOpen.size || denyReasonDrafts.size) {
@@ -4185,6 +4628,7 @@ function render(): void {
 		renderPending = true;
 		return;
 	}
+	normalizeTaskRoute();
 	const transcriptBefore = appRoot.querySelector<HTMLElement>(".transcript");
 	const wasAtBottom = transcriptBefore ? atTranscriptEnd(transcriptBefore) : true;
 	const scrollTop = transcriptBefore?.scrollTop ?? 0;
@@ -4219,8 +4663,15 @@ function render(): void {
 	const previousPanelDetail = previousPanel?.dataset.panelDetail === "true";
 	const panelDetail = activePanel ? showsPanelDetail(activePanel) : false;
 	if (previousPanel) {
-		if (previousPanelId === "project")
-			projectScroll.set(previousPanel.dataset.taskFilter ?? "", previousPanel.scrollTop);
+		if (previousPanelId === "project") {
+			const id = previousPanel.dataset.taskId ?? "";
+			projectScroll.set(id, previousPanel.scrollTop);
+			const list = previousPanel.querySelector(".task-list-pane");
+			const detail = previousPanel.querySelector(".task-detail-pane");
+			if (list?.clientHeight && list.scrollHeight > list.clientHeight) taskPaneScroll.set("", list.scrollTop);
+			if (detail?.clientHeight && detail.scrollHeight > detail.clientHeight)
+				taskPaneScroll.set(`${id}:${previousPanel.dataset.taskPage}`, detail.scrollTop);
+		}
 		else if (previousPanelId && !previousPanelDetail) panelListScroll.set(previousPanelId, previousPanel.scrollTop);
 		for (const section of previousPanel.querySelectorAll<HTMLDetailsElement>("[data-panel-disclosure]"))
 			panelDisclosures.set(section.id, section.hasAttribute("open"));
@@ -4274,6 +4725,13 @@ function render(): void {
 	}
 	const projectPanel = appRoot.querySelector(".project-panel");
 	if (projectPanel && panelTop !== undefined) projectPanel.scrollTop = panelTop;
+	if (activePanel === "project" && projectPanel) {
+		const list = projectPanel.querySelector(".task-list-pane");
+		const detail = projectPanel.querySelector(".task-detail-pane");
+		if (list) list.scrollTop = taskPaneScroll.get("") ?? 0;
+		if (detail) detail.scrollTop = taskPaneScroll.get(`${selectedTask ?? ""}:${currentTaskPage()}`) ?? 0;
+	}
+	syncTaskHistory();
 	if (
 		activePanel === previousPanelId &&
 		activePanel &&
@@ -4282,6 +4740,7 @@ function render(): void {
 		!previousPanelDetail
 	)
 		appRoot.querySelector<HTMLElement>("#panel-back, #back-to-job-logs")?.focus({ preventScroll: true });
+
 	const sideMessages = appRoot.querySelector<HTMLElement>(".side-messages");
 	if (sideMessages) {
 		const sameView = previousSideMessages?.dataset.scope === sideMessages.dataset.scope;
@@ -4454,6 +4913,7 @@ function closePreviewForPanel(): void {
 }
 
 function openWorkbenchPanel(panel: PanelId, opener?: string, previewLatest = false): void {
+	if (panel === "project" && !state.projectTasks) return;
 	moreNavigationOpen = false;
 	cancelTaskFragmentRead();
 	closePreviewForPanel();
@@ -4462,6 +4922,9 @@ function openWorkbenchPanel(panel: PanelId, opener?: string, previewLatest = fal
 	if (panel !== "runtime") presetPreview = undefined;
 	if (panel !== "files") fileReferenceMode = false;
 	activePanel = panel;
+	if (panel === "project") {
+		if (!state.project && !projectReader) reloadProject();
+	} else taskDetailTrigger = undefined;
 	if (panel === "jobs") jobLog = undefined;
 	if (panel === "trace" && !traceList.length) void loadTraces();
 	if (panel === "memory") refreshMemoryPanel();
@@ -4500,6 +4963,8 @@ async function browseWorkspace(path?: string): Promise<void> {
 }
 
 async function switchWorkspace(path: string, session?: SessionKey): Promise<void> {
+	if ((taskFormDirty() || taskDraftCopies.size || pendingTaskDrafts.size) &&
+		!window.confirm("任务编辑稿或备选说明只保留在本页。切换工作区前请先保存或复制。仍要离开吗？")) return;
 	const projectId = state.projectId;
 	if (!projectId || !canSend() || switchingSession || workspaceLoading || composing) return;
 	if (presetSwitchBlocked()) {
@@ -4582,7 +5047,18 @@ async function readOrSaveSettings(values?: WorkbenchSettingsValues): Promise<voi
 	const next = result?.data?.settings as WorkbenchSettingsWire | undefined;
 	if (result?.ok && next) {
 		settings = next;
-		settingsDraft = { approval: next.approval, searchLimit: next.searchLimit, answerUi: next.answerUi ?? "auto" };
+		settingsDraft = {
+			approval: next.approval,
+			searchLimit: next.searchLimit,
+			answerUi: next.answerUi ?? "auto",
+			projectTasks: next.projectTasks ?? true,
+		};
+		const nextProjectTasks = next.projectTasks ?? true;
+		const previousProjectTasks = state.projectTasks;
+		if (nextProjectTasks !== previousProjectTasks) {
+			state = { ...state, projectTasks: nextProjectTasks };
+			applyProjectTasksChange(previousProjectTasks, nextProjectTasks);
+		}
 		if (values) {
 			const answerUiPending = values.answerUi !== undefined && values.answerUi !== state.runtime?.answerUi;
 			settingsFeedback = {
@@ -4608,6 +5084,12 @@ async function modelAccountRequest(body: Record<string, unknown>): Promise<Model
 
 function configuredAlternatives(access: ModelAccessWire | undefined): ModelSummaryWire[] {
 	return state.models.filter(model => model.configured && model.key !== access?.key);
+}
+
+// Native dialog.close() returns focus unless a workbench redraw replaced the original button.
+function restoreDialogOpener(selector: string): void {
+	if (document.activeElement === document.body)
+		appRoot.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true });
 }
 
 function openProviderLoginDialog(): void {
@@ -4923,7 +5405,10 @@ async function jumpToFile(raw: string, options: { notifyFailure?: boolean } = {}
 	render();
 }
 
-async function inspectGit(action: "diff" | "review" | "cancel" | "history"): Promise<void> {
+async function inspectGit(
+	action: "diff" | "review" | "cancel" | "history",
+	exclusions?: "keep" | "reset",
+): Promise<void> {
 	const target = state.runtime?.scope;
 	if (!target || !canSend() || switchingSession || changesPanel.restorePending) return;
 	const view = gitInspection;
@@ -4942,9 +5427,19 @@ async function inspectGit(action: "diff" | "review" | "cancel" | "history"): Pro
 		pushNotice("warning", "本地基准最多 512 个字符，不能包含控制字符。");
 		return;
 	}
+	if (action === "diff" && base !== view.previewBase && view.excludedPaths?.length) {
+		if (!exclusions) {
+			view.choosingExclusions = true;
+			render();
+			return;
+		}
+		if (exclusions === "reset") view.excludedPaths = undefined;
+	}
+	if (action === "diff") view.choosingExclusions = false;
 	if (
 		action === "review" &&
 		(view.review ||
+			view.choosingExclusions ||
 			state.runtime?.reviewRunning ||
 			!view.diff?.patch ||
 			isRunning(state) ||
@@ -5024,6 +5519,7 @@ function bindGitInspection(): void {
 		if (confirm)
 			confirm.disabled =
 				view.previewBase !== base.value.trim() ||
+				!!view.choosingExclusions ||
 				!!view.checkComment ||
 				!!view.pending ||
 				!canSend() ||
@@ -5225,25 +5721,38 @@ function openCurrentHistory(opener: string): void {
 
 function closeHistory(): void {
 	const position = taskReadingPosition;
+	const sameProject = position?.projectId === state.projectId;
 	closePreview();
-	if (position) {
+	if (position && sameProject) {
 		activePanel = "project";
-		selectedTask = position.filter;
+		selectedTask = position.taskId;
+		taskFilter = position.filter ?? "all";
+		taskDetailTrigger = position.triggerId;
+		taskRouteNotice = undefined;
 	}
 	render();
-	if (position) {
+	if (position && sameProject) {
 		const panel = appRoot.querySelector(".project-panel");
 		if (panel) panel.scrollTop = position.scrollTop;
-		const button = document.getElementById(position.buttonId) ?? appRoot.querySelector<HTMLElement>("#close-panel");
-		button?.focus({ preventScroll: true });
+		focusAfterTaskBack(
+			position.triggerId ? { kind: "task-fragment", triggerId: position.triggerId } : { kind: "panel-title" },
+		);
 	} else if (previewOpener) document.getElementById(previewOpener)?.focus({ preventScroll: true });
 }
 
-function taskPosition(button: HTMLButtonElement): TaskReadingPosition {
+function taskPosition(
+	button: HTMLButtonElement,
+	source?: { session: SessionKey; sourceId?: string },
+): TaskReadingPosition {
 	return {
-		filter: selectedTask,
+		projectId: state.projectId,
+		taskId: selectedTask,
+		page: currentTaskPage(),
+		filter: taskFilter,
+		sourceSession: source?.session,
+		sourceId: source?.sourceId,
 		scrollTop: appRoot.querySelector(".project-panel")?.scrollTop ?? 0,
-		buttonId: button.id,
+		triggerId: button.id,
 	};
 }
 
@@ -5483,15 +5992,29 @@ function renderRuntimeStrip(): string {
 			<button type="button" data-goal-action="drop" ${canSend() && !goalActionPending ? "" : "disabled"}>${goalActionPending === "drop" ? "放弃中…" : "放弃"}</button>
 		</span>`
 		: "";
-	return `<section class="runtime-strip" aria-label="用量与上下文">
-		<div class="runtime-strip-row">
-			<span class="strip-item"><strong>模型</strong> ${esc(model ? shortModelName(state.models.find(item => item.key === modelSelectionKey(model)) ?? { label: model.id, provider: model.provider, id: model.id }) : "未知")} <span class="badge" title="费用状态">${esc(pricingLabel(usage?.pricing))}</span></span>
+	const compact = narrowLayout?.matches || window.innerHeight <= 768;
+	const usageDetails = `
 			<span class="strip-item" title="按本地消息估算，与供应商账单或服务端统计可能不同"><strong>上下文</strong> ${context ? `${Math.round(context.percent)}%（约 ${formatTokenCount(context.tokens)} / ${formatTokenCount(context.contextWindow)}，估算）` : "未知"}</span>
 			<span class="strip-item"><strong>用量</strong> 输入 ${usage ? formatTokenCount(usage.inputTokens) : "未知"} · 输出 ${usage ? formatTokenCount(usage.outputTokens) : "未知"}${usage && usage.cacheReadTokens ? ` · 缓存读 ${formatTokenCount(usage.cacheReadTokens)}` : ""}</span>
 			<span class="strip-item"><strong>费用</strong> ${esc(costLabel(usage))}</span>
 			<span class="strip-item strip-compaction" role="status">${esc(compactionStatusText())}</span>
-			<button type="button" id="compact-context" title="${esc(compactTitle)}" ${compactDisabled ? "disabled" : ""}>${compactionBusy ? "正在整理…" : "整理上下文"}</button>
-			${failure?.recovery ? `<span class="badge strip-failure" title="工作台连接正常；这是模型请求状态">${failure.recovery.kind === "cancelled" ? "回答已停止" : "模型请求失败"} · ${esc(failureKindLabel(failure.recovery.kind))}</span>` : ""}
+			<button type="button" id="compact-context" title="${esc(compactTitle)}" ${compactDisabled ? "disabled" : ""}>${compactionBusy ? "正在整理…" : "整理上下文"}</button>`;
+	const status =
+		failure?.recovery && !isStoppedNotice(failure)
+			? `<span class="badge strip-failure" title="模型请求状态">${failure.recovery.kind === "cancelled" ? "请求已取消" : "模型请求失败"} · ${esc(failureKindLabel(failure.recovery.kind))}</span>`
+			: "";
+	return `<section class="runtime-strip" aria-label="用量与上下文">
+		<div class="runtime-strip-row">
+			<span class="strip-item strip-model"><strong>模型</strong> ${esc(model ? shortModelName(state.models.find(item => item.key === modelSelectionKey(model)) ?? { label: model.id, provider: model.provider, id: model.id }) : "未知")} <span class="badge" title="费用状态">${esc(pricingLabel(usage?.pricing))}</span></span>
+			${
+				compact
+					? `<details id="runtime-usage" ${usageExpanded ? "open" : ""}>
+				<summary>${compactionBusy ? "正在整理上下文…" : `上下文 ${context ? Math.round(context.percent) + "%" : "未知"} · 用量与费用`}</summary>
+				<div class="usage-details">${usageDetails}</div>
+			</details>`
+					: usageDetails
+			}
+			${status}
 		</div>
 		${
 			goal
@@ -5538,6 +6061,29 @@ function noticeScopeLabel(item: Notice): string {
 		: "未记录项目";
 	const conversation = session?.title ?? item.scope.sessionId ?? "当前会话";
 	return `${project} · ${conversation}`;
+}
+
+async function submitPlanReply(id = state.runtime?.planReplyId): Promise<void> {
+	const runtime = state.runtime;
+	if (!id || !runtime?.plan || runtime.planReplyId !== id) {
+		pushNotice("info", "请先用 /plan on 开启只读模式，等待模型给出新的完整回复。");
+		return;
+	}
+	if (
+		!canSend() ||
+		switchingSession ||
+		isRunning(state) ||
+		runtime.reviewRunning ||
+		submitPending ||
+		planReview?.pending
+	) {
+		pushNotice("warning", "请先接管控制并等待当前工作结束。");
+		return;
+	}
+	const result = await awaitCommand(manualCommand({ type: "plan.submit", id, target: runtime.scope }));
+	if (result?.ok) pushNotice("info", "已设为待审计划，请打开审阅计划核对正文并确认执行。");
+	else pushNotice("warning", result?.message ?? "未收到回执，请核对最新计划版本。");
+	render();
 }
 
 async function openPlan(id = state.runtime?.latestPlan?.id): Promise<void> {
@@ -5605,7 +6151,9 @@ function shell(): string {
 		? "请先停止派单或等待完成再切换计划模式"
 		: goalBlocksControls
 			? "持续目标进行中：计划模式已锁定；先在下方暂停或放弃目标"
-			: "";
+			: !runtime?.plan && runtime?.jobs.some(job => job.interactive && job.inputState === "ready")
+				? "进入计划模式会暂停向运行中的进程输入"
+				: "";
 	const busyTitle = running
 		? runtime?.compaction?.running
 			? "正在整理上下文；完成或停止后可切换"
@@ -5649,12 +6197,12 @@ function shell(): string {
 		.map(renderInteraction)
 		.join("");
 	return `
-<div class="workbench" data-panel-layout="${panelLayout}">
+<div class="workbench" data-panel-layout="${panelLayout}" data-main-view="${activePanel === "project" ? "tasks" : "conversation"}">
 	<header class="topbar">
 		<div class="brand"><span class="brand-mark"><md-icon aria-hidden="true">terminal</md-icon></span>z9t</div>
 		<div class="status status-${state.status}" role="status" ${state.status === "open" && !replay ? "hidden" : ""}>${replay ? "正在恢复消息" : state.status === "open" ? "已连接" : state.status === "connecting" ? "连接中" : "工作台已断开"}</div>
 		<button type="button" id="choose-workspace" class="workspace-trigger" aria-label="切换工作区" title="${esc(state.cwd ?? "切换工作区")}" aria-expanded="${activePanel === "workspaces"}" ${canSend() && !switchingSession ? "" : "disabled"}>${esc(state.cwd ? folderName(state.cwd) : "切换工作区")} <span aria-hidden="true">▾</span></button>
-		${state.project ? `<button id="project-capsule" class="project-capsule ${activePanel === "project" ? "active" : ""}" title="项目 · 已完成 ${progress.done}/${progress.total} · 关注 ${progress.focused} · 等你 ${progress.waiting}"><span class="capsule-title">项目</span><span class="capsule-detail"> · 已完成 ${progress.done}/${progress.total} · 关注 ${progress.focused} · 等你 ${progress.waiting}</span></button>` : ""}
+		${state.projectTasks ? `<button id="project-capsule" aria-expanded="${activePanel === "project"}" class="project-capsule ${activePanel === "project" ? "active" : ""}" title="项目 · 已完成 ${progress.done}/${progress.total} · 关注 ${progress.focused} · 等你 ${progress.waiting}"><span class="capsule-title">任务</span><span class="capsule-detail"> · 等你 ${progress.waiting}</span></button>` : ""}
 		${state.demo ? `<span class="badge demo-badge" id="demo-badge" title="当前使用本机模拟回复，不调用真实模型，也不产生费用">离线演示</span>` : ""}
 		${control === false ? `<span class="badge readonly-badge">只读</span><button id="take-control">接管控制</button>` : ""}
 		${state.resourcesEnabled ? `<span class="badge trace-recording-badge" id="trace-recording-badge" title="请求轨迹正在记录到本机会话状态目录；可在设置或轨迹面板停止"><span class="trace-recording-text">记录中 · 请求轨迹</span><span class="trace-recording-short" aria-hidden="true">记录中</span></span>` : ""}
@@ -5687,7 +6235,7 @@ function shell(): string {
 				<span id="reply-note" hidden></span>
 				<button type="button" id="reply-jump" hidden></button>
 				<button type="button" id="running-jobs" hidden></button>
-				${running ? `<button type="button" id="stop" aria-keyshortcuts="Escape" ${canSend() ? "" : "disabled"}>停止</button>` : ""}
+				${running && activePanel !== "project" ? `<button type="button" id="stop" aria-keyshortcuts="Escape" ${canSend() ? "" : "disabled"}>停止</button>` : ""}
 			</div>
 			${renderPresetSwitchReview()}
 			${renderPresetSwitchStatus()}
@@ -5699,7 +6247,7 @@ function shell(): string {
 				${liveTranscriptContent()}
 			</section>
 			<button type="button" id="latest-message" ${hasNewMessages ? "" : "hidden"}>有新消息 · 回到最新</button>
-			${interactions ? `<section class="interactions" id="interactions" tabindex="-1">${interactions}</section>` : ""}
+			${activePanel !== "project" && interactions ? `<section class="interactions" id="interactions" tabindex="-1">${interactions}</section>` : ""}
 			${notices ? `<section class="notices" aria-label="通知">${notices}${noticeActions}</section>` : history.length ? `<section class="notices notices-history-only" aria-label="通知历史">${noticeActions}</section>` : ""}
 			${
 				runtime?.queuedMessages?.length
@@ -5716,8 +6264,8 @@ function shell(): string {
 				<p class="paused-hint">${runtime.stopUnconfirmed ? "停止未确认，回答可能仍在运行。" : ""}这些消息不会自动执行。继续会把该消息作为新消息发送${isRunning(state) ? "（排在当前回答之后）" : ""}；编辑后仍暂停，原输入框草稿保持不变。暂停项与图片保存在本机会话目录的 paused-messages.json 中，每个会话最多保存 20 条、合计 32 MiB。超出部分仅保留在当前进程中，重启后无法恢复。已保存的消息重启后仍保持暂停，继续、丢弃或删除会话后清除。</p>
 				<ul>${runtime.pausedMessages
 					.map(item =>
-						pausedEditor?.kind === "paused" && pausedEditor.id === item.id
-							? `<li data-paused-id="${esc(item.id)}">${pausedEditor.render()}</li>`
+						pausedEditor?.kind === "paused" && !pausedEditor.conflict && pausedEditor.id === item.id
+							? `<li data-paused-id="${esc(item.id)}">${pausedEditor.render(canSend())}</li>`
 							: `<li data-paused-id="${esc(item.id)}">
 					<div class="paused-content"><span class="paused-label">${item.queue === "steer" ? "引导未送达" : "后续已暂停"}${item.memoryOnly ? " · 尚未保存，切换前请先处理" : ""}</span><span class="paused-text">${esc(item.text)}</span>${item.imageCount ? `<span>含 ${item.imageCount} 张图片</span>` : ""}</div>
 					<div class="paused-actions">
@@ -5737,7 +6285,7 @@ function shell(): string {
 			</section>`
 					: ""
 			}
-			${pausedEditor?.kind === "sent" ? `<section class="message-queue paused-queue">${pausedEditor.render(!!latestForkSource())}</section>` : ""}
+			${pausedEditor && (pausedEditor.kind === "sent" || pausedEditor.conflict) ? `<section class="message-queue paused-queue">${pausedEditor.render(canSend(), !!latestForkSource())}</section>` : ""}
 			${renderRuntimeStrip()}
 			<form class="composer" id="composer">
 				${renderWorkbenchCommands()}
@@ -5761,6 +6309,7 @@ function shell(): string {
 					${renderPermissionControl()}
 					<div class="composer-actions">
 						<button type="button" id="insert-file" aria-expanded="${activePanel === "files" && fileReferenceMode}" ${mainDraftEdit().allowed ? "" : "disabled"}>插入文件</button>
+						${runtime?.plan && runtime.planReplyId && !running && !planReview ? `<button type="button" id="submit-plan" data-reply="${esc(runtime.planReplyId)}" ${!canSend() || switchingSession || submitPending || runtime.reviewRunning ? "disabled" : ""}>将上条回复设为待审计划</button>` : ""}
 						${runtime?.latestPlan ? `<button type="button" id="open-plan" ${!canSend() || switchingSession || planReview?.pending ? "disabled" : ""}>${runtime.latestPlan.started || !runtime.plan ? "查看计划" : "审阅计划"} · v${runtime.latestPlan.version}</button>` : ""}
 						<button type="button" id="open-history" ${state.session && canRead() && !previewCommand ? "" : "disabled"}>历史消息</button>
 						<button type="button" id="find-in-session" aria-keyshortcuts="Control+F Meta+F" ${state.session && canRead() ? "" : "disabled"}>查找本会话</button>
@@ -5784,7 +6333,7 @@ function shell(): string {
 			: ""
 	}
 	${searchOpen && !searchSession && !narrowLayout?.matches ? renderSearch() : ""}
-	${activePanel ? renderPanel() : ""}
+	${activePanel ? renderPanel(interactions) : ""}
 	${previewSession ? renderPreview() : ""}
 </div>`;
 }
@@ -5850,7 +6399,9 @@ function renameSession(key: SessionKey): void {
 }
 
 function forgetLocalSessionCopies(projectId: string, key: SessionKey): boolean {
-	references.clear(composerDraftKey(projectId, key));
+	const localKey = composerDraftKey(projectId, key);
+	if (localKey) localMessageEdits.delete(localKey);
+	references.clear(localKey);
 	unconfirmedSubmits.delete(draftStorageKey({ ...key, channelId: "main" }, projectId));
 	const draftPrefix = "my-agent-draft:";
 	const keys = new Set(unsavedDrafts.keys());
@@ -5987,16 +6538,13 @@ async function organizeSession(key: SessionKey, action: SessionOrganizationActio
 	}
 }
 
-function taskLabel(task: Pick<ProjectTaskWire, "number" | "id" | "title">): string {
-	return task.number ? `T${task.number} · ${task.title}` : task.title;
-}
-
 function renderSessionTasks(session: SessionKey | undefined): string {
-	if (!session || !state.project) return "";
+	if (!session || !state.project || !state.projectTasks) return "";
 	const tasks = tasksForSession(state.project.tasks, session);
+	if (!tasks.length) return "";
 	return `<div class="session-tasks" aria-label="会话关联任务">
-		${tasks.map(task => `<button data-task-view="${esc(task.id)}" title="${esc(taskStatusTooltip(task))}">${esc(taskLabel(task))}</button>`).join("")}
-		${control && !tasks.length ? '<button data-task-view="">关联项目任务</button>' : ""}
+		${tasks.length > 1 ? `<span class="task-count">${taskStartIntent && tasks.some(task => task.id === taskStartIntent?.taskId) ? `另有 ${tasks.length - 1} 项` : `关联 ${tasks.length} 项`}</span>` : ""}
+		${tasks.map(task => `<button id="${esc(taskChipId(task.id))}" data-task-view="${esc(task.id)}" title="${esc(taskStatusTooltip(task))}" aria-current="${taskStartIntent?.taskId === task.id}">${esc(taskLabel(task))} · ${esc(taskStatusLabel(task))}</button>`).join("")}
 	</div>`;
 }
 
@@ -6434,11 +6982,17 @@ function runWorkbenchCommand(name: string, args = "", consume = false): void {
 			break;
 		}
 		case "plan":
+			if (args === "submit") {
+				finish();
+				void submitPlanReply();
+				render();
+				break;
+			}
 			if (args === "review") {
 				finish();
 				render();
 				if (state.runtime?.latestPlan) void openPlan();
-				else pushNotice("info", "暂无计划。用 /plan on 开启只读模式，再请模型提出方案。");
+				else pushNotice("info", "暂无计划。用 /plan on 请模型提出方案，再用 /plan submit 提交最新回复。");
 				break;
 			}
 			if (args === "status") {
@@ -6522,13 +7076,12 @@ function runWorkbenchCommand(name: string, args = "", consume = false): void {
 }
 
 const primaryDestinations = [
-	["project", "项目", "lists"],
+	["changes", "变更", "code"],
 	["files", "文件", "folder_open"],
 	["sidechat", "聊天窗", "chat_bubble"],
 	["runtime", "设置", "settings"],
 ] as const;
 const secondaryDestinations = [
-	["changes", "变更", "code"],
 	["memory", "记忆", "description"],
 	["sources", "研究来源", "search"],
 	["trace", "轨迹", "history"],
@@ -6542,9 +7095,10 @@ function destinationContent(label: string, icon: string): string {
 function renderNavigation(): string {
 	const destination = ([id, label, icon]: readonly [PanelId, string, string]) =>
 		`<button type="button" class="destination${activePanel === id ? " active" : ""}" id="open-panel-${id}" data-panel="${id}" aria-expanded="${activePanel === id}">${destinationContent(label, icon)}</button>`;
+	const primary = primaryDestinations;
 	return `<nav class="workbench-navigation" aria-label="工作台导航">
 		<button type="button" id="toggle-sidebar" class="destination${sidebarOpen || !activePanel ? " active" : ""}" aria-controls="session-sidebar" aria-expanded="${!narrowLayout?.matches || sidebarOpen}">${destinationContent("会话", "view_sidebar")}</button>
-		${primaryDestinations.map(destination).join("")}
+		${primary.map(destination).join("")}
 		<button type="button" id="toggle-more-navigation" class="destination${moreNavigationOpen || secondaryDestinations.some(([id]) => id === activePanel) ? " active" : ""}" aria-controls="navigation-secondary" aria-expanded="${moreNavigationOpen}">${destinationContent("更多", "tune")}</button>
 		<div class="navigation-secondary" id="navigation-secondary" data-open="${moreNavigationOpen}">${secondaryDestinations.map(destination).join("")}</div>
 	</nav>`;
@@ -6703,7 +7257,7 @@ function showsPanelDetail(panel: PanelId): boolean {
 		case "jobs":
 			return !!jobLog;
 		case "project":
-			return !!selectedTask;
+			return !!selectedTask || currentTaskPage() === "edit";
 		default:
 			return false;
 	}
@@ -6757,18 +7311,8 @@ function panelButton(id: string, label: string, disabled = false): string {
 function panelHeading(panel: PanelId): WorkbenchPanelHeader {
 	const back = showsPanelDetail(panel) ? { id: "panel-back", label: "返回列表" } : undefined;
 	switch (panel) {
-		case "project": {
-			const archived = state.project?.tasks.filter(task => task.archivedAt !== undefined).length ?? 0;
-			const archive = archived
-				? `<button type="button" id="toggle-archived-tasks" aria-expanded="${showArchivedTasks}">${showArchivedTasks ? "隐藏归档" : "显示归档"} (${archived})</button>`
-				: "";
-			return {
-				title: "项目",
-				primary: `<button type="button" class="primary" id="create-task" ${projectWriteDisabled()}>＋ 新任务</button>`,
-				more: `${panelButton("reload-project", "重新读取", !canRead() || !!projectReader || projectSaving)}${archive}`,
-				back: selectedTask ? { id: "all-tasks", label: "返回全部任务" } : undefined,
-			};
-		}
+		case "project":
+			return renderTaskPanelHeading(taskViewInput());
 		case "memory":
 			return memoryView === "personal"
 				? { title: "记忆" }
@@ -6825,11 +7369,28 @@ function panelHeading(panel: PanelId): WorkbenchPanelHeader {
 	}
 }
 
-function renderPanel(): string {
+function renderPanel(interactions: string): string {
 	if (!activePanel) return "";
-	return `<aside class="project-panel" aria-labelledby="panel-title" data-panel-view="${activePanel}" data-panel-project="${esc(state.projectId ?? "")}" data-panel-detail="${showsPanelDetail(activePanel)}" data-task-filter="${esc(selectedTask ?? "")}">
-		${renderPanelHeader(panelHeading(activePanel))}${panelContent()}
-	</aside>`;
+	const taskView = activePanel === "project";
+	const title = state.sessions.find(item => sameSession(item.key, state.session))?.title ?? "当前会话";
+	const taskRuntime = taskView && (isRunning(state) || interactions)
+		? `<div class="task-runtime">
+			<span>${esc(title)} · ${interactions ? "等待处理" : "运行中"}</span>
+			${isRunning(state) && canSend() ? '<button type="button" id="stop">停止</button>' : ""}
+			${interactions ? `<section class="interactions" id="interactions" tabindex="-1">${interactions}</section>` : ""}
+		</div>` : "";
+	return renderPanelShell({
+		panel: activePanel,
+		mainView: activePanel === "project" ? "tasks" : "conversation",
+		taskPage: activePanel === "project" ? currentTaskPage() : undefined,
+		projectId: state.projectId,
+		taskId: activePanel === "project" ? selectedTask : undefined,
+		taskFilter: activePanel === "project" ? taskFilter : undefined,
+		detail: showsPanelDetail(activePanel),
+		triggerId: activePanel === "project" ? taskDetailTrigger : panelDetailOpener,
+		header: panelHeading(activePanel),
+		content: taskRuntime + panelContent(activePanel),
+	});
 }
 
 function panelSection(
@@ -6847,8 +7408,8 @@ function panelSection(
 	);
 }
 
-function panelContent(): string {
-	switch (activePanel) {
+function panelContent(panel: PanelId): string {
+	switch (panel) {
 		case "memory":
 			return renderMemoryPanel();
 		case "jobs":
@@ -6908,8 +7469,8 @@ function panelContent(): string {
 			return renderResearchPanel();
 		case "trace":
 			return renderTracePanel();
-		default:
-			return renderProjectPanel();
+		case "project":
+			return renderTaskPanel(taskViewInput());
 	}
 }
 
@@ -7012,148 +7573,8 @@ function renderPersonalMemory(): string {
 		}).join("")}`;
 }
 
-function renderProjectPanel(): string {
-	const tasks = orderedProjectTasks(state.project);
-	const archived = (state.project?.tasks ?? [])
-		.filter(task => task.archivedAt !== undefined)
-		.sort((left, right) => (right.archivedAt ?? 0) - (left.archivedAt ?? 0));
-	const selected = tasks.find(task => task.id === selectedTask);
-	const nextStep = projectNextStep(tasks);
-	const busy = projectSaving ? '<p role="status" class="task-meta">正在保存任务…</p>' : "";
-	const feedback = projectFeedback
-		? `<p role="${projectFeedback.error ? "alert" : "status"}" class="task-meta">${esc(projectFeedback.text)}</p>`
-		: "";
-	return `${nextStep && !selected ? `<p class="panel-note project-next-step"><strong>下一步</strong> ${esc(nextStep)}</p>` : ""}
-		${renderFragmentFeedback()}
-		${busy}${feedback}${renderTaskForm()}
-		${
-			selected
-				? taskList([selected], true)
-				: tasks.length
-					? renderTaskGroups(tasks)
-					: '<p class="empty">还没有项目任务。</p>'
-		}
-		${
-			showArchivedTasks && archived.length
-				? `<section data-task-group="archived" class="task-group task-archive">
-					<h3>已归档 ${archived.length}</h3>
-					<p class="hint">归档只是从日常列表隐藏，不会停止仍在运行的会话；恢复不会自动派单，原阶段、依据和关联都会保留。</p>
-					${taskList(archived)}
-				</section>`
-				: ""
-		}`;
-}
-
-function taskList(tasks: ProjectTaskWire[], full = false): string {
-	return `<ul class="project-tasks">${tasks.map(task => renderProjectTask(task, full)).join("")}</ul>`;
-}
-
-function renderTaskGroups(tasks: ProjectTaskWire[]): string {
-	const groups: Record<string, ProjectTaskWire[]> = {
-		waiting: [],
-		focused: [],
-		active: [],
-		unsent: [],
-		queued: [],
-		done: [],
-		cancelled: [],
-	};
-	for (const task of tasks) {
-		const group = task.cancelled
-			? "cancelled"
-			: task.stage === "done"
-				? "done"
-				: taskNeedsAttention(task)
-					? "waiting"
-					: task.focused
-						? "focused"
-						: task.stage === "queued" && task.sessions.length
-							? "unsent"
-							: task.stage;
-		groups[group]!.push(task);
-	}
-	const labels: [string, string][] = [
-		["waiting", "待我处理"],
-		["focused", "关注中"],
-		["active", "进行中"],
-		["unsent", "待发送"],
-		["queued", "待开始"],
-		["done", "已完成"],
-		["cancelled", "已取消"],
-	];
-	return labels
-		.map(([id, label]) => {
-			const group = groups[id]!;
-			if (group.length === 0) return "";
-			const collapsible = id === "queued" || id === "done" || id === "cancelled";
-			const open = !collapsible || expandedTaskGroups.has(id);
-			return `<section data-task-group="${id}" class="task-group">
-			<h3>${
-				collapsible
-					? `<button id="task-group-${id}" data-toggle-task-group="${id}" aria-controls="task-list-${id}" aria-expanded="${open}">${open ? "▾" : "▸"} ${label} ${group.length}</button>`
-					: `${label} ${group.length}`
-			}</h3>
-			<div id="task-list-${id}" ${open ? "" : "hidden"}>${open ? taskList(group) : ""}</div>
-		</section>`;
-		})
-		.join("");
-}
-
-const waitingLabels = {
-	user: "待你决定",
-	approval: "待审批",
-	answer: "待回答",
-	dependency: "等待外部依赖",
-};
-
 function projectWriteDisabled(): string {
 	return canSend() && state.project && !projectSaving && !projectReader && !state.projectError ? "" : "disabled";
-}
-
-function renderTaskForm(): string {
-	const form = taskForms.current;
-	if (!form || taskForms.projectId !== state.projectId) return "";
-	const task = state.project?.tasks.find(item => item.id === form.taskId);
-	let fields: string;
-	let title: string;
-	switch (form.type) {
-		case "create":
-		case "update": {
-			const acceptanceLocked = form.type === "update" && task?.stage === "done";
-			title = form.type === "create" ? "新任务" : "编辑任务";
-			fields = `<label>标题<input id="task-form-title" name="title" value="${esc(form.title)}" required></label>
-				<label>下一步<textarea id="task-form-next-step" name="nextStep" rows="2" maxlength="${MAX_TASK_NEXT_STEP_CHARS}">${esc(form.nextStep)}</textarea></label>
-				<label>描述<textarea id="task-form-description" name="description" rows="2">${esc(form.description)}</textarea></label>
-				<label>验收条件（每行一条）<textarea id="task-form-acceptance" name="acceptance" rows="2" ${acceptanceLocked ? "readonly" : ""}>${esc(form.acceptance)}</textarea></label>
-				${acceptanceLocked ? '<p class="hint">任务已完成：修改验收条件需先「重新打开」；标题、描述等普通修改可直接保存。</p>' : ""}`;
-			break;
-		}
-		case "waiting":
-			title = "设置等待原因";
-			fields = `<label>等待类型<select id="task-form-kind" name="kind">${Object.entries(waitingLabels)
-				.map(([id, label]) => `<option value="${id}" ${id === form.kind ? "selected" : ""}>${label}</option>`)
-				.join("")}</select></label>
-				<label>等待原因<textarea id="task-form-reason" name="reason" required rows="2">${esc(form.reason)}</textarea></label>`;
-			break;
-		case "accept":
-			title = "验收任务";
-			fields = `<label>验收依据（必填）<textarea id="task-form-summary" name="summary" required rows="2">${esc(form.summary)}</textarea></label>`;
-			break;
-		case "cancel":
-			title = "取消任务";
-			fields = `<p class="hint">取消是工作结论，不计入完成；依据、关联会话和片段都会保留，之后可以重新打开。</p>
-				<label>取消原因（必填）<textarea id="task-form-reason" name="reason" required rows="2">${esc(form.reason)}</textarea></label>`;
-			break;
-	}
-	return `<form id="task-form" class="task-form">
-		<strong>${title}${task ? ` · ${esc(taskLabel(task))}` : ""}</strong>
-		${form.type === "accept" && task?.acceptance.length ? renderAcceptance(task) : ""}
-		<fieldset ${projectSaving ? "disabled" : ""}>${fields}</fieldset>
-		<div class="task-actions">
-			<button type="submit" class="primary" ${projectWriteDisabled()}>${form.type === "accept" ? "确认验收" : form.type === "cancel" ? "确认取消" : "保存"}</button>
-			<button type="button" id="cancel-task-form" ${projectSaving ? "disabled" : ""}>取消</button>
-		</div>
-	</form>`;
 }
 
 const sideWorkLabels: Record<SideChatWorkWire["status"], string> = {
@@ -7298,16 +7719,37 @@ function renderStopJob(job: JobSummary): string {
 		: "";
 }
 
+function terminalStartBlocked(): boolean {
+	const runtime = state.runtime;
+	return (
+		!state.cwd ||
+		runtime?.terminalRevision === undefined ||
+		runtime.plan ||
+		!!runtime.reviewRunning ||
+		switchingSession ||
+		isRunning(state)
+	);
+}
+
+function matchesTerminalReview(review: TerminalReview, current: WorkbenchState): boolean {
+	const runtime = current.runtime;
+	const target = runtime?.scope;
+	return (
+		!!runtime &&
+		!!target &&
+		!runtime.plan &&
+		review.terminalRevision === runtime.terminalRevision &&
+		review.permissions === runtime.permissions &&
+		review.cwd === current.cwd &&
+		review.target.projectId === target.projectId &&
+		review.target.generation === target.generation &&
+		sameSession(review.target, target)
+	);
+}
+
 function terminalControls(job?: JobSummary): string {
 	if (!canSend() || !state.runtime) return "";
-	return renderTerminal(
-		terminalView,
-		state.cwd ?? "",
-		!!(isRunning(state) || state.runtime.plan || state.runtime.reviewRunning || switchingSession),
-		state.runtime.permissions === "full",
-		job,
-		jobLog?.text,
-	);
+	return renderTerminal(terminalView, state.cwd ?? "", terminalStartBlocked(), state.runtime, job, jobLog?.text);
 }
 
 function renderJobs(): string {
@@ -7405,6 +7847,13 @@ function renderPermissionControl(): string {
 		<select id="permissions" aria-label="授权方式" title="${esc(title)}" ${disabled ? "disabled" : ""}>
 			${(["manual", "auto", "full"] as const).map(mode => `<option value="${mode}" ${runtime?.permissions === mode ? "selected" : ""}>${esc(approvalModeLabel(mode))}</option>`).join("")}
 		</select>
+		${
+			runtime?.jobs.some(
+				job => job.inputState === "ready" || job.inputState === "paused" || job.inputState === "confirm",
+			)
+				? '<span class="model-setting-status" id="terminal-permission-warning">切换授权会永久停止向旧进程输入，仍可查看日志或停止进程。</span>'
+				: ""
+		}
 		${permissionChangePending ? '<span class="model-setting-status" role="status">正在切换授权…</span>' : ""}
 	</div>`;
 }
@@ -7639,6 +8088,8 @@ function renderRuntimePanel(): string {
 					<option value="rich" ${settingsDraft.answerUi === "rich" ? "selected" : ""}>${esc(answerUiModeLabel("rich"))}</option>
 				</select></label>
 				<p class="hint" id="settings-answer-ui-hint">当前生效：${esc(runtime?.answerUi ? answerUiModeLabel(runtime.answerUi) : "旧工作台未提供（按自动兼容）")}。新模式保存后将在下次启动工作台（或切换工作区/预设重启工作进程）时生效，运行中不会切换。</p>
+				<label class="runtime-row"><input type="checkbox" id="settings-project-tasks" ${settingsDraft.projectTasks !== false ? "checked" : ""} ${settingsBusy || !canSend() ? "disabled" : ""}/> 显示项目任务</label>
+				<p class="hint" id="settings-project-tasks-hint">关闭后隐藏任务入口并停止读取日常任务列表，不会删除任务、取消运行或审批；开启后重新读取。</p>
 				<p class="hint">保存到共享配置，下次启动或切换工作区时应用。预设可覆盖默认值。</p>
 				<button type="submit" class="primary" ${settingsBusy || !canSend() ? "disabled" : ""}>保存默认值</button>
 			</form>`
@@ -7754,207 +8205,8 @@ function renderTracePanel(): string {
 		${panelSection("trace-scope", "关于轨迹记录", '<p class="task-meta">列表只显示请求摘要。切换项目、预设或会话会清空详情和对比。</p>')}`;
 }
 
-function renderTaskFragments(task: ProjectTaskWire): string {
-	if (!task.fragments?.length) return "";
-	return `<div class="task-fragments">
-		<strong>任务片段</strong>
-		<ol>${task.fragments
-			.map(
-				(fragment, index) => `<li>
-			<button id="fragment-${esc(JSON.stringify([task.id, fragment.session.presetId, fragment.session.sessionId, fragment.sourceId]))}" class="fragment-open" data-open-fragment="${esc(task.id)}" data-fragment-index="${index}" ${canRead() ? "" : "disabled"}>
-				<span>${roleLabel(fragment.role)} · ${esc(new Date(fragment.at).toLocaleString())}</span>
-				<span>${esc(fragment.snippet)}</span>
-			</button>
-			${control ? `<button data-remove-fragment="${esc(task.id)}" data-fragment-index="${index}" aria-label="移除片段 ${index + 1}" ${projectWriteDisabled()}>移除</button>` : ""}
-		</li>`,
-			)
-			.join("")}</ol>
-	</div>`;
-}
-
 function presetLabel(presetId: string): string {
 	return state.presets.find(preset => preset.id === presetId)?.label || presetId;
-}
-
-function renderAcceptance(task: ProjectTaskWire): string {
-	const label = task.acceptances?.length ? "当前验收条件" : "验收条件";
-	return `<div class="task-criteria"><strong>${label}</strong>
-		<ul>${task.acceptance.map(item => `<li>${esc(item)}</li>`).join("")}</ul>
-	</div>`;
-}
-
-function renderAcceptanceHistory(task: ProjectTaskWire): string {
-	if (!task.acceptances?.length) return "";
-	const items = [...task.acceptances].reverse();
-	return `<div class="task-acceptances">
-		<strong>验收记录</strong>
-		<ol>${items
-			.map(
-				item => `<li data-acceptance-version="${item.version}"${item.legacy ? ' data-legacy="true"' : ""}${item.atUnknown ? ' data-at-unknown="true"' : ""}>
-			<span>第 ${item.version} 次 · ${item.legacy || item.atUnknown ? esc(LEGACY_ACCEPTANCE_NOTE) : `${esc(new Date(item.at).toLocaleString())} · 结论：已验收`}</span>
-			<span>验收时条件：${item.criteria.length ? item.criteria.map(esc).join("；") : "（无）"}</span>
-			<span>依据：${esc(item.evidence)}</span>
-		</li>`,
-			)
-			.join("")}</ol>
-	</div>`;
-}
-
-function renderCancellationHistory(task: ProjectTaskWire): string {
-	if (!task.cancellationHistory?.length) return "";
-	return `<div class="task-acceptances task-cancellations">
-		<strong>取消与重开记录</strong>
-		<ol>${task.cancellationHistory
-			.map(
-				(item, index) => `<li data-cancellation-index="${index}">
-			<span>已取消：${esc(item.reason)} · ${esc(new Date(item.at).toLocaleString())}</span>
-			<span>${item.reopenedAt === undefined ? "重开时间未知" : `已重新打开：${esc(new Date(item.reopenedAt).toLocaleString())}`}</span>
-		</li>`,
-			)
-			.join("")}</ol>
-	</div>`;
-}
-
-function taskSessionTitle(key: ProjectTaskWire["sessions"][number]): string {
-	return state.sessions.find(item => sameSession(item.key, key))?.title || key.title || "关联会话";
-}
-
-function renderTaskSessions(task: ProjectTaskWire): string {
-	if (!task.sessions.length) return "";
-	return `<div class="task-meta">关联会话 ${task.sessions.length}</div>
-		${task.sessions
-			.map(
-				(key, index) => `<div class="task-actions">
-			<button id="task-session-${esc(task.id)}-${index}" data-task-session="${esc(key.sessionId)}" data-linked-task="${esc(task.id)}" data-link-index="${index}" ${canRead() ? "" : "disabled"}>
-				${esc(taskSessionTitle(key))} · ${esc(presetLabel(key.presetId))}
-			</button>
-			${control ? `<button data-task="${esc(task.id)}" data-action="unlink" data-link-index="${index}" ${projectWriteDisabled()} aria-label="解除关联：${esc(taskSessionTitle(key))}">解除关联</button>` : ""}
-		</div>`,
-			)
-			.join("")}`;
-}
-
-function taskStartKey(task: ProjectTaskWire): string {
-	return JSON.stringify([state.projectId, task.id]);
-}
-
-function renderTaskPrimary(task: ProjectTaskWire): string {
-	if (task.stage === "done" || task.cancelled || task.archivedAt !== undefined) return "";
-	const key = taskStartKey(task);
-	const linked = task.sessions.at(-1);
-	const retry = unlinkedTaskSessions.has(key);
-	const unclear = unclearTaskStarts.has(key);
-	if (!linked && (task.waiting || task.stage === "review")) return "";
-	const blocked = linked && linked.presetId === state.session?.presetId ? isRunning(state) : presetSwitchBlocked();
-	const disabled =
-		!canSend() || switchingSession || taskStartPending || blocked || (!linked && projectWriteDisabled());
-	const label =
-		linked && task.stage !== "queued"
-			? "打开关联会话"
-			: !linked && retry
-				? "重试关联会话"
-				: !linked && unclear
-					? "请检查新会话是否已创建"
-					: "打开会话并准备说明";
-	return `<div class="task-primary"><button class="primary" data-task-primary="${esc(task.id)}" ${disabled || (unclear && !linked) ? "disabled" : ""}>${label}</button></div>`;
-}
-
-function taskStatusLabel(task: ProjectTaskWire): string {
-	if (task.archivedAt !== undefined) return "已归档";
-	if (task.cancelled) return "已取消";
-	if (task.stage === "done") return "已完成";
-	if (task.stage === "review") return "待验收";
-	if (task.stage === "active") return "执行中";
-	return task.sessions.length ? "待发送" : "待开始";
-}
-
-/** Chip tooltips need the same distinctions as the card badge, including why. */
-function taskStatusTooltip(task: ProjectTaskWire): string {
-	const status = taskStatusLabel(task);
-	if (task.archivedAt !== undefined) return `${status}；归档只隐藏列表，未删除依据或关联`;
-	if (task.cancelled) return `${status}：${task.cancelled.reason}`;
-	// A waiting reason explains why the task is stuck and takes precedence over
-	// the generic 待发送/待验收 state.
-	if (task.waiting) return `${status} · ${waitingLabels[task.waiting.kind]}：${task.waiting.reason}`;
-	if (status === "待发送") return `${status}：已关联会话，等待发送任务说明`;
-	return status;
-}
-
-function renderProjectTask(task: ProjectTaskWire, full: boolean): string {
-	const evidence = task.evidence.at(-1);
-	const disabled = projectWriteDisabled();
-	const done = task.stage === "done";
-	const cancelled = task.cancelled;
-	const archived = task.archivedAt !== undefined;
-	const closed = done || !!cancelled;
-	const copies = taskDraftCopies.get(task.id);
-	const offer = copies?.get("brief");
-	const backup = copies?.get("personal");
-	const extraVersions = [...(copies?.keys() ?? [])].filter(version => typeof version === "number");
-	// A draft conflict owns the composer until resolved; offering a version
-	// switch now would write behind the conflict prompt.
-	const draftSwitchDisabled = disabled || !!draftConflict || !!draftConflictRead ? "disabled" : "";
-	const heading = `<div class="task-head">
-			<strong>${esc(taskLabel(task))}</strong>
-			<span class="badge">${esc(taskStatusLabel(task))}</span>
-			${task.focused && !closed && !archived ? `<span class="badge focus">关注</span>` : ""}
-		</div>`;
-	const content = `${task.waiting && !closed && !archived ? `<div class="task-waiting">${esc(waitingLabels[task.waiting.kind])} · ${esc(task.waiting.reason)}</div>` : ""}
-		${cancelled ? `<div class="task-cancelled">已取消：${esc(cancelled.reason)} · ${esc(new Date(cancelled.at).toLocaleString())}</div>` : ""}
-		${renderCancellationHistory(task)}
-		${!closed && !archived && task.nextStep ? `<p class="task-next-step"><strong>下一步</strong> ${esc(task.nextStep)}</p>` : ""}
-		${!closed && !archived && task.stage === "queued" ? `<p class="task-meta">${task.sessions.length ? "已关联会话。" : ""}任务不会自动开始，请在会话中确认并发送任务说明。</p>` : ""}
-		${renderTaskPrimary(task)}
-		${task.description ? `<p class="task-description">${esc(task.description)}</p>` : ""}
-		${task.acceptance.length ? renderAcceptance(task) : ""}
-		${renderAcceptanceHistory(task)}
-		${renderTaskSessions(task)}
-		${renderTaskFragments(task)}
-		${evidence ? `<div class="task-meta">最近依据（${evidence.kind}）：${esc(evidence.summary)}</div>` : ""}
-		<div class="task-actions">
-			${
-				archived
-					? `<button data-task="${esc(task.id)}" data-action="restore" ${disabled}>恢复</button>`
-					: `${
-							control &&
-							(previewSession ?? state.session) &&
-							!task.sessions.some(link => sameSession(link, previewSession ?? state.session))
-								? `<button data-task="${esc(task.id)}" data-action="link" ${disabled}>关联正在查看的会话</button>`
-								: ""
-						}
-						${cancelled ? "" : `<button data-task="${esc(task.id)}" data-action="edit" ${disabled}>编辑</button>`}
-						${
-							closed
-								? `<button data-task="${esc(task.id)}" data-action="reopen" ${disabled}>重新打开</button>`
-								: `
-							<button data-task="${esc(task.id)}" data-action="focus" ${disabled}>${task.focused ? "取消关注" : "关注"}</button>
-							<button data-task="${esc(task.id)}" data-action="waiting" ${disabled}>${task.waiting ? "修改等待原因" : "设置等待"}</button>
-							${task.waiting ? `<button data-task="${esc(task.id)}" data-action="clear-waiting" ${disabled}>结束等待</button>` : ""}
-							${task.stage !== "active" ? `<button data-task="${esc(task.id)}" data-action="active" ${disabled}>${task.stage === "review" ? "退回修改" : "仅标为进行中"}</button>` : ""}
-							${task.stage === "active" ? `<button data-task="${esc(task.id)}" data-action="queued" ${disabled}>标为${task.sessions.length ? "待发送" : "待开始"}</button>` : ""}
-							${task.stage !== "review" ? `<button data-task="${esc(task.id)}" data-action="review" ${disabled}>送审</button>` : ""}
-							<button data-task="${esc(task.id)}" data-action="accept" ${disabled}>验收</button>
-							<button data-task="${esc(task.id)}" data-action="cancel" ${disabled}>取消任务</button>`
-						}
-						${
-							offer?.text.trim()
-								? `<button data-task="${esc(task.id)}" data-action="load-task-draft" ${draftSwitchDisabled} title="任务说明会随草稿自动保存；切换不会发送消息。另一版仅保留在本页，刷新或切换项目后不可用">载入任务说明</button>`
-								: ""
-						}
-						${backup?.text.trim() ? `<button data-task="${esc(task.id)}" data-action="restore-task-draft" ${draftSwitchDisabled} title="原草稿仅保留在本页，刷新或切换项目后不可用；切回后会随草稿自动保存，切换不会发送消息">恢复原草稿（本页，刷新后不可用）</button>` : ""}
-						${extraVersions.map(version => `<button data-task="${esc(task.id)}" data-action="restore-extra-draft" data-version="${version}" ${draftSwitchDisabled}>恢复草稿第 ${version} 版（仅本页）</button>`).join("")}
-						<button data-task="${esc(task.id)}" data-action="archive" ${disabled} title="归档只从日常列表隐藏任务，不会停止仍在运行的任务" aria-label="归档 ${esc(taskLabel(task))}（仅隐藏在列表中的显示，不会停止正在运行的任务）">归档</button>`
-			}
-		</div>`;
-	const body = full
-		? heading + content
-		: panelSection(`task-section-${task.id}`, taskLabel(task), content, { status: taskStatusLabel(task) });
-	return `<li class="project-task stage-${esc(projectStageClass(task.stage))}${cancelled ? " is-cancelled" : ""}${archived ? " is-archived" : ""}${full ? "" : " task-list-row"}" data-project-task="${esc(task.id)}">${body}</li>`;
-}
-
-function projectStageClass(stage: ProjectTaskWire["stage"]): string {
-	// A corrupt/forward-compatible record must not smuggle markup into a class name.
-	return stage === "queued" || stage === "active" || stage === "review" || stage === "done" ? stage : "queued";
 }
 
 async function saveProject(command: ProjectApplyCommandWire): Promise<CommandResult | undefined> {
@@ -7968,47 +8220,13 @@ async function saveProject(command: ProjectApplyCommandWire): Promise<CommandRes
 		const result = await awaitCommand(built);
 		// The workspace may have changed while the save was in flight; its result
 		// must not be written into another project's panel.
-		if (state.projectId !== projectId) return result;
+		if (!state.projectTasks || state.projectId !== projectId) return result;
 		const project = result?.ok ? (result.data?.project as WorkbenchState["project"]) : undefined;
 		if (project && project.revision >= (state.project?.revision ?? 0)) state = { ...state, project };
 		if (result?.code === "conflict") reloadProject();
 		return result;
 	} finally {
 		projectSaving = false;
-	}
-}
-
-/**
- * A task is active only once its first message is accepted. The worker already
- * linked the session; this second write records that work actually started.
- */
-async function markTaskStarted(projectId: string | undefined, taskId: string): Promise<void> {
-	if (!projectId || state.projectId !== projectId) return;
-	const task = state.project?.tasks.find(item => item.id === taskId);
-	if (!task || task.stage !== "queued" || task.cancelled || task.archivedAt !== undefined) return;
-	const writeKey = JSON.stringify([projectId, taskId]);
-	if (taskStageWrites.has(writeKey)) return;
-	taskStageWrites.add(writeKey);
-	try {
-		const result = await saveProject({ type: "stage", taskId, stage: "active" });
-		if (state.projectId !== projectId) return;
-		if (!result?.ok) {
-			const text =
-				result?.code === "conflict"
-					? "消息已发送，但项目记录已被其他窗口修改，任务仍为待发送。请核对后手动标为进行中。"
-					: `消息已发送，但任务未能转为执行中${result?.message ? `：${result.message}` : "。"}请核对后手动处理。`;
-			// The task stays 待发送: never imply work started when the stage
-			// write was not accepted.
-			projectFeedback = { error: true, text };
-			pushNotice("warning", text);
-			if (result?.code === "conflict") reloadProject();
-			render();
-			return;
-		}
-		projectFeedback = { text: "第一条消息已发送，任务转为执行中" };
-		render();
-	} finally {
-		taskStageWrites.delete(writeKey);
 	}
 }
 
@@ -8020,7 +8238,7 @@ async function applyProject(command: ProjectApplyCommandWire, form?: TaskForm): 
 	const formProjectId = form ? taskForms.projectId : undefined;
 	projectFeedback = undefined;
 	const result = await saveProject(command);
-	if (result?.ok && form) taskForms.close(formProjectId);
+	if (result?.ok && form && taskForms.current === form) closeTaskEditor(formProjectId);
 	if (state.projectId !== targetProjectId) {
 		render();
 		return;
@@ -8030,6 +8248,8 @@ async function applyProject(command: ProjectApplyCommandWire, form?: TaskForm): 
 		if (command.type === "cancel" || command.type === "archive") cancelPendingTaskDraft(command.taskId);
 		if (command.type === "create") {
 			selectedTask = undefined;
+			taskDetailTrigger = undefined;
+			taskRouteNotice = undefined;
 			expandedTaskGroups.add("queued");
 		}
 	} else {
@@ -8065,9 +8285,86 @@ function projectApplyFeedback(command: ProjectApplyCommandWire): string {
 	}
 }
 
+type EditableTaskFields = Pick<Extract<TaskForm, { type: "create" | "update" }>, "title" | "description" | "nextStep" | "acceptance">;
+
+function taskFormFields(task: ProjectTaskWire | undefined): EditableTaskFields {
+	return {
+		title: task?.title ?? "",
+		description: task?.description ?? "",
+		nextStep: task?.nextStep ?? "",
+		acceptance: task?.acceptance.join("\n") ?? "",
+	};
+}
+
+function formDraftKey(form: TaskForm): TaskDraftScopeKey | undefined {
+	if (!state.projectId || !state.session || (form.type !== "update" && form.type !== "create")) return;
+	return {
+		...mainDraftKey(state.session),
+		projectId: state.projectId,
+		taskId: form.taskId ?? null,
+		kind: "task-edit",
+	};
+}
+
+function visibleFormDraft(): TaskDraftRecord | undefined {
+	const form = taskForms.current;
+	const scope = form && formDraftKey(form);
+	return scope && sameTaskDraftScope(scope, taskEdits.currentKey) ? taskEdits.get(scope) : undefined;
+}
+
+function rememberTaskForm(form: TaskForm): void {
+	const key = formDraftKey(form);
+	if (!key || (form.type !== "update" && form.type !== "create")) return;
+	const { title, description, nextStep, acceptance } = form;
+	taskEdits.edit(key, JSON.stringify({ title, description, nextStep, acceptance }));
+}
+
+// Only data read under the new lease can release a frozen editor.
+function refreshTaskForm(): void {
+	const record = visibleFormDraft();
+	const form = taskForms.current;
+	if (!record || !form || !state.project || !control || projectReader) return;
+	const task = state.project.tasks.find(item => item.id === record.key.taskId);
+	if (record.key.taskId && !task) {
+		taskEdits.takeover(record.key);
+		projectFeedback = { error: true, text: "任务已移除，请先复制本页草稿。" };
+		return;
+	}
+	const next = taskEdits.reread(record.key, {
+		text: JSON.stringify(taskFormFields(task)),
+		revision: task?.revision ?? state.project.revision,
+	});
+	if (next && !next.conflict && next.text !== record.text) Object.assign(form, JSON.parse(next.text));
+}
+
+function taskFormDirty(): boolean {
+	const record = taskEdits.currentKey && taskEdits.get(taskEdits.currentKey);
+	return !!record && (record.text !== record.baseText || !!record.conflict);
+}
+
+function closeTaskEditor(projectId = state.projectId): void {
+	if (taskEdits.currentKey?.projectId === projectId) taskEdits = new TaskDraftBook();
+	taskForms.close(projectId);
+}
+
 function showTaskForm(form: TaskForm): void {
+	if (taskFormDirty()) {
+		projectFeedback = { error: true, text: "请先保存或取消当前编辑，切换任务前可复制本页内容。" };
+		render();
+		return;
+	}
+	taskEdits = new TaskDraftBook();
+	const key = formDraftKey(form);
+	if (key) {
+		const task = state.project?.tasks.find(item => item.id === key.taskId);
+		taskEdits.open(key, {
+			text: JSON.stringify(taskFormFields(task)),
+			revision: task?.revision ?? state.project?.revision ?? 0,
+		}, { canEdit: canSend() });
+	}
 	taskForms.show(state.projectId, form);
 	projectFeedback = undefined;
+	taskRouteNotice = undefined;
 	render();
 	appRoot.querySelector<HTMLElement>("#task-form input, #task-form textarea, #task-form select")?.focus();
 }
@@ -8075,6 +8372,15 @@ function showTaskForm(form: TaskForm): void {
 function submitTaskForm(form: TaskForm): void {
 	// The form is owned by the project it was opened in. If the workspace has
 	// moved on, reject the submission without writing to the new project.
+	if (projectWriteDisabled()) return;
+	const scope = formDraftKey(form);
+	if (scope) {
+		refreshTaskForm();
+		if (!taskDraftSubmitAccess(visibleFormDraft(), scope).allowed) {
+			render();
+			return;
+		}
+	}
 	if (!taskForms.claimSubmit(state.projectId, form)) {
 		projectFeedback = {
 			error: true,
@@ -8084,9 +8390,14 @@ function submitTaskForm(form: TaskForm): void {
 		return;
 	}
 	if (form.type === "accept") {
+		const review=appRoot.querySelector<HTMLElement>("[data-review-run]");
+		const user=review?.querySelector<HTMLInputElement>("[data-user-signoff]");
+		if(review&&!user?.checked)return;
+		const signOff=review?{runId:review.dataset.reviewRun!,criteriaVersion:Number(review.dataset.reviewVersion),confirmed:true as const,
+			exceptions:[...review.querySelectorAll<HTMLInputElement>("[data-check-exception]")].map(field=>({criterionId:field.dataset.checkException!,reason:field.value.trim()}))}:undefined;
 		if (form.summary.trim())
 			void applyProject(
-				{ type: "accept", taskId: form.taskId, evidence: { kind: "user", summary: form.summary.trim() } },
+				{ type: "accept", taskId: form.taskId, evidence: { kind: "user", summary: form.summary.trim() },...(signOff?{signOff}:{}) },
 				form,
 			);
 	} else if (form.type === "waiting") {
@@ -8230,6 +8541,12 @@ function recoveryStorageKey(recoveryId: string): string {
 	return JSON.stringify([state.projectId, state.session?.presetId, state.session?.sessionId, recoveryId]);
 }
 
+function isStoppedNotice(entry: TranscriptEntry): boolean {
+	return (
+		entry.recovery?.kind === "cancelled" && entry.recovery.delivery !== "unconfirmed" && entry.text === "回答已停止"
+	);
+}
+
 function renderRecoveryBlock(entry: TranscriptEntry): string {
 	const recovery = entry.recovery;
 	if (!recovery || latestRecoveryEntry(state.transcript)?.id !== entry.id) return "";
@@ -8271,7 +8588,8 @@ function renderRecoveryBlock(entry: TranscriptEntry): string {
 				: canChangeModel()
 					? ""
 					: "当前会话忙，暂时不能切换模型";
-	const heading = recovery.kind === "cancelled" ? "回答已停止" : "模型请求失败";
+	const stopped = isStoppedNotice(entry);
+	const heading = recovery.kind === "cancelled" ? "请求已取消" : "模型请求失败";
 	const replayAvailable = recoveryCanRequestReplay(recovery);
 	const replayPlan =
 		recoveryReplay?.recoveryId === recoveryId ? recoveryReplayPlan(recovery, recoveryReplay.calls) : undefined;
@@ -8294,16 +8612,17 @@ function renderRecoveryBlock(entry: TranscriptEntry): string {
 	const confirmation =
 		recoveryConfirm === entry.id
 			? `<div class="recovery-confirm" role="alert">
-				<p>${recovery.unknown.length
-					? `有 ${recovery.unknown.length} 个操作结果未知；继续会保留已有工具结果，不会重新执行工具。确认继续这个失败回合？`
-					: "确认继续这个失败回合？已记录的工具结果会保留，不会重新执行工具。"}</p>
+				<p>${
+					recovery.unknown.length
+						? `有 ${recovery.unknown.length} 个操作结果未知；继续会保留已有工具结果，不会重新执行工具。确认继续这一轮？`
+						: "确认继续这一轮？已记录的工具结果会保留，不会重新执行工具。"
+				}</p>
 				<button type="button" class="primary" data-recovery-confirm="${esc(entry.id)}" ${retryDisabled ? "disabled" : ""}>确认继续</button>
 				<button type="button" data-recovery-cancel="${esc(entry.id)}">取消</button>
 			</div>`
 			: "";
-	const replayConfirmation =
-		replayPlan
-			? `<div class="recovery-confirm" role="alert">
+	const replayConfirmation = replayPlan
+		? `<div class="recovery-confirm" role="alert">
 				<p>将重新执行 ${replayPlan.operations.length} 个上次失败的工具操作（运行端给出的实际重放批次）。重放可能重复产生副作用，确认后运行端会再次核对这份清单。</p>
 				<ul>${replayPlan.operations
 					.map(
@@ -8314,29 +8633,36 @@ function renderRecoveryBlock(entry: TranscriptEntry): string {
 				<button type="button" class="primary" data-recovery-replay-confirm="${esc(entry.id)}" ${retryDisabled ? "disabled" : ""}>确认重新执行</button>
 				<button type="button" data-recovery-replay-cancel="${esc(entry.id)}">取消</button>
 			</div>`
-			: "";
-	return `<div class="entry-recovery" role="group" aria-label="失败恢复">
-		<p class="recovery-summary"><strong>${heading}</strong> · ${esc(failureKindLabel(recovery.kind))}</p>
+		: "";
+	const diagnostics = `
+			<button type="button" data-recovery-model="${esc(entry.id)}" title="${esc(modelTitle)}" ${canChangeModel() ? "" : "disabled"}>切换模型</button>
+			<button type="button" data-recovery-connection="${esc(entry.id)}">检查连接</button>
+			<button type="button" data-recovery-copy="${esc(entry.id)}">复制诊断</button>`;
+	const retry = `<button type="button" ${stopped ? 'class="primary"' : ""} data-recovery-retry="${esc(entry.id)}" title="${esc(retryTitle)}" ${retryDisabled ? "disabled" : ""}>${busy ? "处理中…" : stopped ? "继续回答" : recovery.kind === "cancelled" ? "继续" : "重试 / 继续"}</button>`;
+	const explanation = stopped
+		? '<p class="recovery-next">点击“继续回答”会发出新请求，已有内容会保留。</p>'
+		: `<p class="recovery-summary"><strong>${heading}</strong> · ${esc(failureKindLabel(recovery.kind))}</p>
 		<p class="recovery-next">${esc(failureNextSteps(recovery.kind))}</p>
 		${
 			unconfirmed
 				? `<p class="recovery-delivery">请求可能尚未送达模型。${checked ? "已查看最近消息；确认历史中没有这一轮后再重试。" : "建议先查看最近消息，确认没有已送达的回合。"}</p>`
 				: '<p class="recovery-delivery">请求已送达供应商；错误发生在响应阶段。</p>'
-		}
+		}`;
+	return `<div class="entry-recovery" role="group" aria-label="${stopped ? "停止后的操作" : "失败恢复"}">
+		${explanation}
 		${completed}
 		${unknown}
 		${truncated}
 		<div class="recovery-actions">
-			<button type="button" data-recovery-model="${esc(entry.id)}" title="${esc(modelTitle)}" ${canChangeModel() ? "" : "disabled"}>切换模型</button>
-			<button type="button" data-recovery-connection="${esc(entry.id)}">检查连接</button>
-			<button type="button" data-recovery-copy="${esc(entry.id)}">复制诊断</button>
+			${stopped ? retry : diagnostics}
 			<button type="button" data-recovery-edit="${esc(entry.id)}" title="${esc(editTitle)}" ${editDisabled ? "disabled" : ""}>编辑并重发</button>
 			${unconfirmed && !checked ? `<button type="button" data-recovery-history="${esc(entry.id)}" ${canSend() ? "" : "disabled"}>查看最近消息</button>` : ""}
 			${replayAvailable ? `<button type="button" data-recovery-replay="${esc(entry.id)}" title="向运行端获取并单独确认实际会重放的工具批次" ${retryDisabled || recoveryReplayPending === recoveryId ? "disabled" : ""}>${recoveryReplayPending === recoveryId ? "读取重放计划…" : "重新执行工具…"}</button>` : ""}
-			<button type="button" data-recovery-retry="${esc(entry.id)}" title="${esc(retryTitle)}" ${retryDisabled ? "disabled" : ""}>${busy ? "处理中…" : recovery.kind === "cancelled" ? "继续" : "重试 / 继续"}</button>
+			${stopped ? "" : retry}
 			<button type="button" data-recovery-dismiss="${esc(entry.id)}" ${canSend() && !busy ? "" : "disabled"}>放弃</button>
 		</div>
 		${confirmation}
+		${stopped ? `<details class="recovery-more"><summary>更多操作</summary><div class="recovery-actions">${diagnostics}</div></details>` : ""}
 		${replayConfirmation}
 	</div>`;
 }
@@ -8511,7 +8837,7 @@ function renderEntry(
 	const images = entry.images?.length
 		? `<div class="entry-images">${entry.images.map(image => renderHistoryImage(entry, image)).join("")}</div>`
 		: "";
-	return `<article data-entry-id="${esc(entry.id)}" tabindex="-1" class="entry role-${entry.role}${entry.error ? " is-error" : ""}${fragmentFocused ? " entry-focused" : ""}"${entry.truncated ? ' data-entry-truncated="true"' : ""}>
+	return `<article data-entry-id="${esc(entry.id)}" tabindex="-1" class="entry role-${entry.role}${isStoppedNotice(entry) ? " is-stopped" : entry.error ? " is-error" : ""}${fragmentFocused ? " entry-focused" : ""}"${entry.truncated ? ' data-entry-truncated="true"' : ""}>
 		<div class="entry-head"><span class="role">${roleLabel(entry.role)}</span>${execution}${steering}${streaming}${truncated}<time>${new Date(entry.at || Date.now()).toLocaleTimeString()}</time></div>
 		${images}${body}${actions}${recovery}
 	</article>`;
@@ -8936,29 +9262,41 @@ function bindMemoryPanel(): void {
 	}
 }
 
-async function terminalAction(kind: "run" | "input" | "editor", job?: JobSummary): Promise<void> {
+async function terminalAction(kind: "run" | "input" | "resume" | "editor", jobId?: string): Promise<void> {
 	const view = terminalView;
-	const target = state.runtime?.scope;
-	if (!target || !canSend() || switchingSession || view.pending) return;
-	const command = view.command?.trim();
+	const runtime = state.runtime;
+	if (!runtime || !canSend() || switchingSession || view.pending) return;
+	const { scope: target, terminalRevision, permissions } = runtime;
+	let request: Record<string, unknown>;
 	if (kind === "run") {
+		const cwd = state.cwd;
+		if (!cwd || terminalRevision === undefined || terminalStartBlocked()) return;
+		const command = view.command?.trim();
 		if (!command) return pushNotice("warning", "请输入要运行的命令。");
-		if (view.confirm !== command) {
-			view.confirm = command;
+		if (view.confirm?.command !== command || !matchesTerminalReview(view.confirm, state)) {
+			view.confirm = { target, command, cwd, permissions, terminalRevision };
 			render();
 			return;
 		}
+		request = { type: "terminal.run", ...view.confirm, confirmed: true };
 		view.confirm = undefined;
+	} else if (kind === "editor") {
+		request = { type: "files.openRoot", target: { kind: "workspace", projectId: target.projectId } };
+	} else {
+		const job = runtime.jobs.find(item => item.id === jobId);
+		if (
+			!job ||
+			terminalRevision === undefined ||
+			terminalInputState(runtime, job) !== (kind === "input" ? "ready" : "confirm")
+		)
+			return;
+		request =
+			kind === "input"
+				? { type: "terminal.input", target, jobId: job.id, terminalRevision, line: view.lines?.get(job.id) ?? "" }
+				: { type: "terminal.resumeInput", target, jobId: job.id, terminalRevision, confirmed: true };
 	}
-	if (kind === "input" && (!job?.interactive || job.status !== "running")) return;
 	view.pending = true;
 	render();
-	const request =
-		kind === "run"
-			? { type: "terminal.run", target, command, confirmed: true }
-			: kind === "input"
-				? { type: "terminal.input", target, jobId: job!.id, line: view.lines?.get(job!.id) ?? "" }
-				: { type: "files.openRoot", target: { kind: "workspace", projectId: target.projectId } };
 	const result = await awaitCommand(manualCommand(request), 120000);
 	if (view !== terminalView) return;
 	view.pending = false;
@@ -8967,9 +9305,9 @@ async function terminalAction(kind: "run" | "input" | "editor", job?: JobSummary
 		view.command = "";
 		if (activePanel === "jobs") return readJobLog(result.data.jobId);
 		pushNotice("info", "命令已启动，在终端中查看进度。");
-	} else if (kind === "input" && job) {
-		view.lines?.delete(job.id);
-		if (activePanel === "jobs" && jobLog?.id === job.id) return readJobLog(job.id);
+	} else if (kind === "input" && jobId) {
+		view.lines?.delete(jobId);
+		if (activePanel === "jobs" && jobLog?.id === jobId) return readJobLog(jobId);
 	}
 	render();
 }
@@ -8988,16 +9326,20 @@ function bindTerminal(): void {
 	});
 	document.getElementById("terminal-run")?.addEventListener("click", () => void terminalAction("run"));
 	document.getElementById("open-project-editor")?.addEventListener("click", () => void terminalAction("editor"));
-	const preview = (text: string) => {
-		if (!previewLocalPage(text)) pushNotice("warning", "仅支持带端口的 localhost 或 127.0.0.1 开发地址。");
+	const preview = (text: string, selector: string) => {
+		if (!previewLocalPage(text, () => restoreDialogOpener(selector)))
+			pushNotice("warning", "仅支持带端口的 localhost 或 127.0.0.1 开发地址。");
 	};
 	const url = document.querySelector<HTMLInputElement>("#local-address");
 	url?.addEventListener("input", () => {
 		view.url = url.value;
 	});
-	document.getElementById("preview-url")?.addEventListener("click", () => preview(url?.value ?? ""));
+	document.getElementById("preview-url")?.addEventListener("click", () => preview(url?.value ?? "", "#preview-url"));
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-local-preview]"))
-		button.addEventListener("click", () => preview(button.dataset.localPreview!));
+		button.addEventListener("click", () => {
+			const address = button.dataset.localPreview!;
+			preview(address, `[data-local-preview="${CSS.escape(address)}"]`);
+		});
 	if (!job) return;
 	document.getElementById("use-command")?.addEventListener("click", () => {
 		if (view.command && view.command !== job.command && !window.confirm("替换尚未运行的命令？")) return;
@@ -9017,10 +9359,13 @@ function bindTerminal(): void {
 	line?.addEventListener("keydown", event => {
 		if (event.key === "Enter" && !event.isComposing && !event.repeat) {
 			event.preventDefault();
-			void terminalAction("input", job);
+			void terminalAction("input", job.id);
 		}
 	});
-	document.getElementById("terminal-send")?.addEventListener("click", () => void terminalAction("input", job));
+	document.getElementById("terminal-send")?.addEventListener("click", () => void terminalAction("input", job.id));
+	document
+		.getElementById("terminal-resume-input")
+		?.addEventListener("click", () => void terminalAction("resume", job.id));
 	const excerpt = document.querySelector<HTMLTextAreaElement>("#log-excerpt");
 	excerpt?.addEventListener("input", () => {
 		(view.excerpts ??= new Map()).set(job.id, excerpt.value);
@@ -9994,6 +10339,7 @@ async function switchSession(
 	key?: SessionKey,
 	preset?: string,
 	afterSwitch?: (result: CommandResult | undefined) => Promise<void>,
+	reviewTask?:{taskId:string;runId:string;expectedRevision:number},
 ): Promise<boolean | undefined> {
 	if (switchingSession || !canSend() || submitPending || modelChangePending || composing) return;
 	if (preset && presetSwitchUnknown) {
@@ -10059,6 +10405,7 @@ async function switchSession(
 				? activateSessionCommand(state, key, context())
 				: newSessionCommand(state, context());
 		if (!command) return;
+		if(reviewTask && command.type==="sessions.new")command.reviewTask=reviewTask;
 		const result = await awaitCommand(command, presetId ? 260_000 : 120_000);
 		if (afterSwitch) await afterSwitch(result);
 		if (version !== navigationVersion && !presetId && !afterSwitch) return;
@@ -10106,6 +10453,86 @@ async function switchSession(
 	}
 }
 
+function bindTaskReviews():void {
+	const board=state.project;
+	if(!board?.runs)return;
+	const valid=()=>!projectWriteDisabled()&&state.projectId===board.projectId&&state.project?.revision===board.revision;
+	for(const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-close-inspection]")){
+		button.addEventListener("click",()=>{
+			const reviewId=button.dataset.closeInspection;
+			const row=board.tasks.find(item=>item.reviews?.at(-1)?.reviewId===reviewId);
+			if(!row||!reviewId||!valid()||!window.confirm("将本轮独立复审记为未核对，保留受检版本和原会话。确认后可重新进行独立复审。"))return;
+			void applyProject({type:"finishReview",taskId:row.id,reviewId,findings:[],verdict:"unknown"});
+		});
+	}
+	for(const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-start-inspection]")){
+		button.addEventListener("click",async()=>{
+			const task=board.tasks.find(item=>item.id===button.dataset.startInspection);
+			const run=board.runs?.find(item=>item.taskId===task?.id&&item.runId===button.dataset.originalRun);
+			if(!task||!run||!valid()||!window.confirm("新开只读复审，禁用全部工具。\n原会话 "+run.session.presetId+"/"+run.session.sessionId+"\n受检执行 "+run.runId+"\n仅创建并关联会话。"))return;
+			await switchSession(undefined,undefined,async result=>{
+				if(!result?.ok){pushNotice("warning",result?.message??"会话建立结果未知，请先核对会话列表。");return;}
+				reloadProject();
+				pushNotice("info","已关联独立复审会话，回到任务核对说明后再发送。");
+			},{taskId:task.id,runId:run.runId,expectedRevision:board.revision});
+		});
+	}
+	for(const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-prepare-review]")){
+		button.addEventListener("click",()=>{
+			const task=board.tasks.find(item=>item.reviews?.some(review=>review.reviewId===button.dataset.prepareReview));
+			const review=task?.reviews?.find(item=>item.reviewId===button.dataset.prepareReview);
+			if(!task||!review||!valid())return;
+			const open=()=>{enterTaskChat();prepareTaskDraft(task,review.reviewer);};
+			if(sameSession(state.session,review.reviewer))open();
+			else requestSessionSwitch(review.reviewer,open);
+		});
+	}
+	for (const form of appRoot.querySelectorAll<HTMLFormElement>("[data-finish-review],[data-plan-rework]")){
+		const reviewId=form.dataset.finishReview??form.dataset.planRework;
+		const task=board.tasks.find(item=>item.reviews?.some(review=>review.reviewId===reviewId));
+		const review=task?.reviews?.find(item=>item.reviewId===reviewId);
+		if(!task||!review||!reviewId)continue;
+		const add=form.querySelector<HTMLButtonElement>("[data-add-finding]");
+		add?.addEventListener("click",()=>{
+			const row=form.querySelector("template")?.content.cloneNode(true);
+			if(row)add.before(row);
+		});
+		form.addEventListener("click",event=>{
+			if(event.target instanceof HTMLElement&&event.target.closest("[data-remove-finding]"))event.target.closest("[data-finding]")?.remove();
+		});
+		form.addEventListener("submit",event=>{
+			event.preventDefault();
+			if(!valid()){pushNotice("warning","任务有变化，请刷新再核对。");return;}
+			const data=new FormData(form);
+			const taskId=task.id;
+			if(form.dataset.finishReview){
+				const findings=[...form.querySelectorAll<HTMLFieldSetElement>("[data-finding]")].map(row=>{
+					const value=(name:string)=>row.querySelector<HTMLSelectElement|HTMLTextAreaElement>(`[name="${name}"]`)?.value.trim()??"";
+					const kind=value("kind");
+					return {id:crypto.randomUUID(),kind:kind==="new"?"new" as const:kind==="unknown"?"unknown" as const:"existing" as const,
+						criterionIds:[...row.querySelectorAll<HTMLInputElement>("[name=criterion]:checked")].map(item=>item.value),
+						scope:value("scope"),reproduction:value("reproduction"),expected:value("expected"),actual:value("actual"),evidence:value("evidence"),suggestion:value("suggestion")};
+				});
+				const verdict=data.get("verdict");
+				if(verdict!=="unknown"&&verdict!=="changes"&&verdict!=="pass")return;
+				void applyProject({type:"finishReview",taskId,reviewId,findings,verdict});
+				return;
+			}
+			const findings=data.getAll("issue").map(String);
+			const discoveries=[...form.querySelectorAll<HTMLSelectElement>("[data-discovery]")].map(el=>({
+				findingId:el.dataset.discovery!,action:el.value==="include"?"include" as const:el.value==="separate"?"separate" as const:"pending" as const
+			}));
+			const selected=review.findings?.filter(item=>findings.includes(item.id)||discoveries.some(choice=>choice.findingId===item.id&&choice.action==="include"))??[];
+			const separate=discoveries.filter(item=>item.action==="separate").length;
+			const pending=(review.findings?.length??0)-selected.length-separate;
+			if(!selected.length){pushNotice("warning","请先选择退回范围。");return;}
+			const preview=selected.map(item=>item.scope+" · "+item.actual+" · "+item.suggestion).join("\n");
+			if(!window.confirm("原实现会话 "+review.targetSession.presetId+"/"+review.targetSession.sessionId+"\n"+preview+"\n另立 "+separate+" 项，待定或未选 "+pending+" 项。确认后只保存范围，手动发送才会启动。"))return;
+			void applyProject({type:"planRework",taskId,reviewId,selection:{findings,discoveries}});
+		});
+	}
+}
+
 function enterTaskChat(): void {
 	closePreview();
 	activePanel = undefined;
@@ -10114,17 +10541,25 @@ function enterTaskChat(): void {
 }
 
 async function openTaskSession(task: ProjectTaskWire): Promise<void> {
-	if (
-		!canSend() ||
-		switchingSession ||
-		taskStartPending ||
-		composing ||
-		task.stage === "done" ||
-		task.cancelled ||
-		task.archivedAt !== undefined
-	)
+	if (task.stage === "done" || task.cancelled || task.archivedAt !== undefined || composing) return;
+	const linked = implementationSession(task);
+	const linkedSamePreset = linked?.presetId === state.session?.presetId;
+	const reason = taskActionBlockReason({
+		action: linked ? "continue" : "create",
+		canRead: canRead(),
+		canSend: canSend(),
+		control: control === true,
+		switchingSession,
+		running: isRunning(state),
+		presetBlocked: presetSwitchBlocked(),
+		taskStartPending,
+		linkedSamePreset,
+		writeDisabled: projectWriteDisabled() !== "",
+	});
+	if (reason) {
+		pushNotice("warning", reason);
 		return;
-	const linked = task.sessions.at(-1);
+	}
 	if (linked) {
 		// A linked task that never sent its first message still needs the
 		// editable brief; an already-started task simply resumes its session.
@@ -10134,7 +10569,7 @@ async function openTaskSession(task: ProjectTaskWire): Promise<void> {
 		return;
 	}
 	const projectId = state.projectId;
-	const key = taskStartKey(task);
+	const key = taskStartScopeKey(state.projectId, task.id);
 	const retry = unlinkedTaskSessions.get(key);
 	if (!projectId || task.waiting || task.stage === "review" || unclearTaskStarts.has(key)) return;
 	if (projectWriteDisabled() || presetSwitchBlocked()) return;
@@ -10609,9 +11044,13 @@ function bind(): void {
 		if (action === "browse") void browseWorkspace(path);
 		else void switchWorkspace(path);
 	});
-	appRoot
-		.querySelector("#settings-connections")
-		?.addEventListener("click", () => openConnections(sessionToken, () => controlToken));
+	appRoot.querySelector("#settings-connections")?.addEventListener("click", () =>
+		openConnections(
+			sessionToken,
+			() => controlToken,
+			() => restoreDialogOpener("#settings-connections"),
+		),
+	);
 	appRoot.querySelector("#settings-model")?.addEventListener("click", () => openModelPicker("settings-model"));
 	appRoot.querySelector("#settings-add-provider")?.addEventListener("click", openProviderLoginDialog);
 	appRoot.querySelector("#settings-refresh-accounts")?.addEventListener("click", () => void refreshModelAccounts());
@@ -10655,6 +11094,9 @@ function bind(): void {
 	appRoot.querySelector("#settings-answer-ui")?.addEventListener("change", event => {
 		const value = (event.currentTarget as HTMLSelectElement).value;
 		if (settingsDraft && (value === "plain" || value === "auto" || value === "rich")) settingsDraft.answerUi = value;
+	});
+	appRoot.querySelector("#settings-project-tasks")?.addEventListener("change", event => {
+		if (settingsDraft) settingsDraft.projectTasks = (event.currentTarget as HTMLInputElement).checked;
 	});
 	appRoot.querySelector("#workbench-settings-form")?.addEventListener("submit", event => {
 		event.preventDefault();
@@ -10870,11 +11312,25 @@ function bind(): void {
 		button.addEventListener("click", () => {
 			navigationVersion++;
 			cancelTaskFragmentRead();
+			if (!state.projectTasks) return;
 			closePreviewForPanel();
-			selectedTask = button.dataset.taskView || undefined;
+			const taskId = button.dataset.taskView || undefined;
+			if (currentTaskPage() === "edit" && taskId !== selectedTask) {
+				if (taskFormDirty() && !window.confirm("当前任务有未保存修改。放弃修改并查看其他任务吗？")) return;
+				closeTaskEditor();
+			}
+			if (activePanel !== "project") panelOpener = button.id;
+			const route = taskId
+				? taskDetailRoute(currentWorkbenchRoute(), taskId, { triggerId: button.id, filter: taskFilter })
+				: taskListRoute(currentWorkbenchRoute(), { triggerId: button.id, filter: taskFilter });
+			selectedTask = route.task.taskId;
+			taskDetailTrigger = route.task.triggerId;
+			taskFilter = route.task.filter ?? "all";
+			taskRouteNotice = undefined;
 			activePanel = "project";
 			render();
-			appRoot.querySelector<HTMLElement>("#close-panel")?.focus({ preventScroll: true });
+			const detail = appRoot.querySelector<HTMLElement>("[data-task-detail]");
+			(detail ?? appRoot.querySelector<HTMLElement>("#panel-title"))?.focus({ preventScroll: true });
 		});
 	}
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-attach-fragment]")) {
@@ -10908,7 +11364,7 @@ function bind(): void {
 			fragmentFeedback = undefined;
 			openPreview(fragment.session, {
 				sourceId: fragment.sourceId,
-				returnToTask: taskPosition(button),
+				returnToTask: taskPosition(button, { session: fragment.session, sourceId: fragment.sourceId }),
 			});
 			render();
 		});
@@ -10928,16 +11384,35 @@ function bind(): void {
 			openPreview(
 				{ sessionId: link.sessionId, presetId: link.presetId },
 				{
-					title: taskSessionTitle(link),
-					returnToTask: taskPosition(button),
+					title: taskSessionTitle(state.sessions, link),
+					returnToTask: taskPosition(button, { session: { sessionId: link.sessionId, presetId: link.presetId } }),
 				},
 			);
 		});
 	}
 	appRoot.querySelector("#all-tasks")?.addEventListener("click", () => {
 		cancelTaskFragmentRead();
-		selectedTask = undefined;
+		const route = currentWorkbenchRoute();
+		if (currentTaskPage() === "edit") {
+			if (taskFormDirty() && !window.confirm("本页修改尚未保存。返回前可取消离开并复制内容。放弃本次编辑吗？")) return;
+			closeTaskEditor();
+			projectFeedback = undefined;
+			taskRouteNotice = undefined;
+			render();
+			focusAfterTaskBack(
+				route.task.taskId ? { kind: "task-edit", taskId: route.task.taskId } : { kind: "panel-title" },
+			);
+			return;
+		}
+		const back = taskBackRoute(route, { scrollTop: projectScroll.get("") ?? 0 });
+		selectedTask = back.route.task.taskId;
+		taskDetailTrigger = back.route.task.triggerId;
+		taskFilter = back.route.task.filter ?? "all";
+		taskRouteNotice = undefined;
 		render();
+		const panel = appRoot.querySelector(".project-panel");
+		if (panel && back.route.task.scrollTop) panel.scrollTop = back.route.task.scrollTop;
+		focusAfterTaskBack(back.focus);
 	});
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-skill]")) {
 		button.addEventListener("click", () => selectSkill(Number(button.dataset.skill)));
@@ -10961,6 +11436,7 @@ function bind(): void {
 	appRoot.querySelector("#close-panel")?.addEventListener("click", closePanel);
 	appRoot.querySelector("#panel-back")?.addEventListener("click", returnToPanelList);
 	appRoot.querySelector("#project-capsule")?.addEventListener("click", () => {
+		if (!state.projectTasks) return;
 		cancelTaskFragmentRead();
 		closePreviewForPanel();
 		if (activePanel === "project") {
@@ -10969,6 +11445,7 @@ function bind(): void {
 		}
 		panelOpener = "project-capsule";
 		activePanel = "project";
+		if (!state.project && !projectReader) reloadProject();
 		render();
 		appRoot.querySelector<HTMLElement>("#close-panel")?.focus({ preventScroll: true });
 	});
@@ -11171,8 +11648,28 @@ function bind(): void {
 			render();
 		});
 	}
+	for(const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-locate-request]")){
+		button.addEventListener("click",()=>{
+			const request=state.pending.find(item=>item.requestId===button.dataset.locateRequest);
+			if(!request||!sameSession(request.scope,state.session))return;
+			const original=document.getElementById(`interaction-${request.requestId}`);
+			if(original){original.tabIndex=-1;original.focus();original.scrollIntoView({block:"nearest"});}
+		});
+	}
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-task-filter-by]")) {
+		button.addEventListener("click", () => {
+			taskFilter = button.dataset.taskFilterBy ?? "all";
+			showArchivedTasks = false;
+			selectedTask = undefined;
+			taskDetailTrigger = undefined;
+			taskRouteNotice = undefined;
+			render();
+			appRoot.querySelector<HTMLElement>("[data-task-filter-by][aria-pressed=true]")?.focus();
+		});
+	}
 	appRoot.querySelector("#toggle-archived-tasks")?.addEventListener("click", () => {
 		showArchivedTasks = !showArchivedTasks;
+		taskFilter = showArchivedTasks ? "archived" : "all";
 		render();
 	});
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-toggle-task-group]")) {
@@ -11183,15 +11680,32 @@ function bind(): void {
 		});
 	}
 	appRoot.querySelector("#cancel-task-form")?.addEventListener("click", () => {
-		taskForms.close();
+		closeTaskEditor();
 		projectFeedback = undefined;
+		taskRouteNotice = undefined;
 		render();
-		appRoot.querySelector<HTMLElement>("#create-task")?.focus();
+		if (selectedTask) focusAfterTaskBack({ kind: "task-edit", taskId: selectedTask });
+		else appRoot.querySelector<HTMLElement>("#create-task")?.focus();
 	});
+	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-task-version]")) {
+		button.addEventListener("click", () => {
+			const record = visibleFormDraft();
+			const form = taskForms.current;
+			const choice = button.dataset.taskVersion;
+			if (!canSend() || !form || !record || (choice !== "local" && choice !== "server")) return;
+			if (!taskEdits.resolveConflict(record.key, choice)) return;
+			Object.assign(form, JSON.parse(taskEdits.get(record.key)!.text));
+			projectFeedback = undefined;
+			render();
+			appRoot.querySelector<HTMLElement>("#task-form-title")?.focus();
+		});
+	}
 	const taskFormElement = appRoot.querySelector("#task-form");
 	taskFormElement?.addEventListener("input", event => {
 		const form = taskForms.current;
-		if (!form) return;
+		if (!form || !canSend()) return;
+		const key = formDraftKey(form);
+		if (key && !taskDraftSubmitAccess(visibleFormDraft(), key).allowed) return;
 		const { name, value } = event.target as HTMLInputElement | HTMLTextAreaElement;
 		if (form.type === "accept" && name === "summary") form.summary = value;
 		if ((form.type === "waiting" || form.type === "cancel") && name === "reason") form.reason = value;
@@ -11199,6 +11713,7 @@ function bind(): void {
 			if (name === "title" || name === "description" || name === "nextStep" || name === "acceptance")
 				form[name] = value;
 		}
+		rememberTaskForm(form);
 	});
 	taskFormElement?.querySelector("#task-form-kind")?.addEventListener("change", event => {
 		const form = taskForms.current;
@@ -11210,6 +11725,37 @@ function bind(): void {
 		const form = taskForms.current;
 		if (form) submitTaskForm(form);
 	});
+	bindTaskReviews();
+	for(const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-check-criterion]")){
+		const board=state.project;
+		const taskId=button.dataset.checkTask!;
+		const task=board?.tasks.find(item=>item.id===taskId);
+		const run=board?.runs?.findLast(item=>item.taskId===taskId&&item.role!=="review"&&item.startedAt!==null);
+		const snapshot=task?.criteriaHistory?.at(-1);
+		button.addEventListener("click",()=>{
+			if(!run||!snapshot||!task||!board||board.revision!==state.project?.revision||projectWriteDisabled())return;
+			const condition=snapshot.items.find(item=>item.id===button.dataset.checkCriterion);
+			if(!condition)return;
+			const verdict=window.prompt("核对「"+condition.text+"」 · 输入通过或失败");
+			if(verdict!=="通过"&&verdict!=="失败")return;
+			const summary=window.prompt("请说明实际核对范围和结果，摘要会保留在项目历史中。")?.trim();
+			if(!summary||state.project?.projectId!==board.projectId||state.project.revision!==board.revision)return;
+			void applyProject({type:"recordCheck",taskId,runId:run.runId,criteriaVersion:snapshot.version,criterionIds:[condition.id],verdict:verdict==="通过"?"pass":"fail",summary});
+		});
+	}
+	for (const form of appRoot.querySelectorAll<HTMLFormElement>("[data-run-check]")) {
+		const revision=state.project?.revision;
+		form.addEventListener("submit",event=>{
+			event.preventDefault();
+			if(projectWriteDisabled() || revision===undefined || revision!==state.project?.revision || !form.isConnected)return;
+			const data=new FormData(form);
+			const observed=data.get("observed");
+			const note=String(data.get("note")??"").trim();
+			if(!note || (observed!=="accepted"&&observed!=="rejected"&&observed!=="interrupted"))return;
+			if(observed==="interrupted"&&!window.confirm("已在原会话确认回合中断？这会保留原接收依据，并关闭该执行的待核对状态。"))return;
+			void applyProject({type:"reconcileRun",taskId:form.dataset.runTask!,requestId:form.dataset.runCheck!,observed,note,confirmed:true});
+		});
+	}
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-task-primary]")) {
 		button.addEventListener("click", () => {
 			const task = state.project?.tasks.find(item => item.id === button.dataset.taskPrimary);
@@ -11331,6 +11877,8 @@ function bind(): void {
 		const command = setCodeModeCommand(state, mode, context());
 		if (command) send(command);
 	});
+	const submitPlanButton = appRoot.querySelector<HTMLButtonElement>("#submit-plan");
+	submitPlanButton?.addEventListener("click", () => void submitPlanReply(submitPlanButton.dataset.reply));
 	appRoot.querySelector("#open-plan")?.addEventListener("click", () => void openPlan());
 	appRoot.querySelector("#latest-plan")?.addEventListener("click", () => void openPlan());
 	appRoot
@@ -11777,6 +12325,9 @@ function bind(): void {
 	}
 	appRoot.querySelector("[data-resume-all-paused]")?.addEventListener("click", () => void resumeAllPaused());
 	appRoot.querySelector("[data-discard-all-paused]")?.addEventListener("click", () => void discardAllPaused());
+	appRoot.querySelector("#runtime-usage")?.addEventListener("toggle", event => {
+		usageExpanded = (event.currentTarget as HTMLDetailsElement).open;
+	});
 	appRoot.querySelector("#compact-context")?.addEventListener("click", () => void requestCompact());
 	for (const button of appRoot.querySelectorAll<HTMLButtonElement>("[data-goal-action]")) {
 		button.addEventListener("click", () => {
@@ -12028,12 +12579,20 @@ appRoot.addEventListener("click", event => {
 	} else if (target.id === "git-check-comment") {
 		gitInspection.checkComment = false;
 		render();
+	} else if (target.id === "git-scope-cancel") {
+		gitInspection.base = gitInspection.previewBase;
+		gitInspection.choosingExclusions = false;
+		render();
+	} else if (target.id === "git-scope-keep" || target.id === "git-scope-reset") {
+		if (gitInspection.choosingExclusions) void inspectGit("diff", target.id === "git-scope-keep" ? "keep" : "reset");
 	} else if (target.id === "refresh-git-diff") void inspectGit("diff");
 	else if (target.id === "review-confirm") void inspectGit("review");
 	else if (target.id === "review-cancel" || target.id === "stop-review") void inspectGit("cancel");
 	else if (data.fileReference !== undefined) insertReference(pathReference(data.fileReference));
 	else if (data.quoteFile !== undefined) quoteFile();
-	else if (data.removeReference !== undefined) removeReference(Number(data.removeReference));
+	else if (data.removeReference !== undefined) changeReference(Number(data.removeReference), "remove");
+	else if (data.keepReference !== undefined) changeReference(Number(data.keepReference), "keep");
+	else if (data.updateReference !== undefined) changeReference(Number(data.updateReference), "update");
 	else if (data.referenceSession !== undefined) {
 		const item = state.sessions.find(
 			item => item.key.sessionId === data.referenceSession && item.key.presetId === data.referencePreset,
@@ -12124,6 +12683,8 @@ function dismissNavigation(event: Event): void {
 for (const type of ["pointerdown", "focusin", "click", "input"]) document.addEventListener(type, dismissNavigation);
 
 window.addEventListener("keydown", event => {
+	// Let the native modal handle Escape, Tab and its own controls before the panel beneath it.
+	if (document.querySelector("dialog[open]")) return;
 	if (modelPicker.visible || event.defaultPrevented || event.isComposing || composing || event.keyCode === 229) return;
 	if (
 		shortcuts.find(event) &&
@@ -12185,15 +12746,7 @@ window.addEventListener("keydown", event => {
 		}
 		// The preview is a modal layer above a search panel that stays open
 		// behind it; Escape must close the top layer first.
-		const selector = previewSession
-			? "#close-preview"
-			: searchOpen
-				? "#close-search"
-				: activePanel
-					? "#close-panel"
-					: sidebarOpen
-						? "#close-sidebar"
-						: "";
+		const selector = taskBackSelector() || (activePanel ? "#close-panel" : sidebarOpen ? "#close-sidebar" : "");
 		if (selector) {
 			event.preventDefault();
 			appRoot.querySelector<HTMLElement>(selector)?.click();
@@ -12365,6 +12918,10 @@ appRoot.addEventListener("click", event => {
 	}
 });
 
-window.addEventListener("beforeunload", () => {
+window.addEventListener("beforeunload", event => {
+	if (taskFormDirty() || taskDraftCopies.size || pendingTaskDrafts.size) {
+		event.preventDefault();
+		event.returnValue = true;
+	}
 	if (draftDirty) void flushDraft();
 });
