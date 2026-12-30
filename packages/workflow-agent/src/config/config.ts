@@ -38,7 +38,7 @@ export interface ModelConfig {
 export interface Config {
 	version: 1;
 	/** Shared workbench defaults that are not part of a preset's capability surface. */
-	workbench?: { answerUi?: UiMode };
+	workbench?: { answerUi?: UiMode; projectTasks?: boolean };
 	/**
 	 * Optional explicit model connection. When omitted, z9t uses OMP's native
 	 * model registry and the product credential store (`z9t login` or `/login`).
@@ -74,7 +74,7 @@ export const EXPLICIT_MODEL_LOGIN_HINT =
 export function defaultConfig(): Config {
 	return {
 		version: 1,
-		workbench: { answerUi: "auto" },
+		workbench: { answerUi: "auto", projectTasks: true },
 		resources: { instructions: [], skills: [], extensions: [], appendSystem: [] },
 		permissions: { readRoots: [], writeRoots: [], allowNetwork: true },
 		search: { provider: "tavily", apiKeyEnv: "TAVILY_API_KEY", maxResults: 5 },
@@ -242,10 +242,13 @@ export function validateConfig(input: unknown): Config {
 	record(raw.mcpServers, "mcpServers");
 	if (raw.workbench !== undefined) {
 		const workbench = record(raw.workbench, "workbench");
-		if (Object.keys(workbench).some(key => key !== "answerUi")) throw new Error("workbench 有不支持的字段");
+		if (Object.keys(workbench).some(key => key !== "answerUi" && key !== "projectTasks"))
+			throw new Error("workbench 有不支持的字段");
 		const answerUi = workbench.answerUi;
 		if (answerUi !== undefined && answerUi !== "plain" && answerUi !== "auto" && answerUi !== "rich")
 			throw new Error("workbench.answerUi 只能是 plain、auto 或 rich");
+		if (workbench.projectTasks !== undefined && typeof workbench.projectTasks !== "boolean")
+			throw new Error("workbench.projectTasks 必须是布尔值");
 	}
 	return raw as unknown as Config;
 }

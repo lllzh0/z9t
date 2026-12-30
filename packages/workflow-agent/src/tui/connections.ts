@@ -4,6 +4,10 @@ import { ensureTheme } from "@oh-my-pi/pi-tui/theme";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import {
 	connectionImpact,
+	connectionDefaults,
+	connectionStatus,
+	connectionProbePreview,
+	connectionPreview,
 	type ConnectionRequest,
 	type ConnectionView,
 	type SavedConnection,
@@ -34,10 +38,14 @@ async function edit(
 	const baseUrl = old?.baseUrl || (await ui.input("API 基础地址，包含版本路径，不要粘贴密钥"));
 	if (!baseUrl) return;
 	const api = await ui.select(
-		"选择 API 协议",
-		old?.api ? [old.api, ...view.apis.filter(a => a !== old.api)] : view.apis,
+		old?.inherited?.includes("api") ? "选择 API 协议（首项继承自模型目录）" : "选择 API 协议",
+		old?.api
+			? [old.api, ...view.apis.filter(a => a !== old.api)]
+			: old
+				? ["暂不修改，请先核对协议", ...view.apis]
+				: view.apis,
 	);
-	if (!api) return;
+	if (!api || !view.apis.includes(api)) return;
 	const id = await ui.input("模型编号", choice ?? old?.id);
 	if (!id) return;
 	const contextWindow = await ui.input("上下文长度", String(old?.contextWindow || 65536));
@@ -92,33 +100,38 @@ async function wizard(home: string, ui: WizardUI, signal?: AbortSignal): Promise
 			if (choice === native) request = { ...meta, action: "native" };
 			else {
 				if (item) {
-					const canDiscover =
-						item.baseUrl &&
-						item.configured &&
-						(item.api === "openai-completions" || item.api === "openai-responses");
-					const action = await ui.select(
-						clean(
-							[
-								item.key,
-								item.baseUrl || "使用目录默认地址。自定义地址请另建连接。",
-								item.apiKeyEnv + (item.configured ? " · 已检测到" : " · 未检测到，请设置后重启"),
-							].join("\n"),
-						),
+					const { actions } = item;
+					const details = clean(
 						[
-							item.baseUrl ? "编辑连接" : add,
-							...(canDiscover ? ["获取模型列表"] : []),
-							...(item.configured && !item.active ? ["设为启动默认"] : []),
-							"返回",
-						],
+							item.key,
+							item.baseUrl || "使用目录默认地址。自定义地址请另建连接。",
+							connectionDefaults(item),
+							"密钥环境变量名 · " + item.apiKeyEnv,
+							connectionStatus(item),
+						]
+							.filter(Boolean)
+							.join("\n"),
 					);
+					const action = await ui.select(details, [
+						actions.edit ? "编辑连接" : add,
+						...(actions.probe.available ? ["获取模型列表"] : []),
+						"查看连接详情",
+						...(actions.use ? ["设为启动默认"] : []),
+						"返回",
+					]);
 					if (!action || action === "返回") continue;
+					if (action === "查看连接详情") {
+						await ui.preview("连接详情", details);
+						continue;
+					}
 					if (action === "设为启动默认") request = { ...meta, action: "use", key: item.key };
 					else {
 						if (action === "获取模型列表") {
-							if (!(await ask("使用对应凭据读取模型列表，不发起推理 · " + item.baseUrl))) continue;
+							await ui.preview("核对模型列表请求", clean(connectionProbePreview(item)));
+							if (!(await ask("确认读取模型列表？"))) continue;
 							signal?.throwIfAborted();
 							const result = await manageConnections(home, { ...meta, action: "probe", key: item.key });
-							modelChoice = await ui.select("选择要填入的型号", result.models ?? []);
+							modelChoice = await ui.select("模型列表可读 · 推理未验证", result.models ?? []);
 							if (!modelChoice) continue;
 						}
 						const source = action === add ? undefined : item;
@@ -132,8 +145,9 @@ async function wizard(home: string, ui: WizardUI, signal?: AbortSignal): Promise
 					request = { ...meta, action: "save", value };
 				}
 			}
-			const summary = request.action === "save" ? JSON.stringify(request.value, null, 2) : choice;
-			await ui.preview("核对配置与影响范围", clean(summary + "\n\n" + connectionImpact(view)));
+			const summary =
+				request.action === "save" ? connectionPreview(request.value, request.edit ? item : undefined) : choice;
+			await ui.preview("核对配置与影响范围", clean(summary + "\n\n" + connectionImpact(view, request)));
 			if (!(await ask(request.action === "save" ? "保存连接配置？" : "切换启动配置？"))) continue;
 			signal?.throwIfAborted();
 			view = await manageConnections(home, request);

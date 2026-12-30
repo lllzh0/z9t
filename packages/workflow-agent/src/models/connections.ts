@@ -1,5 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import type { Model } from "@oh-my-pi/pi-ai";
 import { fetchOpenAICompatibleModels } from "@oh-my-pi/pi-catalog/discovery/openai-compatible";
 import { withFileLock } from "@oh-my-pi/pi-utils";
 import type { ConnectionView, SavedConnection } from "@z9t/workflow-ui-protocol";
@@ -15,6 +16,7 @@ import {
 import { digest, readJson, record, redact } from "../storage";
 import { listPresets } from "../presets/store";
 import { readPreset } from "../presets/presets";
+import { catalogModel, modelMetadata } from "./metadata";
 
 function keyOf(model: ModelConfig): string {
 	return model.key ?? model.provider + "/" + model.id;
@@ -24,21 +26,61 @@ function all(config: Config): ModelConfig[] {
 	return [...(explicitConnections(config) ?? []), ...(config.savedConnections ?? [])];
 }
 
-function describe(model: ModelConfig, active: boolean): SavedConnection {
+const legacyCredentialNotice = "旧凭据文件需要先迁移至环境变量。";
+
+function connectionActions(model: ModelConfig, api: string, configured: boolean, active: boolean) {
+	const use = configured && !active && !model.authPath;
+	const unavailable = (reason: string, edit: boolean) => ({ edit, use, probe: { available: false, reason } }) as const;
+	const { baseUrl } = model;
+	// Both clients take discovery results into the editor, whose endpoint is read-only.
+	if (model.authPath) return unavailable(legacyCredentialNotice, false);
+	if (!baseUrl) return unavailable("使用目录默认地址，请另建连接手填模型编号", false);
+	try {
+		safeUrl(baseUrl);
+	} catch (error) {
+		return unavailable(error instanceof Error ? error.message : "请核对服务地址。", false);
+	}
+	if (api !== "openai-completions" && api !== "openai-responses") return unavailable("此协议需手填模型编号", true);
+	if (!configured) return unavailable("缺少凭据，可手填模型编号", true);
+	const base = baseUrl.endsWith("/") ? baseUrl.slice(0, -1) : baseUrl;
+	return { edit: true, use, probe: { available: true, api, endpoint: base + "/models" } } as const;
+}
+
+function describe(model: ModelConfig, active: boolean) {
+	// Keep legacy connections editable even when the catalog cannot resolve them.
+	let resolved: Model | undefined;
+	try {
+		resolved = modelMetadata(model);
+	} catch {
+		resolved = undefined;
+	}
+	const inherited: SavedConnection["inherited"] = [];
+	if (resolved && catalogModel(model)) {
+		if (model.api === undefined) inherited.push("api");
+		if (model.contextWindow === undefined) inherited.push("contextWindow");
+		if (model.maxTokens === undefined) inherited.push("maxTokens");
+		if (model.input === undefined) inherited.push("images");
+		if (model.reasoning === undefined && !model.thinking) inherited.push("reasoning");
+	}
+	const api = resolved?.api ?? model.api ?? "";
+	const baseUrl = model.baseUrl ?? "";
+	const configured = !!process.env[model.apiKeyEnv]?.trim();
 	return {
 		key: keyOf(model),
 		provider: model.provider,
 		id: model.id,
-		api: model.api ?? "",
-		baseUrl: model.baseUrl ?? "",
-		contextWindow: model.contextWindow ?? 0,
-		maxTokens: model.maxTokens ?? 0,
-		images: model.input?.includes("image") ?? false,
-		reasoning: model.reasoning ?? !!model.thinking,
+		api,
+		baseUrl,
+		contextWindow: resolved?.contextWindow ?? model.contextWindow ?? 0,
+		maxTokens: resolved?.maxTokens ?? model.maxTokens ?? 0,
+		images: (resolved?.input ?? model.input)?.includes("image") ?? false,
+		reasoning: resolved?.reasoning ?? model.reasoning ?? !!model.thinking,
+		inherited,
 		apiKeyEnv: model.apiKeyEnv,
-		configured: !!process.env[model.apiKeyEnv]?.trim(),
+		configured,
 		active,
-	};
+		actions: connectionActions(model, api, configured, active),
+	} satisfies SavedConnection;
 }
 
 function revision(config: Config): string {
@@ -50,7 +92,10 @@ async function status(home: string, config: Config): Promise<ConnectionView> {
 		mode: config.model ? "custom" : "native",
 		revision: revision(config),
 		apis: [...MODEL_APIS],
-		items: all(config).map(item => describe(item, item === config.model)),
+		items: all(config).map(item => ({
+			...describe(item, item === config.model),
+			spare: config.savedConnections?.includes(item),
+		})),
 		presets: [],
 		sessions: [],
 		unreadable: 0,
@@ -75,7 +120,12 @@ async function status(home: string, config: Config): Promise<ConnectionView> {
 			const manifest = await readJson(path.join(directory, file.name, "manifest.json"));
 			if (!manifest) continue;
 			const item = record(manifest, "会话");
-			if (!item.runtime || item.sessionId !== file.name) continue;
+			if (item.sessionId !== file.name) continue;
+			if (!item.runtime) {
+				// Legacy manifests identify a conversation but do not record a model selection.
+				view.sessions.push({ id: file.name });
+				continue;
+			}
 			const key = record(record(item.runtime, "会话").model, "模型").model;
 			if (typeof key === "string") view.sessions.push({ id: file.name, key });
 		} catch {
@@ -131,30 +181,39 @@ function parsed(input: unknown, previous?: ModelConfig): ModelConfig {
 			.toUpperCase() +
 		"_KEY";
 	const { images, ...fields } = draft;
+	const updates: Record<string, unknown> = { ...fields, input: images ? ["text", "image"] : ["text"] };
+	if (previous && draft.provider === previous.provider && draft.id === previous.id) {
+		const current = describe(previous, false);
+		// A full form submission is not a request to pin inherited defaults.
+		if (!previous.key) delete updates.key;
+		for (const field of ["api", "contextWindow", "maxTokens", "reasoning"] as const) {
+			if (draft[field] === current[field]) delete updates[field];
+		}
+		if (images === current.images && (previous.input || current.inherited?.includes("images"))) delete updates.input;
+	}
 	const model = validateModelConfig(
 		{
 			...previous,
-			...fields,
+			...updates,
 			baseUrl,
 			apiKeyEnv: previous?.apiKeyEnv ?? keyName,
-			input: images ? ["text", "image"] : ["text"],
 		},
 		"连接",
 	);
-	if (model.authPath) throw new Error("旧凭据文件需要先迁移至环境变量。");
+	if (model.authPath) throw new Error(legacyCredentialNotice);
+	modelMetadata(model);
 	return model;
 }
 
 async function discover(model: ModelConfig): Promise<string[]> {
-	if (model.api !== "openai-completions" && model.api !== "openai-responses")
-		throw new Error("此协议请手动填写模型编号。");
-	const url = safeUrl(model.baseUrl);
+	const { actions, baseUrl } = describe(model, false);
+	if (!actions.probe.available) throw new Error(actions.probe.reason);
 	const secret = process.env[model.apiKeyEnv]?.trim();
 	if (!secret) throw new Error("请先设置 " + model.apiKeyEnv + " 并重启，或手填模型编号。");
 	const rows = await fetchOpenAICompatibleModels({
-		api: model.api,
+		api: actions.probe.api,
 		provider: model.provider,
-		baseUrl: url,
+		baseUrl,
 		apiKey: secret,
 		signal: AbortSignal.timeout(8000),
 		async fetch(input, init) {
@@ -227,6 +286,7 @@ export async function manageConnections(home: string, raw: unknown): Promise<Con
 		} else if (req.action === "use") {
 			only(req, [...fields, "key"]);
 			const selected = candidates.find(model => keyOf(model) === req.key);
+			if (selected?.authPath) throw new Error(legacyCredentialNotice);
 			if (!selected || !process.env[selected.apiKeyEnv]?.trim())
 				throw new Error("请先为已保存的连接设置环境变量并重启。");
 			config.model = selected;

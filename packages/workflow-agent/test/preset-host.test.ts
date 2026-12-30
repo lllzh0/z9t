@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 import * as path from "node:path";
 import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { builtinPreset, type PresetDefinition } from "../src/presets/presets";
+import { manageConnections } from "../src/models/connections";
+import { loadConfig } from "../src/config/config";
 import { fixture, HOST_TEST_TIMEOUT, type WireRequest } from "./helpers";
 
 function remote(name: string) {
@@ -31,6 +33,76 @@ function remote(name: string) {
 }
 
 const names = (request: WireRequest) => (request.tools ?? []).map(tool => tool.function.name).sort();
+
+for (const preset of ["legacy", "bare", "personal"]) {
+	test(
+		`saving and editing an inactive connection keeps the original ${preset} conversation resumable`,
+		async () => {
+			const f = await fixture();
+			try {
+				if (preset === "personal") {
+					await Bun.write(
+						path.join(f.home, "presets/personal/preset.json"),
+						JSON.stringify({ ...builtinPreset("bare"), id: preset, name: preset }),
+					);
+				}
+				const original = await f.run({ preset, action: "submit", command: "BEFORE_SAVING_SPARE" });
+				expect(original.code, original.stderr).toBe(0);
+				const initial = await manageConnections(f.home, { action: "read" });
+				const spare = {
+					key: "offline",
+					provider: "custom",
+					id: "spare",
+					api: "openai-completions",
+					baseUrl: "https://example.org/v1",
+					contextWindow: 8192,
+					maxTokens: 1024,
+					images: false,
+					reasoning: false,
+				};
+				const saved = await manageConnections(f.home, {
+					action: "save",
+					confirmed: true,
+					revision: initial.revision,
+					value: spare,
+				});
+				f.config.savedConnections = (await loadConfig(f.home)).savedConnections;
+				const resume = {
+					preset,
+					resume: original.result.sessionFile,
+					action: "submit",
+					command: "AFTER_SAVING_SPARE",
+				} as const;
+				const reopened = await f.run(resume);
+				expect(reopened.code, reopened.stderr).toBe(0);
+				expect(reopened.result.stateSessionId).toBe(original.result.stateSessionId);
+				await manageConnections(f.home, {
+					action: "save",
+					confirmed: true,
+					revision: saved.revision,
+					edit: spare.key,
+					value: { ...spare, maxTokens: 512 },
+				});
+				f.config.savedConnections = (await loadConfig(f.home)).savedConnections;
+				const edited = await f.run(resume);
+				expect(edited.code, edited.stderr).toBe(0);
+				expect(edited.result.stateSessionId).toBe(original.result.stateSessionId);
+				expect(f.requests.at(-1)?.model).toBe(f.config.model!.id);
+				expect(initial.sessions).toContainEqual({
+					id: original.result.stateSessionId,
+					key: preset === "legacy" ? undefined : `${f.config.model!.provider}/${f.config.model!.id}`,
+				});
+				f.config.permissions.allowNetwork = true;
+				const incompatible = await f.run(resume);
+				expect(incompatible.code).not.toBe(0);
+				expect(incompatible.stderr).toContain("恢复配置与旧会话不一致");
+			} finally {
+				await f.close();
+			}
+		},
+		HOST_TEST_TIMEOUT,
+	);
+}
 
 test(
 	"a named preset keeps the selected model from the shared native login after restart",

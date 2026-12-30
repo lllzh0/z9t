@@ -1,5 +1,9 @@
 import {
 	connectionImpact,
+	connectionDefaults,
+	connectionStatus,
+	connectionProbePreview,
+	connectionPreview,
 	type ConnectionDraft,
 	type ConnectionRequest,
 	type ConnectionView,
@@ -10,26 +14,35 @@ import { escapeHtml as esc } from "./markdown";
 type Pending = Exclude<ConnectionRequest, { action: "read" }>;
 
 function summary(item: SavedConnection, index: number): string {
+	const { actions } = item;
 	return `<section class="provider-detail">
 	<h3>${esc(item.key)} ${item.active ? '<span class="badge">配置默认</span>' : ""}</h3>
 	<p>${esc(item.provider)} · ${esc(item.id)} · ${esc(item.api || "目录默认协议")}</p>
 	<p>${esc(item.baseUrl || "目录默认地址")}</p>
-	<p>密钥环境变量 <code>${esc(item.apiKeyEnv)}</code> · ${item.configured ? "已检测到，尚未验证推理" : "未检测到，请在启动环境中设置后重启"}</p>
+	<p>密钥环境变量 <code>${esc(item.apiKeyEnv)}</code></p>
+	<p class="connection-preview">${esc(connectionStatus(item))}</p>
 	<div class="task-actions">
-	<button type="button" data-edit="${index}" ${item.baseUrl ? "" : "disabled"}>编辑</button>
-	${item.api === "openai-completions" || item.api === "openai-responses" ? `<button type="button" data-probe="${index}" ${item.configured && item.baseUrl ? "" : "disabled"}>获取模型列表</button>` : ""}
-	${!item.active ? `<button type="button" data-use="${index}" ${item.configured ? "" : "disabled"}>设为启动默认</button>` : ""}
+	<button type="button" data-edit="${index}" ${actions.edit ? "" : "disabled"}>编辑</button>
+	${actions.probe.available ? `<button type="button" data-probe="${index}">获取模型列表</button>` : ""}
+	${actions.use ? `<button type="button" data-use="${index}">设为启动默认</button>` : ""}
 	</div>
 	</section>`;
 }
 
-function editor(value: ConnectionDraft, editing: boolean, apis: string[], models?: string[]): string {
+function editor(
+	value: ConnectionDraft,
+	previous: SavedConnection | undefined,
+	apis: string[],
+	models?: string[],
+): string {
+	const editing = !!previous;
 	return `<form id="connection-editor" class="model-login-form">
+	${previous?.inherited?.length ? `<p class="hint">${esc(connectionDefaults(previous))}</p>` : ""}
 	<label>连接名<input required maxlength="256" name="key" ${editing ? "readonly" : ""} value="${esc(value.key)}" placeholder="例如 lab"></label>
 	<label>服务商编号<input required maxlength="256" name="provider" value="${esc(value.provider)}"></label>
 	<label>API 基础地址（含版本路径）<input required name="baseUrl" type="url" ${editing ? "readonly" : ""} value="${esc(value.baseUrl)}" placeholder="https://example.org/v1"></label>
 	<p class="hint">不要输入密钥。保存后按提示在启动环境中设置专用变量。更换地址请新增连接。</p>
-	<label>API 协议<select name="api">${apis.map(api => `<option value="${esc(api)}" ${value.api === api ? "selected" : ""}>${esc(api)}</option>`).join("")}</select></label>
+	<label>API 协议<select required name="api">${!value.api ? '<option value="" disabled selected>请选择协议</option>' : ""}${apis.map(api => `<option value="${esc(api)}" ${value.api === api ? "selected" : ""}>${esc(api)}</option>`).join("")}</select></label>
 	${models ? `<label>服务返回的模型<select data-model-choices><option value="">选择后填入下方</option>${models.map(id => `<option value="${esc(id)}">${esc(id)}</option>`).join("")}</select></label>` : ""}
 	<label>模型编号<input required name="id" maxlength="256" value="${esc(value.id)}" placeholder="填写服务商提供的模型 ID"></label>
 	<label>上下文长度<input name="contextWindow" required type="number" min="1" value="${value.contextWindow || ""}"></label>
@@ -40,7 +53,7 @@ function editor(value: ConnectionDraft, editing: boolean, apis: string[], models
 	</form>`;
 }
 
-export function openConnections(token: string, controlToken?: () => string): void {
+export function openConnections(token: string, controlToken?: () => string, onClose?: () => void): void {
 	const dialog = document.createElement("dialog");
 	dialog.className = "model-login-dialog connection-dialog";
 	dialog.setAttribute("aria-labelledby", "connections-title");
@@ -86,7 +99,7 @@ export function openConnections(token: string, controlToken?: () => string): voi
 					editing = item.key;
 					results = value.models;
 				}
-				notice = "已获取模型列表。实际推理能力尚未验证。";
+				notice = "配置可读 · 模型列表可读 · 推理未验证。也可手填模型编号。";
 			} else if (request.action === "save") {
 				notice = request.edit
 					? "修改已保存，重启后生效。"
@@ -107,7 +120,7 @@ export function openConnections(token: string, controlToken?: () => string): voi
 		let body = "";
 		if (busy) body = "<p role='status'>正在处理连接…</p>";
 		else if (state && pending) {
-			const targetKey = "key" in pending ? pending.key : undefined;
+			const targetKey = pending.action === "save" ? pending.edit : "key" in pending ? pending.key : undefined;
 			const item = state.items.find(row => row.key === targetKey);
 			const action =
 				pending.action === "probe"
@@ -119,23 +132,22 @@ export function openConnections(token: string, controlToken?: () => string): voi
 							: "确认设为启动默认";
 			const details =
 				pending.action === "save"
-					? [
-							pending.value.key,
-							pending.value.provider,
-							pending.value.baseUrl,
-							pending.value.api,
-							pending.value.id,
-							"上下文 " + pending.value.contextWindow + " · 最大输出 " + pending.value.maxTokens,
-							pending.value.images ? "支持图片" : "仅文字",
-							pending.value.reasoning ? "支持推理" : "不启用推理",
-						].join("\n")
+					? connectionPreview(pending.value, item)
 					: item
-						? [item.key, item.baseUrl, item.apiKeyEnv].join("\n")
+						? pending.action === "probe"
+							? connectionProbePreview(item)
+							: [item.key, item.baseUrl, item.apiKeyEnv].join("\n")
 						: "";
 			body = `<h3>${action}</h3><p class="connection-preview">${esc(details)}</p>
-			${pending.action === "probe" ? "" : `<p class="connection-preview">${esc(connectionImpact(state))}</p>`}
+			${pending.action === "probe" ? "" : `<p class="connection-preview">${esc(connectionImpact(state, pending))}</p>`}
 			<div class="task-actions"><button type="button" data-cancel>返回</button><button type="button" class="primary" data-confirm-connection>${action}</button></div>`;
-		} else if (state && form) body = editor(form, !!editing, state.apis, results);
+		} else if (state && form)
+			body = editor(
+				form,
+				state.items.find(item => item.key === editing),
+				state.apis,
+				results,
+			);
 		else if (state)
 			body = `<p>下次启动 · ${state.mode === "native" ? "原生登录" : "自定义连接"}</p>
 			<p class="hint">添加时可手填型号。已保存的 OpenAI 兼容连接可用其凭据获取模型列表，核对后才会发出请求。预设和会话选择可能优先于启动默认。</p>
@@ -147,7 +159,7 @@ export function openConnections(token: string, controlToken?: () => string): voi
 			${busy || pending ? "" : '<button type="button" data-refresh>重新读取</button>'}`;
 		dialog.scrollTop = 0;
 		const click = (selector: string, fn: () => void) => dialog.querySelector(selector)?.addEventListener("click", fn);
-		click("[data-close]", () => dialog.remove());
+		click("[data-close]", () => dialog.close());
 		click("[data-refresh]", () => void send({ action: "read" }));
 		click("[data-back]", () => {
 			reset();
@@ -218,7 +230,10 @@ export function openConnections(token: string, controlToken?: () => string): voi
 			draw();
 		});
 	}
-	dialog.addEventListener("close", () => dialog.remove());
+	dialog.addEventListener("close", () => {
+		dialog.remove();
+		onClose?.();
+	});
 	void send({ action: "read" });
 	dialog.showModal?.();
 }

@@ -14,7 +14,7 @@ interface Harness {
 	labels: () => readonly string[];
 }
 
-function harness(choices: ModelChoice[], pickedIndex?: number): Harness {
+function harness(choices: ModelChoice[], pickedIndex?: number | "enter"): Harness {
 	const selected: (string | undefined)[] = [];
 	const notified: string[] = [];
 	const statuses: string[] = [];
@@ -24,10 +24,11 @@ function harness(choices: ModelChoice[], pickedIndex?: number): Harness {
 		signal: undefined,
 		hasUI: true,
 		ui: {
-			select: (nextTitle: string, nextLabels: readonly string[]) => {
+			select: (nextTitle: string, nextLabels: readonly string[], options?: { initialIndex?: number }) => {
 				title = nextTitle;
 				labels = nextLabels;
-				return Promise.resolve(pickedIndex === undefined ? undefined : nextLabels[pickedIndex]);
+				const index = pickedIndex === "enter" ? (options?.initialIndex ?? 0) : pickedIndex;
+				return Promise.resolve(index === undefined ? undefined : nextLabels[index]);
 			},
 			notify: (message: string) => {
 				notified.push(message);
@@ -107,6 +108,14 @@ test("/model selecting the active model reports it without switching", async () 
 	await selectModel(h.state, h.ctx, "");
 	expect(h.selected).toEqual([]);
 	expect(h.notified.join(" ")).toContain("当前模型");
+});
+
+test("Enter when reopening /model after a switch keeps the active connection and saved default", async () => {
+	const h = harness(choices, "enter");
+	await selectModel(h.state, h.ctx, "deepseek/deepseek-v4-flash");
+	await selectModel(h.state, h.ctx, "");
+	expect(h.selected).toEqual(["deepseek/deepseek-v4-flash"]);
+	expect(h.state.models?.current().key).toBe("deepseek/deepseek-v4-flash");
 });
 
 test("/model with an explicit key keeps the direct switch path", async () => {

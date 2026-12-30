@@ -11,7 +11,7 @@ import { type Config, loadConfig } from "../config/config";
 import { canonicalPath, contained } from "../policy/policy";
 import { resolvePreset, samePreset } from "../presets/presets";
 import { atomicJson, digest, record } from "../storage";
-import { loadResources, type Resources } from "./resources";
+import { loadResources, matchesResourceSignature, type Resources } from "./resources";
 import { sessionStateDirectory } from "./session-state";
 
 export interface WorkspaceSessionRelocationOptions {
@@ -157,12 +157,12 @@ async function verifiedManifest(
 			if (entry.id === `${entry.kind}:${entry.path}`) return { ...entry, path: file, id: `${entry.kind}:${file}` };
 			return { ...entry, path: file };
 		});
-		// The normal signature includes both the complete config and content hashes.
+		// The normal signature includes both the runtime config and content hashes.
 		// Reconstruct the old inputs from current resources and apply the new
 		// signature only when the original validates with the path reversal alone.
 		if (
 			manifest.cwd === oldCwd &&
-			manifest.signature === digest(JSON.stringify({ config: oldConfig, light, entries })) &&
+			matchesResourceSignature(manifest.signature, oldConfig, light, entries) &&
 			JSON.stringify(manifest.resources) === JSON.stringify(entries)
 		) {
 			return { ...manifest, cwd: newCwd, resources: resources.entries, signature: resources.signature };

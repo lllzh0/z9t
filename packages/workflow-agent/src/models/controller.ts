@@ -1,9 +1,6 @@
 import { Database } from "bun:sqlite";
 import { NO_AUTH_SENTINEL, type ApiKeyResolver, type Model, type Api, type ResolvedApiKey } from "@oh-my-pi/pi-ai";
 import { AuthStorage, SqliteAuthCredentialStore, type AuthApiKeyOptions } from "@oh-my-pi/pi-ai/auth-storage";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { getBundledModel, isGeneratedProvider } from "@oh-my-pi/pi-catalog/models";
-import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import type { ModelAccessWire, ModelLogoutResultWire } from "@z9t/workflow-ui-protocol";
 import { ModelLoginRequiredError } from "./login-required";
@@ -18,7 +15,8 @@ import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
-import { validateModelConfig, MODEL_APIS, type ModelConfig } from "../config/config";
+import { validateModelConfig, type ModelConfig } from "../config/config";
+import { modelMetadata } from "./metadata";
 import type { Reviewer } from "../policy/policy";
 import type { RunState } from "../runtime/state";
 
@@ -205,52 +203,6 @@ class BoundRegistry extends ModelRegistry {
 			return allowed && !this.#closed ? binding.apiKey(context) : undefined;
 		};
 	}
-}
-
-function modelMetadata(config: ModelConfig): Model {
-	const native = isGeneratedProvider(config.provider) ? getBundledModel(config.provider, config.id) : undefined;
-	if (!MODEL_APIS.includes(config.api ?? native?.api ?? ""))
-		throw new Error("该模型的接口不支持本入口的明确密钥对话连接");
-	if (
-		!native &&
-		(!config.api || !config.baseUrl || !config.contextWindow || !config.maxTokens || !config.input?.length)
-	)
-		throw new Error(
-			`自定义模型 ${config.provider}/${config.id} 必须明确配置 api、baseUrl、contextWindow、maxTokens、input`,
-		);
-	if (native) {
-		const { key: _key, apiKeyEnv: _env, authPath: _auth, ...overrides } = config;
-		const merged = {
-			...toModelSpec(native),
-			...overrides,
-			...(config.thinking && config.reasoning === undefined ? { reasoning: true } : {}),
-		};
-		if (merged.maxTokens !== null && merged.contextWindow !== null && merged.maxTokens > merged.contextWindow)
-			throw new Error("模型 maxTokens 不能超过最终 contextWindow");
-		// A changed API needs the catalog builder to project the matching wire metadata.
-		return config.api !== undefined && config.api !== native.api
-			? buildModel(merged)
-			: {
-					...native,
-					...overrides,
-					...(config.thinking && config.reasoning === undefined ? { reasoning: true } : {}),
-				};
-	}
-	return buildModel({
-		provider: config.provider,
-		id: config.id,
-		name: config.name ?? config.id,
-		api: config.api!,
-		baseUrl: config.baseUrl!,
-		contextWindow: config.contextWindow!,
-		maxTokens: config.maxTokens!,
-		reasoning: config.reasoning ?? !!config.thinking,
-		thinking: config.thinking,
-		input: config.input!,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		pricingStatus: "unknown",
-		isOAuth: false,
-	});
 }
 
 function validateEffort(model: Model, effort?: ConfiguredThinkingLevel): void {

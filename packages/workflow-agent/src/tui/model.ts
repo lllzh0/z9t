@@ -25,7 +25,14 @@ export async function selectModel(
 				: `${choice.label} [${choice.key}]${choice.configured ? "" : "（缺少密钥）"}`,
 		);
 		const kind = models.mode === "native" ? "选择模型" : "选择模型连接";
-		const picked = await ctx.ui.select(`${kind} · 当前 ${models.current().key}`, labels, { signal: ctx.signal });
+		const currentKey = models.current().key;
+		const picked = await ctx.ui.select(`${kind} · 当前 ${currentKey}`, labels, {
+			signal: ctx.signal,
+			initialIndex: Math.max(
+				0,
+				choices.findIndex(choice => choice.key === currentKey),
+			),
+		});
 		if (!picked) return;
 		const choice = choices[labels.indexOf(picked)];
 		if (!choice) return;
@@ -48,7 +55,12 @@ export async function selectModel(
 	}
 	const saved = models.mode === "demo" ? "" : " 已保存为下次启动的默认模型。";
 	ctx.ui.notify(
-		authorizationTransition("model", before, authorizationSnapshot(state), `当前模型 ${models.current().key}。${saved}`),
+		authorizationTransition(
+			"model",
+			before,
+			authorizationSnapshot(state),
+			`当前模型 ${models.current().key}。${saved}`,
+		),
 		"info",
 	);
 }

@@ -35,11 +35,27 @@ export interface Resources {
 }
 
 function resourceSignature(config: Config, light: boolean, entries: ResourceEntry[]): string {
-	return digest(JSON.stringify({ config, light, entries }));
+	// The registry binds model/models only. The connection manager keeps its own
+	// revision for inactive drafts, which cannot grant a runtime capability.
+	const { savedConnections: _inactive, ...active } = config;
+	return digest(JSON.stringify({ config: active, light, entries }));
 }
 
-/** Startup defaults are editable while the workbench is running. Allow only
- * those two fields to vary when checking a saved session's existing signature. */
+/** Older manifests included inactive connections. Accept their exact original
+ * inputs while keeping the same active model, policy, tools and resource hashes. */
+export function matchesResourceSignature(
+	saved: unknown,
+	config: Config,
+	light: boolean,
+	entries: ResourceEntry[],
+): boolean {
+	return (
+		saved === resourceSignature(config, light, entries) ||
+		(config.savedConnections !== undefined && saved === digest(JSON.stringify({ config, light, entries })))
+	);
+}
+
+/** In addition to inactive drafts, only the two editable startup defaults may vary. */
 export function matchesResumeResources(saved: unknown, config: Config, light: boolean, resources: Resources): boolean {
 	if (saved === resources.signature) return true;
 	if (typeof saved !== "string") return false;
@@ -49,7 +65,7 @@ export function matchesResumeResources(saved: unknown, config: Config, light: bo
 		else candidate.permissions.approval = approval;
 		for (let maxResults = 1; maxResults <= 10; maxResults++) {
 			candidate.search.maxResults = maxResults;
-			if (resourceSignature(candidate, light, resources.entries) === saved) return true;
+			if (matchesResourceSignature(saved, candidate, light, resources.entries)) return true;
 		}
 	}
 	return false;
