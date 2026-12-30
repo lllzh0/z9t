@@ -10,6 +10,7 @@
 		"test": "bun test test",
 		"check": "oxlint src test && oxfmt --check src test && tsgo --noEmit"
 	},
+	"dependencies": { "@z9t/tasks-core": "workspace:*" },
 	"devDependencies": {
 		"@types/bun": "catalog:",
 		"@typescript/native-preview": "catalog:",

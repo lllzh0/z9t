@@ -12,6 +12,7 @@
 	},
 	"dependencies": {
 		"@material/web": "2.4.1",
+		"@z9t/tasks-core": "workspace:*",
 		"@z9t/workflow-ui-protocol": "workspace:*",
 		"@oh-my-pi/pi-utils": "catalog:"
 	},

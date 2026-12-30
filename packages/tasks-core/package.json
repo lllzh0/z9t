@@ -1,0 +1,19 @@
+{
+	"name": "@z9t/tasks-core",
+	"version": "0.0.0",
+	"private": true,
+	"type": "module",
+	"description": "Host-agnostic task board rules shared by z9t clients",
+	"exports": { ".": "./src/index.ts" },
+	"types": "./src/index.ts",
+	"scripts": {
+		"test": "bun test test",
+		"check": "oxlint src test && oxfmt --check src test && tsgo --noEmit"
+	},
+	"devDependencies": {
+		"@types/bun": "catalog:",
+		"@typescript/native-preview": "catalog:",
+		"oxlint": "catalog:",
+		"oxfmt": "catalog:"
+	}
+}

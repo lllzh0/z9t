@@ -253,6 +253,16 @@
         "@types/react-dom": "catalog:",
       },
     },
+    "packages/tasks-core": {
+      "name": "@z9t/tasks-core",
+      "version": "0.0.0",
+      "devDependencies": {
+        "@types/bun": "catalog:",
+        "@typescript/native-preview": "catalog:",
+        "oxfmt": "catalog:",
+        "oxlint": "catalog:",
+      },
+    },
     "packages/tui": {
       "name": "@oh-my-pi/pi-tui",
       "version": "18.10.3",
@@ -324,6 +334,7 @@
         "@oh-my-pi/pi-natives": "workspace:*",
         "@oh-my-pi/pi-tui": "workspace:*",
         "@oh-my-pi/pi-utils": "workspace:*",
+        "@z9t/tasks-core": "workspace:*",
         "@z9t/windows-sandbox": "npm:@anthropic-ai/sandbox-runtime@0.0.81",
         "@z9t/workflow-ui-protocol": "workspace:*",
         "diff": "catalog:",
@@ -343,6 +354,9 @@
     "packages/workflow-ui-protocol": {
       "name": "@z9t/workflow-ui-protocol",
       "version": "0.0.0",
+      "dependencies": {
+        "@z9t/tasks-core": "workspace:*",
+      },
       "devDependencies": {
         "@types/bun": "catalog:",
         "@typescript/native-preview": "catalog:",
@@ -356,6 +370,7 @@
       "dependencies": {
         "@material/web": "2.4.1",
         "@oh-my-pi/pi-utils": "catalog:",
+        "@z9t/tasks-core": "workspace:*",
         "@z9t/workflow-ui-protocol": "workspace:*",
       },
       "devDependencies": {
@@ -1120,6 +1135,8 @@
     "@typescript/typescript-win32-x64": ["@typescript/typescript-win32-x64@7.0.2", "", { "os": "win32", "cpu": "x64" }, "sha512-0BQ3HkAHHlKLSp1qRvf3SUhGpGsDuhB/jgFw75guyqbxJqEaS0Cw/VFO8i2nHglJUzQCRtMMR/IBAKE3ETMC4g=="],
 
     "@typescript/vfs": ["@typescript/vfs@1.6.1", "", { "dependencies": { "debug": "^4.1.1" }, "peerDependencies": { "typescript": "*" } }, "sha512-JwoxboBh7Oz1v38tPbkrZ62ZXNHAk9bJ7c9x0eI5zBfBnBYGhURdbnh7Z4smN/MV48Y5OCcZb58n972UtbazsA=="],
+
+    "@z9t/tasks-core": ["@z9t/tasks-core@workspace:packages/tasks-core"],
 
     "@z9t/windows-sandbox": ["@anthropic-ai/sandbox-runtime@0.0.81", "", { "dependencies": { "@pondwader/socks5-server": "^1.0.10", "commander": "^12.1.0", "node-forge": "^1.4.0", "zod": "^3.25.0" }, "bin": { "srt": "dist/cli.js" } }, "sha512-bjHDu87gjIR7+Oxy9jPiK3v8CvSELCzfpXa3fjqfSKdvlZET2iF51xcXILWPayTpowB3xtZeQVf2JR916nVW/w=="],
 
