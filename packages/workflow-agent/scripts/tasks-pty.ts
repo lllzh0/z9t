@@ -690,9 +690,7 @@ async function main(): Promise<void> {
 				"project overview restored",
 				10_000,
 			);
-			// ConPTY can prefix the next non-ASCII key with a second ESC (Alt).
-			// Use the document's other close key here. Exercise Esc on /todo and approval below.
-			enabledTerminal.write(process.platform === "win32" ? "\x03" : "\x1b");
+			enabledTerminal.write("\x1b");
 			await enabledTerminal.wait(
 				() => !enabledTerminal!.normalized().includes(normalize("项目任务 · 列表")),
 				"project overview closed",

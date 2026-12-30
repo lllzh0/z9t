@@ -216,6 +216,49 @@ describe("ProcessTerminal win32-input-mode fallback", () => {
 		expect(harness.writes.join("")).not.toContain("\x1b[?9001h");
 	});
 
+	it("keeps the first Chinese character after ConPTY has already delivered a standalone Escape", async () => {
+		harness = createProcessTerminalRenderHarness(100, 30, { conpty: true, nativeWindowsConsole: true });
+		const recorder = new InputRecorder();
+		harness.tui.addChild(recorder);
+		harness.tui.setFocus(recorder);
+		await harness.settle();
+		await harness.feed("\x1b[?1;0c");
+		vi.useFakeTimers();
+
+		// Captured at stdin after Esc closed /project in a real Windows PTY.
+		process.stdin.emit("data", "\x1b");
+		vi.advanceTimersByTime(200);
+		expect(recorder.received).toEqual(["\x1b"]);
+		process.stdin.emit("data", "\x1b中文编辑稿：红绿灯备注");
+		expect(recorder.received.slice(1).join("")).toBe("中文编辑稿：红绿灯备注");
+
+		// If the next key beats the Escape timeout both prefixes are still buffered.
+		recorder.received.length = 0;
+		process.stdin.emit("data", "\x1b");
+		process.stdin.emit("data", "\x1b中文");
+		expect(recorder.received).toEqual(["\x1b", "中", "文"]);
+	});
+
+	it("keeps Alt shortcuts and consumes the post-Escape workaround only on the next input", async () => {
+		harness = createProcessTerminalRenderHarness(100, 30, { conpty: true, nativeWindowsConsole: true });
+		const recorder = new InputRecorder();
+		harness.tui.addChild(recorder);
+		harness.tui.setFocus(recorder);
+		await harness.settle();
+		await harness.feed("\x1b[?1;0c");
+		vi.useFakeTimers();
+		process.stdin.emit("data", "\x1b");
+		vi.advanceTimersByTime(200);
+		process.stdin.emit("data", "\x1bf\x1b中\x1b[A");
+		expect(recorder.received).toEqual(["\x1b", "\x1bf", "\x1b中", "\x1b[A"]);
+
+		recorder.received.length = 0;
+		process.stdin.emit("data", "\x1b");
+		vi.advanceTimersByTime(200);
+		process.stdin.emit("data", "\x1b[200~中文\x1b[201~\x1b[B");
+		expect(recorder.received).toEqual(["\x1b", "\x1b[200~中文\x1b[201~", "\x1b[B"]);
+	});
+
 	it("releases a relayed lone Escape after a single wait window", async () => {
 		harness = createProcessTerminalRenderHarness(100, 30, { conpty: true, nativeWindowsConsole: true });
 		const recorder = new InputRecorder();

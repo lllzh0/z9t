@@ -1275,6 +1275,8 @@ export class ProcessTerminal implements Terminal {
 		// literal typed text if the flush fires between the fragments. 10ms
 		// proved too tight for split escapes (#1238 covered only probe replies).
 		this.#stdinBuffer = new StdinBuffer({ timeout: 50 });
+		const localWindowsVt = this.#conpty && this.#nativeWindowsConsole && !isSshSession();
+		let deliveredEscape = false;
 
 		// Kitty protocol response pattern: \x1b[?<flags>u
 		const kittyResponsePattern = /^\x1b\[\?(\d+)u$/;
@@ -1307,6 +1309,13 @@ export class ProcessTerminal implements Terminal {
 		this.#stdinBuffer.on("data", (sequence: string) => {
 			// Late terminal replies must not re-enable keyboard modes during the exit drain.
 			if (!this.#inputHandler) return;
+			// ConPTY can repeat a bare Escape as a prefix on the next Unicode character.
+			// Check adjacent tokens, since both can arrive in the same stdin read.
+			// ASCII Alt shortcuts, VT sequences and explicit key records stay intact.
+			if (deliveredEscape && sequence.startsWith("\x1b") && sequence.charCodeAt(1) >= 0xa0) {
+				sequence = sequence.slice(1);
+			}
+			deliveredEscape = localWindowsVt && !this.#kittyProtocolActive && sequence === "\x1b";
 			// Fast path for plain-text bytes: every escape-probe regex below
 			// anchors on `^\x1b…`, so a byte that is not ESC can never match. A
 			// non-bracketed paste of N printable chars arrives as N per-scalar
@@ -1663,6 +1672,7 @@ export class ProcessTerminal implements Terminal {
 		// paste itself is about to open. Under win32-input-mode the console host
 		// encodes pasted line breaks as key records; decode them as text (#14065).
 		this.#stdinBuffer.on("paste", (content: string, enter?: string) => {
+			deliveredEscape = false;
 			if (this.#inputHandler) {
 				const text = this.#win32InputDecoder?.decodePaste(content) ?? content;
 				this.#inputHandler(`\x1b[200~${text}\x1b[201~${enter ?? ""}`);
