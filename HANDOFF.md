@@ -6,6 +6,8 @@ z9t（zellosagent，原 My Agent）0.2.0 的源码入口在 `packages/workflow-a
 
 TUI 与 GUI 的复查基线为 `34424a2caf`。接手前先运行 `git status -sb` 和 `git log -1 --oneline`，核对当前分支和本地改动。下方按日期保存的提交、测试数和环境只描述相应批次。
 
+任务面板拆分的 A–C 批进度、跨端验证及真实项目升级边界见 [Tasks 分批实施与交接](docs/verification/tasks-extraction-progress.md)。本地 C-01 至 C-09 已复验，文末附回执恢复、草稿防误发、Edge 操作前后对照与 Windows 终端复测。实际项目保持 v1，升级与人工签收仍需单独决定。
+
 | 改哪部分 | 先核对的入口 |
 | --- | --- |
 | 启动、目录、登录与预设 | [启动器](packages/workflow-agent/src/launcher.ts) 解析工作目录、数据目录与预设。[路径优先级](packages/workflow-agent/src/config/paths.ts) · [模型切换](docs/workflow-agent-daily-use.md) · [预设与冷恢复](docs/workflow-agent-presets.md) |
@@ -86,7 +88,7 @@ Windows 的锁文件、工作台构建、系统 tar 和测试修正见 [交付�
 
 ## 接下来处理
 
-**2026-12-28 · TUI 与 GUI 复查**　见[三批修复交接与验收条件](docs/verification/tui-gui-handoff-2026-12-28.md)。13 个场景中 5 项达到核心验收条件，8 项仍有缺口。14 项后续工作中，优先核对终端预览与实际发送内容、备用连接影响旧会话恢复、编辑连接覆写原协议和能力三项。文档记录的是复查时的结果。
+**2026-12-28 · TUI 与 GUI 复查**　[第一批 R1–R3](docs/verification/tui-gui-handoff-2026-12-28.md#batch-1-retest)、[第二批 R4–R9](docs/verification/tui-gui-handoff-2026-12-28.md#batch-2-retest)和[第三批 R10、R11、S1–S3](docs/verification/tui-gui-handoff-2026-12-28.md#batch-3-retest)共 14 项已在本地修复并补充回归。Edge 已验证明暗主题、宽窄屏及两类弹窗。终端按键、真实浏览器双窗口接管和实际模型推理待实机核对。
 
 Code Mode 的下一步是用相同的 Vite 批量题复测空查找修复，检查修正后的脚本是否实际拿到证据，再比较普通模式、旧 Auto 和当前 Auto 的请求数及 token。Windows 实机验证也待补。
 

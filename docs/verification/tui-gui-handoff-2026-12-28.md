@@ -1,6 +1,6 @@
 # TUI 与 GUI 复查交接 · 2026-12-28
 
-**接手先复现 R1、R2、R3。** 这三项分别可能导致发送未在预览中显示的内容、旧会话无法继续、修改一个参数却改坏整个模型连接。复查时 14 项均未修复，本文只交接问题与验收方法。
+复查时记录的 14 项问题已在本地修复并补入定向回归。按编号查看[第一批 R1–R3](#batch-1-retest)、[第二批 R4–R9](#batch-2-retest)和[第三批 R10、R11、S1–S3](#batch-3-retest)的复测记录。原始场景表保留复查时的判断。
 
 审查基线为 [main 的 34424a2caf](https://github.com/lllzh0/z9t/commit/34424a2caf85cf57c3079f2e8169f3952a83843c)，[对照改动前的 d42999bd75](https://github.com/lllzh0/z9t/compare/d42999bd75...34424a2caf)。下文源码链接固定在复查版本，接手时先用 `git status -sb` 和 `git log -1 --oneline` 核对当前版本。如果相关代码已经改变，先按复现步骤检查现状。
 
@@ -15,6 +15,79 @@
 | [第三批](#batch-3) | R10、R11、S1–S3，共 5 项 | 手动终端的输入与权限一致，弹窗层级正确，两端展示同一组连接能力 |
 
 P1 建议下次发布前解决。P2 会打断工作或导致误操作。P3 是维护建议。每项先用临时数据复现，再把失败条件写成回归测试。复测记录保留问题编号、修复提交、测试命令与结果、未验证环境。已有测试和需要新增的检查见[复测方法](#checks)。
+
+<a id="batch-1-retest"></a>
+
+## 第一批复测记录
+
+修复位于本地工作区，尚未提交。下文的原始场景表和复现记录保留复查时的结论。
+
+- **R1** 虚拟终端预览后取消，本地模拟服务收到 0 个请求。再次确认后收到 1 个请求，只包含普通文件的差异。工作台另测附言和二次读取，所有消息都未出现测试凭据原文。暂存与未暂存内容同时变化时，命中规则的文件整份排除。
+- **R2** 默认、bare、自定义预设在新增和编辑无密钥备用连接后，都能继续原会话。变更联网权限、启用中的模型地址或禁用工具仍会阻止恢复。旧版签名若已包含备用项，需要原配置能还原该签名。
+- **R3** 用目录模型只调低最大输出，保存后原 API 协议、图片输入和推理能力均保留。终端和工作台确认页显示继承来源与参数变化，取消时保留旧配置。
+
+在仓库根目录运行以下定向检查。Windows 下使用隔离配置、本地模拟服务、虚拟终端和工作台 DOM。仍需在真实终端与 Edge 中复核交互，未调用外部模型。
+
+```powershell
+bun --no-env-file test ./packages/workflow-agent/test/review.test.ts ./packages/workflow-agent/test/gui-worker.test.ts -t 'review omits a sensitive|review removes credential markers|review sends a frozen diff|Git review checks|committed branch changes can be reviewed'
+bun --no-env-file test ./packages/workflow-agent/test/diff.test.ts ./packages/workflow-agent/test/gui-workbench.test.ts -t 'one sensitive stage|review confirmation shows|Git base and file'
+bun --no-env-file test ./packages/workflow-agent/test/preset-host.test.ts ./packages/workflow-agent/test/gui-workbench-settings.test.ts -t 'saving and editing an inactive|resume accepts pre-upgrade|startup settings keep older'
+bun --no-env-file test ./packages/workflow-agent/test/model-connections.test.ts ./packages/workflow-agent/test/gui-model-login-panel.test.ts ./packages/workflow-agent/test/model-controller.test.ts
+```
+
+<a id="batch-2-retest"></a>
+
+## 第二批复测记录
+
+以下修复在本地工作区，尚未提交。每项沿用原问题编号，原始复现步骤见[第二批](#batch-2)。
+
+| 编号 | 已验证的行为 |
+| --- | --- |
+| R4 | 模拟控制权转移后，最近请求和暂停消息的文字仍在，替换第二张图片后保存顺序正确。切换会话再返回可找回原编辑稿。另一窗口替换原消息时只能复制、另存图片或放弃本页修改。 |
+| R5 | 独立编辑两条暂停项中的第一条，取消后原位置、两张图片、主草稿和光标保持原样。保存后仍暂停，发送被拒时保留原项，接收后移除。 |
+| R6 | 同一比较基准下保留筛选。改变基准时，取消会回到原基准，保留和清空会分别按选定的排除范围重新请求预览。 |
+| R7 | 相同时间和大小下等长替换会拦截发送。可核对当前位置、更新引用或保留历史摘录，选择后仍需手动发送。覆盖刷新恢复与跨页中文选段。 |
+| R8 | 计划 A 提交后，追问、拒绝和解释均保留 A。明确提交 B、再次追问并重启后，仍仅允许核对并启动 B 一次。终端测试还覆盖请求被拒后继续只读。 |
+| R9 | 40 列虚拟终端可滚动核对完整地址和凭据环境变量名。取消时本机服务收到 0 次请求，确认后只收到 1 次模型列表请求。工作台 DOM 覆盖成功和失败后手填型号。 |
+
+在仓库根目录复跑以下定向用例。工作台采用模拟控制权事件、DOM 和本机工作进程。终端队列使用独立编辑器和虚拟终端。Windows 跳过两个依赖 PTY 的中断用例和一个终端计划审阅用例。真实终端按键、真实浏览器双窗口接管和实际服务推理待实机核对。
+
+```powershell
+bun --no-env-file test ./packages/workflow-agent/test/gui-workbench.test.ts -t 'sent prompt edit|changed sent prompt|editing a paused image|a replaced pause|a tab keeps|Git base and file|quoted file selection|later UTF-8|submitting the latest reply|plan review preserves'
+bun --no-env-file test ./packages/workflow-agent/test/ink-queue.test.ts ./packages/workflow-agent/test/ink-interrupt.test.ts
+bun --no-env-file test ./packages/workflow-agent/test/ink-acceptance.test.ts -t 'review a plan before sending an approved version'
+bun --no-env-file test ./packages/workflow-agent/test/commands.test.ts ./packages/workflow-agent/test/gui-worker.test.ts -t 'versioned plans reject|a refused plan stays|effort and plan commands'
+bun --no-env-file test ./packages/workflow-agent/test/model-connections.test.ts ./packages/workflow-agent/test/gui-model-login-panel.test.ts -t '40-column|browser discovery'
+bun --no-env-file test ./packages/workflow-ui-protocol/test
+```
+
+<a id="batch-3-retest"></a>
+
+## 第三批复测记录
+
+本批改动在本地工作区，尚未提交。原始复现步骤见[第三批](#batch-3)。
+
+| 编号 | 已验证的行为 |
+| --- | --- |
+| R10 | Windows 工作进程启动一条只读一行并回显的命令。进入计划模式后暂停输入，日志和停止操作仍可用。退出后显式确认恢复原进程，保留草稿，单独发送后只收到一次回显。切换授权再切回，旧进程仍拒绝输入。 |
+| R11 | 待执行命令绑定目录、会话、运行代次、授权方式及授权版本。关闭终端、直接切到项目再返回、切计划、授权往返或控制权转移后须重新核对。服务拒绝旧版本、旧目录、旧窗口令牌和过期会话。 |
+| S1 | Edge 在 360 和 1440 像素宽度分别检查明暗主题。实际预览弹窗背景不透明，计划、命令日志和草稿用临时元素检查实际主题计算色。 |
+| S2 | 同一组视口和主题下，本地预览和模型连接弹窗分别用 Esc、关闭按钮退出。弹窗打开时强制重绘工作台，关闭后保留下层面板并回到新渲染的打开按钮。 |
+| S3 | 服务返回编辑、设为默认和读取模型列表的可用性。40 列终端和工作台共用列表请求目标与不可用原因。测试覆盖支持读取、仅可手填、缺凭据和目录默认地址，取消时本地模拟服务收到 0 次请求。旧连接若使用外部 HTTP 地址或旧凭据文件，两端都禁用编辑和读取列表。服务拒绝将旧凭据文件连接设为默认，并保留原启动配置。 |
+
+在仓库根目录执行以下检查。Edge 脚本需先将 `MY_AGENT_TEST_BROWSER` 指向浏览器可执行文件。
+
+```powershell
+bun --no-env-file test ./packages/workflow-agent/test/processes.test.ts -t 'leaving plan mode requires'
+bun --no-env-file test ./packages/workflow-agent/test/gui-worker.test.ts -t 'user terminal worker rejects'
+bun --no-env-file test ./packages/workflow-agent/test/gui-server.test.ts -t 'read-only windows may'
+bun --no-env-file test ./packages/workflow-agent/test/gui-workbench.test.ts -t 'terminal review expires|terminal input pauses|terminal log'
+bun --no-env-file test ./packages/workflow-agent/test/model-connections.test.ts ./packages/workflow-agent/test/gui-model-login-panel.test.ts ./packages/workflow-ui-protocol/test/protocol.test.ts
+bun run --cwd packages/workflow-web build
+bun --no-env-file packages/workflow-agent/scripts/gui-e2e.ts --dialogs
+```
+
+2026-12-29 复查时，直接从终端切到项目再返回，首次点击曾发出 1 次运行请求。修复后首次点击只显示核对信息，启动请求为 0。终端与控制权检查 7 项通过，连接与协议检查 75 项通过。Edge 覆盖 4 组主题配色和 16 组弹窗交互。窗口交接用模拟工作台和两个真实 WebSocket 客户端验证。真实浏览器双窗口接管、非 Windows 进程和外部模型服务推理待核对。
 
 ## 13 个原始场景的验收结果
 
@@ -167,7 +240,7 @@ git diff --check
 
 浏览器检查见[自动化步骤](local-gui-automated-checks.md)与[人工清单](local-gui-manual-checklist.md)。运行 [gui-e2e.ts](../../packages/workflow-agent/scripts/gui-e2e.ts) 时将 `MY_AGENT_TEST_BROWSER` 指向本机 Chromium 系浏览器可执行文件。未启用浏览器时，只能报告实际运行的检查。
 
-### 仍需补入回归的场景
+### 按原场景复核
 
 | 问题 | 建议验证位置与完成条件 |
 | --- | --- |
