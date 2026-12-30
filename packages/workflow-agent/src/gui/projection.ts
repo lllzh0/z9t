@@ -738,7 +738,7 @@ export function jobSummaries(jobs: readonly Job[]): JobSummary[] {
 		return {
 			id: job.id,
 			command: job.command,
-			...(job.interactive ? { interactive: true } : {}),
+			...(job.interactive ? { interactive: true, inputState: job.inputState } : {}),
 			status: job.status,
 			startedAt: Number.isFinite(startedAt) ? startedAt : 0,
 			...(typeof job.exitCode === "number" ? { exitCode: job.exitCode } : {}),

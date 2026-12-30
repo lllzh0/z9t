@@ -23,6 +23,7 @@ export interface ExecutionBackend {
 }
 export interface Job {
 	interactive?: boolean;
+	inputState?: "ready" | "paused" | "confirm" | "revoked" | "closed";
 	id: string;
 	command: string;
 	cwd: string;
@@ -76,7 +77,15 @@ export class Supervisor {
 			);
 	}
 	list(): Job[] {
-		return this.#jobs.map(({ log: _log, ...job }) => ({ ...job, log: "" }));
+		return this.#jobs.map(({ log: _log, ...job }) => {
+			if (!job.interactive || job.status !== "running") return { ...job, log: "" };
+			const active = this.#running.get(job.id);
+			const inputState =
+				active?.inputRevision === undefined || !active.child.stdin?.writable
+					? "closed"
+					: this.policy.terminalInputState(active.inputRevision);
+			return { ...job, log: "", inputState };
+		});
 	}
 	get hasActiveJobs(): boolean {
 		return this.#starting > 0 || this.#running.size > 0;
@@ -274,7 +283,7 @@ export class Supervisor {
 		await this.#persist();
 		return { ...job };
 	}
-	async input(id: string, line: string): Promise<void> {
+	#interactive(id: string) {
 		const active = this.#running.get(id);
 		const job = this.#jobs.find(item => item.id === id);
 		const pipe = active?.child.stdin;
@@ -286,12 +295,27 @@ export class Supervisor {
 			!pipe?.writable
 		)
 			throw new Error("此命令已结束或不接受终端输入。");
-		if (line.length > 4096 || /[\r\n\0]/.test(line) || pipe.writableNeedDrain)
-			throw new Error("请等待程序接收输入，每次最多一行 4096 字。");
 		this.assertExecutionAllowed?.();
 		this.policy.checkMode({ tool: "bash", kind: "execute", target: job.command });
-		if (active.inputRevision !== this.policy.terminalRevision)
-			throw new Error("命令启动后授权状态已变更。请核对权限并重新启动命令。");
+		const state = this.policy.terminalInputState(active.inputRevision);
+		if (state === "revoked") throw new Error("命令启动后授权已变化，原进程输入权限已失效。请核对日志并按需停止。");
+		return { active, pipe, state };
+	}
+
+	/** Renew this process's stdin only. Never spawn or transmit a pending line. */
+	resumeInput(id: string, revision: number): void {
+		if (revision !== this.policy.terminalRevision) throw new Error("授权状态已变化，请重新核对进程。");
+		const { active, state } = this.#interactive(id);
+		if (state !== "confirm") throw new Error("当前进程无需恢复输入，请刷新状态。");
+		active.inputRevision = revision;
+		this.onJobsChanged?.();
+	}
+
+	async input(id: string, line: string): Promise<void> {
+		const { pipe, state } = this.#interactive(id);
+		if (state !== "ready") throw new Error("请先核对这条正在运行的命令并确认恢复输入。");
+		if (line.length > 4096 || /[\r\n\0]/.test(line) || pipe.writableNeedDrain)
+			throw new Error("请等待程序接收输入，每次最多一行 4096 字。");
 		const { promise, resolve, reject } = Promise.withResolvers<void>();
 		pipe.write(line + "\n", err => (err ? reject(new Error("命令未接收输入，请核实运行状态。")) : resolve()));
 		await promise;

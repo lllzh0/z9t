@@ -87,7 +87,12 @@ export class WindowsSandbox {
 			this.#initialized = undefined;
 			throw error;
 		}));
-		await untilAborted(signal, () => initialized);
+		try {
+			await untilAborted(signal, () => initialized);
+		} catch (error) {
+			signal?.throwIfAborted();
+			throw error;
+		}
 		if (this.#closing) throw new Error("Windows 沙箱已关闭");
 		signal?.throwIfAborted();
 		// Windows grants are fixed at initialize(); a changed read scope requires restart.

@@ -1,11 +1,11 @@
-import type { SessionKey, SessionSummary } from "@z9t/workflow-ui-protocol";
+import { MAX_CHAT_MESSAGE_CHARS, type SessionKey, type SessionSummary } from "@z9t/workflow-ui-protocol";
 import { insertFileReference } from "./attachments";
 import { escapeHtml as esc } from "./markdown";
 
 export interface DraftReference {
 	label: string;
 	literal: string;
-	file?: { path: string; modifiedAt: number; size: number };
+	file?: { path: string; modifiedAt: number; size: number; offset?: number; start?: number; excerpt?: string };
 	session?: SessionKey;
 }
 interface AnchoredReference extends DraftReference {
@@ -57,15 +57,24 @@ function validReference(value: unknown): value is AnchoredReference {
 		Number.isSafeInteger(start) &&
 		start >= 0 &&
 		(file === undefined ||
-			(typeof file?.path === "string" && Number.isFinite(file.size) && Number.isFinite(file.modifiedAt))) &&
+			(typeof file?.path === "string" &&
+				Number.isFinite(file.size) &&
+				Number.isFinite(file.modifiedAt) &&
+				(file.offset === undefined || (Number.isSafeInteger(file.offset) && file.offset >= 0)) &&
+				(file.start === undefined ||
+					(Number.isSafeInteger(file.start) && file.start >= 0 && file.start <= file.size)) &&
+				(file.excerpt === undefined ||
+					(typeof file.excerpt === "string" && file.excerpt.length <= MAX_CHAT_MESSAGE_CHARS)))) &&
 		(session === undefined || (typeof session?.sessionId === "string" && typeof session.presetId === "string"))
 	);
 }
 
-// The textarea is the sole send payload. Metadata only makes exact inserted
-// spans removable. Editing a literal turns it into ordinary editable text.
+// Metadata anchors removal and revalidation to the exact inserted span.
+// The textarea remains the sole send payload. User edits detach the span.
 export class ComposerReferences {
 	readonly #drafts = new Map<string, AnchoredReference[]>();
+	// Fresh source text is only for the current comparison. Never cache it in session storage.
+	readonly #changed = new WeakMap<NonNullable<DraftReference["file"]>, { replacement?: DraftReference }>();
 
 	forDraft(key: string | undefined, text: string): AnchoredReference[] {
 		if (!key) return [];
@@ -135,6 +144,29 @@ export class ComposerReferences {
 		return { text: next, caret: part.length };
 	}
 
+	flagChange(file: NonNullable<DraftReference["file"]>, replacement?: DraftReference): void {
+		this.#changed.set(file, { replacement });
+	}
+
+	resolve(key: string, text: string, index: number, keep: boolean): string {
+		const items = this.forDraft(key, text);
+		const item = items[index];
+		if (!item?.file) return text;
+		const change = this.#changed.get(item.file);
+		if (!change) return text;
+		const replacement = keep
+			? { label: "历史摘录 · " + item.file.path, literal: "【历史摘录】" + item.literal }
+			: change.replacement;
+		if (!replacement) return text;
+		const delta = replacement.literal.length - item.literal.length;
+		if (text.length + delta > MAX_CHAT_MESSAGE_CHARS) return text;
+		const next = text.slice(0, item.start) + replacement.literal + text.slice(item.start + item.literal.length);
+		items[index] = { ...replacement, start: item.start };
+		for (const shifted of items.slice(index + 1)) shifted.start += delta;
+		this.#save(key, items);
+		return next;
+	}
+
 	remove(key: string, text: string, index: number): string {
 		const items = this.forDraft(key, text);
 		const item = items[index];
@@ -154,11 +186,26 @@ export class ComposerReferences {
 		if (!items.length) return "";
 		return `<section class="composer-references" aria-label="核对引用">
 			${items
-				.map(
-					(item, index) => `<details><summary>${esc(item.label)}</summary>
-				<pre>${esc(item.literal)}</pre><button type="button" data-remove-reference="${index}" ${disabled ? "disabled" : ""}>移除此引用</button>
-			</details>`,
-				)
+				.map((item, index) => {
+					const change = item.file && this.#changed.get(item.file);
+					const lock = disabled ? "disabled" : "";
+					return `<details ${change ? "open" : ""}><summary>${esc(item.label)}</summary>
+						<pre>${esc(item.literal)}</pre>
+						${
+							change
+								? `<p role="alert">原文已变化或无法核对，请选择如何处理这条摘录。</p>
+							${
+								change.replacement
+									? `<strong>当前位置的内容</strong><pre>${esc(change.replacement.literal)}</pre>
+								<button type="button" data-update-reference="${index}" ${lock}>替换为上方内容</button>`
+									: ""
+							}
+							<button type="button" data-keep-reference="${index}" ${lock}>保留为历史摘录</button>`
+								: ""
+						}
+						<button type="button" data-remove-reference="${index}" ${lock}>移除此引用</button>
+					</details>`;
+				})
 				.join("")}
 			<small>只发送输入框中的路径、会话标识或摘录。引用不改变读取权限。</small>
 		</section>`;

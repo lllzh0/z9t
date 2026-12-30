@@ -2,6 +2,7 @@ import * as path from "node:path";
 import { prompt } from "@oh-my-pi/pi-utils";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { ToolDefinition } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { Policy } from "../policy/policy";
 import type { RunState } from "../runtime/state";
@@ -39,6 +40,22 @@ interface ReviewOptions {
 
 const READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const MAX_REQUESTS = 6;
+
+function reviewReader(tool: ToolDefinition): ToolDefinition {
+	return {
+		...tool,
+		async execute(...args) {
+			const result = await tool.execute(...args);
+			return {
+				...result,
+				content: result.content.map(part =>
+					part.type === "text" ? { ...part, text: String(redact(part.text)) } : part,
+				),
+				details: redact(result.details),
+			};
+		},
+	};
+}
 
 export class ProductReview {
 	readonly #state: RunState;
@@ -153,13 +170,12 @@ export class ProductReview {
 			hasEditTool: false,
 		};
 		const childState: RunState = { ...state, policy };
-		// A user exclusion applies to both the patch and all secondary file reads.
-		const restricted = Boolean(options.excludedPaths?.length);
-		const tools = restricted
-			? []
-			: productTools(childState, context).filter(
-					tool => READ_TOOLS.has(tool.name) && !resourceDisabled(state.config, `tool:${tool.name}`),
-				);
+		// Neither explicit exclusions nor sensitive patches can be recovered via tools.
+		const tools = snapshot.allowContextReads
+			? productTools(childState, context)
+					.filter(tool => READ_TOOLS.has(tool.name) && !resourceDisabled(state.config, `tool:${tool.name}`))
+					.map(reviewReader)
+			: [];
 		const cleanups: Promise<void>[] = [];
 		let startedRequests = 0;
 		let exhausted = false;
@@ -170,15 +186,11 @@ export class ProductReview {
 				index: 0,
 				description: "只读代码审查",
 				task: prompt.render(taskPrompt, {
-					comment: options.comment,
-					snapshot: JSON.stringify(
-						restricted
-							? {
-									...snapshot,
-									excluded: snapshot.excluded.filter(item => item.reason !== "user"),
-								}
-							: snapshot,
-					),
+					comment: options.comment && String(redact(options.comment)),
+					snapshot: JSON.stringify({
+						...snapshot,
+						excluded: snapshot.excluded.filter(item => item.reason !== "user" && item.reason !== "sensitive"),
+					}),
 				}),
 				agent: {
 					name: "product-review",

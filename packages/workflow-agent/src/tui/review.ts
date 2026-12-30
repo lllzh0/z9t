@@ -38,7 +38,9 @@ function previewText(snapshot: ProductDiffSnapshot, model: string): string {
 		"包括你手动修改和其他会话改过的文件。最多 6 次模型请求，可能产生费用。",
 		snapshot.note,
 		...snapshot.files.map(file => `${file.stage}  +${file.linesAdded} -${file.linesRemoved}  ${file.path}`),
-		...snapshot.excluded.map(file => `未覆盖 · ${file.reason}  ${file.path}`),
+		...snapshot.excluded.map(
+			file => `未覆盖 · ${file.reason === "sensitive" ? "疑似敏感内容" : file.reason}  ${file.path}`,
+		),
 		"",
 		snapshot.patch,
 	].join("\n");
@@ -55,7 +57,9 @@ async function confirmScope(state: RunState, ctx: ExtensionContext, base?: strin
 	while (!ctx.signal?.aborted) {
 		const included = [...new Set(snapshot.files.map(file => file.path))];
 		const scope = `${included.length} 个文件 · ${Buffer.byteLength(snapshot.patch)} 字节 · 未覆盖 ${snapshot.excluded.length} 项`;
-		const submit = omitted.size ? "确认发送选中差异（不提供读取工具）" : "确认发送差异（模型可只读查阅项目）";
+		const submit = snapshot.allowContextReads
+			? "确认发送差异（模型可只读查阅项目）"
+			: "确认发送选中差异（不提供读取工具）";
 		const inspect = "查看文件清单、遗漏和完整差异";
 		const paths = [...included, ...omitted];
 		const labels = paths.map((name, i) => `${i + 1}. ${omitted.has(name) ? "恢复" : "排除"} · ${sanitizeText(name)}`);

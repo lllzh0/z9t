@@ -449,6 +449,43 @@ for (const [syntax, command] of [
 	});
 }
 
+test("leaving plan mode requires a fresh grant to the original stdin and cannot revive a revoked permission", async () => {
+	const home = await mkdtemp(join(tmpdir(), "terminal-resume-"));
+	const policy = new Policy(home, { readRoots: [], writeRoots: [], allowNetwork: false });
+	policy.setApprovalMode("full");
+	const jobs = new Supervisor(home, home, policy, { wrap: async command => command, close: async () => {} });
+	const command =
+		process.platform === "win32"
+			? "Write-Output 'started'; $value = [Console]::ReadLine(); Write-Output ('received-' + $value)"
+			: "echo started; read -r value; echo received-$value";
+	try {
+		const first = await jobs.start(command, { interactive: true, timeoutMs: 30000 });
+		const second = await jobs.start(command, { interactive: true, timeoutMs: 30000 });
+		const old = policy.terminalRevision;
+		policy.mode = "plan";
+		await assert.rejects(jobs.input(first.id, "blocked"), /计划模式/);
+		policy.mode = "execute";
+		await assert.rejects(jobs.input(first.id, "silent"), /恢复输入/);
+		assert.throws(() => jobs.resumeInput(first.id, old), /已变化|已变更/);
+		jobs.resumeInput(first.id, policy.terminalRevision);
+		await assert.rejects(jobs.input(second.id, "other"), /恢复输入/);
+		await jobs.input(first.id, "ok");
+		const done = await jobs.wait(first.id);
+		assert.equal(done.pid, first.pid);
+		assert.equal(done.status, "succeeded");
+		assert.deepEqual(done.log.trim().split(/\r?\n/), ["started", "received-ok"]);
+		policy.setApprovalMode("manual");
+		policy.setApprovalMode("full");
+		assert.throws(() => jobs.resumeInput(second.id, policy.terminalRevision), /授权/);
+		await assert.rejects(jobs.input(second.id, "stale"), /授权/);
+		await jobs.stop(second.id);
+		assert.equal((await jobs.wait(second.id)).status, "cancelled");
+	} finally {
+		await jobs.close();
+		await rm(home, { force: true, recursive: true });
+	}
+}, 60_000);
+
 test.skipIf(process.platform === "win32")(
 	"user terminal accepts line input only for a live interactive command and honors plan mode",
 	async () => {
@@ -479,7 +516,7 @@ test.skipIf(process.platform === "win32")(
 			await assert.rejects(jobs.input(other.id, "bad"));
 			policy.mode = "execute";
 			policy.setApprovalMode("manual");
-			await assert.rejects(jobs.input(other.id, "bad"), /重新启动/);
+			await assert.rejects(jobs.input(other.id, "bad"), /授权/);
 			await jobs.stop(other.id);
 		} finally {
 			await jobs.close();

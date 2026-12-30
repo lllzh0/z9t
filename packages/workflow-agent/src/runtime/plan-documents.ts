@@ -4,6 +4,7 @@ import { prompt, sanitizeText } from "@oh-my-pi/pi-utils";
 import { digest, redact } from "../storage";
 import executePlan from "../prompts/execute-plan.md" with { type: "text" };
 
+const REPLY = "z9t.plan.reply";
 const PLAN = "z9t.plan.answer";
 const APPLIED = "z9t.plan.started";
 export interface PlanDocument {
@@ -15,26 +16,41 @@ export interface PlanDocument {
 
 // Store references, not a second copy of the conversation. The marker is
 // never sent to a model and only makes sense on the originating branch.
-export function recordPlan(manager: SessionManager): void {
+export function recordPlanReply(manager: SessionManager): void {
 	const entry = manager.getBranchView().findLast(item => item.type === "message");
 	if (entry?.type !== "message" || !isTerminalTextAssistantAnswer(entry.message)) return;
-	manager.appendCustomEntry(PLAN, entry.id);
+	manager.appendCustomEntry(REPLY, entry.id);
 }
 
-const cache = new WeakMap<SessionManager, { leaf: string | null; docs: PlanDocument[] }>();
-export function planDocuments(manager: SessionManager): PlanDocument[] {
+export function submitPlan(manager: SessionManager, replyId: string | undefined, inPlan: boolean): void {
+	if (!inPlan) throw new Error("请先用 /plan on 进入只读计划模式。");
+	if (!replyId || replyId !== planReplyId(manager))
+		throw new Error("请核对最新完整回复，已提交或过期的回复不能再次提交。");
+	manager.appendCustomEntry(PLAN, replyId);
+}
+
+const cache = new WeakMap<SessionManager, { leaf: string | null; docs: PlanDocument[]; replyId?: string }>();
+function planState(manager: SessionManager) {
 	const leaf = manager.getLeafId();
 	const previous = cache.get(manager);
-	if (previous && previous.leaf === leaf) return previous.docs;
+	if (previous && previous.leaf === leaf) return previous;
 	const docs: PlanDocument[] = [];
+	let replyId: string | undefined;
+	let lastMessageId: string | undefined;
 	for (const marker of manager.getBranchView()) {
+		if (marker.type === "message") {
+			lastMessageId = marker.id;
+			replyId = undefined;
+			continue;
+		}
 		if (marker.type !== "custom" || typeof marker.data !== "string") continue;
 		if (marker.customType === APPLIED) {
 			const last = docs.at(-1);
 			if (last && last.id === marker.data) last.started = true;
 			continue;
 		}
-		if (marker.customType !== PLAN) continue;
+		if (marker.customType !== PLAN && marker.customType !== REPLY) continue;
+		if (marker.customType === REPLY && marker.data !== lastMessageId) continue;
 		const entry = manager.getEntry(marker.data);
 		if (entry?.type !== "message" || !isTerminalTextAssistantAnswer(entry.message)) continue;
 		const raw = entry.message.content
@@ -43,11 +59,25 @@ export function planDocuments(manager: SessionManager): PlanDocument[] {
 			.join("\n");
 		const text = sanitizeText(String(redact(raw))).trim();
 		if (!text) continue;
+		if (marker.customType === REPLY) {
+			if (text.length <= 128000) replyId = entry.id;
+			continue;
+		}
+		replyId = undefined;
 		const id = digest(JSON.stringify([manager.getSessionId(), marker.id, text]));
 		docs.push({ id, version: docs.length + 1, text });
 	}
-	cache.set(manager, { leaf, docs });
-	return docs;
+	const state = { leaf, docs, replyId };
+	cache.set(manager, state);
+	return state;
+}
+
+export function planReplyId(manager: SessionManager) {
+	return planState(manager).replyId;
+}
+
+export function planDocuments(manager: SessionManager) {
+	return planState(manager).docs;
 }
 
 export function latestPlan(manager: SessionManager) {

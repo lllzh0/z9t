@@ -18,13 +18,25 @@ async function init(cwd: string): Promise<void> {
 	}
 }
 
-async function run(home: string, cwd: string, cancel = false, recovery?: "new" | "close") {
+async function run(
+	home: string,
+	cwd: string,
+	mode: boolean | "preview" | "confirm" = false,
+	recovery?: "new" | "close",
+) {
 	const output = path.join(home, "review-result.json");
 	const child = Bun.spawn(
 		[
 			process.execPath,
 			path.join(import.meta.dir, "review-worker.ts"),
-			JSON.stringify({ home, cwd, output, cancel, recovery }),
+			JSON.stringify({
+				home,
+				cwd,
+				output,
+				cancel: mode === true,
+				terminal: typeof mode === "string" ? mode : undefined,
+				recovery,
+			}),
 		],
 		{
 			cwd,
@@ -76,6 +88,44 @@ test(
 			expect(f.requests[0].tools?.map(tool => tool.function.name).sort()).toEqual(["find", "grep", "ls", "read"]);
 			expect(result.stats.requests).toBe(f.requests.length);
 			expect(result.busy).toBe(false);
+		} finally {
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
+
+test(
+	"review omits a sensitive patch from the preview and every provider message, including secondary reads",
+	async () => {
+		const f = await fixture();
+		try {
+			await init(f.cwd);
+			await Bun.write(path.join(f.cwd, "safe.ts"), "SAFE_CHANGE\n");
+			await Bun.write(path.join(f.cwd, "local.ts"), "sk-FAKE_REVIEW_MARKER\n");
+			await Bun.write(path.join(f.home, "config.json"), JSON.stringify(f.config));
+			f.respond(body =>
+				body.tools?.length && !body.messages.some(message => message.role === "tool")
+					? { call: { name: "read", arguments: { path: "local.ts" } } }
+					: { text: "REVIEW_COMPLETE" },
+			);
+			const cancelled = await run(f.home, f.cwd, "preview");
+			expect(cancelled.preview).toContain("SAFE_CHANGE");
+			expect(cancelled.result).toBeUndefined();
+			expect(f.requests).toHaveLength(0);
+			const { result, preview } = await run(f.home, f.cwd, "confirm");
+			expect(preview).toEqual(cancelled.preview);
+			expect(preview).toContain("SAFE_CHANGE");
+			expect(preview).not.toContain("FAKE_REVIEW_MARKER");
+			expect(result.snapshot.patch).toContain("SAFE_CHANGE");
+			expect(result.snapshot.files.map((file: { path: string }) => file.path)).toEqual(["safe.ts"]);
+			expect(result.snapshot.excluded).toContainEqual({ path: "local.ts", stage: "untracked", reason: "sensitive" });
+			expect(result.partial).toBe(true);
+			expect(f.requests).toHaveLength(1);
+			expect(JSON.stringify(f.requests[0]?.messages)).toContain("SAFE_CHANGE");
+			expect(f.requests[0]?.tools ?? []).toHaveLength(0);
+			expect(JSON.stringify(f.requests)).not.toContain("FAKE_REVIEW_MARKER");
+			expect(JSON.stringify(f.requests)).not.toContain("local.ts");
 		} finally {
 			await f.close();
 		}

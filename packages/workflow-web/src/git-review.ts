@@ -28,12 +28,14 @@ export interface GitInspection {
 		capturedAt: string;
 		base?: string;
 		patch: string;
+		allowContextReads?: boolean;
 		note: string;
 		files?: GitFile[];
 		excluded: { path: string; reason: string }[];
 	};
 	base?: string;
 	previewBase?: string;
+	choosingExclusions?: boolean;
 	excludedPaths?: string[];
 	file?: string;
 	comment?: string;
@@ -138,7 +140,7 @@ function renderPatch(view: GitInspection, disabled: string): string {
 	const selected = diff.files?.filter(file => file.path === view.file);
 	const patch = selected?.length ? selected.map(file => file.rawDiff).join("") : diff.patch;
 	return `<div class="change-meta">读取于 ${esc(new Date(diff.capturedAt).toLocaleString("zh-CN"))} · ${view.previewBase ? `工作区相对 ${esc(view.previewBase)}${diff.base ? `（${esc(diff.base)}）` : ""}` : "已暂存、未暂存及未跟踪文件"}</div>
-		${skipped.length ? `<details><summary>未覆盖 ${skipped.length} 项</summary><ul>${skipped.map(item => `<li>${esc(item.path)} · ${esc(item.reason)}</li>`).join("")}</ul></details>` : ""}
+		${skipped.length ? `<details><summary>未覆盖 ${skipped.length} 项</summary><ul>${skipped.map(item => `<li>${esc(item.path)} · ${esc(item.reason === "sensitive" ? "疑似敏感内容" : item.reason)}</li>`).join("")}</ul></details>` : ""}
 		<details><summary>比较范围</summary>${esc(diff.note)}</details>
 		${renderFiles(view, disabled)}
 		${selected?.length ? `<div class="change-actions"><span>仅预览 ${esc(view.file ?? "")}，发送范围不变</span><button id="git-show-all">查看全部差异</button></div>` : ""}
@@ -147,9 +149,17 @@ function renderPatch(view: GitInspection, disabled: string): string {
 
 export function renderGitInspection(view: GitInspection, model: string, canRun: boolean, control: boolean): string {
 	const { diff, review, pending, error } = view;
-	const disabled = pending || !control ? "disabled" : "";
+	const readScope =
+		diff?.allowContextReads === false || view.excludedPaths?.length
+			? "本次不会额外读取项目文件。"
+			: "模型可只读查阅项目文件。";
+	const disabled = pending || !control || view.choosingExclusions ? "disabled" : "";
 	const confirmable =
-		canRun && !pending && !view.checkComment && (view.base ?? "").trim() === (view.previewBase ?? "");
+		canRun &&
+		!pending &&
+		!view.choosingExclusions &&
+		!view.checkComment &&
+		(view.base ?? "").trim() === (view.previewBase ?? "");
 	return `<section id="git-diff" class="changes-panel">
 		<p class="change-meta">来自 Git，包括其他会话和你手动修改的文件。这里只读，不会恢复文件。</p>
 		<label>比较工作区与本地基准
@@ -159,6 +169,18 @@ export function renderGitInspection(view: GitInspection, model: string, canRun: 
 			<button id="refresh-git-diff" ${disabled}>刷新工作区差异</button>
 			<button id="review-history" ${disabled}>${view.historyOpen ? "刷新审查历史" : "审查历史"}</button>
 		</div>
+		${
+			view.choosingExclusions
+				? `<div role="group" aria-label="更改比较基准">
+			<p class="change-warning">从 ${esc(view.previewBase || "未提交改动")} 改为 ${esc(view.base?.trim() || "未提交改动")}。上次手动排除了 ${view.excludedPaths?.length} 个文件，是否沿用？</p>
+			<div class="change-actions">
+				<button id="git-scope-keep" ${control ? "" : "disabled"}>保留排除并重新预览</button>
+				<button id="git-scope-reset" ${control ? "" : "disabled"}>清空排除并重新预览</button>
+				<button id="git-scope-cancel">取消切换</button>
+			</div>
+		</div>`
+				: ""
+		}
 		${error ? `<p role="alert">${esc(error)}</p>` : ""}
 		${renderHistory(view)}
 		${pending === "diff" ? '<p role="status">正在读取 Git 差异…</p>' : ""}
@@ -170,8 +192,9 @@ export function renderGitInspection(view: GitInspection, model: string, canRun: 
 					? `<div class="change-actions"><button id="git-quote" ${disabled}>引用选中的差异</button></div>
 					<label>审查附言（可选）<textarea id="git-comment" maxlength="4000" rows="2" ${disabled}>${esc(view.comment ?? "")}</textarea></label>
 					${view.checkComment ? `<p class="change-warning">附言来自之前的预览，可能包含已排除的代码。发送前请核对。</p><button id="git-check-comment" ${disabled}>已核对附言</button>` : ""}
-					<p class="change-meta">确认后将把范围内的全部差异和附言发给 ${esc(model)}。${view.excludedPaths?.length ? "已手动排除文件，本次不会额外读取项目文件。" : "模型可只读查阅项目文件。"}最多 6 次请求，可能产生费用。</p>
-					<button id="review-confirm" ${confirmable ? "" : "disabled"}>确认发送并只读审查</button>
+					<p class="change-meta">确认后将把范围内的全部差异和附言发给 ${esc(model)}。附言中的疑似凭据会自动遮盖。${diff.excluded.some(item => item.reason === "sensitive") ? "已排除疑似敏感文件。" : ""}${readScope}最多 6 次请求，可能产生费用。</p>
+					<div class="change-actions"><button id="review-confirm" ${confirmable ? "" : "disabled"}>确认发送并只读审查</button>
+						<span class="change-meta">已手动排除 ${view.excludedPaths?.length ?? 0} 个文件</span></div>
 					${!canRun ? '<p class="change-meta">请先取得控制权并等待当前任务结束。</p>' : ""}`
 					: ""
 		}

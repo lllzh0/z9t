@@ -87,14 +87,31 @@ export function filterManagedSkillRoots(home: string, roots: readonly string[]):
 export class Policy {
 	readonly workspace: string;
 	readonly settings: { readRoots: string[]; writeRoots: string[]; allowNetwork: boolean };
-	mode: "plan" | "execute" = "execute";
+	#mode: "plan" | "execute" = "execute";
+	get mode(): "plan" | "execute" {
+		return this.#mode;
+	}
+	set mode(mode: "plan" | "execute") {
+		if (mode === this.#mode) return;
+		this.#mode = mode;
+		// A read-only boundary suspends live stdin, but still invalidates
+		// all prior approvals, prepared launches, and in-flight tool grants.
+		this.#terminalRevision++;
+		this.#clearTaskGrants();
+	}
 	#approver: Approver = async () => "deny";
 	#grants = new Set<string>();
 	#approvalMode: ApprovalMode = "manual";
 	#revision = 0;
 	#terminalRevision = 0;
+	#terminalRevokedBefore = 0;
 	get terminalRevision(): number {
 		return this.#terminalRevision;
+	}
+	terminalInputState(admitted: number): "paused" | "revoked" | "confirm" | "ready" {
+		if (admitted < this.#terminalRevokedBefore) return "revoked";
+		if (this.mode === "plan") return "paused";
+		return admitted === this.#terminalRevision ? "ready" : "confirm";
 	}
 	#reviewer?: Reviewer;
 	userTask = "";
@@ -147,7 +164,7 @@ export class Policy {
 		this.setUserTask(this.userTask.trim() ? `${this.userTask}\n\n用户运行中引导：${text}` : text);
 	}
 	clearGrants(): void {
-		this.#terminalRevision++;
+		this.#terminalRevokedBefore = ++this.#terminalRevision;
 		this.#clearTaskGrants();
 	}
 	#clearTaskGrants(): void {

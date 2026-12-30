@@ -6,7 +6,7 @@ import { createTwoFilesPatch } from "diff";
 import { parseReviewDiffSnapshot } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/bundled/review/diff";
 import type { RunState } from "../runtime/state";
 import { contained, Policy } from "../policy/policy";
-import { digest } from "../storage";
+import { digest, redact } from "../storage";
 import { Search } from "../search/search";
 
 export type DiffStage = "staged" | "unstaged" | "untracked" | "base";
@@ -25,6 +25,7 @@ export interface ProductDiffSnapshot {
 	readonly excluded: readonly { readonly path: string; readonly stage: DiffStage; readonly reason: string }[];
 	readonly patch: string;
 	readonly complete: boolean;
+	readonly allowContextReads: boolean;
 	readonly note: string;
 }
 interface Comparison {
@@ -160,8 +161,8 @@ export async function collectProductDiff(
 	}
 	const omitted = new Set(limits.excludedPaths);
 	const manuallyExcluded = new Set<string>();
+	const sensitive = new Set<string>();
 	const files: ProductDiffFile[] = [];
-	const patches: string[] = [];
 	const maxFiles = Math.max(1, Math.min(MAX_FILES, limits.maxFiles ?? MAX_FILES));
 	const maxBytes = Math.max(1, Math.min(MAX_PATCH_BYTES, limits.maxBytes ?? MAX_PATCH_BYTES));
 	let usedBytes = 0;
@@ -217,6 +218,12 @@ export async function collectProductDiff(
 				signal?.throwIfAborted();
 				state.policy.assertCurrent(revision);
 				if (before === after && oldMode === newMode) continue;
+				// Omit the whole path, including its other Git stages. A read of a
+				// selected file could otherwise bring back a hidden line outside the hunk.
+				if (redact(name) !== name || redact(before) !== before || redact(after) !== after) {
+					sensitive.add(name);
+					throw new OmittedFile("sensitive");
+				}
 				const raw = createTwoFilesPatch(
 					before === undefined ? "/dev/null" : `a/${name}`,
 					after === undefined ? "/dev/null" : `b/${name}`,
@@ -239,7 +246,6 @@ export async function collectProductDiff(
 				const bytes = Buffer.byteLength(patchText);
 				if (usedBytes + bytes > maxBytes) throw new OmittedFile("size");
 				usedBytes += bytes;
-				patches.push(patchText);
 				files.push(
 					Object.freeze({
 						path: name,
@@ -257,7 +263,7 @@ export async function collectProductDiff(
 					throw error;
 				excluded.push(
 					Object.freeze({
-						path: name,
+						path: String(redact(name)),
 						stage: comparison.stage,
 						reason: error instanceof OmittedFile ? error.reason : "unreadable",
 					}),
@@ -265,19 +271,25 @@ export async function collectProductDiff(
 			}
 		}
 	}
-	const patchText = patches.join("");
+	const visible = files.filter(file => {
+		if (!sensitive.has(file.path)) return true;
+		excluded.push(Object.freeze({ path: file.path, stage: file.stage, reason: "sensitive" }));
+		return false;
+	});
+	const patchText = visible.map(file => file.rawDiff).join("");
 	return Object.freeze({
 		// The same bytes in another stage, with another model or a different
 		// exclusion policy must not inherit the previous confirmation.
 		id: digest(
-			JSON.stringify([state.models?.current().key, base, resolvedBase, [...omitted].sort(), files, excluded]),
+			JSON.stringify([state.models?.current().key, base, resolvedBase, [...omitted].sort(), visible, excluded]),
 		),
 		capturedAt: new Date().toISOString(),
 		base: resolvedBase,
-		files: Object.freeze(files),
+		files: Object.freeze(visible),
 		excluded: Object.freeze(excluded),
 		patch: patchText,
 		complete: excluded.length === 0,
+		allowContextReads: !omitted.size && !sensitive.size,
 		note: "按原始内容逐文件比较；不保证多文件同时刻一致，不应用 Git attributes/换行转换，可能包含纯 CRLF/LF 差异。重命名显示为删除和新增。扫描遵守忽略规则，.git、node_modules、.my-agent、.cache 不在范围内；权限限制、二进制及超限内容列为未覆盖。",
 	});
 }

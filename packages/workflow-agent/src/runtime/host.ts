@@ -1,4 +1,4 @@
-import { recordPlan } from "./plan-documents";
+import { recordPlanReply } from "./plan-documents";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
@@ -529,7 +529,7 @@ export async function openHost(options: HostOptions): Promise<Host> {
 					planningSession = state.policy.mode === "plan" ? state.sessionId : undefined;
 				if (event.type === "agent_end" && event.isTerminal !== false) {
 					if (planningSession === state.sessionId && state.policy.mode === "plan" && created)
-						recordPlan(created.session.sessionManager);
+						recordPlanReply(created.session.sessionManager);
 					planningSession = undefined;
 				}
 				if (event.type === "agent_end") state.skillAccess?.finishTurn();

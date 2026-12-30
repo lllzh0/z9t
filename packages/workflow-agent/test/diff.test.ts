@@ -71,6 +71,31 @@ test(
 );
 
 test(
+	"one sensitive stage removes the entire path while other changes remain reviewable",
+	() =>
+		withRepo(async (cwd, policy) => {
+			await Bun.write(path.join(cwd, "tracked.ts"), "PUBLIC_STAGED_CONTENT\n");
+			await git(cwd, "add", "tracked.ts");
+			await Bun.write(path.join(cwd, "tracked.ts"), "sk-FAKE_UNSTAGED_CONTENT\n");
+			await Bun.write(path.join(cwd, "public.ts"), "VISIBLE_CHANGE\n");
+			const state = { cwd, policy, home: path.join(cwd, "private-state") };
+			const before = await collectProductDiff(state);
+			expect(before.files.map(file => file.path)).toEqual(["public.ts"]);
+			expect(before.allowContextReads).toBe(false);
+			expect(before.excluded).toContainEqual({ path: "tracked.ts", stage: "staged", reason: "sensitive" });
+			expect(before.patch).toContain("VISIBLE_CHANGE");
+			expect(before.patch).not.toContain("PUBLIC_STAGED_CONTENT");
+			expect(JSON.stringify(before)).not.toContain("FAKE_UNSTAGED_CONTENT");
+			await Bun.write(path.join(cwd, "tracked.ts"), "READY_FOR_REVIEW\n");
+			const after = await collectProductDiff(state);
+			expect(after.id).not.toBe(before.id);
+			expect(after.allowContextReads).toBe(true);
+			expect(after.patch).toContain("READY_FOR_REVIEW");
+		}),
+	HOST_TEST_TIMEOUT,
+);
+
+test(
 	"diff excludes credentials, private state, binary, symlinks and renamed secret history even in full access",
 	() =>
 		withRepo(async (cwd, policy) => {
@@ -80,7 +105,13 @@ test(
 			await git(cwd, "add", "renamed.ts");
 			await Bun.write(path.join(cwd, "private-state/cache.ts"), "PRIVATE_STATE");
 			await Bun.write(path.join(cwd, "image.bin"), Buffer.from([0, 1, 2, 3]));
-			await fs.symlink(path.join(cwd, "renamed.ts"), path.join(cwd, "link.ts"));
+			// A Git symlink in the index does not require host symlink privileges.
+			if (process.platform === "win32") {
+				const target = await git(cwd, "rev-parse", "HEAD:tracked.ts");
+				await git(cwd, "update-index", "--add", "--cacheinfo", "120000," + target + ",link.ts");
+			} else {
+				await fs.symlink(path.join(cwd, "renamed.ts"), path.join(cwd, "link.ts"));
+			}
 			const result = await collectProductDiff({ cwd, policy, home: path.join(cwd, "private-state") });
 			expect(result.patch).toContain("+public replacement");
 			expect(JSON.stringify(result)).not.toContain("PRIVATE_");
