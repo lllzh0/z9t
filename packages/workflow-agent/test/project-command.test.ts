@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ProjectSnapshot, ProjectTask } from "../src/project/types";
+import type { Task as WorkflowTask } from "../src/workflow/workflow";
 import { ProjectMemoryStore } from "../src/project/memory";
 import { applyProjectCommand, projectSummary, ProjectStore } from "../src/project/store";
 import { projectProgress } from "../../workflow-web/src/state";
@@ -13,8 +14,11 @@ import {
 	formatProjectTaskDetail,
 	formatTodo,
 	formatWorkflowSteps,
+	formatWorkflowTodo,
 	loadProject,
 } from "../src/tui/project";
+import { productCommandCatalog } from "../src/tui/commands";
+import type { RunState } from "../src/runtime/state";
 import { fixture, HOST_TEST_TIMEOUT } from "./helpers";
 
 const baseTask: ProjectTask = {
@@ -66,6 +70,36 @@ test("project and workflow tasks with the same title stay in separate labelled s
 	expect(text.slice(projectAt)).toContain("下一步：补测试");
 	expect(text.slice(projectAt)).toContain("等待：待你决定 · 请确认文案");
 	expect(text.slice(projectAt)).toContain("会话：legacy/linked-sessi");
+});
+
+test("project command completion exposes explicit human review, recovery and handoff actions", async () => {
+	const catalog = productCommandCatalog({} as unknown as RunState);
+	const todo = catalog.find(command => command.name === "todo")!;
+	const project = catalog.find(command => command.name === "project")!;
+	expect(todo.argumentHint).toBe("[all]");
+	const todoValues = ((await todo.getArgumentCompletions?.("a")) ?? []).map(item => item.value);
+	expect(todoValues).toEqual(["all"]);
+	expect(await todo.getArgumentCompletions?.("all ")).toBeNull();
+	const projectValues = ((await project.getArgumentCompletions?.("")) ?? []).map(item => item.value);
+	for(const verb of ["list","find","new","link","start","handoff","unbind","check","verify","signoff","review","rework","inbox","resume","continue"]){
+		expect(projectValues).toContain(verb);
+		expect(project.argumentHint).toContain(verb);
+	}
+	expect(((await project.getArgumentCompletions?.("se")) ?? []).map(item => item.value)).toEqual(["search"]);
+});
+
+test("/todo shows only the current round steps and points to /project", () => {
+	const text = formatWorkflowTodo([
+		{ title: "检查窄屏布局", status: "in_progress", evidence: "复现溢出" },
+		null as unknown as WorkflowTask,
+	]);
+	expect(text).toContain("本轮步骤（Agent 在当前会话拆出的 task_list；不是项目任务）");
+	expect(text).toContain("步骤 1 · [进行中] 检查窄屏布局");
+	expect(text).toContain("步骤 2 · [未知状态] （记录无效）");
+	expect(text).toContain("/project");
+	expect(text).toContain("/todo all");
+	expect(text).not.toContain("项目任务（浏览器工作台");
+	expect(text).not.toContain("T1 ·");
 });
 
 test("lookup accepts T#, a bare number, a linked session id or a title fragment", () => {
@@ -194,6 +228,34 @@ test("empty project file, empty board and missing steps are described differentl
 	expect(noSteps).toContain("不是项目任务");
 });
 
+test("corrupt project files, missing files, empty boards and disabled project tasks are distinct", () => {
+	const file = "/tmp/home/projects/id/project.json";
+	const missing = formatProjectOverview({ file, exists: false });
+	const empty = formatProjectOverview({
+		file,
+		exists: true,
+		snapshot: { schemaVersion: 1, projectId: "id", workspace: "/tmp/work", revision: 0, updatedAt: 0, tasks: [] },
+	});
+	const broken = formatProjectOverview({
+		file,
+		exists: true,
+		error: "项目文件不是有效的 JSON",
+		preservedPath: "/tmp/home/projects/id/project.json.broken",
+	});
+	const disabled = formatProjectOverview({ file, exists: false, disabled: true });
+	expect(missing).toContain("还没有项目文件");
+	expect(empty).toContain("项目文件已存在，但还没有项目任务");
+	// The 40×9 document overlay has just three body rows before scrolling.
+	expect(broken.split("\n", 1)[0]).toContain("项目文件无法读取：项目文件不是有效的 JSON");
+	expect(broken).toContain("原件已保留");
+	expect(broken).not.toContain("但还没有项目任务");
+	expect(disabled.split("\n", 1)[0]).toContain("项目任务集成已关闭");
+	expect(disabled).toContain("projectTasks");
+	expect(disabled).toContain("设置");
+	expect(disabled).not.toContain("还没有项目文件");
+	expect(disabled).not.toContain("无法读取");
+});
+
 test("loadProject reports a missing file separately from an existing empty board", async () => {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "project-tui-empty-"));
 	try {
@@ -226,6 +288,54 @@ test("loadProject reports a missing file separately from an existing empty board
 		await fs.rm(root, { recursive: true, force: true });
 	}
 });
+
+test(
+	"corrupt or disabled project tasks never block /todo; /project explains how to restore a disabled setting",
+	async () => {
+		const f = await fixture();
+		try {
+			const store = await ProjectStore.open(f.home, await fs.realpath(f.cwd));
+			await fs.mkdir(store.dir, { recursive: true });
+			await Bun.write(store.file, "{ this is not valid project json");
+			const corrupt = await f.run({ action: "commands", commands: ["/todo", "/todo all"] });
+			expect(corrupt.code, corrupt.stderr).toBe(0);
+			const corruptDisplays = corrupt.result.displays as { title: string; text: string }[];
+			const corruptByTitle = (title: string) =>
+				corruptDisplays.filter(item => item.title === title).map(item => item.text).join("\n");
+			expect(corruptByTitle("本轮步骤")).toContain("/project");
+			expect(corruptByTitle("本轮步骤")).not.toContain("项目文件无法读取");
+			expect(corruptByTitle("任务与项目进度")).toContain("本轮步骤");
+			expect(corruptByTitle("任务与项目进度")).toContain("项目文件无法读取");
+
+			f.config.workbench = { ...f.config.workbench, projectTasks: false };
+			const run = await f.run({
+				action: "commands",
+				commands: ["/todo", "/todo all", "/project", "/project T1", "/project find 登录", "/project resume T1", "/project memory"],
+			});
+			expect(run.code, run.stderr).toBe(0);
+			const displays = run.result.displays as { title: string; text: string }[];
+			const byTitle = (title: string) => displays.filter(item => item.title === title).map(item => item.text).join("\n");
+			const todo = byTitle("本轮步骤");
+			expect(todo).toContain("本轮步骤（Agent 在当前会话拆出的 task_list；不是项目任务）");
+			expect(todo).toContain("/project");
+			expect(todo).not.toContain("项目任务（浏览器工作台");
+			const merged = byTitle("任务与项目进度");
+			expect(merged).toContain("本轮步骤");
+			expect(merged).toContain("项目任务集成已关闭");
+			expect(merged).not.toContain("项目文件无法读取");
+			const disabled = byTitle("项目任务 · 集成已关闭");
+			expect(disabled).toContain("projectTasks");
+			expect(disabled).toContain("设置");
+			expect(disabled).not.toContain("项目文件无法读取");
+			expect(byTitle("项目记忆 · 能力与来源")).toContain("项目记忆");
+			for (const item of displays) expect(item.text).not.toContain("this is not valid");
+			expect(run.result.notifications.some((message: string) => message.includes("正在恢复"))).toBe(false);
+		} finally {
+			await f.close();
+		}
+	},
+	HOST_TEST_TIMEOUT,
+);
 
 test(
 	"/todo and /project read a temp project board without running tasks or mixing in workflow steps",
@@ -293,6 +403,7 @@ test(
 				action: "commands",
 				commands: [
 					"/todo",
+					"/todo all",
 					"/project",
 					"/project T1",
 					"/project T2",
@@ -300,6 +411,7 @@ test(
 					"/project find linked-session-1234567890",
 					"/project 3",
 					"/project 登录页修复",
+					"/project resume 登录",
 					"/project resume T1",
 				],
 			});
@@ -311,13 +423,20 @@ test(
 					.map(item => item.text)
 					.join("\n---\n");
 
-			const todo = display("任务与项目进度");
+			const todo = display("本轮步骤");
 			expect(todo).toContain("本轮步骤（Agent 在当前会话拆出的 task_list；不是项目任务）");
 			expect(todo).toContain("步骤 1 · [进行中] 登录页修复");
 			expect(todo).toContain("步骤 2 · [未知状态] （记录无效）");
-			expect(todo).toContain("项目任务（浏览器工作台「项目」面板；不是本轮步骤）");
-			expect(todo).toContain("T1 · 登录页修复 · 进行中");
-			expect(todo).toContain("T2 · 登录页修复（已完成） · 已完成");
+			expect(todo).not.toContain("项目任务（浏览器工作台");
+			expect(todo).toContain("/project");
+			expect(todo).toContain("/todo all");
+			const merged = display("任务与项目进度");
+			expect(merged).toContain("本轮步骤（Agent 在当前会话拆出的 task_list；不是项目任务）");
+			expect(merged).toContain("步骤 1 · [进行中] 登录页修复");
+			expect(merged).toContain("步骤 2 · [未知状态] （记录无效）");
+			expect(merged).toContain("项目任务（浏览器工作台「项目」面板；不是本轮步骤）");
+			expect(merged).toContain("T1 · 登录页修复 · 进行中");
+			expect(merged).toContain("T2 · 登录页修复（已完成） · 已完成");
 
 			const list = display("项目任务 · 列表");
 			expect(list).toContain("进度：已完成 1/2");
@@ -347,6 +466,11 @@ test(
 			expect(found).toContain("匹配“linked-session-1234567890”的项目任务 1 个");
 			expect(display("项目任务 · 未找到")).toContain("没有找到匹配“3”");
 			expect(display("项目任务 · 多个匹配")).toContain("输入 /project <T#或标题> 查看详情");
+			// Ambiguous resume offers a choice instead of switching to the first match.
+			const resumeNotices = run.result.notifications.filter((message: string) =>
+				message.includes("正在恢复项目任务"),
+			);
+			expect(resumeNotices).toHaveLength(1);
 			// An explicit resume of a missing linked session reports the existing
 			// /resume failure and never claims the task is running.
 			expect(
@@ -358,12 +482,13 @@ test(
 
 			// Tokens copied into task titles, next steps, waiting reasons and evidence
 			// are redacted before anything reaches the terminal document.
-			for (const text of [todo, list, firstDetail, doneDetail]) {
+			for (const text of [todo, merged, list, firstDetail, doneDetail]) {
 				expect(text).not.toMatch(/(?:Bearer\s+|sk-)[\w.-]+/);
 				expect(text).not.toContain("proj-token-123");
 				expect(text).not.toContain("flow-token-123");
 			}
 			expect(todo).toContain("[REDACTED]");
+			expect(merged).toContain("[REDACTED]");
 			expect(list).toContain("[REDACTED]");
 			expect(firstDetail).toContain("[REDACTED]");
 

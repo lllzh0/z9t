@@ -11,13 +11,17 @@ const labels = { steering: "引导", followUp: "后续" };
 interface HeldMessage {
 	kind: Kind;
 	message: RestoredQueuedMessage;
+	sending?: boolean;
 }
 
 interface Selection {
-	action: "撤回" | "编辑" | "恢复";
+	action: "撤回" | "编辑";
 	kind: Kind;
 	take: () => RestoredQueuedMessage | undefined;
 }
+
+type Choose = (title: string, items: readonly InkChoice[]) => Promise<string | undefined>;
+type EditPaused = (message: RestoredQueuedMessage) => Promise<RestoredQueuedMessage | undefined>;
 
 /** Withdrawn messages live only in this terminal. Never put them back onto an auto-draining queue. */
 export class InkQueue {
@@ -78,18 +82,83 @@ export class InkQueue {
 		if (!groups.length) return;
 		for (const group of groups) group.messages = group.messages.map(text => sanitizeText(text) || "附件");
 		const key = this.mode.keybindings.getKeys("app.message.dequeue")[0] ?? "alt+up";
-		return new QueuedMessagesBand(groups, key, this.edit, "撤回、编辑或恢复");
+		return new QueuedMessagesBand(groups, key, this.edit, "撤回、编辑或发送");
 	}
 
-	async manage(choose: (title: string, items: readonly InkChoice[]) => Promise<string | undefined>): Promise<void> {
+	async #editPaused(entry: HeldMessage, choose: Choose, editPaused: EditPaused): Promise<void> {
+		const mode = this.mode;
+		const session = mode.viewSession;
+		const key = this.#sessionKey;
+		const original = entry.message;
+		const current = () =>
+			session === mode.viewSession &&
+			key === this.#sessionKey &&
+			entry.message === original &&
+			!entry.sending &&
+			this.#held.get(key)?.includes(entry);
+		if (!current()) return;
+		const draft = await editPaused({ text: original.text, images: original.images?.slice() });
+		if (!draft || !current()) return;
+		const choices: InkChoice[] = [];
+		const occupied = draft.text.trim() || draft.images?.length;
+		if (occupied) choices.push({ value: "save", label: "保存并保持暂停", detail: "替换原位置的内容，不发送。" });
+		choices.push({ value: "cancel", label: "取消编辑", detail: "保留原消息和图片。" });
+		if (occupied)
+			choices.push({
+				value: "send",
+				label: `确认发送${labels[entry.kind]}`,
+				detail: session.isStreaming ? "按原发送时机加入待发队列。" : "立即开始新一轮。",
+			});
+		choices.push({ value: "discard", label: "确认丢弃", detail: "移除这条暂停消息及其修改。" });
+		const action = await choose(`处理暂存${labels[entry.kind]} · ${sanitizeText(draft.text) || "附件"}`, choices);
+		if (!current()) return;
+		if (action === "save" && occupied) {
+			entry.message = draft;
+			mode.showStatus("已保存，消息仍处于暂停状态。");
+		} else if (action === "discard") {
+			return this.#removeHeld(key, entry);
+		} else if (action === "send" && occupied) {
+			const streamingBehavior = entry.kind === "steering" ? "steer" : "followUp";
+			const { text, images } = draft;
+			entry.sending = true;
+			try {
+				// Admission may precede the end of the turn by minutes. After that
+				// point stop/recovery owns the message, including when the turn fails.
+				await mode.withLocalSubmission(
+					text,
+					() =>
+						session.prompt(text, {
+							images,
+							streamingBehavior,
+							onPromptAdmitted: () => this.#removeHeld(key, entry),
+						}),
+					{ imageCount: images?.length ?? 0 },
+				);
+			} finally {
+				entry.sending = false;
+			}
+			return;
+		} else return;
+		mode.updatePendingMessagesDisplay();
+	}
+
+	#removeHeld(key: string, entry: HeldMessage): void {
+		const held = this.#held.get(key);
+		const index = held?.indexOf(entry) ?? -1;
+		if (!held || index < 0) return;
+		held.splice(index, 1);
+		if (!held.length) this.#held.delete(key);
+		this.mode.updatePendingMessagesDisplay();
+	}
+
+	async manage(choose: Choose, editPaused: EditPaused): Promise<void> {
 		const mode = this.mode;
 		const session = mode.viewSession;
 		const key = this.#sessionKey;
 		const items: InkChoice[] = [];
-		const actions = new Map<string, Selection>();
-		const add = (kind: Kind, text: string, take: Selection["take"], paused = false) => {
-			const options: Selection["action"][] = paused ? ["恢复"] : ["编辑", "撤回"];
-			for (const action of options) {
+		const actions = new Map<string, Selection | HeldMessage>();
+		const add = (kind: Kind, text: string, take: Selection["take"]) => {
+			for (const action of ["编辑", "撤回"] as const) {
 				const value = String(items.length);
 				items.push({
 					value,
@@ -117,20 +186,15 @@ export class InkQueue {
 				});
 			}
 		}
-		const held = this.#held.get(key);
-		for (const entry of held ?? []) {
-			add(
-				entry.kind,
-				entry.message.text,
-				() => {
-					const index = held!.indexOf(entry);
-					if (index < 0) return;
-					held!.splice(index, 1);
-					if (!held!.length) this.#held.delete(key);
-					return entry.message;
-				},
-				true,
-			);
+		for (const entry of this.#held.get(key) ?? []) {
+			if (entry.sending) continue;
+			const value = String(items.length);
+			items.push({
+				value,
+				label: `编辑 暂存${labels[entry.kind]} · ${entry.message.text || "附件"}`,
+				detail: "单独编辑，原位置和主草稿保留。可保存、取消、发送或丢弃。",
+			});
+			actions.set(value, entry);
 		}
 		const occupied = () => !!(mode.editor.getText() || mode.editor.pendingImages.length);
 		const parked = this.#parked.get(key);
@@ -143,7 +207,7 @@ export class InkQueue {
 			);
 			return;
 		}
-		const choice = await choose("管理待发消息 · 选择一条，暂存和恢复都不会发送", items);
+		const choice = await choose("管理待发消息 · 暂存消息只有确认发送后才会发送", items);
 		if (session !== mode.viewSession || key !== this.#sessionKey) return;
 		if (choice === "park" && occupied() && !this.#parked.has(key)) {
 			this.#parked.set(key, snapshotEditorDraft(mode.editor));
@@ -160,6 +224,7 @@ export class InkQueue {
 		}
 		const selected = actions.get(choice ?? "");
 		if (!selected) return;
+		if ("message" in selected) return this.#editPaused(selected, choose, editPaused);
 		const { action, kind, take } = selected;
 		if (action !== "撤回" && (mode.editor.getText() || mode.editor.pendingImages.length)) {
 			mode.showStatus("输入框已有草稿，请先处理草稿。所选消息保持原状态。");
@@ -171,8 +236,7 @@ export class InkQueue {
 			mode.updatePendingMessagesDisplay();
 			return;
 		}
-		if (action !== "恢复")
-			mode.locallySubmittedUserSignatures.delete(`${message.text}\u0000${message.images?.length ?? 0}`);
+		mode.locallySubmittedUserSignatures.delete(`${message.text}\u0000${message.images?.length ?? 0}`);
 		if (action === "撤回") {
 			const saved = this.#held.get(key) ?? [];
 			saved.push({ kind, message });

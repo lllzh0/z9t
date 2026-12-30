@@ -1,3 +1,4 @@
+import { isReviewSession } from "../project/review-lease";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -152,6 +153,9 @@ export class LiveResources {
 	 * the eventual `code_run` inclusion.
 	 */
 	effectiveTools(messages?: readonly AgentMessage[]): string[] {
+		// The normal prompt hook refreshes tools after a session switch. Honor
+		// the persisted execution fence before applying mutable user preferences.
+		if (isReviewSession(this.#session)) return [];
 		const state = this.#state;
 		const mode = codeMode(state);
 		const history = messages ?? this.#session.agent.state.messages;

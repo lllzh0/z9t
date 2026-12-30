@@ -1746,7 +1746,9 @@ test.skipIf(process.platform === "win32")(
 			ui.send("/plan on\r");
 			await ui.wait(() => ui.screen().includes("禁止写入") && ui.idle(), "plan on");
 			ui.send("只读方案\r");
-			await ui.wait(() => ui.screen().includes("PLAN_TEXT_ONLY") && ui.idle(), "plan created");
+			await ui.wait(() => ui.screen().includes("PLAN_TEXT_ONLY") && ui.idle(), "plan proposed");
+			ui.send("/plan submit\r");
+			await ui.wait(() => ui.screen().includes("已设为待审计划") && ui.idle(), "plan submitted");
 			ui.send("/plan review\r");
 			await ui.wait(() => ui.screen().includes("计划 · 第 1 版"), "read plan");
 			ui.send("\x1b");

@@ -20,6 +20,7 @@ import {
 } from "../changes/undo";
 import { authorizationStatusText, selectPermissions, updateProductStatus } from "./permissions";
 import { registerProductGuards } from "../control/extension";
+import { dispatchPreparedTask } from "./task-input";
 import { assertSurfaceAccepting, classifyProductInput } from "../control/input";
 import type { ProductNotice } from "../control/interactions";
 import { parseSkillInvocation } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
@@ -298,7 +299,20 @@ export function productExtension(
 				case "menu":
 					await openAgentMenu(ctx);
 					return { handled: true };
-				case "prompt":
+				case "prompt": {
+					const session=getSession();
+					if (session && event.source === "interactive" && !event.continueAction) {
+						try {
+							const receipt=await dispatchPreparedTask(state,event.text,session);
+							if(receipt) {
+								if(receipt.error)ctx.ui.notify(terminalSafe(receipt.error,360),receipt.needsVerification?"warning":"error");
+								return receipt.admitted?{handled:true}:{handled:true,restoreText:event.text};
+							}
+						} catch(error) {
+							ctx.ui.notify(terminalSafe(error instanceof Error?error.message:String(error),360),"error");
+							return {handled:true,restoreText:event.text};
+						}
+					}
 					// A visible continue turn is not a new task: automatic review must
 					// keep seeing the interrupted request, not the continuation text.
 					if (event.continueAction) state.preserveUserTaskForNextMessage = true;
@@ -308,6 +322,7 @@ export function productExtension(
 							level: "info",
 						});
 					return;
+				}
 				case "command":
 					if (
 						decision.command.name === "undo" &&
@@ -578,7 +593,7 @@ export function productExtension(
 			} else if (choice === "文件修改与恢复") {
 				await restoreMenuFromCommand(ctx);
 			} else if (choice === "本轮步骤与项目任务")
-				await handleProductCommand("/todo", state, ctx, api, getSession);
+				await handleProductCommand("/todo all", state, ctx, api, getSession);
 			else if (choice === "配置位置与迁移范围")
 				await show(ctx, "产品配置", {
 					config: path.join(state.home, "config.json"),

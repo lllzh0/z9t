@@ -92,8 +92,11 @@ for (const control of ["escape", "palette"] as const)
 				expect(screen()).toContain("暂存引导");
 				expect(screen()).toContain("暂存后续");
 				expect(screen()).not.toContain("After yield");
-				await pick("恢复 引导");
-				await wait(() => screen().includes("已有草稿"), "protect draft");
+				await pick("编辑 暂存引导");
+				await wait(() => screen().includes("编辑暂停消息"), "edit paused steer");
+				send("_CANCELED\x1b");
+				await wait(() => !screen().includes("编辑暂停消息") && screen().includes("› UNSENT_DRAFT"), "cancel edit");
+				expect(screen()).not.toContain("_CANCELED");
 				expect(screen()).toContain("› UNSENT_DRAFT");
 				await pick("暂存当前草稿");
 				await wait(() => !screen().includes("› UNSENT_DRAFT") && screen().includes("暂存草稿"), "stash draft");
@@ -106,15 +109,14 @@ for (const control of ["escape", "palette"] as const)
 					await wait(() => screen().includes("暂存后续"), "resume");
 				}
 				const follow = control === "palette";
-				await pick(follow ? "恢复 后续" : "恢复 引导");
-				await wait(() => screen().includes(follow ? "› QUEUED_TASK_EDITED" : "› STEER_NOW"), "restore one");
-				expect(screen()).toContain(follow ? "暂存引导" : "暂存后续");
-				expect(screen()).not.toContain(follow ? "暂存后续" : "暂存引导");
-				send("\x15");
-				await wait(
-					() => !screen().includes(follow ? "› QUEUED_TASK_EDITED" : "› STEER_NOW"),
-					"clear restored input",
-				);
+				await pick(follow ? "编辑 暂存后续" : "编辑 暂存引导");
+				await wait(() => screen().includes("编辑暂停消息"), "edit one");
+				send("_SAVED\r");
+				await wait(() => screen().includes("保存并保持暂停"), "save options");
+				send("\r");
+				await wait(() => screen().includes(follow ? "QUEUED_TASK_EDITED_SAVED" : "STEER_NOW_SAVED"), "paused edit");
+				expect(screen()).toContain("暂存引导");
+				expect(screen()).toContain("暂存后续");
 				await pick("取回暂存草稿");
 				await wait(() => screen().includes("› UNSENT_DRAFT"), "restore draft");
 				expect(f.requests).toHaveLength(1);

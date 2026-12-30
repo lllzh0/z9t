@@ -5,6 +5,7 @@ import codeModeOn from "../prompts/code-mode-on.md" with { type: "text" };
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { atomicJson } from "../storage";
+import { registerReviewGuard, requiresReviewBlock } from "../project/review-lease";
 import type { RunState } from "../runtime/state";
 import { resourceDisabled } from "../runtime/resources";
 import { saveSessionSnapshot } from "../runtime/session-snapshot";
@@ -35,7 +36,10 @@ export function registerProductGuards(api: ExtensionAPI, state: RunState, host: 
 		if (instruction && !event.systemPrompt.includes(instruction))
 			return { systemPrompt: [...event.systemPrompt, instruction] };
 	});
+	registerReviewGuard(state);
 	api.on("tool_call", event => {
+		if (requiresReviewBlock(host.getSession(), event.toolName))
+			return { block: true, reason: "独立复审会话只允许核对已提供的材料。请另行授权需要工具的验证。" };
 		if (
 			resourceDisabled(state.config, `tool:${event.toolName}`) &&
 			!state.toolAccess?.allows(event.toolName, event.input)

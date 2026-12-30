@@ -1,11 +1,14 @@
+import { implementationSession, taskNeedsAttention, criterionResults, type VersionRef } from "@z9t/tasks-core";
 import { LEGACY_ACCEPTANCE_NOTE, type ProjectMemorySnapshot, type ProjectMemoryMode } from "@z9t/workflow-ui-protocol";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { replaceTabs } from "@oh-my-pi/pi-tui";
-import { projectSummary, ProjectStore } from "../project/store";
+import { isProjectTasksEnabled } from "../gui/workbench-settings";
+import { projectSummary, ProjectStore, type TaskBoard } from "../project/store";
+import { ProjectExecution } from "../project/execution";
 import {
 	dailyProjectTasks,
 	type ProjectEvidence,
-	type ProjectSnapshot,
+
 	type ProjectStage,
 	type ProjectTask,
 	type ProjectWaitingKind,
@@ -77,15 +80,6 @@ const memoryModeLabels: Record<ProjectMemoryMode, [string, string]> = {
 	review: ["先审后存", "Agent 的建议进入待审列表，由你决定是否保存。"],
 	auto: ["自动保存", "Agent 的新建议直接保存，你可以查看、修改或移除。"],
 };
-
-/** Same grouping rules as the workbench: archived/cancelled stay out of daily work. */
-function taskNeedsAttention(task: ProjectTask): boolean {
-	if (task.archivedAt !== undefined || task.cancelled) return false;
-	return (
-		task.stage !== "done" &&
-		(task.stage === "review" || (task.waiting !== undefined && task.waiting.kind !== "dependency"))
-	);
-}
 
 function statusSuffix(task: ProjectTask): string[] {
 	return [
@@ -166,9 +160,136 @@ function taskLines(task: ProjectTask): string[] {
 export interface ProjectLoad {
 	file: string;
 	exists: boolean;
-	snapshot?: ProjectSnapshot;
+	snapshot?: TaskBoard;
 	error?: string;
 	preservedPath?: string;
+	/** Project-task integration is switched off; no project file was read. */
+	disabled?: boolean;
+}
+
+export interface ActiveProjectTask {
+	label: string;
+	title: string;
+	stage: string;
+}
+
+interface ActiveTaskCache {
+	key: string;
+	task?: ActiveProjectTask;
+}
+
+const activeTaskCache = new WeakMap<object, ActiveTaskCache>();
+const activeTaskGenerations = new WeakMap<object, number>();
+
+type ProjectContextState = Pick<RunState, "home" | "cwd"> &
+	Partial<Pick<RunState, "sessionId" | "preset" | "config">>;
+
+/** In-memory identity of the project/preset/session owning a cached task. */
+export function projectTaskContextKey(state: ProjectContextState): string {
+	return JSON.stringify([
+		state.home,
+		state.cwd,
+		state.preset?.id ?? "legacy",
+		state.sessionId ?? "",
+	]);
+}
+
+function projectContext(state: ProjectContextState): { presetId: string; sessionId: string } {
+	return { presetId: state.preset?.id ?? "legacy", sessionId: state.sessionId ?? "" };
+}
+
+/** A task attached to this exact session; never guesses from a title or another session. */
+export function selectActiveProjectTask(
+	tasks: readonly ProjectTask[],
+	current: { presetId: string; sessionId: string },
+): ActiveProjectTask | undefined {
+	if (!current.sessionId) return undefined;
+	const rank: Record<ProjectStage, number> = { active: 0, review: 1, queued: 2, done: 3 };
+	const matches = tasks
+		.filter(
+			task =>
+				!task.cancelled &&
+				task.archivedAt === undefined &&
+				task.stage !== "done" &&
+				task.sessions.some(
+					link =>
+						link &&
+						typeof link === "object" &&
+						singleLine(link.presetId) === current.presetId &&
+						singleLine(link.sessionId) === current.sessionId,
+				),
+		)
+		.sort((left, right) => rank[left.stage] - rank[right.stage] || right.updatedAt - left.updatedAt);
+	const task = matches[0];
+	if (!task) return undefined;
+	return { label: projectTaskLabel(task), title: singleLine(task.title), stage: projectStageLabel(task.stage) };
+}
+
+/** Store a fresh project read for the current context; errors/empty boards clear the slot. */
+export function rememberActiveProjectTask(
+	state: ProjectContextState,
+	project: ProjectLoad,
+): ActiveProjectTask | undefined {
+	const key = projectTaskContextKey(state);
+	activeTaskGenerations.set(state, (activeTaskGenerations.get(state) ?? 0) + 1);
+	const task =
+		!project.disabled && !project.error && project.snapshot
+			? selectActiveProjectTask(project.snapshot.tasks, projectContext(state))
+			: undefined;
+	activeTaskCache.set(state, { key, task });
+	return task;
+}
+
+/** Invalidate the cache without I/O; used before session switches and conflicts. */
+export function clearActiveProjectTask(state: object): void {
+	activeTaskCache.delete(state);
+	activeTaskGenerations.set(state, (activeTaskGenerations.get(state) ?? 0) + 1);
+}
+
+/** Painting reads only this cache. A changed project/preset/session drops the old task. */
+export function cachedActiveProjectTask(state: ProjectContextState): ActiveProjectTask | undefined {
+	if (state.config?.workbench?.projectTasks === false) {
+		activeTaskCache.delete(state);
+		return undefined;
+	}
+	const entry = activeTaskCache.get(state);
+	if (!entry) return undefined;
+	if (entry.key !== projectTaskContextKey(state)) {
+		activeTaskCache.delete(state);
+		return undefined;
+	}
+	return entry.task;
+}
+
+/** Explicit settings check; a stored false wins without touching the disk. */
+export async function projectTasksEnabled(state: Pick<RunState, "home"> & { config?: RunState["config"] }): Promise<boolean> {
+	if (state.config?.workbench?.projectTasks === false) return false;
+	return isProjectTasksEnabled(state.home);
+}
+
+/**
+ * Refresh the cached task on explicit lifecycle events (startup, session switch,
+ * project command). Never called from render.
+ */
+export async function refreshActiveProjectTask(
+	state: Pick<RunState, "home" | "cwd"> & Partial<Pick<RunState, "sessionId" | "preset" | "config">>,
+): Promise<ActiveProjectTask | undefined> {
+	const key = projectTaskContextKey(state);
+	const generation = (activeTaskGenerations.get(state) ?? 0) + 1;
+	activeTaskGenerations.set(state, generation);
+	if (!(await projectTasksEnabled(state))) {
+		activeTaskCache.delete(state);
+		return undefined;
+	}
+	let project: ProjectLoad;
+	try {
+		project = await loadProject(state);
+	} catch {
+		activeTaskCache.delete(state);
+		return undefined;
+	}
+	if ((activeTaskGenerations.get(state) ?? 0) !== generation || projectTaskContextKey(state) !== key) return undefined;
+	return rememberActiveProjectTask(state, project);
 }
 
 /** Reads only the product project file (under the product home), never workspace files. */
@@ -192,7 +313,13 @@ export async function loadProject(state: Pick<RunState, "home" | "cwd">): Promis
 	}
 	if (!exists) return { file, exists: false };
 	try {
-		return { file, exists: true, snapshot: await store.read() };
+		let snapshot=await store.readBoard();
+		if(snapshot.schemaVersion===2 && snapshot.runs.some(run=>run.endedAt===null)){
+			const executor=await ProjectExecution.open(state.home,state.cwd);
+			await executor.recoverSavedReceipts();
+			snapshot=await store.readBoard();
+		}
+		return { file, exists: true, snapshot };
 	} catch (error) {
 		return {
 			file,
@@ -204,6 +331,12 @@ export async function loadProject(state: Pick<RunState, "home" | "cwd">): Promis
 }
 
 function projectEmptyLines(project: ProjectLoad): string[] {
+	if (project.disabled) {
+		return [
+			"项目任务集成已关闭；终端不会读取项目文件。",
+			"请在浏览器工作台「设置」中开启“项目任务”，或把 config.json 的 workbench.projectTasks 设为 true 后重试；终端不会修改配置。",
+		];
+	}
 	if (project.error) {
 		return [
 			`项目文件无法读取：${singleLine(project.error)}`,
@@ -240,7 +373,8 @@ const groupOrder: { label: string; match: (task: ProjectTask) => boolean }[] = [
 
 /** `/project` list: the workbench project board, never the agent's current task_list. */
 export function formatProjectOverview(project: ProjectLoad): string {
-	const lines = ["项目任务（浏览器工作台「项目」面板；不是本轮的 task_list 步骤）", ""];
+	// On a short terminal the introduction can push the recovery status below the fold.
+	const lines = project.error || project.disabled ? [] : ["项目任务（浏览器工作台「项目」面板；不是本轮的 task_list 步骤）", ""];
 	const snapshot = project.snapshot;
 	if (!snapshot || !snapshot.tasks.length) {
 		lines.push(...projectEmptyLines(project));
@@ -314,7 +448,7 @@ function continueLines(
 ): string[] {
 	const blocked = projectStartBlockedHint(task);
 	if (blocked) return [`继续：${blocked}`];
-	const linked = task.sessions.filter(link => link && typeof link === "object").at(-1);
+	const linked = implementationSession(task);
 	if (!linked)
 		return [
 			"继续：该任务还没有关联会话。请在浏览器工作台「项目」面板点击“开始任务”；终端不会创建会话或派发任务。",
@@ -349,7 +483,7 @@ function continueLines(
 /** One project task with its acceptance, evidence and an explicit continue path. */
 export function formatProjectTaskDetail(
 	task: ProjectTask,
-	options: { presetId: string; sessionId: string; handoffEnabled: boolean },
+	options: { presetId: string; sessionId: string; handoffEnabled: boolean;board?:TaskBoard;revisionRef?:VersionRef },
 ): string {
 	const lines = [projectTaskHeading(task), `阶段：${projectStageLabel(task.stage)}${task.focus ? " · 关注" : ""}`];
 	if (statusSuffix(task).length) lines.push(`状态：${statusSuffix(task).join(" · ")}`);
@@ -363,7 +497,17 @@ export function formatProjectTaskDetail(
 	if (task.description) lines.push(`描述：${singleLine(task.description)}`);
 	lines.push("");
 	lines.push(task.acceptance.length ? `验收条件（${task.acceptance.length}）：` : "验收条件：未填写。");
-	for (const [index, item] of task.acceptance.entries()) lines.push(`  ${index + 1}. ${singleLine(item)}`);
+	if(task.criteriaHistory?.length) {
+		const board=options.board;
+		const run=board?.schemaVersion===2?board.runs.findLast(item=>item.taskId===task.id && item.role!=="review" && item.startedAt!==null):undefined;
+		const checks=task.checks??[];
+		const statuses={pass:"通过",fail:"失败",stale:"待复验",untested:"未验证"};
+		const conditions=criterionResults(task.criteriaHistory,checks,{runId:run?.runId??"",revisionRef:options.revisionRef??{kind:"unknown"},sources:checks.map(item=>item.source)});
+		lines.push("条件版本 "+task.criteriaHistory.at(-1)!.version+" · 执行 "+(run?.runId??"无"));
+		for(const [index,item] of conditions.entries())lines.push("  "+(index+1)+". "+singleLine(item.text)+" · "+statuses[item.state]);
+		for(const check of checks)lines.push("  历史依据 · 条件 v"+check.criteriaVersion+" · "+check.runId+" · "+singleLine(check.summary));
+		lines.push("用 /project verify T"+task.number+" 核对单项，GUI 可签收或退回修改。");
+	} else for (const [index, item] of task.acceptance.entries()) lines.push(`  ${index + 1}. ${singleLine(item)}`);
 	if (task.acceptances?.length) {
 		lines.push("");
 		lines.push(`验收记录（${task.acceptances.length}）：`);
@@ -462,6 +606,16 @@ function formatProjectForTodo(project: ProjectLoad): string {
 	return lines.join("\n");
 }
 
+/** `/todo`: only the agent's current-round steps; project tasks live behind `/project`. */
+export function formatWorkflowTodo(tasks: readonly WorkflowTask[]): string {
+	return [
+		formatWorkflowSteps(tasks),
+		"",
+		"提示：/project 查看项目任务详情 · /project memory 查看项目记忆能力 · /todo all 合并查看项目任务。",
+	].join("\n");
+}
+
+/** `/todo all`: the legacy merged view, still available on explicit request. */
 export function formatTodo(input: { workflow: readonly WorkflowTask[]; project: ProjectLoad }): string {
 	return [
 		"两个列表来源不同：本轮步骤由 Agent 在当前工作中拆分；项目任务来自浏览器工作台保存的项目文件。",
@@ -472,6 +626,18 @@ export function formatTodo(input: { workflow: readonly WorkflowTask[]; project: 
 		"",
 		"提示：/project 查看项目任务详情 · /project memory 查看项目记忆能力 · 恢复关联会话不会自动发送任务提示。",
 	].join("\n");
+}
+
+/** Count valid current-round steps for the one-line terminal task summary. */
+export function workflowStepsProgress(tasks: readonly WorkflowTask[]): { done: number; total: number } {
+	let done = 0;
+	let total = 0;
+	for (const task of tasks) {
+		if (!task || typeof task !== "object") continue;
+		total++;
+		if (task.status === "completed") done++;
+	}
+	return { done, total };
 }
 
 export interface MemoryLoad {

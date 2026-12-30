@@ -1,4 +1,11 @@
-import { executionPrompt, markStarted, planDocuments, readPlan } from "../runtime/plan-documents";
+import {
+	executionPrompt,
+	markStarted,
+	planDocuments,
+	planReplyId,
+	readPlan,
+	submitPlan,
+} from "../runtime/plan-documents";
 import { getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { EXPLICIT_MODEL_LOGIN_HINT } from "../config/config";
 import type { ExtensionAPI, ExtensionContext, InputEventResult } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -35,22 +42,49 @@ import { showProductDocument } from "./product-document";
 import { productHotkeys } from "./guidance";
 import { PROJECT_MEMORY_TOOL } from "../runtime/tool-catalog";
 import {
+	clearActiveProjectTask,
 	findProjectTasks,
 	formatProjectMemory,
 	formatProjectMatches,
 	formatProjectOverview,
 	formatProjectTaskDetail,
 	formatTodo,
+	formatWorkflowTodo,
 	loadProject,
 	loadProjectMemory,
 	orderProjectTasks,
 	projectPlainText,
+	projectStageLabel,
 	projectStartBlockedHint,
+	projectTaskHeading,
 	projectTaskLabel,
+	projectTasksEnabled,
+	rememberActiveProjectTask,
+	type ProjectLoad,
 } from "./project";
 import { authorizationSnapshot, authorizationTransition } from "../runtime/authorization";
 import { projectRulesSnapshot } from "../project/rules";
+import { startIsolatedReview } from "../project/review-lease";
+import { ProjectStore } from "../project/store";
+import { workspaceVersion } from "../project/version";
+import { buildTaskInbox,implementationSession } from "@z9t/tasks-core";
+import { ProjectExecution } from "../project/execution";
+import { bindTaskEditor, cancelPreparedTask } from "./task-input";
+import { prepareProjectBrief } from "../project/brief";
 import { formatProjectRules } from "@z9t/workflow-ui-protocol";
+
+function subcommandCompletions(
+	argumentPrefix: string,
+	items: readonly { value: string; description: string }[],
+): { value: string; label: string; description: string }[] | null {
+	const prefix = argumentPrefix.trimStart();
+	if (/\s/.test(prefix)) return null;
+	const needle = prefix.toLowerCase();
+	const matches = items
+		.filter(item => item.value.startsWith(needle))
+		.map(item => ({ value: item.value, label: item.value, description: item.description }));
+	return matches.length ? matches : null;
+}
 
 const commands: SlashCommand[] = [
 	{ name: "help", description: "显示当前产品支持的命令" },
@@ -129,12 +163,41 @@ const commands: SlashCommand[] = [
 		argumentHint: "[output <id> [cursor]|stop <id>]",
 		allowArgs: true,
 	},
-	{ name: "todo", description: "查看本轮步骤与工作台项目任务（来源不同）" },
+	{
+		name: "todo",
+		description: "查看本轮执行步骤；all 合并查看工作台项目任务",
+		argumentHint: "[all]",
+		allowArgs: true,
+		getArgumentCompletions: argumentPrefix =>
+			subcommandCompletions(argumentPrefix, [
+				{ value: "all", description: "合并查看工作台项目任务（旧视图）" },
+			]),
+	},
 	{
 		name: "project",
-		description: "查看、查找或继续工作台项目任务，检查项目记忆能力",
-		argumentHint: "[list|find <词>|memory|resume <T#>|<T#>]",
+		description: "项目任务、人工核对与独立复审。载入交接说明后按回车发送。",
+		argumentHint: "[list|find <词>|memory|inbox|new <标题>|link|resume|continue|start|handoff|unbind|check|verify|signoff|review|rework] [T#]",
 		allowArgs: true,
+		getArgumentCompletions: argumentPrefix =>
+			subcommandCompletions(argumentPrefix, [
+				{ value: "list", description: "列出项目任务" },
+				{ value:"inbox",description:"查看待处理和阻塞任务" },
+				{ value:"new",description:"按标题创建任务" },
+				{ value:"link",description:"关联当前会话" },
+				{ value:"start",description:"准备说明，手动回车发送" },
+				{ value:"handoff",description:"核对目标会话与交接材料" },
+				{ value:"unbind",description:"解除任务草稿绑定，保留正文" },
+				{ value:"check",description:"对照原会话核对接收结果" },
+				{ value:"verify",description:"记录单项检查依据" },
+				{ value:"signoff",description:"核对条件版本和签收依据" },
+				{ value:"review",description:"新建隔离只读复审会话" },
+				{ value:"rework",description:"查看结构化退回范围和未验证项" },
+				{ value: "search", description: "按编号、会话或标题查找" },
+				{ value: "find", description: "按编号、会话或标题查找" },
+				{ value: "memory", description: "查看项目记忆能力与来源" },
+				{ value: "resume", description: "恢复任务关联的会话" },
+				{ value: "continue", description: "继续任务关联的会话" },
+			]),
 	},
 	{
 		name: "goal",
@@ -159,7 +222,7 @@ const commands: SlashCommand[] = [
 		name: "plan",
 		aliases: ["agent-plan"],
 		description: "切换或查看计划模式",
-		argumentHint: "[on|off|status|review]",
+		argumentHint: "[on|off|status|submit|review]",
 		allowArgs: true,
 	},
 	{ name: "compact", description: "压缩当前上下文", argumentHint: "[soft] [关注内容]", allowArgs: true },
@@ -214,10 +277,11 @@ function showProjectData(ctx: ExtensionContext, title: string, text: string): Pr
 export function toggleProductPlan(state: RunState, ctx: ExtensionContext, session?: AgentSession): void {
 	if (session?.getGoalModeState()?.enabled) throw new Error("目标仍在执行；先用 /goal pause 暂停，再切换计划模式。");
 	state.policy.mode = state.policy.mode === "plan" ? "execute" : "plan";
-	state.policy.clearGrants();
 	updateProductStatus(state, ctx);
 	ctx.ui.notify(
-		state.policy.mode === "plan" ? "计划模式：禁止写入和命令执行。" : "已进入执行模式，按当前授权方式处理操作。",
+		state.policy.mode === "plan"
+			? "计划模式：禁止写入和命令执行。用 /plan submit 将最新回复设为待审计划。"
+			: "已进入执行模式，按当前授权方式处理操作。",
 		"info",
 	);
 }
@@ -234,14 +298,17 @@ async function projectFromCommand(
 	args: string,
 	session: AgentSession,
 	ensureIdle: () => void,
+	getSession:()=>AgentSession|undefined,
 ): Promise<void> {
 	const presetId = state.preset?.id ?? "legacy";
 	const current = { presetId, sessionId: state.sessionId };
 	const tokens = args.trim().split(/\s+/).filter(Boolean);
 	const queryFor = (from: number) => tokens.slice(from).join(" ");
 	const verb = tokens[0]?.toLowerCase();
-	if (!verb || verb === "list") {
-		await showProjectData(ctx, "项目任务 · 列表", formatProjectOverview(await loadProject(state)));
+	if(verb==="unbind"){
+		ensureIdle();
+		if(!await ctx.ui.confirm("解除输入区的任务绑定","保留正文，下次回车会按普通消息发给当前会话。原请求和任务阶段均保留。"))return;
+		ctx.ui.notify(cancelPreparedTask(state)?"已解除任务关联，草稿仍保留在编辑区。":"当前没有可解除的准备说明，或原请求仍在处理。","info");
 		return;
 	}
 	if (verb === "memory") {
@@ -253,12 +320,163 @@ async function projectFromCommand(
 		);
 		return;
 	}
+	if (!(await projectTasksEnabled(state))) {
+		clearActiveProjectTask(state);
+		await showProjectData(
+			ctx,
+			"项目任务 · 集成已关闭",
+			formatProjectOverview({ file: "", exists: false, disabled: true }),
+		);
+		return;
+	}
 	const project = await loadProject(state);
+	rememberActiveProjectTask(state, project);
+	if (verb==="new" || verb==="create") {
+		ensureIdle();
+		const title=queryFor(1);
+		if (!title) throw new Error("用法：/project new <标题>");
+		const store=await ProjectStore.open(state.home,state.cwd);
+		const next=await store.editBoard({type:"create",title},project.snapshot?.revision??0);
+		const task=next.tasks.find(item=>!project.snapshot?.tasks.some(old=>old.id===item.id));
+		if(task)ctx.ui.notify(redactedText("已创建 "+projectTaskLabel(task)+"。使用 /project link T"+task.number+" 关联本会话。"),"info");
+		return;
+	}
+	if (!verb || verb === "list") {
+		await showProjectData(ctx, "项目任务 · 列表", formatProjectOverview(project));
+		return;
+	}
 	if (project.error || !project.snapshot) {
 		await showProjectData(ctx, "项目任务 · 列表", formatProjectOverview(project));
 		return;
 	}
 	const tasks = project.snapshot.tasks;
+	if(verb==="inbox"){
+		const inbox=buildTaskInbox(tasks,project.snapshot.schemaVersion===2?project.snapshot.runs:[],[]);
+		const result=inbox.items.map(row=>{
+			const task=tasks.find(item=>item.id===row.taskId)!;
+			return projectTaskLabel(task)+" · "+row.targets.map(target=>({approval:"审批",answer:"待答复",review:"待验收",user:"待确认",failed:"失败或中断",verify:"待核对"})[target.kind]+" "+target.id).join(" / ");
+		});
+		if(inbox.dependencies.length)result.push("仅等外部依赖："+inbox.dependencies.map(projectTaskLabel).join("、"));
+		await showProjectData(ctx,"待我处理",redactedText(result.join("\n")||"当前没有可定位的任务待办。"));
+		return;
+	}
+	if(verb==="verify"||verb==="signoff") {
+		ensureIdle();
+		const matches=findProjectTasks(tasks,tokens[1]??"");
+		if(!/^T?\d+$/iu.test(tokens[1]??"")||matches.length!==1)throw new Error("请使用 /project verify T1 或 /project signoff T1 选择一项任务。");
+		const task=matches[0]!;
+		const board=project.snapshot;
+		if(board.schemaVersion!==2)throw new Error("此项目仍为 v1，通过工作台可使用原有文字签收。");
+		const criteria=task.criteriaHistory?.at(-1);
+		const run=board.runs.findLast(item=>item.taskId===task.id&&item.role!=="review"&&item.startedAt!==null);
+		if(!run||!criteria?.items.length||run.criteriaVersion!==criteria.version)throw new Error("缺少当前验收版本的执行，请先查看任务历史。");
+		const store=await ProjectStore.open(state.home,state.cwd);
+		if(verb==="verify"){
+			const labels=criteria.items.map((item,index)=>(index+1)+" "+redactedText(item.text));
+			const selected=await ctx.ui.select("本次实际核对了哪一项？",labels);
+			const item=selected&&criteria.items[labels.indexOf(selected)];
+			if(!item)return;
+			const status=await ctx.ui.select("检查结论",["取消","通过","失败"]);
+			if(!status||status==="取消")return;
+			const note=await ctx.ui.input("请写明实际检查范围及依据");
+			if (!note?.trim())return;
+			const ref=await workspaceVersion(state.cwd,state);
+			await store.saveCheck({taskId:task.id,runId:run.runId,criteriaVersion:criteria.version,criterionIds:[item.id],summary:note,verdict:status==="通过"?"pass":"fail"},board.revision,ref);
+			ctx.ui.notify("已保存本项实际核对结果。","info");
+			return;
+		}
+		await showProjectData(ctx,"人工签收",formatProjectTaskDetail(task,{...current,handoffEnabled:!!state.handoff,board,revisionRef:await workspaceVersion(state.cwd,state)}));
+		ctx.ui.notify("请在 GUI 逐项核对依据、接受例外或退回修改。","info");
+		return;
+	}
+	if(verb==="rework"){
+		const found=findProjectTasks(tasks,tokens[1]??"");
+		const task=found[0];
+		if(!task||found.length!==1||!/^T?\d+$/iu.test(tokens[1]??"")) throw new Error("使用 /project rework T1 核对一项任务。");
+		const review=task.reviews?.at(-1);
+		if(!review)throw new Error("尚无独立复审记录。");
+		const rows=["实现 "+review.targetSession.presetId+"/"+review.targetSession.sessionId,"只读复审 "+review.reviewer.presetId+"/"+review.reviewer.sessionId+" · "+review.modelId+" · "+(review.sameModel===null?"原模型未知":review.sameModel?"相同模型":"不同模型"),"执行 "+review.inspectedRunId+" · 条件第 "+review.criteriaVersion+" 版"];
+		if("verdict" in review){
+			rows.push(({changes:"需修改",pass:"复审通过，待人工验收",unknown:"无法验证"})[review.verdict]);
+			for(const issue of review.findings)rows.push([({existing:"原条件失败",new:"新增",unknown:"无法验证"})[issue.kind],issue.scope,issue.reproduction,issue.expected,issue.actual,issue.evidence,issue.suggestion].join(" · "));
+		}
+		rows.push(task.rework?.reviewId===review.reviewId?"请回到原实现会话，用 /project handoff T"+task.number+" 核对退回说明。":"请在工作台记录结论、选择退回范围或人工签收。");
+		await showProjectData(ctx,"复审与返工",redactedText(rows.join("\n")));
+		return;
+	}
+	if(verb==="review"){
+		ensureIdle();
+		const matches=findProjectTasks(tasks,tokens[1]??"");
+		const task=matches[0];
+		const board=project.snapshot;
+		if(!task||matches.length!==1||!/^T?\d+$/iu.test(tokens[1]??"")||board.schemaVersion!==2)
+			throw new Error("请在已升级的隔离项目中使用 /project review T1。");
+		const run=board.runs.findLast(item=>item.taskId===task.id&&item.role!=="review"&&item.startedAt!==null);
+		if(!run?.endedAt || !state.sessions)throw new Error("请先核对已结束的原实现执行和会话控制器。");
+		if(ctx.ui.getEditorText().trim())throw new Error("输入区已有草稿，请先保存或复制。");
+		if(!await ctx.ui.confirm("新建独立只读会话 · 工具全部关闭",redactedText(projectTaskLabel(task)+" · 原会话 "+run.session.sessionId+" · "+run.runId)))return;
+		const sessions=state.sessions;
+		const result=await startIsolatedReview(state,{taskId:task.id,runId:run.runId,expectedRevision:board.revision},async()=>{
+			await sessions.startNew(ctx.signal);
+			const fresh=getSession();
+			if(!fresh)throw new Error("未能确认新会话。");
+			return {key:{presetId,sessionId:state.sessionId},session:fresh};
+		});
+		updateProductStatus(state,ctx);
+		ctx.ui.notify(redactedText("只读复审 "+result.key.sessionId+" 已关联。使用 /project handoff T"+task.number+" 核对全文。"),"info");
+		return;
+	}
+	if (verb === "start" || verb==="handoff" || verb==="link" || verb==="check") {
+		ensureIdle();
+		if(!/^T?\d+$/i.test(tokens[1]??""))throw new Error("请用当前工作区的唯一任务编号，如 /project start T1。");
+		const matches=findProjectTasks(tasks,tokens[1]!);
+		if(matches.length!==1)throw new Error("未找到唯一匹配任务，请使用 /project find 核对");
+		const task=matches[0]!;
+		const store=await ProjectStore.open(state.home,state.cwd);
+		const matchesSession=task.sessions.some(item=>item.presetId===presetId&&item.sessionId===state.sessionId);
+		if(verb==="link"){
+			if(!matchesSession)await store.editBoard({type:"linkSession",taskId:task.id,session:current},project.snapshot.revision);
+			ctx.ui.notify(redactedText("会话已关联 "+projectTaskLabel(task)+"，说明尚未发送。"),"info");
+			return;
+		}
+		if(verb==="check"){
+			const execution=await ProjectExecution.open(state.home,state.cwd);
+			await execution.recoverSavedReceipts();
+			const fresh=await execution.read();
+			if (fresh.schemaVersion!==2)throw new Error("此项目仍使用 v1，未建立执行记录。");
+			const open=fresh.runs.filter(run=>run.taskId===task.id&&run.endedAt===null&&(run.state==="unverified"||run.startedAt!==null));
+			const chosen=tokens[2]?open.find(run=>run.requestId===tokens[2]):open.length===1?open[0]:undefined;
+			if(!chosen){
+				await showProjectData(ctx,"待核对请求",open.length?redactedText(open.map(r=>r.requestId+" · "+r.session.presetId+"/"+r.session.sessionId).join("\n")):"没有待核对的发送请求。");
+				return;
+			}
+			if(chosen.session.sessionId!==current.sessionId||chosen.session.presetId!==current.presetId)
+				throw new Error(redactedText("请先查看原会话 "+chosen.session.presetId+"/"+chosen.session.sessionId+"，再用 /project check 核对。"));
+			if(chosen.startedAt!==null&&(session.isStreaming||session.hasAdmittedSubmission))throw new Error("原会话仍在运行，先核对中断结果。");
+			const observed=await ctx.ui.select(redactedText("请先查看原会话记录 · "+chosen.requestId),
+				chosen.startedAt===null?["取消核对","已接收","确认未接收"]:["取消核对","原回合已中断且无结束回执"]);
+			if (!observed || observed==="取消核对")return;
+			const note=await ctx.ui.input("核对依据（只记入项目历史）");
+			if(!note?.trim()||!(await ctx.ui.confirm("确认核对结论",observed+" · "+projectTaskLabel(task))))return;
+			if(current.presetId!==(state.preset?.id??"legacy")||current.sessionId!==state.sessionId||session.isStreaming||session.hasAdmittedSubmission)throw new Error("原会话已变化或正忙，核对未写入");
+			await execution.verifyByUser(task.id,chosen.requestId,observed==="已接收"?"accepted":observed==="确认未接收"?"rejected":"interrupted",note,fresh.revision);
+			ctx.ui.notify("已保存核对结果，模型调用增量为 0。","info");
+			return;
+		}
+		if(!matchesSession)throw new Error("请先明确关联当前会话，使用 /project link T"+task.number);
+		const reviewing=task.reviews?.some(item=>!("verdict" in item)&&item.reviewer.sessionId===current.sessionId&&item.reviewer.presetId===current.presetId);
+		const blocked=reviewing?undefined:projectStartBlockedHint(task);
+		if(blocked)throw new Error(blocked);
+		if(ctx.ui.getEditorText().trim())throw new Error("输入区已有草稿，请先保存或复制后再准备任务说明。");
+		const handoff=project.snapshot.schemaVersion===2 ? await prepareProjectBrief(state,project.snapshot.projectId,task.id,current):undefined;
+		const description=handoff?.text??formatProjectTaskDetail(task,{...current,handoffEnabled:!!state.handoff});
+		if(!await ctx.ui.confirm("只载入任务说明，按回车前可继续编辑",description))return;
+		const key={projectId:project.snapshot.projectId,taskId:task.id,requestId:crypto.randomUUID(),expectedRevision:project.snapshot.revision,briefStamp:handoff?.stamp};
+		bindTaskEditor(state,key,description);
+		ctx.ui.setEditorText(description);
+		ctx.ui.notify(redactedText("任务说明已载入编辑区 · "+projectTaskLabel(task)+" · 核对后按回车发送"),"info");
+		return;
+	}
 	if (verb === "find" || verb === "search") {
 		const query = queryFor(1);
 		if (!query) throw new Error("用法：/project find <编号、会话 ID 或标题片段>");
@@ -268,12 +486,33 @@ async function projectFromCommand(
 	if (verb === "resume" || verb === "continue") {
 		const query = queryFor(1);
 		if (!query) throw new Error("用法：/project resume <T#、会话 ID 或标题>");
+		// Ambiguous matches must never auto-switch, and busy sessions must not even
+		// open a picker that asks the human to wait for an impossible switch.
+		ensureIdle();
+		if (state.jobs.hasActiveJobs) throw new Error("后台任务仍在运行或等待批准；先停止任务再恢复旧会话。");
 		const matches = orderProjectTasks(findProjectTasks(tasks, query));
-		if (matches.length !== 1) {
+		if (!matches.length) {
 			await showProjectData(ctx, "项目任务 · 查找", formatProjectMatches(tasks, query));
 			return;
 		}
-		const task = matches[0]!;
+		let task = matches[0]!;
+		if (matches.length > 1) {
+			if (!ctx.hasUI) {
+				await showProjectData(ctx, "项目任务 · 多个匹配", formatProjectMatches(tasks, query));
+				ctx.ui.notify("有多个匹配的项目任务；请用 T# 编号明确指定，未切换会话。", "info");
+				return;
+			}
+			const labels = matches.map(
+				item => `${projectTaskHeading(item)} · ${projectStageLabel(item.stage)}`,
+			);
+			const choice = await ctx.ui.select("项目任务 · 选择要恢复的任务", labels, { signal: ctx.signal });
+			const chosen = labels.indexOf(choice ?? "");
+			if (chosen < 0) {
+				ctx.ui.notify("未选择项目任务；没有切换会话。可用 /project find 查看匹配。", "info");
+				return;
+			}
+			task = matches[chosen]!;
+		}
 		await showProjectData(
 			ctx,
 			`项目任务 · ${projectTaskLabel(task)}`,
@@ -284,7 +523,7 @@ async function projectFromCommand(
 			ctx.ui.notify(redactedText(blocked), "info");
 			return;
 		}
-		const linked = task.sessions.filter(link => link && typeof link === "object").at(-1);
+		const linked = implementationSession(task);
 		if (!linked) {
 			ctx.ui.notify(
 				"该任务还没有关联会话；请在浏览器工作台「项目」面板点击“开始任务”。终端不会创建会话或派发任务。",
@@ -311,6 +550,10 @@ async function projectFromCommand(
 			);
 			return;
 		}
+		// Re-check after the picker: the session may have become busy meanwhile.
+		ensureIdle();
+		if (state.jobs.hasActiveJobs) throw new Error("后台任务仍在运行或等待批准；先停止任务再恢复旧会话。");
+		clearActiveProjectTask(state);
 		ctx.ui.notify(
 			redactedText(`正在恢复项目任务 ${projectTaskLabel(task)} 的关联会话；不会自动发送任务提示。`),
 			"info",
@@ -337,7 +580,11 @@ async function projectFromCommand(
 		await showProjectData(
 			ctx,
 			`项目任务 · ${projectTaskLabel(matches[0]!)}`,
-			formatProjectTaskDetail(matches[0]!, { ...current, handoffEnabled: !!state.handoff }),
+			[
+				formatProjectTaskDetail(matches[0]!, { ...current, handoffEnabled: !!state.handoff, board: project.snapshot, revisionRef:matches[0]!.checks?.length?await workspaceVersion(state.cwd,state):undefined }),
+				...(project.snapshot.schemaVersion===2 ? project.snapshot.runs.filter(run=>run.taskId===matches[0]!.id).map(run=>
+					redactedText(`执行 ${run.requestId} · ${run.session.presetId}/${run.session.sessionId} · ${run.state==="unverified"?"待核对，先查看原会话，再用 /project check T"+matches[0]!.number+" "+run.requestId:run.state}${run.manualCheck?" · 人工核对："+run.manualCheck.note:""}`)) : []),
+			].join("\n"),
 		);
 		return;
 	}
@@ -830,14 +1077,24 @@ export async function handleProductCommand(
 				break;
 			}
 			case "todo": {
-				// The agent's task_list and the workbench project board are different
-				// records; label both instead of presenting one as the other.
-				const project = await loadProject(state);
+				const arg = args.trim().toLowerCase();
+				if (arg && arg !== "all") return usage();
+				if (!arg) {
+					// Only the current-round steps; no project file or setting read.
+					await showProjectData(ctx, "本轮步骤", formatWorkflowTodo(state.workflow.tasks));
+					break;
+				}
+				// `/todo all` keeps the old merged view on explicit request. Disabled
+				// integration and corrupt/missing files never block the workflow steps.
+				const project: ProjectLoad = (await projectTasksEnabled(state))
+					? await loadProject(state)
+					: { file: "", exists: false, disabled: true };
+				rememberActiveProjectTask(state, project);
 				await showProjectData(ctx, "任务与项目进度", formatTodo({ workflow: state.workflow.tasks, project }));
 				break;
 			}
 			case "project":
-				await projectFromCommand(state, ctx, args, session, ensureIdle);
+				await projectFromCommand(state, ctx, args, session, ensureIdle,getSession);
 				break;
 			case "mcp":
 				if (args && args !== "temporary") return usage();
@@ -859,6 +1116,13 @@ export async function handleProductCommand(
 				await selectPermissions(state, ctx, args, ensureIdle);
 				break;
 			case "plan":
+				if (args === "submit") {
+					ensureIdle();
+					const manager = session.sessionManager;
+					submitPlan(manager, planReplyId(manager), state.policy.mode === "plan");
+					ctx.ui.notify("已设为待审计划。用 /plan review 核对版本并确认执行。", "info");
+					break;
+				}
 				if (args === "review") {
 					ensureIdle();
 					const manager = session.sessionManager;
@@ -868,7 +1132,8 @@ export async function handleProductCommand(
 						session.sessionManager === manager &&
 						manager.getSessionId() === sessionId;
 					const versions = planDocuments(manager);
-					if (!versions.length) throw new Error("暂无计划。用 /plan on 开启只读模式，再请模型提出方案。");
+					if (!versions.length)
+						throw new Error("暂无计划。用 /plan on 请模型提出方案，再用 /plan submit 提交最新回复。");
 					const choices = versions.map(doc => "第 " + doc.version + " 版" + (doc.started ? " · 已发起" : ""));
 					const choice =
 						versions.length === 1 ? choices[0] : await ctx.ui.select("查看计划版本", [...choices].reverse());
@@ -900,7 +1165,6 @@ export async function handleProductCommand(
 					if (!receipt.admitted) {
 						if (!isCurrent()) throw new Error("计划未发送，会话已切换。请回到原会话重新查看。");
 						state.policy.mode = "plan";
-						state.policy.clearGrants();
 						updateProductStatus(state, ctx);
 						throw new Error("计划未发送，已恢复只读。请重新审阅后重试。" + (receipt.error ?? ""));
 					}

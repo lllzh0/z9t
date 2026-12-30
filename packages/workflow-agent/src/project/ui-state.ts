@@ -2,7 +2,7 @@ import { mkdir } from "node:fs/promises";
 import * as path from "node:path";
 import { withFileLock } from "@oh-my-pi/pi-utils";
 import { ProjectCorruptFileError, readJsonDocument, writeJsonDocument } from "./files";
-import { ProjectStore } from "./store";
+import { resolveProjectLocation } from "./location";
 import {
 	ProjectStorageError,
 	UI_STATE_SCHEMA_VERSION,
@@ -85,7 +85,7 @@ export class UiStateStore {
 
 	/** Same project directory as `ProjectStore`, so project and UI state travel together. */
 	static async open(home: string, workspace: string): Promise<UiStateStore> {
-		return new UiStateStore((await ProjectStore.open(home, workspace)).dir);
+		return new UiStateStore((await resolveProjectLocation(home, workspace)).dir);
 	}
 
 	get dir(): string {

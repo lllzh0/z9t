@@ -1,5 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { withFileLock } from "@oh-my-pi/pi-utils";
+import { ProjectStorageError, type ProjectStoreIO } from "@z9t/tasks-core";
 import { atomicJson, digest } from "../storage";
 
 export interface SafeReadResult {
@@ -44,5 +46,50 @@ export class ProjectCorruptFileError extends Error {
 }
 
 export async function writeJsonDocument(file: string, value: unknown): Promise<void> {
-	await atomicJson(file, value);
+	// A Windows reader can briefly deny rename while requesting a snapshot.
+	// Retry only this already-computed value while the caller still owns the
+	// project lock. No command or admission callback is executed twice.
+	for (let attempt = 0; ; attempt++) {
+		try {
+			await atomicJson(file, value);
+			return;
+		} catch (error) {
+			if (
+				process.platform !== "win32" ||
+				attempt >= 5 ||
+				!(error instanceof Error) ||
+				!("code" in error) ||
+				!["EPERM", "EBUSY", "EACCES"].includes(String(error.code)) ||
+				!("syscall" in error) ||
+				error.syscall !== "rename"
+			)
+				throw error;
+			await Bun.sleep(15 * 2 ** attempt);
+		}
+	}
 }
+
+/** Host persistence adapter for the pure task store: lock, protected read and atomic write. */
+export const projectStoreIO: ProjectStoreIO = {
+	async ensureDirectory(dir: string): Promise<void> {
+		await fs.mkdir(dir, { recursive: true });
+	},
+	exists(file: string): Promise<boolean> {
+		return Bun.file(file).exists();
+	},
+	withFileLock<T>(file: string, run: () => Promise<T>): Promise<T> {
+		return withFileLock(file, run);
+	},
+	async readProtectedJson(file: string): Promise<SafeReadResult> {
+		try {
+			return await readJsonDocument(file);
+		} catch (error) {
+			if (error instanceof ProjectCorruptFileError)
+				throw new ProjectStorageError("corrupt", error.message, { preservedPath: error.preservedPath });
+			throw error;
+		}
+	},
+	writeAtomicJson(file: string, value: unknown): Promise<void> {
+		return writeJsonDocument(file, value);
+	},
+};

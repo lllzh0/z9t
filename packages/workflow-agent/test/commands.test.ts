@@ -10,7 +10,7 @@ import type { RunState } from "../src/runtime/state";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { recordPlan, latestPlan } from "../src/runtime/plan-documents";
+import { recordPlanReply, latestPlan } from "../src/runtime/plan-documents";
 import { handleProductCommand, restoreFromCommand } from "../src/tui/commands";
 import { productExtension } from "../src/tui/extension";
 import { fixture, HOST_TEST_TIMEOUT } from "./helpers";
@@ -874,7 +874,7 @@ test("a refused plan stays read-only and can be retried until the terminal recei
 		content: [{ type: "text", text: "PLAN_TO_RETRY" }],
 		timestamp: Date.now(),
 	} as AssistantMessage);
-	recordPlan(manager);
+	recordPlanReply(manager);
 	const policy = new Policy(process.cwd(), { readRoots: [], writeRoots: [], allowNetwork: false });
 	policy.mode = "plan";
 	const state = { cwd: process.cwd(), sessionId: manager.getSessionId(), policy } as RunState;
@@ -902,7 +902,15 @@ test("a refused plan stays read-only and can be retried until the terminal recei
 			return true;
 		},
 	} as unknown as AgentSession;
-	const review = () => handleProductCommand("/plan review", state, ctx, {} as ExtensionAPI, () => session);
+	const command = (args: string) =>
+		handleProductCommand("/plan " + args, state, ctx, {} as ExtensionAPI, () => session);
+	const review = () => command("review");
+	expect(latestPlan(manager)).toBeUndefined();
+	await command("submit");
+	expect(latestPlan(manager)?.version).toBe(1);
+	await command("submit");
+	expect(latestPlan(manager)?.version).toBe(1);
+	expect(submissions).toHaveLength(0);
 	await review();
 	expect(latestPlan(manager)?.started).toBeFalsy();
 	expect(state.policy.mode).toBe("plan");

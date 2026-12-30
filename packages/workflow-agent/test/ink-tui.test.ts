@@ -12,7 +12,7 @@ import { changePreview } from "../src/changes/preview";
 import type { Request } from "../src/policy/policy";
 import { InkApproval } from "../src/tui/ink-approval";
 import { modelErrorHint, productHotkeys } from "../src/tui/guidance";
-import { InkLayout } from "../src/tui/ink-layout";
+import { InkLayout, type InkSnapshot } from "../src/tui/ink-layout";
 import { InkPicker } from "../src/tui/ink-picker";
 import { approvalHint, historyHeader, sessionIdWidth, taskStatus } from "../src/tui/ink-shell";
 import { formatApprovalBody } from "../src/tui/operation-preview";
@@ -127,6 +127,98 @@ test("workspace layout hides the rail at narrow widths and strips control codes 
 		expect(result.join("\n")).not.toContain("\x1b[31m");
 		expect(result.join("\n").includes("brainstorming")).toBe(columns >= 100);
 	}
+});
+
+test("active task stays one line, respects width priorities and hides at extreme terminal sizes", () => {
+	const task: NonNullable<InkSnapshot["activeTask"]> = {
+		label: "T18",
+		title: `窄屏审批框${"长".repeat(60)}尾部标记`,
+		stage: "进行中",
+		steps: { done: 2, total: 4 },
+	};
+	const base: InkSnapshot = {
+		workspace: "项目",
+		session: "讨论",
+		model: "demo",
+		status: "就绪",
+		permission: "手动授权",
+		trace: false,
+		sessions: [],
+		skills: [],
+		tools: 3,
+	};
+	const render = (snapshot: InkSnapshot, columns: number, rows: number, content: readonly string[] = []) => {
+		const layout = new InkLayout(() => snapshot);
+		const viewport = { columns, rows };
+		const insets = layout.measure(viewport);
+		return { layout, viewport, insets, lines: layout.render(viewport, content, insets) };
+	};
+	const wide = render({ ...base, activeTask: task }, 120, 24);
+	const wideText = Bun.stripANSI(wide.lines.join("\n"));
+	expect(wideText).toContain("T18");
+	expect(wideText).toContain("进行中");
+	expect(wideText).toContain("本轮步骤 2/4");
+	expect(wideText.split("T18")).toHaveLength(2);
+	expect(wideText).toContain("手动授权");
+
+	const wideRunning = render(
+		{ ...base, activeTask: task, runHint: "Esc 停止 · Enter 引导" },
+		120,
+		24,
+	);
+	const runningText = Bun.stripANSI(wideRunning.lines.join("\n"));
+	expect(runningText).toContain("Esc 停止 · Enter 引导");
+	expect(runningText).toContain("T18");
+	expect(runningText).toContain("进行中");
+	expect(runningText).toContain("2/4");
+	expect(runningText.split("T18")).toHaveLength(2);
+
+	for (const [columns, rows] of [
+		[80, 24],
+		[60, 16],
+	] as const) {
+		const narrow = render({ ...base, activeTask: task }, columns, rows);
+		expect(narrow.insets).toEqual({ top: 2, left: 0 });
+		const text = Bun.stripANSI(narrow.lines.join("\n"));
+		expect(text).toContain("T18");
+		expect(text).toContain("进行中");
+		expect(text).toContain("本轮步骤 2/4");
+		expect(text).not.toContain("尾部标记");
+		expect(text).not.toContain("\x1b[31m");
+		expect(narrow.lines.every(row => visibleWidth(row) <= columns)).toBe(true);
+	}
+
+	const narrowApproval = render(
+		{ ...base, activeTask: task, runHint: approvalHint(false) },
+		60,
+		16,
+	);
+	const approvalText = Bun.stripANSI(narrowApproval.lines.join("\n"));
+	expect(approvalText).toContain("Esc 拒绝本次");
+	expect(approvalText).not.toContain("T18");
+
+	const narrowFull = render(
+		{ ...base, activeTask: task, permission: "完整授权（无沙箱） · 仅本会话", fullAccess: true },
+		60,
+		16,
+	);
+	const fullText = Bun.stripANSI(narrowFull.lines.join("\n"));
+	expect(fullText).toContain("完整授权");
+	expect(fullText).not.toContain("T18");
+
+	const tiny = render({ ...base, activeTask: task }, 40, 9, ["输入内容保持"]);
+	expect(tiny.insets).toEqual({ top: 0, left: 0 });
+	const tinyText = Bun.stripANSI(tiny.lines.join("\n"));
+	expect(tinyText).toContain("输入内容保持");
+	expect(tinyText).not.toContain("T18");
+	expect(tiny.lines.every(row => visibleWidth(row) <= 40)).toBe(true);
+	const restored = render({ ...base, activeTask: task }, 120, 24, ["输入内容保持"]);
+	expect(Bun.stripANSI(restored.lines.join("\n"))).toContain("T18");
+
+	const idle = render(base, 80, 24);
+	const idleText = Bun.stripANSI(idle.lines.join("\n"));
+	expect(idleText).not.toContain("T18");
+	expect(idleText).not.toContain("本轮步骤");
 });
 
 test("running tasks keep the stop/steer/queue hint visible in the layout rail and header", () => {

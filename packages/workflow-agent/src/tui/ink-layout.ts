@@ -6,6 +6,13 @@ import { editorKey } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { INK_KEYS } from "./guidance";
 
+export interface InkTaskSummary {
+	label: string;
+	title: string;
+	stage: string;
+	steps?: { done: number; total: number };
+}
+
 export interface InkSnapshot {
 	workspace: string;
 	session: string;
@@ -21,6 +28,8 @@ export interface InkSnapshot {
 	runHint?: string;
 	/** Marks the authorization rail so full access stays visibly different. */
 	fullAccess?: boolean;
+	/** Cached current-session project task; never loaded while painting. */
+	activeTask?: InkTaskSummary;
 }
 
 /** No runtime work or I/O while painting: the owner supplies a current snapshot. */
@@ -32,55 +41,90 @@ export class InkLayout implements ComposerFrameDecoration {
 	}
 	render(viewport: ViewportSize, content: readonly string[], insets: ComposerFrameInsets): readonly string[] {
 		const state = this.snapshot();
+		const normalize = (value: string) => sanitizeText(value).replace(/\s+/g, " ").trim();
 		const clean = (value: string, width: number) =>
 			truncateToWidth(sanitizeText(value).replace(/\s+/g, " "), Math.max(1, width));
+		const task = state.activeTask;
+		const label = task ? normalize(task.label) : "";
+		const stage = task ? normalize(task.stage) : "";
+		const title = task ? normalize(task.title) : "";
+		const stepsLabel =
+			task?.steps && task.steps.total > 0 ? `本轮步骤 ${task.steps.done}/${task.steps.total}` : "";
+		const shortSteps =
+			task?.steps && task.steps.total > 0 ? `${task.steps.done}/${task.steps.total}` : "";
+		const fullTaskText = task
+			? [label, stage, stepsLabel, title].filter(Boolean).join(" · ")
+			: "";
+		const sideRail = insets.left > 0;
+		// Run hints and full-access warnings outrank the task title on the header line.
+		const headerShowsTask = !!task && !state.runHint && !state.fullAccess;
+		const headerStatus = ` z9t / 墨线 · ${state.status}${!sideRail && state.fullAccess ? ` · ${state.permission}` : ""}${state.queueSummary ? ` · ${state.queueSummary}` : ""}   ${state.workspace} / ${state.model}`;
+		const secondHeader = state.runHint
+			? theme.fg("accent", clean(` ${state.runHint}`, viewport.columns))
+			: !sideRail && state.fullAccess
+				? theme.fg("warning", clean(` 权限警告：${state.permission}`, viewport.columns))
+				: headerShowsTask
+					? theme.fg("accent", clean(` ${fullTaskText}`, viewport.columns))
+					: theme.fg("dim", "─".repeat(Math.max(1, viewport.columns)));
 		const header = insets.top
-			? [
-					theme.fg(
-						"accent",
-						clean(
-							` z9t / 墨线 · ${state.status}${state.queueSummary ? ` · ${state.queueSummary}` : ""}   ${state.workspace} / ${state.model}`,
-							viewport.columns,
-						),
-					),
-					state.runHint
-						? theme.fg("accent", clean(` ${state.runHint}`, viewport.columns))
-						: theme.fg("dim", "─".repeat(Math.max(1, viewport.columns))),
-				]
+			? [theme.fg("accent", clean(headerStatus, viewport.columns)), secondHeader]
 			: [];
-		const rail = [
-			"工作区",
-			` ${state.workspace}`,
-			"",
-			`${formatKeyHint(INK_KEYS.sessions)}  会话`,
-			`› ${state.session}`,
-			...state.sessions.slice(0, 3).map(name => `  ${name}`),
-			"",
-			`${formatKeyHint(INK_KEYS.resources)}  资源与工具`,
-			`  ${state.tools} 个工具可用`,
-			"",
-			"$   技能",
-			...state.skills.slice(0, 3).map(name => `  $${name}`),
-			...(state.skills.length ? [] : ["  暂无启用技能"]),
-			"",
-			`${formatKeyHint(INK_KEYS.palette)}  操作面板`,
-			`${editorKey("app.tools.expand")}  执行记录`,
-			"",
-			state.permission,
-			...(state.runHint ? ["", "运行中补充", state.runHint] : []),
-			`Trace ${state.trace ? "开启 · 本地记录" : "关闭"}`,
+
+		if (!sideRail) {
+			return [
+				...header,
+				...Array.from({ length: Math.max(0, viewport.rows - insets.top) }, (_, index) => content[index] ?? ""),
+			];
+		}
+
+		const line = (text: string, tone: "dim" | "accent" | "warning" = "dim") => ({ text, tone });
+		const critical = [
+			line("工作区"),
+			line(` ${state.workspace}`, "accent"),
+			line(""),
+			line(`${formatKeyHint(INK_KEYS.sessions)}  会话`, "accent"),
+			line(`› ${state.session}`, "accent"),
+			...state.sessions.slice(0, 3).map(name => line(`  ${name}`)),
+			line(""),
+			line(state.permission, state.fullAccess ? "warning" : "dim"),
+			...(state.runHint ? [line(""), line("运行中补充"), line(` ${state.runHint}`, "accent")] : []),
 		];
-		const permissionIndex = rail.lastIndexOf(state.permission);
-		const lines = Array.from({ length: Math.max(0, viewport.rows - insets.top) }, (_, index) => {
-			if (!insets.left) return content[index] ?? "";
-			const label = clean(rail[index] ?? "", insets.left - 3);
-			const tone =
-				index === permissionIndex && state.fullAccess
-					? "warning"
-					: index === 3 || index === 4
-						? "accent"
-						: "dim";
-			return `${theme.fg(tone, ` ${label}${" ".repeat(Math.max(0, insets.left - 3 - visibleWidth(label)))}`)}${theme.fg("dim", "│ ")}${content[index] ?? ""}`;
+		const railWidth = Math.max(1, insets.left - 3);
+		const railTask = (() => {
+			if (!task) return "";
+			const base = [label, stage].filter(Boolean).join(" · ");
+			const fullSteps = stepsLabel ? ` · ${stepsLabel}` : "";
+			const shortStepsPart = shortSteps ? ` · ${shortSteps}` : "";
+			const withShort = `${base}${shortStepsPart}${title ? ` · ${title}` : ""}`;
+			const chosen = visibleWidth(`${base}${fullSteps}`) <= railWidth ? fullTaskText : withShort;
+			return truncateToWidth(chosen, railWidth);
+		})();
+		const taskBlock =
+			task && !headerShowsTask && railTask ? [line(""), line(` ${railTask}`, "accent")] : [];
+		const availableRows = Math.max(0, viewport.rows - insets.top);
+		const low = [
+			line(""),
+			line(`${formatKeyHint(INK_KEYS.resources)}  资源与工具`),
+			line(`  ${state.tools} 个工具可用`),
+			line(""),
+			line("$   技能"),
+			...state.skills.slice(0, 3).map(name => line(`  $${name}`)),
+			...(state.skills.length ? [] : [line("  暂无启用技能")]),
+			line(""),
+			line(`${formatKeyHint(INK_KEYS.palette)}  操作面板`),
+			line(`${editorKey("app.tools.expand")}  执行记录`),
+			line(""),
+			line(`Trace ${state.trace ? "开启 · 本地记录" : "关闭"}`),
+		];
+		const rail =
+			critical.length + taskBlock.length <= availableRows
+				? [...critical, ...taskBlock, ...low]
+				: [...critical, ...low];
+		const lines = Array.from({ length: availableRows }, (_, index) => {
+			const entry = rail[index];
+			const value = clean(entry?.text ?? "", railWidth);
+			const tone = entry?.tone ?? "dim";
+			return `${theme.fg(tone, ` ${value}${" ".repeat(Math.max(0, railWidth - visibleWidth(value)))}`)}${theme.fg("dim", "│ ")}${content[index] ?? ""}`;
 		});
 		return [...header, ...lines];
 	}

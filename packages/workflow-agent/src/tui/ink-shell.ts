@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import type { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import type { RestoredQueuedMessage } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { cfgComposerShape, cfgStatusLinePreset } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { loadSessionMessagesReadOnly } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { matchesKey, Text, truncateToWidth, type Component } from "@oh-my-pi/pi-tui";
@@ -17,7 +18,10 @@ import { permissionLabel } from "./permissions";
 import { INK_KEYS } from "./guidance";
 import { formatPreviewText } from "./operation-preview";
 import { InkQueue } from "./ink-queue";
+import { HookEditorComponent } from "@oh-my-pi/pi-tui/overlays/hook-editor";
+import { compactImageMarkers, formatVisionMarker } from "@oh-my-pi/pi-tui/prompt/composer-attachments";
 import { InkLayout } from "./ink-layout";
+import { cachedActiveProjectTask, refreshActiveProjectTask, workflowStepsProgress } from "./project";
 import { InkPicker, type InkChoice } from "./ink-picker";
 import { PreviewDraftEditor } from "./preview-draft";
 import type { SessionDrafts } from "./session-drafts";
@@ -153,6 +157,12 @@ export class InkShell {
 			if (!this.#busy && !this.#disposed) void this.#run("queue");
 		});
 		this.#layout = new InkLayout(() => ({
+			activeTask: (() => {
+				const active = cachedActiveProjectTask(state);
+				return active
+					? { ...active, steps: workflowStepsProgress(state.workflow.tasks) }
+					: undefined;
+			})(),
 			workspace: `${path.basename(state.cwd)}${state.preset ? ` · ${state.preset.id}` : ""}`,
 			session: [`#${this.#shortId()}`, mode.sessionName].filter(Boolean).join(" "),
 			model: mode.session.model?.name ?? "模型未连接",
@@ -219,10 +229,21 @@ export class InkShell {
 			`从一个任务开始\n描述要修改的代码或需要研究的问题。\n\n${formatKeyHint(INK_KEYS.palette)} 查看操作 · $ 选择技能 · /hotkeys 快捷键`
 		);
 	}
+	#refreshActiveTask(): void {
+		refreshActiveProjectTask(this.state)
+			.then(() => {
+				if (!this.#disposed) this.mode.ui.requestRender();
+			})
+			.catch(() => {
+				if (!this.#disposed) this.mode.ui.requestRender();
+			});
+	}
 	/** The native session switches before the product state is rebound. */
 	refreshHeader(): void {
 		this.#restored = this.mode.session.messages.length > 0;
 		this.#setSessions(this.#sessions);
+		// Never paint the previous session/preset task while the new one is loading.
+		this.#refreshActiveTask();
 		if (!this.#disposed) this.mode.updatePendingMessagesDisplay();
 		if (!this.#disposed) this.mode.ui.requestRender();
 	}
@@ -272,6 +293,8 @@ export class InkShell {
 			return { consume: true };
 		});
 		await this.refreshSessions();
+		await refreshActiveProjectTask(this.state);
+		if (!this.#disposed) this.mode.ui.requestRender();
 	}
 	async refreshSessions(mode: SessionArchiveMode = "hide"): Promise<void> {
 		try {
@@ -394,7 +417,7 @@ export class InkShell {
 					},
 					{ value: "plan", label: "切换计划 / 执行", description: "计划模式只读" },
 					{ value: "sidebar", label: this.#layout.sidebar ? "收起侧栏" : "展开侧栏" },
-					{ value: "queue", label: "管理待发消息", description: "撤回、编辑或恢复" },
+					{ value: "queue", label: "管理待发消息", description: "撤回、编辑或发送" },
 					{ value: "stop", label: "停止当前回答", description: "保留聊天 · Esc" },
 				]);
 			if (!action || this.#disposed) return;
@@ -493,7 +516,35 @@ export class InkShell {
 					this.#layout.sidebar = !this.#layout.sidebar;
 					break;
 				case "queue":
-					await this.#queue.manage((title, items) => this.#choose(title, items));
+					await this.#queue.manage(
+						(title, items) => this.#choose(title, items),
+						({ text, images }) => {
+							// Image-only queue entries may arrive without inline attachment markers.
+							const missing = compactImageMarkers(text, images?.length ?? 0);
+							if (missing && images) {
+								for (const index of images.keys()) {
+									if (!missing.keep.includes(index)) text += ` ${formatVisionMarker("image", index + 1)}`;
+								}
+							}
+							return this.#overlay<RestoredQueuedMessage>(
+								done =>
+									new HookEditorComponent(
+										this.mode.ui,
+										"编辑暂停消息 · Enter 选择保存或发送 · Esc 取消编辑",
+										text,
+										(value, attachments) => done({ text: value, images: attachments }),
+										() => done(undefined),
+										{
+											promptStyle: true,
+											acceptImages: true,
+											images,
+											onPasteImage: () => this.mode.handleImagePaste(),
+											onPasteImagePath: path => this.mode.handleImagePathPaste(path),
+										},
+									),
+							);
+						},
+					);
 					break;
 				case "stop":
 					// Use the same queue recovery and user-interrupt reason as Esc.
